@@ -1,17 +1,18 @@
-#!/usr/bin/env python3
 """Repeatable toolkit-free load, recording, and replay benchmark for nulz."""
 
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
 import json
-from pathlib import Path
-import resource
 import sys
 import tempfile
 import time
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
+
+if sys.platform != "win32":
+    import resource
 
 from nulz import PRODUCT_NAME
 from nulz import channels as dashboard_channels
@@ -32,7 +33,9 @@ class LoadMetrics:
 
 
 def _peak_rss_mb() -> float:
-    rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    if sys.platform == "win32":
+        return 0.0
+    rss = float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
     if sys.platform == "darwin":
         return rss / (1024.0 * 1024.0)
     return rss / 1024.0
@@ -87,13 +90,13 @@ def measure_load(path: Path) -> tuple[dashboard_replay.Timeline, LoadMetrics]:
     suffix = path.suffix.lower()
     t0 = time.perf_counter()
     if suffix == ".trc":
-        tl: dashboard_replay.Timeline = dashboard_replay._load_trc(path)
+        tl: dashboard_replay.Timeline = dashboard_replay.load_trc(path)
     elif suffix == ".mlg":
-        tl = dashboard_replay._load_mlg(path)
+        tl = dashboard_replay.load_mlg(path)
     elif suffix in (".csv", ".tsv"):
-        tl = dashboard_replay._load_csv(path)
+        tl = dashboard_replay.load_csv(path)
     else:
-        tl = dashboard_replay._load_candump(path)
+        tl = dashboard_replay.load_candump(path)
     t1 = time.perf_counter()
     tl.build_checkpoints()
     t2 = time.perf_counter()
@@ -151,14 +154,10 @@ def main(argv: list[str] | None = None) -> int:
             _tl, m = measure_load(args.replay)
             load_results.append(m)
         else:
-            mlg_path = generate_synthetic_mlg(
-                tmp / "bench.mlg", n_snapshots=args.snapshots
-            )
+            mlg_path = generate_synthetic_mlg(tmp / "bench.mlg", n_snapshots=args.snapshots)
             _mlg_tl, m_mlg = measure_load(mlg_path)
             load_results.append(m_mlg)
-            trc_path = generate_synthetic_trc(
-                tmp / "bench.trc", n_frames=args.trc_frames
-            )
+            trc_path = generate_synthetic_trc(tmp / "bench.trc", n_frames=args.trc_frames)
             _trc_tl, m_trc = measure_load(trc_path)
             load_results.append(m_trc)
 
@@ -168,17 +167,20 @@ def main(argv: list[str] | None = None) -> int:
             "loads": [m.__dict__ for m in load_results],
             "peak_rss_mb": round(rss_mb, 1),
         }
-        print(json.dumps(payload, indent=2))
+        sys.stdout.write(f"{json.dumps(payload, indent=2)}\n")
         return 0
 
-    print("=== Load Benchmarks ===")
-    for m in load_results:
-        print(
+    lines = [
+        "=== Load Benchmarks ===",
+        *(
             f"  {m.kind:7s} ({m.size_mb:5.1f} MB, {m.items:,} items): "
             f"read={m.read_s:.3f}s  ckpts={m.checkpoints_s:.3f}s  "
             f"analysis={m.analysis_s:.3f}s  total={m.total_s:.3f}s"
-        )
-    print(f"\nPeak RSS: {rss_mb:.1f} MB")
+            for m in load_results
+        ),
+        f"\nPeak RSS: {rss_mb:.1f} MB",
+    ]
+    sys.stdout.write("\n".join(lines) + "\n")
     return 0
 
 

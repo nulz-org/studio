@@ -2,17 +2,17 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import math
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
-from nulz.rom.defs import RomDefinition, RomDefinitionPack, TableDef
-from nulz.rom.engine import (
-    RomSession,
-    match_compatible_scaling,
-    match_table_in_definition,
-)
+from nulz.rom.codec import match_compatible_scaling, match_table_in_definition
+from nulz.rom.engine import RomSession
+
+if TYPE_CHECKING:
+    from nulz.rom.checksums import ChecksumRegistry
+    from nulz.rom.models import RomDefinition, RomDefinitionPack, TableDef
 
 
 @dataclass
@@ -54,122 +54,195 @@ class CrossRomCopyResult:
     warnings: tuple[str, ...] = ()
 
 
-def find_matching_table(
-    source_tbl: TableDef, target_def: RomDefinition
-) -> TableDef | None:
-    """Match ``source_tbl`` in ``target_def`` prioritizing exact ID/category/type before bare name."""
+def find_matching_table(source_tbl: TableDef, target_def: RomDefinition) -> TableDef | None:
+    """Match ``source_tbl`` in ``target_def`` prioritizing exact ID/category/type before name."""
     return match_table_in_definition(source_tbl, target_def)
 
 
-def copy_table_between_sessions(
+def _copy_switch_table(
     source_session: RomSession,
-    source_table_id: str,
+    src_tbl: TableDef,
     target_session: RomSession,
-    target_table_id: str | None = None,
-    *,
-    copy_axes: bool = True,
+    dst_tbl: TableDef,
 ) -> CrossRomCopyResult:
-    """Copy a full table (values + optional editable axes) from ``source_session`` to ``target_session``."""
-    src_tbl = source_session.table(source_table_id)
-    if target_table_id is not None:
-        dst_tbl = target_session.table(target_table_id)
-    else:
-        matched = find_matching_table(src_tbl, target_session.definition)
-        if matched is None:
-            raise KeyError(
-                f"Target ROM {target_session.definition.rom_id.xmlid!r} has no table "
-                f"matching {src_tbl.name!r}"
-            )
-        dst_tbl = matched
-
-    warnings: list[str] = []
-    axes_copied: list[str] = []
-    cells_copied = 0
     src_rid = source_session.definition.rom_id.xmlid
     dst_rid = target_session.definition.rom_id.xmlid
-
-    if src_tbl.is_switch or dst_tbl.is_switch:
-        if not (src_tbl.is_switch and dst_tbl.is_switch):
-            raise ValueError(
-                f"Cannot copy between incompatible table types {src_tbl.type!r} and {dst_tbl.type!r}"
-            )
-        src_name, src_raw = source_session.read_switch_state(src_tbl.id)
-        chosen_state: str | None = None
-        dst_states = dst_tbl.states or ()
-        if src_name is not None:
-            for st in dst_states:
-                if st.name.casefold() == src_name.casefold():
-                    chosen_state = st.name
-                    break
-        if chosen_state is None:
-            for st in dst_states:
-                st_bytes = (
-                    b"".join(seg_data for _a, seg_data in st.segments)
-                    if st.is_multi_segment
-                    else st.data
-                )
-                if st_bytes == src_raw:
-                    chosen_state = st.name
-                    break
-        if chosen_state is None:
-            raise ValueError(
-                f"Source switch state {src_name or src_raw.hex()!r} has no matching state in "
-                f"{dst_rid}:{dst_tbl.name}"
-            )
-        if target_session.write_switch_state(dst_tbl.id, chosen_state):
-            cells_copied = 1
-        return CrossRomCopyResult(
-            source_rom_id=src_rid,
-            target_rom_id=dst_rid,
-            source_table_id=src_tbl.id,
-            target_table_id=dst_tbl.id,
-            table_name=dst_tbl.name,
-            cells_copied=cells_copied,
-            warnings=tuple(warnings),
+    if not (src_tbl.is_switch and dst_tbl.is_switch):
+        raise ValueError(
+            f"Cannot copy between incompatible table types {src_tbl.type!r} and {dst_tbl.type!r}"
         )
-
-    if src_tbl.is_bitwise or dst_tbl.is_bitwise:
-        if not (src_tbl.is_bitwise and dst_tbl.is_bitwise):
-            raise ValueError(
-                f"Cannot copy between incompatible table types {src_tbl.type!r} and {dst_tbl.type!r}"
-            )
-        src_bits = source_session.read_bitwise_state(src_tbl.id)
-        dst_bit_names = {b.name.casefold(): b.name for b in (dst_tbl.bits or ())}
-        bit_updates: dict[str, bool] = {}
-        for bname, enabled in src_bits.items():
-            dst_name = dst_bit_names.get(bname.casefold())
-            if dst_name is None:
-                warnings.append(f"Skipped unmatched bit {bname!r}")
-                continue
-            bit_updates[dst_name] = enabled
-        if bit_updates:
-            cells_copied = target_session.write_bitwise_bits(
-                dst_tbl.id,
-                bit_updates,
-                label=f"Copy {src_tbl.name} from {src_rid}",
-            )
-        return CrossRomCopyResult(
-            source_rom_id=src_rid,
-            target_rom_id=dst_rid,
-            source_table_id=src_tbl.id,
-            target_table_id=dst_tbl.id,
-            table_name=dst_tbl.name,
-            cells_copied=cells_copied,
-            warnings=tuple(warnings),
+    src_name, src_raw = source_session.read_switch_state(src_tbl.id)
+    chosen_state: str | None = None
+    dst_states = dst_tbl.states or ()
+    if src_name is not None:
+        chosen_state = next(
+            (st.name for st in dst_states if st.name.casefold() == src_name.casefold()),
+            None,
         )
+    if chosen_state is None:
+        for st in dst_states:
+            st_bytes = (
+                b"".join(seg_data for _a, seg_data in st.segments)
+                if st.is_multi_segment
+                else st.data
+            )
+            if st_bytes == src_raw:
+                chosen_state = st.name
+                break
+    if chosen_state is None:
+        raise ValueError(
+            f"Source switch state {src_name or src_raw.hex()!r} has no matching state in "
+            f"{dst_rid}:{dst_tbl.name}"
+        )
+    cells_copied = 1 if target_session.write_switch_state(dst_tbl.id, chosen_state) else 0
+    return CrossRomCopyResult(
+        source_rom_id=src_rid,
+        target_rom_id=dst_rid,
+        source_table_id=src_tbl.id,
+        target_table_id=dst_tbl.id,
+        table_name=dst_tbl.name,
+        cells_copied=cells_copied,
+    )
 
-    if src_tbl.storage_type == "bloblist" or dst_tbl.storage_type == "bloblist":
-        raise ValueError("Cannot numerically copy bloblist tables across ROMs")
 
+def _copy_bitwise_table(
+    source_session: RomSession,
+    src_tbl: TableDef,
+    target_session: RomSession,
+    dst_tbl: TableDef,
+) -> CrossRomCopyResult:
+    src_rid = source_session.definition.rom_id.xmlid
+    dst_rid = target_session.definition.rom_id.xmlid
+    if not (src_tbl.is_bitwise and dst_tbl.is_bitwise):
+        raise ValueError(
+            f"Cannot copy between incompatible table types {src_tbl.type!r} and {dst_tbl.type!r}"
+        )
+    src_bits = source_session.read_bitwise_state(src_tbl.id)
+    dst_bit_names = {b.name.casefold(): b.name for b in (dst_tbl.bits or ())}
+    bit_updates: dict[str, bool] = {}
+    warnings: list[str] = []
+    for bname, enabled in src_bits.items():
+        dst_name = dst_bit_names.get(bname.casefold())
+        if dst_name is None:
+            warnings.append(f"Skipped unmatched bit {bname!r}")
+            continue
+        bit_updates[dst_name] = enabled
+    cells_copied = (
+        target_session.write_bitwise_bits(
+            dst_tbl.id, bit_updates, label=f"Copy {src_tbl.name} from {src_rid}"
+        )
+        if bit_updates
+        else 0
+    )
+    return CrossRomCopyResult(
+        source_rom_id=src_rid,
+        target_rom_id=dst_rid,
+        source_table_id=src_tbl.id,
+        target_table_id=dst_tbl.id,
+        table_name=dst_tbl.name,
+        cells_copied=cells_copied,
+        warnings=tuple(warnings),
+    )
+
+
+def _collect_axis_copy_updates(
+    source_session: RomSession,
+    src_tbl: TableDef,
+    target_session: RomSession,
+    dst_tbl: TableDef,
+    warnings: list[str],
+) -> dict[Literal["x", "y"], dict[int, float]]:
+    axis_updates: dict[Literal["x", "y"], dict[int, float]] = {}
+    axis_pairs: tuple[tuple[Literal["x", "y"], object, object], ...] = (
+        ("x", src_tbl.x_axis, dst_tbl.x_axis),
+        ("y", src_tbl.y_axis, dst_tbl.y_axis),
+    )
+    for axis_name, _s, _d in axis_pairs:
+        src_ax = src_tbl.x_axis if axis_name == "x" else src_tbl.y_axis
+        dst_ax = dst_tbl.x_axis if axis_name == "x" else dst_tbl.y_axis
+        if src_ax is None or dst_ax is None or not dst_ax.is_editable:
+            continue
+        dst_ax_sc = target_session.active_axis_scaling(dst_tbl.id, axis_name)
+        if not dst_ax_sc.is_writable:
+            continue
+        if src_ax.kind == "static":
+            src_ax_sc = src_ax.scaling
+            src_ax_avail = (src_ax.scaling,)
+        else:
+            src_ax_sc = source_session.active_axis_scaling(src_tbl.id, axis_name)
+            src_ax_avail = src_ax.available_scalings
+        compat_ax_sc = match_compatible_scaling(src_ax_avail, src_ax_sc, dst_ax_sc)
+        if compat_ax_sc is None:
+            warnings.append(
+                f"Skipped {axis_name.upper()} axis copy: unit mismatch "
+                f"({src_ax_sc.units or 'raw'} vs {dst_ax_sc.units or 'raw'})"
+            )
+            continue
+        try:
+            src_vals = source_session.read_axis_values(src_tbl.id, axis_name, scaling=compat_ax_sc)
+        except (IndexError, ValueError):
+            continue
+        ax_len = min(len(src_vals), dst_ax.length)
+        ax_map = {
+            idx: float(src_vals[idx])
+            for idx in range(ax_len)
+            if isinstance(src_vals[idx], (int, float)) and math.isfinite(float(src_vals[idx]))
+        }
+        if ax_map:
+            axis_updates[axis_name] = ax_map
+    return axis_updates
+
+
+def _snapshot_cell_bytes(
+    target_session: RomSession,
+    dst_tbl: TableDef,
+    coords: dict[tuple[int, int], float],
+) -> dict[tuple[int, int], tuple[bytes, ...]]:
+    w = dst_tbl.element_width
+    buf = target_session.working
+    buf_len = len(buf)
+    snaps_by_coord: dict[tuple[int, int], tuple[bytes, ...]] = {}
+    for r, c in coords:
+        snaps_by_coord[(r, c)] = tuple(
+            bytes(buf[off : off + w])
+            for base_addr in dst_tbl.all_addresses
+            for off in (base_addr + dst_tbl.storage_index(r, c) * w,)
+            if off >= 0 and off + w <= buf_len
+        )
+    return snaps_by_coord
+
+
+def _resolve_copy_target_table(
+    src_tbl: TableDef, target_session: RomSession, target_table_id: str | None
+) -> TableDef:
+    if target_table_id is not None:
+        return target_session.table(target_table_id)
+    matched = find_matching_table(src_tbl, target_session.definition)
+    if matched is None:
+        raise KeyError(
+            f"Target ROM {target_session.definition.rom_id.xmlid!r} has no table "
+            f"matching {src_tbl.name!r}"
+        )
+    return matched
+
+
+def _copy_numeric_table(
+    source_session: RomSession,
+    src_tbl: TableDef,
+    target_session: RomSession,
+    dst_tbl: TableDef,
+    *,
+    copy_axes: bool,
+) -> CrossRomCopyResult:
+    src_rid = source_session.definition.rom_id.xmlid
+    dst_rid = target_session.definition.rom_id.xmlid
     dst_scaling = target_session.active_scaling(dst_tbl.id)
     if not dst_scaling.is_writable:
         raise ValueError(
             f"Target table {dst_tbl.name!r} scaling ({dst_scaling.units}) is read-only"
         )
     src_active_sc = source_session.active_scaling(src_tbl.id)
-    src_compat_sc = match_compatible_scaling(
-        src_tbl.available_scalings, src_active_sc, dst_scaling
-    )
+    src_compat_sc = match_compatible_scaling(src_tbl.available_scalings, src_active_sc, dst_scaling)
     if src_compat_sc is None:
         raise ValueError(
             f"Unit mismatch copying {src_tbl.name!r}: source {src_rid} uses "
@@ -177,9 +250,8 @@ def copy_table_between_sessions(
             f"{dst_scaling.units or 'raw'!r}. Switch to matching units first."
         )
 
-    src_mat = source_session.read_table_matrix(
-        src_tbl.id, source="current", scaling=src_compat_sc
-    )
+    warnings: list[str] = []
+    src_mat = source_session.read_table_matrix(src_tbl.id, source="current", scaling=src_compat_sc)
     rows = min(src_tbl.rows, dst_tbl.rows)
     cols = min(src_tbl.cols, dst_tbl.cols)
     if (src_tbl.rows, src_tbl.cols) != (dst_tbl.rows, dst_tbl.cols):
@@ -188,65 +260,22 @@ def copy_table_between_sessions(
             f"copied overlapping {rows}x{cols} region"
         )
 
-    updates: dict[tuple[int, int], float] = {}
-    for r in range(rows):
-        for c in range(cols):
-            val = src_mat[r][c]
-            if math.isfinite(val):
-                updates[(r, c)] = val
+    updates = {
+        (r, c): src_mat[r][c]
+        for r in range(rows)
+        for c in range(cols)
+        if math.isfinite(src_mat[r][c])
+    }
+    axis_updates = (
+        _collect_axis_copy_updates(source_session, src_tbl, target_session, dst_tbl, warnings)
+        if copy_axes
+        else {}
+    )
 
-    axis_updates: dict[Literal["x", "y"], dict[int, float]] = {}
-    if copy_axes:
-        for ax_key in ("x", "y"):
-            axis_name: Literal["x", "y"] = ax_key  # type: ignore[assignment]
-            src_ax = src_tbl.x_axis if ax_key == "x" else src_tbl.y_axis
-            dst_ax = dst_tbl.x_axis if ax_key == "x" else dst_tbl.y_axis
-            if src_ax is None or dst_ax is None or not dst_ax.is_editable:
-                continue
-            dst_ax_sc = target_session.active_axis_scaling(dst_tbl.id, axis_name)
-            if not dst_ax_sc.is_writable:
-                continue
-            if src_ax.kind == "static":
-                src_ax_sc = src_ax.scaling
-                src_ax_avail = (src_ax.scaling,)
-            else:
-                src_ax_sc = source_session.active_axis_scaling(src_tbl.id, axis_name)
-                src_ax_avail = src_ax.available_scalings
-            compat_ax_sc = match_compatible_scaling(
-                src_ax_avail, src_ax_sc, dst_ax_sc
-            )
-            if compat_ax_sc is None:
-                warnings.append(
-                    f"Skipped {ax_key.upper()} axis copy: unit mismatch "
-                    f"({src_ax_sc.units or 'raw'} vs {dst_ax_sc.units or 'raw'})"
-                )
-                continue
-            try:
-                src_vals = source_session.read_axis_values(
-                    src_tbl.id, axis_name, scaling=compat_ax_sc
-                )
-            except (IndexError, ValueError):
-                continue
-            ax_len = min(len(src_vals), dst_ax.length)
-            ax_map: dict[int, float] = {}
-            for idx in range(ax_len):
-                val = src_vals[idx]
-                if isinstance(val, (int, float)) and math.isfinite(float(val)):
-                    ax_map[idx] = float(val)
-            if ax_map:
-                axis_updates[axis_name] = ax_map
-
+    cells_copied = 0
+    axes_copied: list[str] = []
     if updates or axis_updates:
-        before_cell_bytes: dict[tuple[int, int], tuple[bytes, ...]] = {}
-        if updates:
-            w = dst_tbl.element_width
-            for r, c in updates:
-                snaps: list[bytes] = []
-                for base_addr in dst_tbl.all_addresses:
-                    off = base_addr + dst_tbl.storage_index(r, c) * w
-                    if 0 <= off and off + w <= len(target_session.working):
-                        snaps.append(bytes(target_session.working[off : off + w]))
-                before_cell_bytes[(r, c)] = tuple(snaps)
+        before_snaps = _snapshot_cell_bytes(target_session, dst_tbl, updates) if updates else {}
         changed, axes_done = target_session.write_table_and_axes(
             dst_tbl.id,
             updates,
@@ -255,18 +284,10 @@ def copy_table_between_sessions(
         )
         if changed:
             if updates:
-                w = dst_tbl.element_width
-                actual_cells = 0
-                for (r, c), prev_snaps in before_cell_bytes.items():
-                    cur_snaps = tuple(
-                        bytes(target_session.working[off : off + w])
-                        for base_addr in dst_tbl.all_addresses
-                        for off in (base_addr + dst_tbl.storage_index(r, c) * w,)
-                        if 0 <= off and off + w <= len(target_session.working)
-                    )
-                    if cur_snaps != prev_snaps:
-                        actual_cells += 1
-                cells_copied = actual_cells
+                after_snaps = _snapshot_cell_bytes(target_session, dst_tbl, updates)
+                cells_copied = sum(
+                    1 for coord, prev in before_snaps.items() if after_snaps[coord] != prev
+                )
             axes_copied.extend(axes_done)
 
     return CrossRomCopyResult(
@@ -281,10 +302,33 @@ def copy_table_between_sessions(
     )
 
 
+def copy_table_between_sessions(
+    source_session: RomSession,
+    source_table_id: str,
+    target_session: RomSession,
+    target_table_id: str | None = None,
+    *,
+    copy_axes: bool = True,
+) -> CrossRomCopyResult:
+    """Copy a full table (values + optional editable axes) between two ROM sessions."""
+    src_tbl = source_session.table(source_table_id)
+    dst_tbl = _resolve_copy_target_table(src_tbl, target_session, target_table_id)
+
+    if src_tbl.is_switch or dst_tbl.is_switch:
+        return _copy_switch_table(source_session, src_tbl, target_session, dst_tbl)
+    if src_tbl.is_bitwise or dst_tbl.is_bitwise:
+        return _copy_bitwise_table(source_session, src_tbl, target_session, dst_tbl)
+    if src_tbl.storage_type == "bloblist" or dst_tbl.storage_type == "bloblist":
+        raise ValueError("Cannot numerically copy bloblist tables across ROMs")
+    return _copy_numeric_table(
+        source_session, src_tbl, target_session, dst_tbl, copy_axes=copy_axes
+    )
+
+
 class RomSessionManager:
     """Manages multiple simultaneously open ``RomSession`` instances and cross-ROM compare/copy."""
 
-    def __init__(self, *, checksum_registry=None) -> None:
+    def __init__(self, *, checksum_registry: ChecksumRegistry | None = None) -> None:
         self._entries: dict[str, ManagedRomSession] = {}
         self._order: list[str] = []
         self._active_id: str | None = None
@@ -350,9 +394,10 @@ class RomSessionManager:
         for entry in self.sessions:
             if entry.session.source_path is not None:
                 try:
-                    if entry.session.source_path.expanduser().resolve() == target:
-                        if definition is None or entry.session.definition == definition:
-                            return entry
+                    if entry.session.source_path.expanduser().resolve() == target and (
+                        definition is None or entry.session.definition == definition
+                    ):
+                        return entry
                 except (OSError, RuntimeError):
                     continue
         return None
@@ -366,7 +411,7 @@ class RomSessionManager:
     ) -> str:
         base_label = (
             label.strip()
-            if label and label.strip()
+            if label is not None and label.strip()
             else (
                 session.source_path.name
                 if session.source_path is not None
@@ -417,9 +462,7 @@ class RomSessionManager:
     def rename_session(self, session_id: str, base_label: str) -> str:
         item = self.entry(session_id)
         clean = base_label.strip() or item.xmlid
-        existing = {
-            e.label for sid, e in self._entries.items() if sid != session_id
-        }
+        existing = {e.label for sid, e in self._entries.items() if sid != session_id}
         if clean not in existing:
             item.label = clean
         else:
@@ -428,10 +471,11 @@ class RomSessionManager:
                 n += 1
             item.label = f"{clean} ({n})"
         for other in self._entries.values():
-            if other.compare_session_id == session_id and other.session.compare_session is item.session:
-                other.session.compare_label = item.stable_title()
-                other.session.compare_path = item.session.source_path
-                other.session._bump_revision(clear_compare_only=True)
+            if (
+                other.compare_session_id == session_id
+                and other.session.compare_session is item.session
+            ):
+                other.session.refresh_compare_label(item.stable_title(), item.session.source_path)
         return item.label
 
     def close_session(self, session_id: str) -> RomSession | None:
@@ -440,7 +484,7 @@ class RomSessionManager:
             return None
         if session_id in self._order:
             self._order.remove(session_id)
-        # Detach any open sessions comparing against the closed session without touching unrelated file compares.
+        # Detach any sessions comparing against the closed session (keep unrelated file compares).
         for other in self._entries.values():
             if other.compare_session_id == session_id:
                 other.compare_session_id = None
@@ -454,9 +498,7 @@ class RomSessionManager:
     def dirty_sessions(self) -> tuple[ManagedRomSession, ...]:
         return tuple(entry for entry in self.sessions if entry.is_dirty)
 
-    def set_compare_session(
-        self, target_session_id: str, compare_session_id: str | None
-    ) -> None:
+    def set_compare_session(self, target_session_id: str, compare_session_id: str | None) -> None:
         target = self.entry(target_session_id)
         if compare_session_id is None:
             target.compare_session_id = None

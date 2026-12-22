@@ -1,16 +1,14 @@
 import ast
-import os
-from contextlib import chdir
-from pathlib import Path
 import plistlib
 import stat
 import tempfile
 import unittest
-from unittest import mock
 import zipfile
+from contextlib import chdir
+from pathlib import Path
+from unittest import mock
 
-from nulz import __version__
-from nulz import package_macos
+from nulz import __version__, package_macos
 
 
 class MacosPackageTest(unittest.TestCase):
@@ -45,16 +43,19 @@ class MacosPackageTest(unittest.TestCase):
             b"icns" + (8 + len(icns_chunks)).to_bytes(4, "big") + bytes(icns_chunks)
         )
         with (app / "Contents/Info.plist").open("wb") as destination:
-            plistlib.dump({
-                "CFBundleDisplayName": package_macos.APP_NAME,
-                "CFBundleExecutable": package_macos.APP_NAME,
-                "CFBundleIconFile": f"{package_macos.PRODUCT_SLUG}.icns",
-                "CFBundleIdentifier": package_macos.BUNDLE_IDENTIFIER,
-                "CFBundleName": package_macos.APP_NAME,
-                "CFBundleShortVersionString": __version__,
-                "CFBundleVersion": __version__,
-                "LSMinimumSystemVersion": package_macos.MACOSX_DEPLOYMENT_TARGET,
-            }, destination)
+            plistlib.dump(
+                {
+                    "CFBundleDisplayName": package_macos.APP_NAME,
+                    "CFBundleExecutable": package_macos.APP_NAME,
+                    "CFBundleIconFile": f"{package_macos.PRODUCT_SLUG}.icns",
+                    "CFBundleIdentifier": package_macos.BUNDLE_IDENTIFIER,
+                    "CFBundleName": package_macos.APP_NAME,
+                    "CFBundleShortVersionString": __version__,
+                    "CFBundleVersion": __version__,
+                    "LSMinimumSystemVersion": package_macos.MACOSX_DEPLOYMENT_TARGET,
+                },
+                destination,
+            )
         return app
 
     def test_generated_spec_enforces_qt_plugin_allowlist_and_exclusions(self):
@@ -117,19 +118,13 @@ class MacosPackageTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             app = self.create_app(Path(directory))
             package_macos.validate_qt_plugins(app)
-            extra = (
-                app
-                / "Contents/Frameworks/PySide6/Qt/plugins/imageformats/libqgif.dylib"
-            )
+            extra = app / "Contents/Frameworks/PySide6/Qt/plugins/imageformats/libqgif.dylib"
             extra.parent.mkdir(parents=True, exist_ok=True)
             extra.write_bytes(b"extra")
             with self.assertRaisesRegex(RuntimeError, "unexpected=.*libqgif.dylib"):
                 package_macos.validate_qt_plugins(app)
             extra.unlink()
-            (
-                app
-                / "Contents/Frameworks/PySide6/Qt/plugins/platforms/libqoffscreen.dylib"
-            ).unlink()
+            (app / "Contents/Frameworks/PySide6/Qt/plugins/platforms/libqoffscreen.dylib").unlink()
             with self.assertRaisesRegex(RuntimeError, "missing=.*libqoffscreen.dylib"):
                 package_macos.validate_qt_plugins(app)
 
@@ -143,7 +138,8 @@ class MacosPackageTest(unittest.TestCase):
                 f"{executable}:\n"
                 "\t/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation "
                 "(compatibility version 150.0.0, current version 1.0.0)\n"
-                "\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1.0.0)\n"
+                "\t/usr/lib/libSystem.B.dylib "
+                "(compatibility version 1.0.0, current version 1.0.0)\n"
                 "\t@rpath/QtCore (compatibility version 6.0.0, current version 6.11.3)\n"
             )
             otool_rpaths = (
@@ -231,15 +227,20 @@ class MacosPackageTest(unittest.TestCase):
             target = Path(directory) / "build"
             target.mkdir()
             (target / "keep.txt").write_text("keep\n", encoding="ascii")
-            with mock.patch.object(package_macos, "_run") as run:
-                with self.assertRaises(FileExistsError):
-                    package_macos.prepare_environment(target)
+            with (
+                mock.patch.object(package_macos, "_run") as run,
+                self.assertRaises(FileExistsError),
+            ):
+                package_macos.prepare_environment(target)
             run.assert_not_called()
             self.assertTrue((target / "keep.txt").is_file())
 
     def test_the_bundle_carries_the_plugin_catalog_and_sdk_docs(self):
         self.assertEqual(
-            [source.relative_to(package_macos.ROOT).as_posix() for source, _ in package_macos.DATA_FILES],
+            [
+                source.relative_to(package_macos.ROOT).as_posix()
+                for source, _ in package_macos.DATA_FILES
+            ],
             [
                 "nulz/plugins/plugin-catalog.json",
                 "nulz/plugins/SDK.md",
@@ -247,9 +248,7 @@ class MacosPackageTest(unittest.TestCase):
         )
         # The frozen modules find each file at its repository path.
         for source, destination in package_macos.DATA_FILES:
-            self.assertEqual(
-                destination, source.parent.relative_to(package_macos.ROOT).as_posix()
-            )
+            self.assertEqual(destination, source.parent.relative_to(package_macos.ROOT).as_posix())
 
     def test_archive_preserves_bundle_modes_and_symlinks(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -266,9 +265,7 @@ class MacosPackageTest(unittest.TestCase):
                 executable_name = prefix + "Contents/MacOS/" + package_macos.APP_NAME
                 symlink_name = prefix + "Contents/Frameworks/schema.json"
                 self.assertEqual(archive.testzip(), None)
-                executable_mode = (
-                    archive.getinfo(executable_name).external_attr >> 16
-                )
+                executable_mode = archive.getinfo(executable_name).external_attr >> 16
                 self.assertTrue(executable_mode & 0o111)
                 symlink_mode = archive.getinfo(symlink_name).external_attr >> 16
                 self.assertTrue(stat.S_ISLNK(symlink_mode))
@@ -305,11 +302,15 @@ class MacosPackageTest(unittest.TestCase):
             app = self.create_app(Path(directory))
             relative = Path(app.name)
             expected_executable = (app / "Contents/MacOS" / package_macos.APP_NAME).resolve()
-            with chdir(directory), mock.patch.object(
-                package_macos.subprocess,
-                "check_output",
-                return_value="arm64",
-            ), mock.patch.object(package_macos, "_run") as run:
+            with (
+                chdir(directory),
+                mock.patch.object(
+                    package_macos.subprocess,
+                    "check_output",
+                    return_value="arm64",
+                ),
+                mock.patch.object(package_macos, "_run") as run,
+            ):
                 package_macos._validate_app(
                     relative,
                     run_smoke_test=True,
@@ -345,7 +346,7 @@ class MacosPackageTest(unittest.TestCase):
             package_macos._replace_app(source, destination)
             link = destination / "Contents/Frameworks/schema.json"
             self.assertTrue(link.is_symlink())
-            self.assertEqual(os.readlink(link), "../Resources/schema.json")
+            self.assertEqual(link.readlink(), Path("../Resources/schema.json"))
 
     def test_replace_app_validates_staging_before_replacing_existing_app(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -370,9 +371,7 @@ class MacosPackageTest(unittest.TestCase):
             self.assertEqual(marker.read_text(encoding="ascii"), "preserve")
             self.assertEqual(validated[0].suffix, ".app")
             self.assertFalse(
-                destination.with_name(
-                    f"{destination.stem}.staging{destination.suffix}"
-                ).exists()
+                destination.with_name(f"{destination.stem}.staging{destination.suffix}").exists()
             )
 
     def test_bundle_icon_validation_rejects_missing_stock_and_legacy_icons(self):

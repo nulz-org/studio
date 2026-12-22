@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import csv
-from pathlib import Path
 import tempfile
 import unittest
+from pathlib import Path
 
 from nulz import (
     acceleration,
@@ -19,6 +19,7 @@ from nulz import (
     replay,
     settings,
 )
+from nulz.plugins import create_plugin_host
 from nulz.plugins.api import EventRule, EventRuleProvider, EventRuleRegistry
 
 
@@ -33,8 +34,8 @@ class _HighRpmRule(EventRule):
     def reset(self) -> None:
         self._active = False
 
-    def observe(self, time_s: float, telemetry_model) -> tuple[events.EventRecord, ...]:
-        rpm = telemetry_model.value("engine_rpm")
+    def observe(self, time_s: float, model) -> tuple[events.EventRecord, ...]:
+        rpm = model.value("engine_rpm")
         if rpm is None:
             return ()
         over = float(rpm) >= self._threshold
@@ -86,9 +87,15 @@ class EventsAndSidecarTest(unittest.TestCase):
     def test_sidecar_round_trip_and_merge_dedup_with_renames(self):
         with tempfile.TemporaryDirectory() as directory:
             rec_path = Path(directory) / "drive.trc"
-            mlg_m = events.EventRecord(1.25, "Manual", "Marker 1", source="mlg", original_label="Marker 1")
-            side_dup = events.EventRecord(1.255, "Manual", "Marker 1", source="sidecar", original_label="Marker 1")
-            side_extra = events.EventRecord(3.5, "Manual", "Pull 2", source="sidecar", original_label="Pull 2")
+            mlg_m = events.EventRecord(
+                1.25, "Manual", "Marker 1", source="mlg", original_label="Marker 1"
+            )
+            side_dup = events.EventRecord(
+                1.255, "Manual", "Marker 1", source="sidecar", original_label="Marker 1"
+            )
+            side_extra = events.EventRecord(
+                3.5, "Manual", "Pull 2", source="sidecar", original_label="Pull 2"
+            )
             auto = events.EventRecord(2.0, "Threshold", "RPM >= 4000", source="auto")
 
             saved = events.save_sidecar(
@@ -119,7 +126,9 @@ class EventsAndSidecarTest(unittest.TestCase):
             t = idx * 0.2  # 0..19.8s, trims older than 9.8s
             val = 1000.0 + (500.0 if idx == 70 else idx)
             buf.append(t, {"engine_rpm": val, "afr": 14.0 + (idx % 5) * 0.1})
-        self.assertGreaterEqual(buf.earliest_time, 9.7)
+        earliest = buf.earliest_time
+        assert earliest is not None
+        self.assertGreaterEqual(earliest, 9.7)
         win = buf.query(["engine_rpm"], 10.0, 20.0, max_points=10)
         self.assertLessEqual(len(win.times), 10)
         # Peak at idx=70 (1500.0) must survive min/max decimation.
@@ -148,6 +157,7 @@ class CustomAccelerationRangesTest(unittest.TestCase):
             t = round(t + 0.02, 6)
         run_60_130 = timer.run("60-130")
         self.assertIsNotNone(run_60_130.last)
+        assert run_60_130.last is not None
         self.assertAlmostEqual(run_60_130.last.seconds, 7.0, places=2)
         self.assertIsNotNone(timer.run("0-100").last)
 
@@ -166,9 +176,7 @@ class LiveMarkerReplayAndCsvExportTest(unittest.TestCase):
         generator = model.DemoGenerator(period_seconds=12.0)
         source = model.TelemetryModel()
         catalog = channels.ChannelCatalog.default()
-        rec = recording.TelemetryMlgRecorder(
-            path, 1_776_000_000, channels=tuple(catalog)
-        )
+        rec = recording.TelemetryMlgRecorder(path, 1_776_000_000, channels=tuple(catalog))
         # Span 10 seconds so the pull phase crosses >= 4000 RPM.
         for step in range(1, 101):
             elapsed = (step - 1) * 0.1
@@ -252,6 +260,7 @@ class LiveMarkerReplayAndCsvExportTest(unittest.TestCase):
             ctrl = controller.DashboardController(
                 clock=clock,
                 settings=settings.Settings(record_trc=False),
+                plugin_host=create_plugin_host(include_entry_points=False, plugin_dirs=()),
             )
             mlg_out = root / "live.mlg"
             self.assertTrue(ctrl.start_recording(mlg_out))
@@ -272,6 +281,7 @@ class LiveMarkerReplayAndCsvExportTest(unittest.TestCase):
                 if tick == 6:
                     marker = ctrl.mark_now("Peak boost")
                     self.assertIsNotNone(marker)
+                    assert marker is not None
                     self.assertEqual(marker.label, "Peak boost")
 
             # Live 30s history includes decoded and virtual fx channels.
@@ -305,6 +315,7 @@ class LiveMarkerReplayAndCsvExportTest(unittest.TestCase):
             ctrl = controller.DashboardController(
                 clock=clock,
                 settings=settings.Settings(record_trc=False),
+                plugin_host=create_plugin_host(include_entry_points=False, plugin_dirs=()),
             )
             mlg_out = root / "live_rename.mlg"
             self.assertTrue(ctrl.start_recording(mlg_out))
@@ -328,6 +339,7 @@ class LiveMarkerReplayAndCsvExportTest(unittest.TestCase):
                 elif tick == 6 and marker is not None:
                     renamed = ctrl.rename_marker(marker, "3rd gear pull")
                     self.assertIsNotNone(renamed)
+                    assert renamed is not None
                     self.assertEqual(renamed.label, "3rd gear pull")
 
             ctrl.stop_recording()
@@ -344,13 +356,16 @@ class LiveMarkerReplayAndCsvExportTest(unittest.TestCase):
 
     def test_decimate_minmax_anchored_is_phase_invariant_on_sliding_window(self):
         times = [i * 0.01 for i in range(4000)]
-        vals = [750.0 + (20.0 if (i % 13 == 0) else 0.0) - (15.0 if (i % 17 == 0) else 0.0) for i in range(4000)]
+        vals = [
+            750.0 + (20.0 if (i % 13 == 0) else 0.0) - (15.0 if (i % 17 == 0) else 0.0)
+            for i in range(4000)
+        ]
         # Window 1: [0.0 .. 30.0], Window 2: shifted forward by 7 samples [0.07 .. 30.07].
         t1, v1 = events.decimate_minmax_anchored(times[:3000], vals[:3000], 300, 0.0, 30.0)
         t2, v2 = events.decimate_minmax_anchored(times[7:3007], vals[7:3007], 300, 0.07, 30.07)
         # All interior bins in [1.0 .. 29.0] must emit identical (time, value) pairs.
-        mid1 = [(t, v) for t, v in zip(t1, v1) if 1.0 <= t <= 29.0]
-        mid2 = [(t, v) for t, v in zip(t2, v2) if 1.0 <= t <= 29.0]
+        mid1 = [(t, v) for t, v in zip(t1, v1, strict=True) if 1.0 <= t <= 29.0]
+        mid2 = [(t, v) for t, v in zip(t2, v2, strict=True) if 1.0 <= t <= 29.0]
         self.assertGreater(len(mid1), 20)
         self.assertEqual(mid1, mid2)
 

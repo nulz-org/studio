@@ -2,16 +2,16 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
-from pathlib import Path
+import contextlib
 import tempfile
 import threading
-from typing import Any, Callable, Literal, Protocol, Sequence, TypeVar
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeVar
 
 from nulz import settings as dashboard_settings
-from nulz.controller import DashboardController
 from nulz.mcp.errors import BridgeClosedError, McpToolError
-from nulz.raw_bus import RawBusMonitor
+from nulz.rom.def_manager import DefinitionManager, DefinitionSourceEntry
 from nulz.rom.defs import (
     RomDefinitionPack,
     default_definition_pack_path,
@@ -19,8 +19,13 @@ from nulz.rom.defs import (
 )
 from nulz.rom.engine import RomSession
 from nulz.rom.tracker import RomLiveTracker
-from nulz.settings import Settings
-from nulz.workspace import Workspace
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
+
+    from nulz.controller import DashboardController
+    from nulz.raw_bus import RawBusMonitor
+    from nulz.workspace import Workspace
 
 T = TypeVar("T")
 
@@ -280,59 +285,37 @@ class WorkbenchBridge(Protocol):
         """Execute ``fn`` on the workbench owner thread and return its result."""
         ...
 
-    def controller(self) -> DashboardController:
-        ...
+    def controller(self) -> DashboardController: ...
 
-    def workspace(self) -> Workspace:
-        ...
+    def workspace(self) -> Workspace: ...
 
-    def rom_session(self) -> RomSession | None:
-        ...
+    def rom_session(self) -> RomSession | None: ...
 
-    def rom_tracker(self) -> RomLiveTracker | None:
-        ...
+    def rom_tracker(self) -> RomLiveTracker | None: ...
 
-    def raw_bus_monitor(self) -> RawBusMonitor:
-        ...
+    def raw_bus_monitor(self) -> RawBusMonitor: ...
 
-    def ui_focus(self) -> UiFocusSnapshot:
-        ...
+    def ui_focus(self) -> UiFocusSnapshot: ...
 
-    def can_tx_gate(self) -> CanTxGate:
-        ...
+    def can_tx_gate(self) -> CanTxGate: ...
 
-    def is_flashing_active(self) -> bool:
-        ...
+    def is_flashing_active(self) -> bool: ...
 
-    def confirm_can_tx(
-        self, request: CanTxConfirmationRequest
-    ) -> CanTxApprovalDecision:
-        ...
+    def confirm_can_tx(self, request: CanTxConfirmationRequest) -> CanTxApprovalDecision: ...
 
-    def confirm_rom_edit(self, request: RomEditConfirmationRequest) -> bool:
-        ...
+    def confirm_rom_edit(self, request: RomEditConfirmationRequest) -> bool: ...
 
-    def commit_workspace(
-        self, workspace: Workspace, *, notice: str | None = None
-    ) -> None:
-        ...
+    def commit_workspace(self, workspace: Workspace, *, notice: str | None = None) -> None: ...
 
-    def store_settings(self, **changes: Any) -> None:
-        ...
+    def store_settings(self, **changes: object) -> None: ...
 
-    def load_definition_pack(self, path: Path) -> RomDefinitionPack:
-        ...
+    def load_definition_pack(self, path: Path) -> RomDefinitionPack: ...
 
-    def open_rom(
-        self, rom_path: Path, *, defs_path: Path | None = None
-    ) -> RomSession:
-        ...
+    def open_rom(self, rom_path: Path, *, defs_path: Path | None = None) -> RomSession: ...
 
-    def load_compare_rom(self, path: Path) -> list[str]:
-        ...
+    def load_compare_rom(self, path: Path) -> list[str]: ...
 
-    def clear_compare_rom(self) -> None:
-        ...
+    def clear_compare_rom(self) -> None: ...
 
     def notify_rom_edited(
         self,
@@ -341,11 +324,9 @@ class WorkbenchBridge(Protocol):
         table_id: str | None = None,
         cells: Sequence[tuple[int, int]] = (),
         can_undo: bool = False,
-    ) -> None:
-        ...
+    ) -> None: ...
 
-    def notify_rom_exported(self, path: Path, *, summary: str = "") -> None:
-        ...
+    def notify_rom_exported(self, path: Path, *, summary: str = "") -> None: ...
 
     def open_rom_table_widget(
         self,
@@ -353,16 +334,13 @@ class WorkbenchBridge(Protocol):
         *,
         select_cells: Sequence[tuple[int, int]] = (),
         force_new: bool = False,
-    ) -> str | None:
-        ...
+    ) -> str | None: ...
 
-    def set_rom_compare_view(self, mode: str) -> None:
-        ...
+    def set_rom_compare_view(self, mode: str) -> None: ...
 
-    def focus_widget(self, widget_id: str) -> bool:
-        ...
+    def focus_widget(self, widget_id: str) -> bool: ...
 
-    def set_dock_visible(self, dock_id: str, visible: bool) -> bool:
+    def set_dock_visible(self, dock_id: str, visible: bool) -> bool:  # noqa: FBT001
         ...
 
     def set_ui_flags(
@@ -371,8 +349,7 @@ class WorkbenchBridge(Protocol):
         theme: str | None = None,
         health_footer_expanded: bool | None = None,
         fps_overlay: bool | None = None,
-    ) -> None:
-        ...
+    ) -> None: ...
 
     def capture_image(
         self,
@@ -381,13 +358,11 @@ class WorkbenchBridge(Protocol):
         widget_id: str | None = None,
         dock_id: str | None = None,
         max_edge: int = 1600,
-    ) -> tuple[bytes, int, int]:
-        ...
+    ) -> tuple[bytes, int, int]: ...
 
-    def artifacts_dir(self) -> Path:
-        ...
+    def artifacts_dir(self) -> Path: ...
 
-    def sync_source_mode(
+    def sync_source_mode(  # noqa: PLR0913
         self,
         *,
         channel: str | None = None,
@@ -397,14 +372,13 @@ class WorkbenchBridge(Protocol):
         provider_id: str | None = None,
         interface: str | None = None,
         bitrate: int | None = None,
-    ) -> None:
-        ...
+    ) -> None: ...
 
 
 class HeadlessWorkbenchBridge:
     """Direct synchronous WorkbenchBridge for toolkit-free unit and integration tests."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         controller: DashboardController,
         *,
@@ -415,7 +389,9 @@ class HeadlessWorkbenchBridge:
         ui_focus: UiFocusSnapshot | None = None,
         can_tx_confirmer: Callable[[CanTxConfirmationRequest], CanTxApprovalDecision] | None = None,
         rom_edit_confirmer: Callable[[RomEditConfirmationRequest], bool] | None = None,
-        image_capturer: Callable[[str, str | None, str | None, int], tuple[bytes, int, int]] | None = None,
+        image_capturer: (
+            Callable[[str, str | None, str | None, int], tuple[bytes, int, int]] | None
+        ) = None,
         artifacts_dir: Path | None = None,
     ) -> None:
         self._controller = controller
@@ -425,8 +401,9 @@ class HeadlessWorkbenchBridge:
         self._rom_tracker = rom_tracker
         self._ui_focus = ui_focus or UiFocusSnapshot(theme=controller.settings.theme)
         self._can_tx_gate = CanTxGate()
+        self._source_stop_cb = self._on_source_stop
         if hasattr(controller, "add_source_stop_listener"):
-            controller.add_source_stop_listener(self._can_tx_gate.revoke_session_grants)
+            controller.add_source_stop_listener(self._source_stop_cb)
         self._can_tx_confirmer = can_tx_confirmer
         self._rom_edit_confirmer = rom_edit_confirmer
         self._image_capturer = image_capturer
@@ -463,7 +440,10 @@ class HeadlessWorkbenchBridge:
     ) -> None:
         self._rom_edit_confirmer = confirmer
 
-    def set_flashing_active(self, active: bool) -> None:
+    def _on_source_stop(self) -> None:
+        self._can_tx_gate.revoke_session_grants()
+
+    def set_flashing_active(self, active: bool) -> None:  # noqa: FBT001
         self._flashing_active = bool(active)
 
     def is_flashing_active(self) -> bool:
@@ -472,14 +452,10 @@ class HeadlessWorkbenchBridge:
     def close(self) -> None:
         self._closed = True
         if hasattr(self._controller, "remove_source_stop_listener"):
-            self._controller.remove_source_stop_listener(
-                self._can_tx_gate.revoke_session_grants
-            )
+            self._controller.remove_source_stop_listener(self._source_stop_cb)
         if self._temp_artifacts is not None:
-            try:
+            with contextlib.suppress(OSError):
                 self._temp_artifacts.cleanup()
-            except OSError:
-                pass
             self._temp_artifacts = None
 
     def invoke(self, fn: Callable[[], T], *, timeout_s: float = 15.0) -> T:
@@ -511,9 +487,7 @@ class HeadlessWorkbenchBridge:
     def can_tx_gate(self) -> CanTxGate:
         return self._can_tx_gate
 
-    def confirm_can_tx(
-        self, request: CanTxConfirmationRequest
-    ) -> CanTxApprovalDecision:
+    def confirm_can_tx(self, request: CanTxConfirmationRequest) -> CanTxApprovalDecision:
         if self._can_tx_confirmer is None:
             return CanTxApprovalDecision(
                 decision="deny",
@@ -531,12 +505,8 @@ class HeadlessWorkbenchBridge:
         ws = self.workspace()
         active_tab = ws.active_tab
         return UiFocusSnapshot(
-            active_tab_id=(
-                active_tab.id if active_tab is not None else focus.active_tab_id
-            ),
-            active_tab_name=(
-                active_tab.name if active_tab is not None else focus.active_tab_name
-            ),
+            active_tab_id=(active_tab.id if active_tab is not None else focus.active_tab_id),
+            active_tab_name=(active_tab.name if active_tab is not None else focus.active_tab_name),
             focused_widget_id=focus.focused_widget_id,
             focused_widget_type=focus.focused_widget_type,
             active_rom_table_id=focus.active_rom_table_id,
@@ -548,54 +518,51 @@ class HeadlessWorkbenchBridge:
             fps_overlay=bool(self._controller.settings.show_fps_overlay),
         )
 
-    def commit_workspace(
-        self, workspace: Workspace, *, notice: str | None = None
-    ) -> None:
+    def commit_workspace(self, workspace: Workspace, *, notice: str | None = None) -> None:
         self._workspace = workspace
         self._controller.store_settings(workspace=workspace)
-        if notice:
+        if notice is not None and notice:
             self.notices.append(notice)
 
-    def store_settings(self, **changes: Any) -> None:
+    def store_settings(self, **changes: object) -> None:
         self._controller.store_settings(**changes)
 
     def load_definition_pack(self, path: Path) -> RomDefinitionPack:
         self._rom_pack = load_definition_pack(Path(path).resolve())
         return self._rom_pack
 
-    def open_rom(
-        self, rom_path: Path, *, defs_path: Path | None = None
-    ) -> RomSession:
+    def _ensure_rom_pack(self, defs_path: Path | None) -> RomDefinitionPack:
         if defs_path is not None:
-            self.load_definition_pack(defs_path)
-        elif self._rom_pack is None:
-            candidates: list[Path] = []
-            default_pack = default_definition_pack_path()
-            if default_pack is not None:
-                candidates.append(default_pack)
-            host = getattr(self._controller, "plugin_host", None)
-            bundled_fn = getattr(host, "bundled_rom_definition_paths", None)
-            if callable(bundled_fn):
-                for p in bundled_fn():
-                    if p not in candidates:
-                        candidates.append(p)
-            if not candidates:
-                raise McpToolError("No ROM definition pack loaded; pass defs_path.")
-            if len(candidates) == 1:
-                self.load_definition_pack(candidates[0])
-            else:
-                from nulz.rom.def_manager import DefinitionManager, DefinitionSourceEntry
+            return self.load_definition_pack(defs_path)
+        if self._rom_pack is not None:
+            return self._rom_pack
+        candidates: list[Path] = []
+        default_pack = default_definition_pack_path()
+        if default_pack is not None:
+            candidates.append(default_pack)
+        host = getattr(self._controller, "plugin_host", None)
+        bundled_fn = getattr(host, "bundled_rom_definition_paths", None)
+        if callable(bundled_fn):
+            for p in bundled_fn():
+                if p not in candidates:
+                    candidates.append(p)
+        if not candidates:
+            raise McpToolError("No ROM definition pack loaded; pass defs_path.")
+        if len(candidates) == 1:
+            return self.load_definition_pack(candidates[0])
+        dm = DefinitionManager(
+            [DefinitionSourceEntry(path=str(p), enabled=True) for p in candidates],
+            registry=host.rom_formats if host is not None else None,
+        )
+        pack, _statuses = dm.load_all()
+        if not pack.roms:
+            raise McpToolError("No ROM definition pack loaded; pass defs_path.")
+        self._rom_pack = pack
+        return pack
 
-                dm = DefinitionManager(
-                    [DefinitionSourceEntry(path=str(p), enabled=True) for p in candidates],
-                    registry=host.rom_formats if host is not None else None,
-                )
-                pack, _statuses = dm.load_all()
-                if not pack.roms:
-                    raise McpToolError("No ROM definition pack loaded; pass defs_path.")
-                self._rom_pack = pack
-        assert self._rom_pack is not None
-        session = RomSession.open_image(Path(rom_path).resolve(), self._rom_pack)
+    def open_rom(self, rom_path: Path, *, defs_path: Path | None = None) -> RomSession:
+        pack = self._ensure_rom_pack(defs_path)
+        session = RomSession.open_image(Path(rom_path).resolve(), pack)
         self._rom_session = session
         if self._rom_tracker is None:
             self._rom_tracker = RomLiveTracker(session)
@@ -628,7 +595,7 @@ class HeadlessWorkbenchBridge:
                 "can_undo": bool(can_undo),
             }
         )
-        if table_id:
+        if table_id is not None and table_id:
             self._ui_focus = replace(
                 self._ui_focus,
                 active_rom_table_id=table_id,
@@ -687,7 +654,7 @@ class HeadlessWorkbenchBridge:
                     return True
         return False
 
-    def set_dock_visible(self, dock_id: str, visible: bool) -> bool:
+    def set_dock_visible(self, dock_id: str, visible: bool) -> bool:  # noqa: FBT001
         current = list(self._ui_focus.visible_docks)
         if visible and dock_id not in current:
             current.append(dock_id)
@@ -703,8 +670,7 @@ class HeadlessWorkbenchBridge:
         health_footer_expanded: bool | None = None,
         fps_overlay: bool | None = None,
     ) -> None:
-        settings = self._controller.settings
-        updates: dict[str, Any] = {}
+        updates: dict[str, object] = {}
         if theme is not None:
             updates["theme"] = dashboard_settings.normalize_theme(theme)
         if fps_overlay is not None:
@@ -727,20 +693,16 @@ class HeadlessWorkbenchBridge:
     ) -> tuple[bytes, int, int]:
         if self._image_capturer is not None:
             return self._image_capturer(target, widget_id, dock_id, max_edge)
-        raise McpToolError(
-            "capture_workbench_image requires an active Qt UI window."
-        )
+        raise McpToolError("capture_workbench_image requires an active Qt UI window.")
 
     def artifacts_dir(self) -> Path:
         if self._artifacts_dir is None:
-            self._temp_artifacts = tempfile.TemporaryDirectory(
-                prefix="nulz-mcp-artifacts-"
-            )
+            self._temp_artifacts = tempfile.TemporaryDirectory(prefix="nulz-mcp-artifacts-")
             self._artifacts_dir = Path(self._temp_artifacts.name)
         self._artifacts_dir.mkdir(parents=True, exist_ok=True)
         return self._artifacts_dir
 
-    def sync_source_mode(
+    def sync_source_mode(  # noqa: PLR0913
         self,
         *,
         channel: str | None = None,

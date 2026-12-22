@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from pathlib import Path
 import re
-from typing import Any, Literal
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Literal
 
-from nulz.rom.checksums import ChecksumReport
 from nulz.rom.defs import RomSupersession
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from nulz.rom.checksums import ChecksumReport
 
 FlashOperation = Literal["read", "verify", "compare", "write", "recovery"]
 FlashState = Literal[
@@ -29,9 +32,7 @@ FlashWriteMode = Literal["block", "full"]
 _ACTIVE_STATES: frozenset[str] = frozenset(
     {"preflight", "reading", "backup", "erasing", "writing", "verifying", "recovering"}
 )
-_POINT_OF_NO_RETURN_STATES: frozenset[str] = frozenset(
-    {"erasing", "writing", "recovering"}
-)
+_POINT_OF_NO_RETURN_STATES: frozenset[str] = frozenset({"erasing", "writing", "recovering"})
 _TOKEN_ID_RE = re.compile(r"[^A-Za-z0-9_-]+")
 
 
@@ -211,6 +212,22 @@ class FlashSessionOutcome:
     error: str = ""
 
 
+def _extract_supersession_pair(pair_obj: object) -> tuple[str, str]:
+    if isinstance(pair_obj, RomSupersession):
+        return pair_obj.source, pair_obj.target
+    if isinstance(pair_obj, tuple) and len(pair_obj) == 2:
+        if not isinstance(pair_obj[0], str) or not isinstance(pair_obj[1], str):
+            raise ValueError(f"supersession_pair tuple elements must be strings, got {pair_obj!r}")
+        return pair_obj[0], pair_obj[1]
+    if isinstance(pair_obj, str) and "->" in pair_obj:
+        src, dst = pair_obj.split("->", 1)
+        return src, dst
+    raise ValueError(
+        f"invalid supersession_pair {pair_obj!r}; expected RomSupersession, "
+        "(source, target) tuple, or 'SOURCE->TARGET' string"
+    )
+
+
 def expected_confirmation_token(
     ecu_id: str,
     image_sha256: str,
@@ -222,26 +239,13 @@ def expected_confirmation_token(
     prefix = "RECOVER" if operation == "recovery" else "FLASH"
     sha8 = (image_sha256 or "").strip().upper()[:8] or "00000000"
     if supersession_pair is not None:
-        if isinstance(supersession_pair, RomSupersession):
-            raw_src, raw_dst = supersession_pair.source, supersession_pair.target
-        elif isinstance(supersession_pair, tuple) and len(supersession_pair) == 2:
-            if not isinstance(supersession_pair[0], str) or not isinstance(supersession_pair[1], str):
-                raise ValueError(
-                    f"supersession_pair tuple elements must be strings, got {supersession_pair!r}"
-                )
-            raw_src, raw_dst = supersession_pair[0], supersession_pair[1]
-        elif isinstance(supersession_pair, str) and "->" in supersession_pair:
-            raw_src, raw_dst = supersession_pair.split("->", 1)
-        else:
-            raise ValueError(
-                f"invalid supersession_pair {supersession_pair!r}; expected RomSupersession, "
-                f"(source, target) tuple, or 'SOURCE->TARGET' string"
-            )
+        raw_src, raw_dst = _extract_supersession_pair(supersession_pair)
         src_clean = _TOKEN_ID_RE.sub("", raw_src.strip().upper())[:16]
         dst_clean = _TOKEN_ID_RE.sub("", raw_dst.strip().upper())[:16]
         if not src_clean or not dst_clean:
             raise ValueError(
-                f"supersession_pair {supersession_pair!r} must contain non-empty source and target tokens"
+                f"supersession_pair {supersession_pair!r} must contain non-empty "
+                "source and target tokens"
             )
         return f"{prefix}-{src_clean}->{dst_clean}-{sha8}"
     cleaned = _TOKEN_ID_RE.sub("", (ecu_id or "").strip().upper())[:16] or "ECU"

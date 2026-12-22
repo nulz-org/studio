@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import os
-from pathlib import Path
 import sys
-from typing import Any, Mapping, TextIO
+from typing import TYPE_CHECKING, TextIO
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
@@ -19,6 +19,10 @@ from nulz.mcp.grants import (
     read_discovered_connection,
 )
 from nulz.mcp.protocol import SUPPORTED_PROTOCOL_VERSIONS
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+    from pathlib import Path
 
 STDIO_CALL_TIMEOUT_SECONDS = 3600.0
 
@@ -34,9 +38,9 @@ def resolve_stdio_target(
     raw_token = env.get(MCP_TOKEN_ENV, "").strip()
     if not raw_url or not raw_token:
         disc_url, disc_token = read_discovered_connection(config_dir=config_dir)
-        if not raw_url and disc_url:
+        if not raw_url and disc_url is not None:
             raw_url = disc_url
-        if not raw_token and disc_token:
+        if not raw_token and disc_token is not None:
             raw_token = disc_token
     if not raw_url:
         raise RuntimeError(
@@ -45,7 +49,8 @@ def resolve_stdio_target(
         )
     if not raw_token:
         raise RuntimeError(
-            f"Missing MCP bearer token: set {MCP_TOKEN_ENV} or start the dashboard to initialize mcp-auth.json."
+            f"Missing MCP bearer token: set {MCP_TOKEN_ENV} or start the dashboard to "
+            "initialize mcp-auth.json."
         )
     parsed = urlparse(raw_url)
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
@@ -55,20 +60,30 @@ def resolve_stdio_target(
     return endpoint, raw_token
 
 
-def _jsonrpc_error(ident: Any, code: int, message: str) -> dict[str, Any]:
+def _jsonrpc_error(ident: object, code: int, message: str) -> dict[str, object]:
     return {"jsonrpc": "2.0", "id": ident, "error": {"code": code, "message": message}}
+
+
+def _error_for_request(message: object, code: int, detail: str) -> dict[str, object] | None:
+    if isinstance(message, dict) and "id" not in message:
+        return None
+    ident = message.get("id") if isinstance(message, dict) else None
+    return _jsonrpc_error(ident, code, detail)
 
 
 def forward_jsonrpc_message(
     endpoint: str,
     token: str,
-    message: Any,
+    message: object,
     *,
     timeout_s: float = STDIO_CALL_TIMEOUT_SECONDS,
-) -> Any:
+) -> object:
     """Forward one JSON-RPC message (or batch) to the running HTTP /mcp endpoint."""
+    parsed = urlparse(endpoint)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise ValueError(f"Invalid dashboard MCP URL: {endpoint!r}")
     body = json.dumps(message, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    req = Request(
+    req = Request(  # noqa: S310
         endpoint,
         data=body,
         method="POST",
@@ -80,33 +95,21 @@ def forward_jsonrpc_message(
         },
     )
     try:
-        with urlopen(req, timeout=timeout_s) as resp:
-            if resp.status == 202 or resp.status == 204:
+        with urlopen(req, timeout=timeout_s) as resp:  # noqa: S310
+            if resp.status in {202, 204}:
                 return None
             raw = resp.read()
-            if not raw.strip():
-                return None
-            return json.loads(raw.decode("utf-8"))
+            return json.loads(raw.decode("utf-8")) if raw.strip() else None
     except HTTPError as error:
         detail = ""
-        try:
+        with contextlib.suppress(Exception):
             detail = error.read().decode("utf-8", errors="replace").strip()
-        except Exception:
-            pass
-        ident = message.get("id") if isinstance(message, dict) else None
-        if isinstance(message, dict) and "id" not in message:
-            return None
-        return _jsonrpc_error(
-            ident,
-            -32000,
-            f"Dashboard MCP HTTP {error.code}: {detail or error.reason}",
+        return _error_for_request(
+            message, -32000, f"Dashboard MCP HTTP {error.code}: {detail or error.reason}"
         )
     except URLError as error:
-        ident = message.get("id") if isinstance(message, dict) else None
-        if isinstance(message, dict) and "id" not in message:
-            return None
-        return _jsonrpc_error(
-            ident,
+        return _error_for_request(
+            message,
             -32001,
             f"Cannot connect to running {PRODUCT_NAME} MCP server at {endpoint}: {error.reason}",
         )
@@ -127,11 +130,9 @@ def serve_stdio_proxy(
         try:
             message = json.loads(line)
         except ValueError:
-            resp = _jsonrpc_error(None, -32700, "Parse error")
+            resp: object = _jsonrpc_error(None, -32700, "Parse error")
         else:
-            resp = forward_jsonrpc_message(
-                endpoint, token, message, timeout_s=timeout_s
-            )
+            resp = forward_jsonrpc_message(endpoint, token, message, timeout_s=timeout_s)
         if resp is not None:
             sink.write(json.dumps(resp, ensure_ascii=False, separators=(",", ":")) + "\n")
             sink.flush()

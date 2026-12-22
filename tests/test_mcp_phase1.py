@@ -2,19 +2,21 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
 import io
 import json
-import os
-from pathlib import Path
 import socket
 import sys
 import threading
 import time
+from dataclasses import replace
+from typing import TYPE_CHECKING, Any, cast
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 import pytest
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 from nulz import cli
 from nulz import settings as dashboard_settings
@@ -55,7 +57,6 @@ from nulz.rom.checksums import (
 )
 from nulz.rom.defs import XmlChecksumDef
 from nulz.virtuals import VirtualParam
-from nulz.workspace import Workspace
 
 
 def _make_synthetic_rom_session(tmp_path: Path) -> RomSession:
@@ -123,7 +124,7 @@ def _http_json(
     method: str = "GET",
     token: str | None = None,
     body: object | None = None,
-) -> tuple[int, dict | list | None]:
+) -> tuple[int, Any]:
     headers = {"Accept": "application/json"}
     if token is not None:
         headers["Authorization"] = f"Bearer {token}"
@@ -131,9 +132,9 @@ def _http_json(
     if body is not None:
         raw = json.dumps(body).encode("utf-8")
         headers["Content-Type"] = "application/json"
-    req = Request(url, data=raw, method=method, headers=headers)
+    req = Request(url, data=raw, method=method, headers=headers)  # noqa: S310
     try:
-        with urlopen(req, timeout=5.0) as resp:
+        with urlopen(req, timeout=5.0) as resp:  # noqa: S310
             data = resp.read()
             return resp.status, (json.loads(data.decode("utf-8")) if data.strip() else None)
     except HTTPError as error:
@@ -148,16 +149,19 @@ def _http_json(
 
 
 def _make_controller(tmp_path: Path) -> DashboardController:
-    ctrl = DashboardController(
+    return DashboardController(
         settings_path=tmp_path / "settings.json",
     )
-    return ctrl
 
 
 def test_raw_bus_monitor_snapshot_summary_and_wait():
     mon = RawBusMonitor(capacity=64)
-    mon.record_raw(arbitration_id=0x180, data=b"\x10\x20\x00\x00", timestamp=1.0, received_monotonic=1.0)
-    mon.record_raw(arbitration_id=0x180, data=b"\x10\x25\x00\x01", timestamp=1.1, received_monotonic=1.1)
+    mon.record_raw(
+        arbitration_id=0x180, data=b"\x10\x20\x00\x00", timestamp=1.0, received_monotonic=1.0
+    )
+    mon.record_raw(
+        arbitration_id=0x180, data=b"\x10\x25\x00\x01", timestamp=1.1, received_monotonic=1.1
+    )
     mon.record_raw(
         arbitration_id=0x18DAF110,
         data=b"\x02\x22\x11",
@@ -168,7 +172,7 @@ def test_raw_bus_monitor_snapshot_summary_and_wait():
     )
     mon.record_raw(
         arbitration_id=0x001,
-        data=b"\xFF",
+        data=b"\xff",
         timestamp=1.3,
         received_monotonic=1.3,
         is_error_frame=True,
@@ -178,7 +182,9 @@ def test_raw_bus_monitor_snapshot_summary_and_wait():
     assert snap["matched_count"] == 2
     assert [f["can_id_hex"] for f in snap["frames"]] == ["0x180", "0x180"]
 
-    ext_snap = mon.snapshot_frames(extended=True, direction="tx", payload_prefix=parse_hex_bytes("02 22"))
+    ext_snap = mon.snapshot_frames(
+        extended=True, direction="tx", payload_prefix=parse_hex_bytes("02 22")
+    )
     assert ext_snap["matched_count"] == 1
     assert ext_snap["frames"][0]["can_id_hex"] == "0x18DAF110"
 
@@ -235,24 +241,30 @@ def test_raw_bus_monitor_replay_trc_support(tmp_path):
 def test_read_results_pagination_and_revision_conflict():
     cache = ReadResults()
     payload = {"items": [f"item-{i:04d}" for i in range(60)]}
-    page1 = cache.read(
-        lambda: payload,
-        {"offset": 0, "limit": 200},
-        tool="list_channels",
-        args={"group": "Engine"},
+    page1 = cast(
+        "dict[str, Any]",
+        cache.read(
+            lambda: payload,
+            {"offset": 0, "limit": 200},
+            tool="list_channels",
+            args={"group": "Engine"},
+        ),
     )
     assert page1["nextOffset"] == 200
     assert page1["next"]["arguments"]["expected_revision"] == page1["revision"]
 
-    page2 = cache.read(
-        lambda: payload,
-        {
-            "offset": page1["nextOffset"],
-            "limit": 200,
-            "expected_revision": page1["revision"],
-        },
-        tool="list_channels",
-        args={"group": "Engine"},
+    page2 = cast(
+        "dict[str, Any]",
+        cache.read(
+            lambda: payload,
+            {
+                "offset": page1["nextOffset"],
+                "limit": 200,
+                "expected_revision": page1["revision"],
+            },
+            tool="list_channels",
+            args={"group": "Engine"},
+        ),
     )
     assert page2["revision"] == page1["revision"]
     assert page2["text"] != page1["text"]
@@ -282,7 +294,7 @@ def test_agent_settings_round_trip_and_no_secret_fields(tmp_path):
             cli_tool_policy="mcp_only",
             rom_edit_policy="confirm",
             auto_compact=True,
-            repo_root="/tmp/repo",
+            repo_root=str(tmp_path / "repo"),
         )
     )
     dashboard_settings.save(path, saved)
@@ -300,7 +312,12 @@ def test_http_mcp_server_auth_grants_and_all_phase1_tools(tmp_path):
         ctrl.history.append(2.0, {"engine_rpm": 4500.0, "throttle_pct": 90.0, "afr": 12.6})
         ctrl.history.append(3.0, {"engine_rpm": 5500.0, "throttle_pct": 95.0, "afr": 12.4})
         ctrl.raw_bus_monitor.record_frame(
-            FrameRecord(arbitration_id=0x180, data=b"\x20\x00\x00\x00\x00\x00\x00\x00", timestamp=1.0, received_monotonic=1.0)
+            FrameRecord(
+                arbitration_id=0x180,
+                data=b"\x20\x00\x00\x00\x00\x00\x00\x00",
+                timestamp=1.0,
+                received_monotonic=1.0,
+            )
         )
         ws = replace(
             dashboard_settings.effective_workspace(ctrl.settings),
@@ -410,7 +427,7 @@ def test_http_mcp_server_auth_grants_and_all_phase1_tools(tmp_path):
             }
             assert expected_phase1.issubset(tool_names)
 
-            def _call(name: str, arguments: dict | None = None) -> dict:
+            def _call(name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
                 status, resp = _http_json(
                     f"{base_url}/mcp",
                     method="POST",
@@ -434,7 +451,10 @@ def test_http_mcp_server_auth_grants_and_all_phase1_tools(tmp_path):
             assert "bitrate" in _call("get_protocol_info")
             assert _call("list_channels", {"search": "rpm"})["count"] >= 1
             assert "values" in _call("get_live_snapshot", {"channels": ["engine_rpm"]})
-            series = _call("query_series", {"channels": ["engine_rpm", "throttle_pct"], "t_start": 0.0, "t_end": 5.0})
+            series = _call(
+                "query_series",
+                {"channels": ["engine_rpm", "throttle_pct"], "t_start": 0.0, "t_end": 5.0},
+            )
             assert series["raw_sample_count"] == 3
             stats = _call(
                 "compute_channel_stats",
@@ -452,7 +472,10 @@ def test_http_mcp_server_auth_grants_and_all_phase1_tools(tmp_path):
             assert _call("list_virtuals")["count"] == 1
             assert _call("get_rom_info")["checksums"]["all_ok"] is True
             assert _call("list_rom_tables", {"kind": "3D"})["count"] >= 1
-            tbl_data = _call("read_rom_table", {"table_id": first_3d.id, "row_range": [0, 2], "col_range": [0, 2]})
+            tbl_data = _call(
+                "read_rom_table",
+                {"table_id": first_3d.id, "row_range": [0, 2], "col_range": [0, 2]},
+            )
             assert len(tbl_data["values"]) == 2 and len(tbl_data["values"][0]) == 2
             assert _call("get_rom_diff", {"against": "stock"})["changed_tables"] == 0
             assert _call("get_rom_tracker_state", {"table_id": first_3d.id})["watched"] is True
@@ -509,7 +532,10 @@ def test_http_mcp_server_auth_grants_and_all_phase1_tools(tmp_path):
                         "jsonrpc": "2.0",
                         "id": 4,
                         "method": "tools/call",
-                        "params": {"name": "get_dashboard_state", "arguments": {"section": "summary"}},
+                        "params": {
+                            "name": "get_dashboard_state",
+                            "arguments": {"section": "summary"},
+                        },
                     },
                 )
                 assert st == 200 and ok_resp["result"]["isError"] is False
@@ -524,18 +550,24 @@ def test_http_mcp_server_auth_grants_and_all_phase1_tools(tmp_path):
             assert disc_token == auth.token
 
             stdin_buf = io.StringIO(
-                json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}) + "\n"
-                + json.dumps({
-                    "jsonrpc": "2.0",
-                    "id": 2,
-                    "method": "tools/call",
-                    "params": {"name": "get_protocol_info", "arguments": {}},
-                }) + "\n"
+                json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"})
+                + "\n"
+                + json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/call",
+                        "params": {"name": "get_protocol_info", "arguments": {}},
+                    }
+                )
+                + "\n"
             )
             stdout_buf = io.StringIO()
             rc = serve_stdio_proxy(stdin_buf, stdout_buf, endpoint=endpoint, token=disc_token)
             assert rc == 0
-            lines = [json.loads(line) for line in stdout_buf.getvalue().splitlines() if line.strip()]
+            lines = [
+                json.loads(line) for line in stdout_buf.getvalue().splitlines() if line.strip()
+            ]
             assert len(lines) == 2
             assert lines[0]["result"] == {}
             assert lines[1]["result"]["isError"] is False
@@ -602,10 +634,9 @@ def test_connect_snippets_cover_all_six_clients():
 
 
 def test_mcp_list_recordings_open_loop_and_replay_markers(tmp_path):
-    from nulz import model, sources
+    from nulz.mcp.protocol import ToolRegistry
     from nulz.mcp.tools_read import register_read_tools
     from nulz.mcp.tools_write import register_write_tools
-    from nulz.mcp.protocol import ToolRegistry
 
     # Record a small real MLG file in tmp_path/logs.
     logs_dir = tmp_path / "logs"
@@ -631,7 +662,7 @@ def test_mcp_list_recordings_open_loop_and_replay_markers(tmp_path):
         register_read_tools(reg, bridge, read_cache)
         register_write_tools(reg, bridge)
 
-        def _call(name: str, arguments: dict) -> dict:
+        def _call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
             spec = reg.get(name)
             assert spec is not None, f"missing tool {name}"
             return spec.handler(arguments)

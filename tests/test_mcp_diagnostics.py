@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import json
+import tempfile
 import unittest
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from nulz.controller import DashboardController
 from nulz.diagnostics import (
     BUILTIN_OBD2_TARGET,
     DiagnosticTargetSpec,
-    DiagnosticsProvider,
-    FreezeFrameField,
     FreezeFrameSnapshot,
     format_diagnostic_error,
     format_target_tooltip,
@@ -20,21 +21,43 @@ from nulz.mcp.bridge import (
     CanTxConfirmationRequest,
     HeadlessWorkbenchBridge,
 )
+from nulz.mcp.grants import AuthStore
 from nulz.mcp.server import DashboardMcpServer
+from nulz.plugins import create_plugin_host
 from nulz.plugins.api import DiagnosticsExtensionProvider, ProtocolProvider
 from nulz.protocols.base import (
     DtcEntry,
     NegativeResponseError,
     ProtocolCapabilities,
     ProtocolError,
+    ProtocolSample,
     ProtocolSession,
     decode_j2012_dtc,
     encode_j2012_dtc,
 )
 from nulz.protocols.obd2 import Obd2Session
 from nulz.protocols.uds import UdsSession
-from nulz.transport.base import TransportCapabilities, TransportConfig, TransportConnection
+from nulz.transport.base import (
+    TransportCapabilities,
+    TransportConfig,
+    TransportConnection,
+    TransportProvider,
+)
 from nulz.transport.isotp import IsoTpTimeoutError
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+
+def _raise_isotp_timeout() -> None:
+    raise IsoTpTimeoutError("ISO-TP hardware response timeout after 1.000s on 0x7E8")
+
+
+def _raise_wrapped_isotp_timeout() -> None:
+    try:
+        _raise_isotp_timeout()
+    except IsoTpTimeoutError as inner:
+        raise ProtocolError(str(inner)) from inner
 
 
 class _DummyConn(TransportConnection):
@@ -48,23 +71,23 @@ class _DummyConn(TransportConnection):
     def close(self) -> None:
         self._open = False
 
-    def available_parameters(self):
-        return ()
-
-    def poll_once(self, keys, *, timeout_s: float = 0.5):
-        del keys, timeout_s
-        return None
-
     @property
     def is_open(self) -> bool:
         return self._open
 
-    def send_frame(self, can_id: int, data: bytes, *, is_extended_id: bool = False) -> None:
-        del can_id, data, is_extended_id
+    def send_frame(
+        self,
+        can_id: int,
+        data: bytes,
+        *,
+        is_extended_id: bool = False,
+        is_remote_frame: bool = False,
+        timeout_s: float = 0.1,
+    ) -> None:
+        del can_id, data, is_extended_id, is_remote_frame, timeout_s
 
     def recv_frame(self, timeout_s: float = 0.05):
         del timeout_s
-        return None
 
 
 class _MockDiagSession(ProtocolSession):
@@ -96,11 +119,17 @@ class _MockDiagSession(ProtocolSession):
     def available_parameters(self):
         return ()
 
-    def poll_once(self, keys, *, timeout_s: float = 0.5):
-        del keys, timeout_s
-        return None
+    def poll_once(self, *, timeout_s: float = 1.0) -> ProtocolSample:
+        del timeout_s
+        return ProtocolSample(protocol_id=self.protocol_id, timestamp=0.0, values={})
 
-    def read_dtcs(self, *, include_pending: bool = True, include_permanent: bool = False, timeout_s: float = 1.0):
+    def read_dtcs(
+        self,
+        *,
+        include_pending: bool = True,
+        include_permanent: bool = False,
+        timeout_s: float = 1.0,
+    ):
         del include_pending, include_permanent, timeout_s
         if self._fail_timeout:
             raise IsoTpTimeoutError("no reply")
@@ -114,7 +143,9 @@ class _MockDiagSession(ProtocolSession):
 
 
 class _MockObd2Session(Obd2Session):
-    def __init__(self, connection: TransportConnection, *, entries: list[DtcEntry], cleared_log: list[str]) -> None:
+    def __init__(
+        self, connection: TransportConnection, *, entries: list[DtcEntry], cleared_log: list[str]
+    ) -> None:
         super().__init__(connection)
         self._entries = list(entries)
         self._cleared_log = cleared_log
@@ -128,11 +159,17 @@ class _MockObd2Session(Obd2Session):
     def available_parameters(self):
         return ()
 
-    def poll_once(self, keys, *, timeout_s: float = 0.5):
-        del keys, timeout_s
-        return None
+    def poll_once(self, *, timeout_s: float = 1.0) -> ProtocolSample:
+        del timeout_s
+        return ProtocolSample(protocol_id=self.protocol_id, timestamp=0.0, values={})
 
-    def read_dtcs(self, *, include_pending: bool = True, include_permanent: bool = False, timeout_s: float = 1.0):
+    def read_dtcs(
+        self,
+        *,
+        include_pending: bool = True,
+        include_permanent: bool = False,
+        timeout_s: float = 1.0,
+    ):
         del include_pending, include_permanent, timeout_s
         return list(self._entries)
 
@@ -142,8 +179,14 @@ class _MockObd2Session(Obd2Session):
         self._entries.clear()
         return True
 
-    def read_freeze_frame(self, *, frame_number: int = 0, timeout_s: float = 1.0):
-        del frame_number, timeout_s
+    def read_freeze_frame(
+        self,
+        *,
+        frame_number: int = 0,
+        pids: Sequence[int] | None = None,
+        timeout_s: float = 1.0,
+    ) -> tuple[str | None, dict[str, tuple[float, str]]]:
+        del frame_number, pids, timeout_s
         return "P0300", {"Engine Speed": (1250.0, "RPM")}
 
 
@@ -202,10 +245,7 @@ class DiagnosticFormattingAndMcpTest(unittest.TestCase):
 
         # Wrapped ProtocolError -> IsoTpTimeoutError (as raised by IsoTpRequestClient.request)
         try:
-            try:
-                raise IsoTpTimeoutError("ISO-TP hardware response timeout after 1.000s on 0x7E8")
-            except IsoTpTimeoutError as inner:
-                raise ProtocolError(str(inner)) from inner
+            _raise_wrapped_isotp_timeout()
         except ProtocolError as wrapped:
             msg_to, tech_to = format_diagnostic_error(
                 wrapped,
@@ -221,24 +261,27 @@ class DiagnosticFormattingAndMcpTest(unittest.TestCase):
         self.assertNotIn("0x", BUILTIN_OBD2_TARGET.name)
 
     def _build_server(self, *, confirmer=None):
-        ctrl = DashboardController()
+        tmp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp_dir.cleanup)
+        ctrl = DashboardController(
+            plugin_host=create_plugin_host(include_entry_points=False, plugin_dirs=()),
+        )
         ctrl.transport_provider = "mock-can"
         ctrl.transport_interface = "can"
         ctrl.pcan_channel = "can0"
         ctrl.bitrate = 500_000
         cleared_log: list[str] = []
 
-        class _MockTransport:
+        class _MockTransport(TransportProvider):
             provider_id = "mock-can"
             display_name = "Mock CAN"
-            capabilities = TransportCapabilities(can_frames=True, isotp_native=False, kline_bytes=False)
+            kind = "can"
+            capabilities = TransportCapabilities(
+                can_frames=True, isotp_native=False, kline_bytes=False
+            )
 
-            def open(self, cfg: TransportConfig) -> TransportConnection:
-                return _DummyConn(cfg)
-
-            def supports_hardware_listen_only(self, interface: str = "") -> bool:
-                del interface
-                return False
+            def open(self, config: TransportConfig) -> TransportConnection:
+                return _DummyConn(config)
 
         class _MockProto(ProtocolProvider):
             protocol_id = "mock_ncs"
@@ -251,7 +294,11 @@ class DiagnosticFormattingAndMcpTest(unittest.TestCase):
                     return _MockDiagSession(
                         connection,
                         protocol_id="mock_ncs",
-                        entries=[DtcEntry(code="P1089", raw_code=0x1089, status="active", status_byte=0xE0)],
+                        entries=[
+                            DtcEntry(
+                                code="P1089", raw_code=0x1089, status="active", status_byte=0xE0
+                            )
+                        ],
                         cleared_log=cleared_log,
                         target_tag="ecm",
                     )
@@ -273,7 +320,11 @@ class DiagnosticFormattingAndMcpTest(unittest.TestCase):
                 del kwargs
                 return _MockObd2Session(
                     connection,
-                    entries=[DtcEntry(code="P0300", raw_code=0x0300, status="confirmed", status_byte=0x08)],
+                    entries=[
+                        DtcEntry(
+                            code="P0300", raw_code=0x0300, status="confirmed", status_byte=0x08
+                        )
+                    ],
                     cleared_log=cleared_log,
                 )
 
@@ -314,10 +365,22 @@ class DiagnosticFormattingAndMcpTest(unittest.TestCase):
         ctrl.plugin_host.diagnostics.register(_MockDiagExt(), replace=True)
 
         bridge = HeadlessWorkbenchBridge(ctrl, can_tx_confirmer=confirmer)
-        server = DashboardMcpServer(bridge, write_runtime_file=False, auto_register_plugin_servers=False)
+        server = DashboardMcpServer(
+            bridge,
+            auth=AuthStore(config_dir=Path(tmp_dir.name)),
+            write_runtime_file=False,
+            auto_register_plugin_servers=False,
+        )
         return server, bridge, ctrl, cleared_log
 
-    def _call(self, server: DashboardMcpServer, name: str, args: dict | None = None, *, read_only: bool = False):
+    def _call(
+        self,
+        server: DashboardMcpServer,
+        name: str,
+        args: dict[str, Any] | None = None,
+        *,
+        read_only: bool = False,
+    ):
         resp = server.protocol.handle_payload(
             {
                 "jsonrpc": "2.0",
@@ -336,12 +399,14 @@ class DiagnosticFormattingAndMcpTest(unittest.TestCase):
         def _approve_session_or_once(req: CanTxConfirmationRequest) -> CanTxApprovalDecision:
             seen_requests.append(req)
             if req.allow_session_grant:
-                return CanTxApprovalDecision("approve_session_ids", "Session grant for diagnostic reads")
+                return CanTxApprovalDecision(
+                    "approve_session_ids", "Session grant for diagnostic reads"
+                )
             return CanTxApprovalDecision("approve_once", "Operator approved once")
 
         server, bridge, ctrl, cleared = self._build_server(confirmer=_approve_session_or_once)
 
-        # 1) list_diagnostic_targets is pure read_only; active bus TX tools are blocked in read_only mode.
+        # 1) list_diagnostic_targets is pure read_only; bus TX tools are blocked in read_only mode.
         r_list = self._call(server, "list_diagnostic_targets", read_only=True)
         data_list = json.loads(r_list["result"]["content"][0]["text"])
         tids = [t["target_id"] for t in data_list["targets"]]
@@ -351,10 +416,12 @@ class DiagnosticFormattingAndMcpTest(unittest.TestCase):
 
         r_read_ro = self._call(server, "read_dtcs", {"target_id": "mock.ecm"}, read_only=True)
         self.assertTrue(r_read_ro["result"]["isError"])
-        r_ff_ro = self._call(server, "read_freeze_frame", {"target_id": "core.obd2.standard"}, read_only=True)
+        r_ff_ro = self._call(
+            server, "read_freeze_frame", {"target_id": "core.obd2.standard"}, read_only=True
+        )
         self.assertTrue(r_ff_ro["result"]["isError"])
 
-        # 2) read_dtcs (single module) prompts once with session grant enabled, then reuses grant for 0x7E0.
+        # 2) read_dtcs (single module) prompts once with session grant, then reuses 0x7E0 grant.
         r_one = self._call(server, "read_dtcs", {"target_id": "mock.ecm"}, read_only=False)
         data_one = json.loads(r_one["result"]["content"][0]["text"])
         self.assertTrue(data_one["approved"])
@@ -379,7 +446,7 @@ class DiagnosticFormattingAndMcpTest(unittest.TestCase):
         )
         self.assertTrue(r_both["result"]["isError"])
 
-        # 3) read_dtcs (scan_all=true) prompts because 0x740 is not yet granted, skips duplicate OBD-II 0x7E0.
+        # 3) read_dtcs (scan_all=true) prompts for 0x740 and skips duplicate OBD-II 0x7E0.
         r_all = self._call(server, "read_dtcs", {"scan_all": True}, read_only=False)
         data_all = json.loads(r_all["result"]["content"][0]["text"])
         self.assertTrue(data_all["approved"])
@@ -389,15 +456,19 @@ class DiagnosticFormattingAndMcpTest(unittest.TestCase):
         self.assertEqual(data_all["count"], 1)
         self.assertEqual(len(seen_requests), 2)
 
-        # 4) read_freeze_frame on OBD-II reuses 0x7E0 session grant; unsupported target fails preflight.
-        r_ff = self._call(server, "read_freeze_frame", {"target_id": "core.obd2.standard"}, read_only=False)
+        # 4) read_freeze_frame reuses 0x7E0 session grant; unsupported target fails preflight.
+        r_ff = self._call(
+            server, "read_freeze_frame", {"target_id": "core.obd2.standard"}, read_only=False
+        )
         data_ff = json.loads(r_ff["result"]["content"][0]["text"])
         self.assertTrue(data_ff["approved"])
         self.assertEqual(data_ff["dtc_code"], "P0300")
         self.assertEqual(data_ff["fields"][0]["value"], 1250.0)
         self.assertEqual(len(seen_requests), 2)
 
-        r_ff_bad = self._call(server, "read_freeze_frame", {"target_id": "mock.ecm"}, read_only=False)
+        r_ff_bad = self._call(
+            server, "read_freeze_frame", {"target_id": "mock.ecm"}, read_only=False
+        )
         self.assertTrue(r_ff_bad["result"]["isError"])
 
         # Invalid dtc_code is rejected before any bus TX.
@@ -411,7 +482,9 @@ class DiagnosticFormattingAndMcpTest(unittest.TestCase):
 
         # UDS active session receives properly encoded J2012 raw_code (not 0).
         uds_conn = _DummyConn(
-            TransportConfig(provider_id="mock-can", interface="can", channel="can0", listen_only=False)
+            TransportConfig(
+                provider_id="mock-can", interface="can", channel="can0", listen_only=False
+            )
         )
         uds_conn.open()
         uds_sess = _MockUdsFreezeSession(uds_conn)
@@ -432,7 +505,7 @@ class DiagnosticFormattingAndMcpTest(unittest.TestCase):
             uds_sess.close()
             uds_conn.close()
 
-        # 5) clear_dtcs is blocked in read_only mode, ALWAYS prompts even after 0x7E0 read grant, and never auto-grants.
+        # 5) clear_dtcs is blocked in read_only mode, ALWAYS prompts, and never auto-grants.
         r_ro = self._call(
             server,
             "clear_dtcs",
@@ -481,7 +554,7 @@ class DiagnosticFormattingAndMcpTest(unittest.TestCase):
         self.assertTrue(r_flash["result"]["isError"])
         bridge.set_flashing_active(False)
 
-        # 8) Blocked while real live CAN worker is active (and clear_dtcs fails preflight BEFORE prompting!)
+        # 8) Blocked while live CAN worker is active (clear_dtcs fails preflight BEFORE prompting).
         bridge.set_can_tx_confirmer(_approve_session_or_once)
         prompts_before_busy = len(seen_requests)
         ctrl.worker = _AliveWorkerStub()

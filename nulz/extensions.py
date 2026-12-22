@@ -9,7 +9,10 @@ to extension-specific concepts.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Callable, Literal
+from typing import TYPE_CHECKING, Any, Literal
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 WidgetCategory = Literal["telemetry", "calibration", "custom"]
 DockSide = Literal["left", "right", "bottom"]
@@ -55,9 +58,7 @@ class WidgetRegistry:
         if spec.min_w < 1 or spec.min_h < 1:
             raise ValueError(f"widget {spec.type_id!r} minimum size must be >= 1")
         if spec.default_w < spec.min_w or spec.default_h < spec.min_h:
-            raise ValueError(
-                f"widget {spec.type_id!r} default size cannot be below min size"
-            )
+            raise ValueError(f"widget {spec.type_id!r} default size cannot be below min size")
         if spec.type_id in self._specs and not replace:
             raise ValueError(f"widget type {spec.type_id!r} is already registered")
         self._specs[spec.type_id] = spec
@@ -130,9 +131,7 @@ class DockRegistry:
         if spec.min_width <= 0 or spec.max_width < spec.min_width:
             raise ValueError(f"dock {spec.dock_id!r} width bounds are invalid")
         if not spec.min_width <= spec.default_width <= spec.max_width:
-            raise ValueError(
-                f"dock {spec.dock_id!r} default_width must lie within min..max"
-            )
+            raise ValueError(f"dock {spec.dock_id!r} default_width must lie within min..max")
         if spec.dock_id in self._specs and not replace:
             raise ValueError(f"dock {spec.dock_id!r} is already registered")
         self._specs[spec.dock_id] = spec
@@ -147,11 +146,7 @@ class DockRegistry:
         return dock_id in self._specs
 
     def all(self, side: DockSide | None = None) -> tuple[DockSpec, ...]:
-        items = [
-            spec
-            for spec in self._specs.values()
-            if side is None or spec.side == side
-        ]
+        items = [spec for spec in self._specs.values() if side is None or spec.side == side]
         items.sort(key=lambda item: (item.order, item.dock_id))
         return tuple(items)
 
@@ -194,9 +189,7 @@ class MenuContribution:
 class MenuRegistry:
     """Ordered registry that merges menu contributions by menu_id."""
 
-    def __init__(
-        self, contributions: tuple[MenuContribution, ...] = ()
-    ) -> None:
+    def __init__(self, contributions: tuple[MenuContribution, ...] = ()) -> None:
         self._titles: dict[str, str] = {}
         self._orders: dict[str, int] = {}
         self._parents: dict[str, str | None] = {}
@@ -209,9 +202,7 @@ class MenuRegistry:
         if not isinstance(menu_id, str) or not menu_id.strip():
             raise ValueError("menu_id must be a non-empty string")
         norm_parent = (
-            contribution.parent_menu.strip()
-            if isinstance(contribution.parent_menu, str)
-            else ""
+            contribution.parent_menu.strip() if isinstance(contribution.parent_menu, str) else ""
         ) or None
         existing_ids = {item.item_id for item in self._items.get(menu_id, ())}
         seen_new: set[str] = set()
@@ -219,9 +210,7 @@ class MenuRegistry:
             if not isinstance(item.item_id, str) or not item.item_id.strip():
                 raise ValueError(f"menu {menu_id!r} item_id must be a non-empty string")
             if item.item_id in existing_ids or item.item_id in seen_new:
-                raise ValueError(
-                    f"menu {menu_id!r} already has item {item.item_id!r}"
-                )
+                raise ValueError(f"menu {menu_id!r} already has item {item.item_id!r}")
             seen_new.add(item.item_id)
         if menu_id not in self._titles:
             self._titles[menu_id] = contribution.title
@@ -447,9 +436,7 @@ class ToolBarRegistry:
 
     def all(self, location: ToolBarLocation | None = None) -> tuple[ToolBarItemSpec, ...]:
         items = [
-            spec
-            for spec in self._specs.values()
-            if location is None or spec.location == location
+            spec for spec in self._specs.values() if location is None or spec.location == location
         ]
         items.sort(key=lambda item: (item.order, item.item_id))
         return tuple(items)
@@ -491,9 +478,7 @@ class StatusPillRegistry:
         return pill_id in self._specs
 
     def all(self) -> tuple[StatusPillSpec, ...]:
-        return tuple(
-            sorted(self._specs.values(), key=lambda item: (item.order, item.pill_id))
-        )
+        return tuple(sorted(self._specs.values(), key=lambda item: (item.order, item.pill_id)))
 
 
 @dataclass(frozen=True)
@@ -520,9 +505,7 @@ class SettingsSectionRegistry:
         if not isinstance(spec.section_id, str) or not spec.section_id.strip():
             raise ValueError("settings section_id must be a non-empty string")
         if spec.section_id in self._specs and not replace:
-            raise ValueError(
-                f"settings section {spec.section_id!r} is already registered"
-            )
+            raise ValueError(f"settings section {spec.section_id!r} is already registered")
         self._specs[spec.section_id] = spec
 
     def unregister(self, section_id: str) -> None:
@@ -535,6 +518,4 @@ class SettingsSectionRegistry:
         return section_id in self._specs
 
     def all(self) -> tuple[SettingsSectionSpec, ...]:
-        return tuple(
-            sorted(self._specs.values(), key=lambda item: (item.order, item.section_id))
-        )
+        return tuple(sorted(self._specs.values(), key=lambda item: (item.order, item.section_id)))

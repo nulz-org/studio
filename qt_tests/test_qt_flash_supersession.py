@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -24,18 +24,21 @@ from nulz.rom import (
 )
 from nulz.rom.checksums import ChecksumRegistry, recalculate_checksums, verify_checksums
 
+if TYPE_CHECKING:
+    from pathlib import Path
+
 
 def _ensure_qapp() -> QApplication:
     app = QApplication.instance()
-    if app is None:
+    if not isinstance(app, QApplication):
         app = QApplication([])
-    return app  # type: ignore[return-value]
+    return app
 
 
 class _LayoutCsProvider:
-    provider_id = "qt-layout-cs"
-    display_name = "Qt Layout Checksums"
-    aliases = ("qt-layout-cs",)
+    provider_id: str = "qt-layout-cs"
+    display_name: str = "Qt Layout Checksums"
+    aliases: tuple[str, ...] = ("qt-layout-cs",)
 
     def can_handle(self, definition: RomDefinition) -> bool:
         return definition.checksum_layout is not None
@@ -180,7 +183,8 @@ def test_flash_dialog_supersession_toggle_confirm_and_write(tmp_path: Path) -> N
         assert pol_default.allow_declared_supersession is False
         assert pol_default.require_rom_id_match is True
 
-        # 2. Blind supersession approval without Identify ECU is blocked in confirm dialog and start_write
+        # 2. Blind supersession approval without Identify ECU is blocked in confirm dialog
+        # and start_write.
         dlg.allow_supersession_checkbox.setChecked(True)
         blind_confirm = dlg.build_confirm_dialog("write")
         assert not blind_confirm.confirm_btn.isEnabled()
@@ -189,11 +193,11 @@ def test_flash_dialog_supersession_toggle_confirm_and_write(tmp_path: Path) -> N
         assert dlg.start_write(mode="full") is False
         assert sim.write_calls == 0
 
-        # 3. Uncheck checkbox, identify ECU -> mismatch is BLOCKED when checkbox is unchecked (no bypass!)
+        # 3. Uncheck checkbox, identify ECU -> mismatch is BLOCKED when unchecked (no bypass!).
         dlg.allow_supersession_checkbox.setChecked(False)
         assert dlg.start_identify() is True
         ident = dlg.wait_for_operation()
-        assert ident is not None
+        assert isinstance(ident, FlashEcuIdentity)
         assert ident.rom_id == "ECU_V2"
         assert "ECU_V2 -> ECU_V3" in dlg.supersession_detail_label.text()
         assert "Sedan 5AT" in dlg.supersession_detail_label.text()
@@ -206,7 +210,7 @@ def test_flash_dialog_supersession_toggle_confirm_and_write(tmp_path: Path) -> N
         assert not unchecked_out.ok
         assert sim.write_calls == 0
 
-        # 4. Enable supersession checkbox -> policy enforces full write + backup + ROM ID match + token
+        # 4. Enable supersession checkbox -> policy enforces full write, backup, ID match, token.
         dlg.allow_supersession_checkbox.setChecked(True)
         pol = dlg.current_policy()
         assert pol.allow_declared_supersession is True
@@ -225,7 +229,8 @@ def test_flash_dialog_supersession_toggle_confirm_and_write(tmp_path: Path) -> N
         assert rec_confirm.confirm_btn.isEnabled()
         rec_confirm.deleteLater()
 
-        # 6. Pre-spliced offline image with stale checksum recalculates cleanly preserving [0..splice)
+        # 6. Pre-spliced offline image with stale checksum recalculates cleanly
+        # while preserving [0..splice).
         pre_spliced_bad = bytearray(v2_img[:0x1000] + v3_img[0x1000:])
         pre_spliced_bad[0x2000] ^= 0x5A
         dlg.set_target_image(bytes(pre_spliced_bad), rom_definition=v3_def, label="pre_spliced.bin")

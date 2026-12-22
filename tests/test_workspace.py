@@ -2,7 +2,6 @@ import unittest
 
 from nulz.channels import ChannelCatalog
 from nulz.extensions import (
-    DockRegistry,
     DockSpec,
     MenuContribution,
     MenuItemSpec,
@@ -247,6 +246,7 @@ class GridSolverTest(unittest.TestCase):
         # Growing w1 pushes w2 past 28 into horizontal overscroll.
         resized = compute_resize_layout(w1, 20, 6, initial, widgets)
         self.assertIsNotNone(resized)
+        assert resized is not None
         _assert_layout_valid(self, resized)
         self.assertEqual(resized["a"], GridRect(0, 0, 20, 6))
         self.assertEqual(resized["b"], GridRect(20, 0, 14, 6))
@@ -267,6 +267,7 @@ class GridSolverTest(unittest.TestCase):
 
         shrunk = compute_resize_layout(w1, 10, 5, initial, widgets)
         self.assertIsNotNone(shrunk)
+        assert shrunk is not None
         _assert_layout_valid(self, shrunk)
         self.assertEqual(shrunk["a"], GridRect(0, 0, 10, 5))
         self.assertEqual(shrunk["b"], GridRect(10, 0, 10, 8))
@@ -278,6 +279,7 @@ class GridSolverTest(unittest.TestCase):
         init2 = {w.id: w.rect for w in widgets2}
         shrunk2 = compute_resize_layout(w1, 10, 5, init2, widgets2)
         self.assertIsNotNone(shrunk2)
+        assert shrunk2 is not None
         _assert_layout_valid(self, shrunk2)
         self.assertEqual(shrunk2["b"], GridRect(10, 0, 10, 8))
         self.assertEqual(shrunk2["c"], GridRect(0, 8, 14, 6))
@@ -290,10 +292,12 @@ class GridSolverTest(unittest.TestCase):
 
         # Compact widget clamps width to 3, height to 3.
         tiny = compute_resize_layout(w1, 1, 1, initial, widgets)
+        assert tiny is not None
         self.assertEqual(tiny["a"], GridRect(0, 0, 3, 3))
 
         # Vertical growth pushes lower neighbor downward.
         tall = compute_resize_layout(w1, 4, 7, initial, widgets)
+        assert tall is not None
         _assert_layout_valid(self, tall)
         self.assertEqual(tall["a"], GridRect(0, 0, 4, 7))
         self.assertEqual(tall["b"], GridRect(0, 7, 10, 6))
@@ -304,6 +308,7 @@ class GridSolverTest(unittest.TestCase):
         b = _w("b", "table", 18, 3, 10, 9)
         init = {a.id: a.rect, b.id: b.rect}
         res = compute_swap_layout(a, b, init, (a, b))
+        assert res is not None
         _assert_layout_valid(self, res)
         self.assertEqual(res["b"], GridRect(0, 3, 10, 9))
         self.assertEqual(res["a"], GridRect(10, 3, 18, 9))
@@ -313,6 +318,7 @@ class GridSolverTest(unittest.TestCase):
         bot = _w("bot", "bars", 0, 9, 10, 6)
         init2 = {top.id: top.rect, bot.id: bot.rect}
         res2 = compute_swap_layout(top, bot, init2, (top, bot))
+        assert res2 is not None
         _assert_layout_valid(self, res2)
         self.assertEqual(res2["bot"], GridRect(0, 0, 10, 6))
         self.assertEqual(res2["top"], GridRect(0, 6, 10, 9))
@@ -322,6 +328,7 @@ class GridSolverTest(unittest.TestCase):
         i2 = _w("i2", "instrument", 16, 0, 4, 3)
         init3 = {i1.id: i1.rect, i2.id: i2.rect}
         res3 = compute_swap_layout(i1, i2, init3, (i1, i2))
+        assert res3 is not None
         _assert_layout_valid(self, res3)
         self.assertEqual(res3["i1"], GridRect(16, 0, 4, 3))
         self.assertEqual(res3["i2"], GridRect(0, 0, 4, 3))
@@ -334,6 +341,7 @@ class GridSolverTest(unittest.TestCase):
         init4 = {w.id: w.rect for w in widgets4}
         res4 = compute_swap_layout(big, small, init4, widgets4)
         self.assertIsNotNone(res4)
+        assert res4 is not None
         _assert_layout_valid(self, res4)
 
     def test_move_pushes_down_and_clamps_to_bounds(self):
@@ -342,15 +350,14 @@ class GridSolverTest(unittest.TestCase):
         init = {a.id: a.rect, b.id: b.rect}
         moved = compute_move_layout(a, 6, 0, init, (a, b))
         self.assertIsNotNone(moved)
+        assert moved is not None
         _assert_layout_valid(self, moved)
         self.assertEqual(moved["a"], GridRect(6, 0, 4, 3))
         self.assertEqual(moved["b"], GridRect(4, 3, 10, 6))
 
     def test_plot_pane_resolution_groups_by_unit_and_preserves_custom_panes(self):
         catalog = ChannelCatalog.default()
-        grouped = group_ids_by_unit(
-            ("coolant_temp_c", "engine_rpm", "intake_air_temp_c"), catalog
-        )
+        grouped = group_ids_by_unit(("coolant_temp_c", "engine_rpm", "intake_air_temp_c"), catalog)
         self.assertEqual(
             grouped,
             [["coolant_temp_c", "intake_air_temp_c"], ["engine_rpm"]],
@@ -367,7 +374,7 @@ class GridSolverTest(unittest.TestCase):
             opts={"panes": [["coolant_temp_c"], ["engine_rpm"]]},
         )
         panes = resolve_plot_panes(plot, catalog)
-        # intake_air_temp_c shares unit 'degC' with coolant_temp_c; battery_v ('V') creates a new pane.
+        # intake_air_temp_c shares unit 'degC' with coolant_temp_c; battery_v ('V') adds a pane.
         self.assertEqual(
             panes,
             [["coolant_temp_c", "intake_air_temp_c"], ["engine_rpm"], ["battery_v"]],

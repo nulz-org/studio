@@ -1,15 +1,17 @@
-"""Claude Code CLI engine adapter over `claude --input-format stream-json --output-format stream-json`."""
+"""Claude Code CLI engine adapter over `claude --input-format stream-json --output-format`."""
 
 from __future__ import annotations
 
 import json
 import os
-from pathlib import Path
 import sys
 import tempfile
 import threading
 import time
-from typing import Any
+from contextlib import suppress
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from nulz.agent.cli_discovery import (
     build_cli_command,
@@ -33,13 +35,23 @@ from nulz.agent.engine import (
 )
 from nulz.agent.types import ContextUsage, ModelCatalog, ModelOption
 
+if TYPE_CHECKING:
+    import subprocess
+    from collections.abc import Callable
+
 READ_ONLY_DISALLOWED = "Bash,Edit,Write,NotebookEdit"
 MCP_ONLY_DISALLOWED = "Bash,Edit,Write,NotebookEdit,Read,Glob,Grep,WebFetch,WebSearch"
+
+CallableCleanup = Any
+
+
+def _noop() -> None:
+    return None
 
 
 def _write_mcp_config_file(
     mcp_servers: tuple[McpServerEndpoint, ...],
-) -> tuple[Path, CallableCleanup]:
+) -> tuple[Path, Callable[[], None]]:
     fd, tmp_name = tempfile.mkstemp(prefix="nulz-claude-mcp-", suffix=".json")
     path = Path(tmp_name)
     doc: dict[str, Any] = {"mcpServers": {}}
@@ -55,15 +67,10 @@ def _write_mcp_config_file(
         json.dump(doc, fh, indent=2)
 
     def _cleanup() -> None:
-        try:
+        with suppress(OSError):
             path.unlink(missing_ok=True)
-        except OSError:
-            pass
 
     return path, _cleanup
-
-
-CallableCleanup = Any
 
 
 def _extract_model_usage(result_event: dict[str, Any]) -> ContextUsage | None:
@@ -76,9 +83,8 @@ def _extract_model_usage(result_event: dict[str, Any]) -> ContextUsage | None:
             cache_read = int(first.get("cacheReadInputTokens", 0) or 0)
             cache_create = int(first.get("cacheCreationInputTokens", 0) or 0)
             window = int(first.get("contextWindow", 0) or 0)
-            used = inp + cache_read + cache_create + out
             return ContextUsage(
-                used_tokens=used,
+                used_tokens=inp + cache_read + cache_create + out,
                 window_tokens=window,
                 input_tokens=inp,
                 output_tokens=out,
@@ -101,6 +107,68 @@ def _extract_model_usage(result_event: dict[str, Any]) -> ContextUsage | None:
     return None
 
 
+def _parse_claude_models_response(ev: dict[str, Any]) -> list[ModelOption] | None:
+    if ev.get("type") != "control_response":
+        return None
+    raw_resp = ev.get("response")
+    resp: dict[str, Any] = raw_resp if isinstance(raw_resp, dict) else {}
+    req_id = resp.get("request_id") or ev.get("request_id")
+    nested = resp.get("response")
+    if isinstance(nested, dict):
+        raw_models: Any = nested.get("models") or nested.get("supported_models")
+    elif isinstance(nested, list):
+        raw_models = nested
+    else:
+        raw_models = resp.get("models") or resp.get("supported_models")
+    if not isinstance(raw_models, list) or not (req_id == "models-1" or raw_models):
+        return None
+    models: list[ModelOption] = []
+    for item in raw_models:
+        if not isinstance(item, dict):
+            continue
+        mid = str(item.get("value") or item.get("id") or item.get("model") or "").strip()
+        if not mid:
+            continue
+        name = str(item.get("displayName") or item.get("name") or mid)
+        ctx = item.get("contextWindow") or item.get("context_window") or 200_000
+        efforts = tuple(str(e) for e in (item.get("efforts") or item.get("supportedEfforts") or ()))
+        models.append(
+            ModelOption(
+                id=mid,
+                name=name,
+                context_window=int(ctx),
+                efforts=efforts,
+                supports_images=True,
+            )
+        )
+    return models
+
+
+@dataclass
+class _ClaudeTurnState:
+    session_id: str | None
+    callbacks: EngineTurnCallbacks
+    text_parts: list[str] = field(default_factory=list)
+    thinking_parts: list[str] = field(default_factory=list)
+    usage: ContextUsage | None = None
+    error_msg: str | None = None
+    stopped: bool = False
+    last_activity: float = field(default_factory=time.monotonic)
+    done: threading.Event = field(default_factory=threading.Event)
+
+
+def _drain_stderr_lines(
+    proc: subprocess.Popen[bytes],
+    stderr_lines: list[str],
+) -> None:
+    if proc.stderr is None:
+        return
+    for raw in proc.stderr:
+        line = raw.decode("utf-8", errors="replace").rstrip()
+        if line:
+            stderr_lines.append(line)
+
+
 class ClaudeEngine:
     """Claude Code CLI adapter using bidirectional stream-json over stdio."""
 
@@ -108,7 +176,7 @@ class ClaudeEngine:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._active_proc = None
+        self._active_proc: subprocess.Popen[bytes] | None = None
         self._cancel_event = threading.Event()
 
     def _build_args(
@@ -130,7 +198,7 @@ class ClaudeEngine:
         ]
         if config.model:
             args.extend(["--model", config.model])
-        if thread_id:
+        if thread_id is not None and thread_id:
             args.extend(["--resume", thread_id])
         if system_prompt:
             args.extend(["--append-system-prompt", system_prompt])
@@ -144,10 +212,12 @@ class ClaudeEngine:
             args.extend(["--disallowedTools", READ_ONLY_DISALLOWED])
         return args
 
-    def _write_json(self, proc, payload: dict[str, Any]) -> None:
+    def _write_json(self, proc: subprocess.Popen[bytes], payload: dict[str, Any]) -> None:
         if proc.stdin is None or proc.poll() is not None:
             return
-        raw = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        raw = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode(
+            "utf-8"
+        )
         proc.stdin.write(raw)
         proc.stdin.flush()
 
@@ -191,9 +261,9 @@ class ClaudeEngine:
                 },
             )
             deadline = time.monotonic() + 15.0
-            assert proc.stdout is not None
-            while time.monotonic() < deadline:
-                line = proc.stdout.readline()
+            stdout = proc.stdout
+            while stdout is not None and time.monotonic() < deadline:
+                line = stdout.readline()
                 if not line:
                     break
                 try:
@@ -202,39 +272,12 @@ class ClaudeEngine:
                     continue
                 if not isinstance(ev, dict):
                     continue
-                if ev.get("type") == "control_response":
-                    resp = ev.get("response") or {}
-                    req_id = resp.get("request_id") or ev.get("request_id")
-                    inner = resp.get("response") if isinstance(resp.get("response"), dict) else resp
-                    raw_models = (
-                        inner.get("models")
-                        or inner.get("supported_models")
-                        or (inner if isinstance(inner, list) else None)
-                    )
-                    if isinstance(raw_models, list) and (req_id == "models-1" or raw_models):
-                        for item in raw_models:
-                            if not isinstance(item, dict):
-                                continue
-                            mid = str(item.get("value") or item.get("id") or item.get("model") or "").strip()
-                            if not mid:
-                                continue
-                            name = str(item.get("displayName") or item.get("name") or mid)
-                            ctx = item.get("contextWindow") or item.get("context_window") or 200_000
-                            efforts = tuple(
-                                str(e) for e in (item.get("efforts") or item.get("supportedEfforts") or ())
-                            )
-                            models.append(
-                                ModelOption(
-                                    id=mid,
-                                    name=name,
-                                    context_window=int(ctx),
-                                    efforts=efforts,
-                                    supports_images=True,
-                                )
-                            )
-                        if models:
-                            default_model = models[0].id
-                        break
+                parsed = _parse_claude_models_response(ev)
+                if parsed is not None:
+                    models = parsed
+                    if models:
+                        default_model = models[0].id
+                    break
         finally:
             terminate_process_tree(proc)
 
@@ -246,6 +289,184 @@ class ClaudeEngine:
             binary_source=binary_source,
         )
 
+    def _handle_can_use_tool(
+        self,
+        proc: subprocess.Popen[bytes],
+        ev: dict[str, Any],
+        config: EngineConfig,
+        request: EngineTurnRequest,
+    ) -> None:
+        req_id = ev.get("request_id")
+        raw_body = ev.get("request")
+        req_body: dict[str, Any] = raw_body if isinstance(raw_body, dict) else {}
+        if req_body.get("subtype") != "can_use_tool":
+            return
+        t_name = str(req_body.get("tool_name") or req_body.get("toolName") or "")
+        mcp_names = tuple(ep.name for ep in request.mcp_servers)
+        allowed = is_tool_allowed_by_policy(
+            t_name,
+            config.cli_tool_policy,
+            read_only_turn=request.read_only,
+            known_mcp_tools=request.known_mcp_tools,
+            mcp_server_names=mcp_names,
+        )
+        deny_msg = f"Tool {t_name!r} blocked by cli_tool_policy={config.cli_tool_policy!r}"
+        if not allowed and request.on_permission_request is not None and not request.read_only:
+            perm_req = parse_tool_permission_request(
+                tool_name=t_name,
+                raw_input=req_body.get("input"),
+                known_mcp_tools=request.known_mcp_tools,
+                mcp_server_names=mcp_names,
+            )
+            can_prompt = config.cli_tool_policy != "mcp_only" or (
+                perm_req.is_mcp and config.mcp_scope == "inherit_harness"
+            )
+            if can_prompt:
+                decision = request.on_permission_request(perm_req)
+                allowed = bool(decision.allowed)
+                if not allowed and decision.note:
+                    deny_msg = decision.note
+        self._write_json(
+            proc,
+            {
+                "type": "control_response",
+                "response": {
+                    "subtype": "success",
+                    "request_id": req_id,
+                    "response": {
+                        "behavior": "allow" if allowed else "deny",
+                        "message": "Allowed by dashboard policy" if allowed else deny_msg,
+                    },
+                },
+            },
+        )
+
+    def _handle_content_block_delta(self, ev: dict[str, Any], state: _ClaudeTurnState) -> None:
+        inner = ev.get("event")
+        if not isinstance(inner, dict) or inner.get("type") != "content_block_delta":
+            return
+        delta = inner.get("delta")
+        if not isinstance(delta, dict):
+            return
+        if delta.get("type") == "text_delta" and delta.get("text"):
+            chunk = str(delta["text"])
+            state.text_parts.append(chunk)
+            state.callbacks.on_text_delta(chunk)
+        elif delta.get("type") == "thinking_delta" and delta.get("thinking"):
+            chunk = str(delta["thinking"])
+            state.thinking_parts.append(chunk)
+            state.callbacks.on_thinking_delta(chunk)
+
+    def _handle_assistant_event(self, ev: dict[str, Any], state: _ClaudeTurnState) -> None:
+        msg = ev.get("message")
+        content = msg.get("content") if isinstance(msg, dict) else None
+        if state.text_parts or not isinstance(content, list):
+            return
+        for blk in content:
+            if isinstance(blk, dict) and blk.get("type") == "text" and blk.get("text"):
+                chunk = str(blk["text"])
+                state.text_parts.append(chunk)
+                state.callbacks.on_text_delta(chunk)
+
+    def _handle_result_event(self, ev: dict[str, Any], state: _ClaudeTurnState) -> None:
+        parsed_usage = _extract_model_usage(ev)
+        if parsed_usage is not None:
+            state.usage = parsed_usage
+            state.callbacks.on_context_usage(parsed_usage)
+        if ev.get("is_error"):
+            state.error_msg = str(ev.get("result") or ev.get("error") or "Claude CLI error")
+        else:
+            res_text = ev.get("result")
+            if isinstance(res_text, str) and res_text and not state.text_parts:
+                state.text_parts.append(res_text)
+                state.callbacks.on_text_delta(res_text)
+        state.done.set()
+
+    def _handle_stream_event(
+        self,
+        proc: subprocess.Popen[bytes],
+        ev: dict[str, Any],
+        config: EngineConfig,
+        request: EngineTurnRequest,
+        state: _ClaudeTurnState,
+    ) -> bool:
+        if ev.get("session_id"):
+            state.session_id = str(ev["session_id"])
+        ev_type = ev.get("type")
+        if ev_type == "control_request":
+            self._handle_can_use_tool(proc, ev, config, request)
+        elif ev_type == "stream_event":
+            self._handle_content_block_delta(ev, state)
+        elif ev_type == "assistant":
+            self._handle_assistant_event(ev, state)
+        elif ev_type == "result":
+            self._handle_result_event(ev, state)
+            return True
+        return False
+
+    def _build_user_content(self, request: EngineTurnRequest) -> str | list[dict[str, Any]]:
+        content_blocks: list[dict[str, Any]] = [{"type": "text", "text": request.prompt}]
+        content_blocks.extend(
+            {
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": img.mime_type or "image/png",
+                    "data": img.base64_data,
+                },
+            }
+            for img in request.images
+            if img.base64_data
+        )
+        return content_blocks if len(content_blocks) > 1 else request.prompt
+
+    def _start_turn_readers(
+        self,
+        proc: subprocess.Popen[bytes],
+        config: EngineConfig,
+        request: EngineTurnRequest,
+        state: _ClaudeTurnState,
+        stderr_lines: list[str],
+    ) -> None:
+        def _reader() -> None:
+            stdout = proc.stdout
+            try:
+                if stdout is None:
+                    return
+                for raw in stdout:
+                    state.last_activity = time.monotonic()
+                    line = raw.decode("utf-8", errors="replace").strip()
+                    if not line:
+                        continue
+                    try:
+                        ev = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(ev, dict) and self._handle_stream_event(
+                        proc, ev, config, request, state
+                    ):
+                        break
+            finally:
+                state.done.set()
+
+        threading.Thread(target=_drain_stderr_lines, args=(proc, stderr_lines), daemon=True).start()
+        threading.Thread(target=_reader, daemon=True).start()
+
+    def _wait_for_turn_done(
+        self,
+        request: EngineTurnRequest,
+        state: _ClaudeTurnState,
+    ) -> None:
+        while not state.done.is_set():
+            if self._cancel_event.is_set():
+                state.stopped = True
+                break
+            if request.is_waiting_for_user():
+                state.last_activity = time.monotonic()
+            elif time.monotonic() - state.last_activity > request.idle_timeout_s:
+                raise EngineError(f"Claude CLI idle timeout after {request.idle_timeout_s:.0f}s.")
+            state.done.wait(timeout=0.1)
+
     def run_turn(
         self,
         config: EngineConfig,
@@ -254,16 +475,14 @@ class ClaudeEngine:
     ) -> EngineTurnResult:
         cb = callbacks or EngineTurnCallbacks()
         self._cancel_event.clear()
-        binary = resolve_engine_binary(
-            self.engine_name, configured_path=config.binary_override
-        )
-        if not binary:
+        binary = resolve_engine_binary(self.engine_name, configured_path=config.binary_override)
+        if binary is None or not binary:
             raise EngineError(
                 "Claude CLI binary ('claude') was not found. Configure its path in Agent Settings."
             )
 
         mcp_path: Path | None = None
-        cleanup = lambda: None
+        cleanup: Callable[[], None] = _noop
         if request.mcp_servers:
             mcp_path, cleanup = _write_mcp_config_file(request.mcp_servers)
 
@@ -274,200 +493,52 @@ class ClaudeEngine:
             system_prompt=request.system_prompt,
             read_only=request.read_only,
         )
-        cmd = build_cli_command(binary, args)
-        env = build_subprocess_env(extra_env=config.extra_env)
-        proc = spawn_cli_process(cmd, cwd=config.cwd, env=env)
+        proc = spawn_cli_process(
+            build_cli_command(binary, args),
+            cwd=config.cwd,
+            env=build_subprocess_env(extra_env=config.extra_env),
+        )
         with self._lock:
             self._active_proc = proc
 
-        text_parts: list[str] = []
-        thinking_parts: list[str] = []
-        session_id: str | None = request.thread_id
-        usage: ContextUsage | None = None
-        error_msg: str | None = None
-        stopped = False
-        last_activity = [time.monotonic()]
-        done = threading.Event()
+        state = _ClaudeTurnState(session_id=request.thread_id, callbacks=cb)
         stderr_lines: list[str] = []
-
-        def _drain_stderr() -> None:
-            if proc.stderr is None:
-                return
-            for raw in proc.stderr:
-                line = raw.decode("utf-8", errors="replace").rstrip()
-                if line:
-                    stderr_lines.append(line)
-
-        stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
-        stderr_thread.start()
-
-        def _reader() -> None:
-            nonlocal session_id, usage, error_msg, stopped
-            assert proc.stdout is not None
-            try:
-                for raw in proc.stdout:
-                    last_activity[0] = time.monotonic()
-                    line = raw.decode("utf-8", errors="replace").strip()
-                    if not line:
-                        continue
-                    try:
-                        ev = json.loads(line)
-                    except ValueError:
-                        continue
-                    if not isinstance(ev, dict):
-                        continue
-                    ev_type = ev.get("type")
-                    if ev.get("session_id"):
-                        session_id = str(ev["session_id"])
-
-                    if ev_type == "control_request":
-                        req_id = ev.get("request_id")
-                        req_body = ev.get("request") or {}
-                        subtype = req_body.get("subtype")
-                        if subtype == "can_use_tool":
-                            t_name = str(req_body.get("tool_name") or req_body.get("toolName") or "")
-                            mcp_names = tuple(ep.name for ep in request.mcp_servers)
-                            allowed = is_tool_allowed_by_policy(
-                                t_name,
-                                config.cli_tool_policy,
-                                read_only_turn=request.read_only,
-                                known_mcp_tools=request.known_mcp_tools,
-                                mcp_server_names=mcp_names,
-                            )
-                            deny_msg = f"Tool {t_name!r} blocked by cli_tool_policy={config.cli_tool_policy!r}"
-                            if not allowed and request.on_permission_request is not None and not request.read_only:
-                                perm_req = parse_tool_permission_request(
-                                    tool_name=t_name,
-                                    raw_input=req_body.get("input"),
-                                    known_mcp_tools=request.known_mcp_tools,
-                                    mcp_server_names=mcp_names,
-                                )
-                                can_prompt = (
-                                    config.cli_tool_policy != "mcp_only"
-                                    or (perm_req.is_mcp and config.mcp_scope == "inherit_harness")
-                                )
-                                if can_prompt:
-                                    decision = request.on_permission_request(perm_req)
-                                    allowed = bool(decision.allowed)
-                                    if not allowed and decision.note:
-                                        deny_msg = decision.note
-                            self._write_json(
-                                proc,
-                                {
-                                    "type": "control_response",
-                                    "response": {
-                                        "subtype": "success",
-                                        "request_id": req_id,
-                                        "response": {
-                                            "behavior": "allow" if allowed else "deny",
-                                            "message": (
-                                                "Allowed by dashboard policy"
-                                                if allowed
-                                                else deny_msg
-                                            ),
-                                        },
-                                    },
-                                },
-                            )
-                    elif ev_type == "stream_event":
-                        inner = ev.get("event") or {}
-                        if inner.get("type") == "content_block_delta":
-                            delta = inner.get("delta") or {}
-                            if delta.get("type") == "text_delta" and delta.get("text"):
-                                chunk = str(delta["text"])
-                                text_parts.append(chunk)
-                                cb.on_text_delta(chunk)
-                            elif delta.get("type") == "thinking_delta" and delta.get("thinking"):
-                                chunk = str(delta["thinking"])
-                                thinking_parts.append(chunk)
-                                cb.on_thinking_delta(chunk)
-                    elif ev_type == "assistant":
-                        msg = ev.get("message") or {}
-                        if not text_parts and isinstance(msg.get("content"), list):
-                            for blk in msg["content"]:
-                                if isinstance(blk, dict) and blk.get("type") == "text" and blk.get("text"):
-                                    chunk = str(blk["text"])
-                                    text_parts.append(chunk)
-                                    cb.on_text_delta(chunk)
-                    elif ev_type == "result":
-                        parsed_usage = _extract_model_usage(ev)
-                        if parsed_usage is not None:
-                            usage = parsed_usage
-                            cb.on_context_usage(parsed_usage)
-                        if ev.get("is_error"):
-                            error_msg = str(ev.get("result") or ev.get("error") or "Claude CLI error")
-                        else:
-                            res_text = ev.get("result")
-                            if isinstance(res_text, str) and res_text and not text_parts:
-                                text_parts.append(res_text)
-                                cb.on_text_delta(res_text)
-                        done.set()
-                        break
-            finally:
-                done.set()
-
-        reader_thread = threading.Thread(target=_reader, daemon=True)
-        reader_thread.start()
+        self._start_turn_readers(proc, config, request, state, stderr_lines)
 
         try:
-            content_blocks: list[dict[str, Any]] = [{"type": "text", "text": request.prompt}]
-            for img in request.images:
-                if img.base64_data:
-                    content_blocks.append(
-                        {
-                            "type": "image",
-                            "source": {
-                                "type": "base64",
-                                "media_type": img.mime_type or "image/png",
-                                "data": img.base64_data,
-                            },
-                        }
-                    )
             self._write_json(
                 proc,
                 {
                     "type": "user",
-                    "message": {
-                        "role": "user",
-                        "content": content_blocks if len(content_blocks) > 1 else request.prompt,
-                    },
+                    "message": {"role": "user", "content": self._build_user_content(request)},
                 },
             )
-            while not done.is_set():
-                if self._cancel_event.is_set():
-                    stopped = True
-                    break
-                if request.is_waiting_for_user():
-                    last_activity[0] = time.monotonic()
-                elif time.monotonic() - last_activity[0] > request.idle_timeout_s:
-                    raise EngineError(
-                        f"Claude CLI idle timeout after {request.idle_timeout_s:.0f}s."
-                    )
-                done.wait(timeout=0.1)
+            self._wait_for_turn_done(request, state)
         finally:
             with self._lock:
                 self._active_proc = None
             terminate_process_tree(proc)
             cleanup()
 
-        if error_msg:
+        has_thread = request.thread_id is not None and bool(request.thread_id)
+        if state.error_msg is not None and state.error_msg:
             raise EngineError(
-                error_msg,
-                recoverable_thread=bool(request.thread_id) and looks_like_missing_thread(error_msg),
+                state.error_msg,
+                recoverable_thread=has_thread and looks_like_missing_thread(state.error_msg),
             )
-        if not text_parts and not stopped and proc.returncode not in (0, None):
+        if not state.text_parts and not state.stopped and proc.returncode not in (0, None):
             tail = "\n".join(stderr_lines[-8:])
             raise EngineError(
                 f"Claude CLI exited with code {proc.returncode}: {tail}",
-                recoverable_thread=bool(request.thread_id) and looks_like_missing_thread(tail),
+                recoverable_thread=has_thread and looks_like_missing_thread(tail),
             )
 
         return EngineTurnResult(
-            text="".join(text_parts),
-            thinking="".join(thinking_parts),
-            thread_id=session_id,
-            context_usage=usage,
-            stopped=stopped,
+            text="".join(state.text_parts),
+            thinking="".join(state.thinking_parts),
+            thread_id=state.session_id,
+            context_usage=state.usage,
+            stopped=state.stopped,
         )
 
     def compact(
@@ -479,7 +550,7 @@ class ClaudeEngine:
         system_prompt: str = "",
         current_usage: ContextUsage | None = None,
     ) -> CompactionResult:
-        if not thread_id:
+        if thread_id is None or not thread_id:
             return CompactionResult(ok=False, detail="No active Claude session to compact.")
         result = self.run_turn(
             config,
@@ -506,7 +577,7 @@ class ClaudeEngine:
         with self._lock:
             proc = self._active_proc
         if proc is not None and proc.poll() is None:
-            try:
+            with suppress(OSError):
                 self._write_json(
                     proc,
                     {
@@ -515,8 +586,6 @@ class ClaudeEngine:
                         "request": {"subtype": "interrupt"},
                     },
                 )
-            except OSError:
-                pass
             terminate_process_tree(proc, grace_s=0.5)
 
     def close(self) -> None:

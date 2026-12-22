@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from nulz_telemetry.codecs import (
-    BitNumbering,
+    RESERVED_FORMULA_IDENTIFIERS,
+    STANDARD_SEMANTICS,
     BitmaskCodec,
+    BitNumbering,
     ByteOrder,
     ChannelDef,
     ChannelKind,
@@ -14,8 +16,6 @@ from nulz_telemetry.codecs import (
     LinearCodec,
     Lut1DCodec,
     PackedCodec,
-    RESERVED_FORMULA_IDENTIFIERS,
-    STANDARD_SEMANTICS,
     ValueCodec,
     channel_def_from_dict,
     codec_from_dict,
@@ -27,6 +27,8 @@ from nulz_telemetry.codecs import (
 )
 
 __all__ = [
+    "RESERVED_FORMULA_IDENTIFIERS",
+    "STANDARD_SEMANTICS",
     "BitNumbering",
     "BitmaskCodec",
     "ByteOrder",
@@ -38,8 +40,6 @@ __all__ = [
     "LinearCodec",
     "Lut1DCodec",
     "PackedCodec",
-    "RESERVED_FORMULA_IDENTIFIERS",
-    "STANDARD_SEMANTICS",
     "ValueCodec",
     "channel_def_from_dict",
     "codec_from_dict",

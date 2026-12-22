@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import contextlib
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Any, Literal, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Literal, Self
 
 from nulz.model import DEFAULT_BITRATE, FrameRecord
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 
 TransportKind = Literal["can", "kline", "external_sensor"]
@@ -67,7 +71,7 @@ class TransportConfig:
     protocol: str = "can"
     options: dict[str, Any] = field(default_factory=dict)
 
-    def option(self, key: str, default: Any = None) -> Any:
+    def option(self, key: str, default: Any = None) -> Any:  # noqa: ANN401
         return self.options.get(key, default)
 
 
@@ -113,11 +117,11 @@ class TransportConnection(ABC):
 
     def is_transient_error(self, error: Exception) -> bool:
         """Return True if a receive error is recoverable without tearing down the link."""
+        _ = error
         return False
 
-    def flush(self) -> None:
+    def flush(self) -> None:  # noqa: B027
         """Clear buffered RX/TX frames or bytes when supported by the transport."""
-        return None
 
     # -- CAN frame operations --------------------------------------------------
 
@@ -180,11 +184,11 @@ class TransportConnection(ABC):
     def poll_samples(self, timeout_s: float = 0.1) -> list[ExternalSensorSample]:
         raise NotImplementedError(f"{type(self).__name__} does not support external samples")
 
-    def __enter__(self) -> TransportConnection:
+    def __enter__(self) -> Self:
         self.open()
         return self
 
-    def __exit__(self, _exc_type, _exc, _tb) -> None:
+    def __exit__(self, _exc_type: object, _exc: object, _tb: object) -> None:
         self.close()
 
 
@@ -261,31 +265,23 @@ class TransportRegistry:
             raise KeyError(f"Unknown transport provider: {provider_id!r}")
         return prov
 
-    def providers(
-        self, *, kind: TransportKind | None = None
-    ) -> tuple[TransportProvider, ...]:
+    def providers(self, *, kind: TransportKind | None = None) -> tuple[TransportProvider, ...]:
         items = [self._providers[pid] for pid in self._order if pid in self._providers]
         if kind is not None:
             items = [p for p in items if p.kind == kind]
         return tuple(items)
 
-    def discover_all(
-        self, *, kind: TransportKind | None = None
-    ) -> list[DiscoveredDevice]:
+    def discover_all(self, *, kind: TransportKind | None = None) -> list[DiscoveredDevice]:
         found: list[DiscoveredDevice] = []
         for provider in self.providers(kind=kind):
-            try:
+            with contextlib.suppress(Exception):
                 found.extend(provider.discover())
-            except Exception:
-                continue
         return found
 
     def open(self, config: TransportConfig) -> TransportConnection:
         return self.get(config.provider_id).open(config)
 
-    def describe_providers(
-        self, *, kind: TransportKind | None = None
-    ) -> list[dict[str, Any]]:
+    def describe_providers(self, *, kind: TransportKind | None = None) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
         for prov in self.providers(kind=kind):
             avail, detail = prov.is_available()

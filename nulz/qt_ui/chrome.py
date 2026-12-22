@@ -2,37 +2,45 @@
 
 from __future__ import annotations
 
-from collections import deque
+import contextlib
 import time
-from typing import Callable, Sequence
+from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QMouseEvent, QPainter, QPainterPath, QPen
+from PySide6.QtCore import QEvent, QSignalBlocker, Qt, QTimer, Signal
+from PySide6.QtGui import QHelpEvent, QMouseEvent, QResizeEvent
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QMainWindow,
     QPushButton,
     QSizePolicy,
     QStatusBar,
     QToolButton,
+    QToolTip,
     QVBoxLayout,
     QWidget,
 )
 
-from nulz.controller import ViewSnapshot
+from nulz.qt_ui._chrome_fps import FpsOverlay
 from nulz.qt_ui.icons import render_icon, render_pixmap
 from nulz.qt_ui.theme import (
     DARK_THEME,
     MONO_CSS,
-    MONO_FONT_FAMILIES,
     ThemeTokens,
     scaled_px,
 )
 
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
+
+    from nulz.controller import ViewSnapshot
+
+__all__ = ["FpsOverlay", "ProtocolFooter", "ToastStack"]
+
 
 class _ElidedLabel(QLabel):
-    """Single-line label that elides overflow with '...' and reveals full text in a tooltip on demand."""
+    """Single-line label that elides overflow and reveals full text in a tooltip on demand."""
 
     def __init__(self, text: str = "", parent: QWidget | None = None) -> None:
         super().__init__("", parent)
@@ -50,22 +58,17 @@ class _ElidedLabel(QLabel):
 
     def _apply_elided(self) -> None:
         avail = max(16, self.contentsRect().width() - 2)
-        elided = self.fontMetrics().elidedText(
-            self._full_text, Qt.TextElideMode.ElideRight, avail
-        )
+        elided = self.fontMetrics().elidedText(self._full_text, Qt.TextElideMode.ElideRight, avail)
         if self.text() != elided:
             super().setText(elided)
 
-    def resizeEvent(self, event) -> None:
+    def resizeEvent(self, event: QResizeEvent) -> None:
         super().resizeEvent(event)
         self._apply_elided()
 
-    def event(self, ev) -> bool:
-        from PySide6.QtCore import QEvent
-        from PySide6.QtWidgets import QToolTip
-
-        if ev.type() == QEvent.Type.ToolTip and self._full_text:
-            QToolTip.showText(ev.globalPos(), self._full_text, self)  # type: ignore[attr-defined]
+    def event(self, ev: QEvent) -> bool:
+        if ev.type() == QEvent.Type.ToolTip and self._full_text and isinstance(ev, QHelpEvent):
+            QToolTip.showText(ev.globalPos(), self._full_text, self)
             return True
         return super().event(ev)
 
@@ -80,12 +83,13 @@ class _ClickableLabel(QLabel):
     def set_dynamic_tooltip(self, tip: str) -> None:
         self._dynamic_tooltip = tip
 
-    def event(self, ev) -> bool:
-        from PySide6.QtCore import QEvent
-        from PySide6.QtWidgets import QToolTip
-
-        if ev.type() == QEvent.Type.ToolTip and self._dynamic_tooltip:
-            QToolTip.showText(ev.globalPos(), self._dynamic_tooltip, self)  # type: ignore[attr-defined]
+    def event(self, ev: QEvent) -> bool:
+        if (
+            ev.type() == QEvent.Type.ToolTip
+            and self._dynamic_tooltip
+            and isinstance(ev, QHelpEvent)
+        ):
+            QToolTip.showText(ev.globalPos(), self._dynamic_tooltip, self)
             return True
         return super().event(ev)
 
@@ -111,10 +115,15 @@ class ProtocolFooter(QStatusBar):
         self._last_badge_html: str = ""
         self._last_meta_html: str = ""
         self._last_meta_update_mono: float = 0.0
-        self._last_meta_static_sig: tuple | None = None
+        self._last_meta_static_sig: tuple[object, ...] | None = None
         self._last_health_text: str = ""
         self._last_health_update_mono: float = 0.0
 
+        self.addWidget(self._build_status_container(), 1)
+        self.addPermanentWidget(self._build_right_box())
+        self.set_theme(DARK_THEME)
+
+    def _build_status_container(self) -> QWidget:
         container = QWidget(self)
         outer = QVBoxLayout(container)
         outer.setContentsMargins(6, 2, 4, 2)
@@ -154,9 +163,9 @@ class ProtocolFooter(QStatusBar):
         )
         self.health_row.setVisible(False)
         outer.addWidget(self.health_row)
+        return container
 
-        self.addWidget(container, 1)
-
+    def _build_right_box(self) -> QWidget:
         self._right_box = QWidget(self)
         self._right_layout = QHBoxLayout(self._right_box)
         self._right_layout.setContentsMargins(0, 0, 2, 0)
@@ -171,9 +180,7 @@ class ProtocolFooter(QStatusBar):
         self.health_btn.setToolTip("Protocol health details")
         self.health_btn.toggled.connect(self.set_expanded)
         self._right_layout.addWidget(self.health_btn, 0, Qt.AlignmentFlag.AlignVCenter)
-        self.addPermanentWidget(self._right_box)
-
-        self.set_theme(DARK_THEME)
+        return self._right_box
 
     def add_recording_widget(self, widget: QWidget) -> None:
         """Mount the active-recording timer widget on the right side of the status bar."""
@@ -206,8 +213,10 @@ class ProtocolFooter(QStatusBar):
         self.health_btn.setFixedSize(btn_s, btn_s)
         hover_bg = "#282828" if theme.is_dark else "#e0e0e0"
         self.health_btn.setStyleSheet(
-            f"QToolButton#HealthToggleBtn {{ background: transparent; border: none; border-radius: 3px; padding: 0px; }}"
-            f"QToolButton#HealthToggleBtn:hover, QToolButton#HealthToggleBtn:checked {{ background-color: {hover_bg}; }}"
+            "QToolButton#HealthToggleBtn "
+            "{ background: transparent; border: none; border-radius: 3px; padding: 0px; }"
+            "QToolButton#HealthToggleBtn:hover, QToolButton#HealthToggleBtn:checked "
+            f"{{ background-color: {hover_bg}; }}"
         )
         self._sync_health_btn_icon()
         self.meta_label.setStyleSheet(f"font-family: {MONO_CSS}; font-size: {fs}px;")
@@ -216,19 +225,82 @@ class ProtocolFooter(QStatusBar):
             f"border-top: 1px solid {theme.thin}; padding-top: 2px;"
         )
 
-    def set_expanded(self, expanded: bool) -> None:
+    def set_expanded(self, expanded: bool) -> None:  # noqa: FBT001
         self._expanded = bool(expanded)
         self.health_row.setVisible(self._expanded)
-        self.health_btn.blockSignals(True)
-        self.health_btn.setChecked(self._expanded)
-        self.health_btn.blockSignals(False)
+        with QSignalBlocker(self.health_btn):
+            self.health_btn.setChecked(self._expanded)
         self._sync_health_btn_icon()
 
     @property
     def expanded(self) -> bool:
         return self._expanded
 
-    def update_from_snapshot(
+    def _build_connected_meta(  # noqa: PLR0913
+        self,
+        view: ViewSnapshot,
+        *,
+        source_short: str,
+        bitrate: int,
+        in_replay: bool,
+        demo: bool,
+        seg_tuple: tuple[tuple[str, str], ...],
+        err_cnt: int,
+        record_status: str,
+        control_status: str,
+    ) -> tuple[str, list[str]]:
+        t = self._theme
+        sep = f'<span style="color:{t.muted};"> \u00b7 </span>'
+        parts: list[str] = [f'<span style="color:{t.cyan};">{source_short}</span>']
+        show_bitrate = not demo and not in_replay and bitrate > 0
+        if show_bitrate:
+            rate_k = f"{bitrate // 1000}k" if bitrate >= 1000 else f"{bitrate}bd"
+            parts.append(f'<span style="color:{t.muted};">{rate_k}</span>')
+        parts.extend(seg_html for seg_html, _seg_tip in seg_tuple if seg_html)
+        if not in_replay:
+            rate_short = (
+                view.rate_text.replace("Groups: ", "")
+                .replace(" | Frames: ", "/")
+                .replace(" Hz/", "/")
+            )
+            if rate_short and rate_short != "--":
+                parts.append(f'<b style="color:{t.soft};">{rate_short}</b>')
+        if err_cnt > 0:
+            parts.append(f'<span style="color:{t.red};font-weight:700;">Err {err_cnt}</span>')
+        health_summary = " \u00b7 ".join(f"{k}={v}" for k, v in view.health.items()) or "ok"
+        bitrate_suffix = f" \u00b7 {bitrate // 1000} kbit/s" if show_bitrate else ""
+        tip_lines = [
+            f"Status:     {view.status.label}",
+            f"Source:     {source_short}{bitrate_suffix}",
+            *(seg_tip for _seg_html, seg_tip in seg_tuple if seg_tip),
+            f"Rate:       {view.rate_text}",
+            f"Counters:   {view.loss_text} ({health_summary})",
+            f"Control:    {control_status}",
+            f"Recording:  {record_status}",
+            "(Click for Protocol & Schema Info)",
+        ]
+        return sep.join(parts), tip_lines
+
+    def _update_health_row(
+        self,
+        view: ViewSnapshot,
+        *,
+        record_status: str,
+        control_status: str,
+    ) -> None:
+        now_mono = time.monotonic()
+        if (now_mono - self._last_health_update_mono) < 0.25 and self._last_health_text:
+            return
+        self._last_health_update_mono = now_mono
+        health_parts = [f"{k} {v}" for k, v in view.health.items()]
+        health_parts.append(f"ctrl {control_status}")
+        health_parts.append(f"{record_status}")
+        health_txt = "  \u00b7  ".join(health_parts)
+        if health_txt != self._last_health_text:
+            self._last_health_text = health_txt
+            self.health_row.set_full_text(health_txt)
+
+    def update_from_snapshot(  # noqa: PLR0913
         self,
         view: ViewSnapshot,
         *,
@@ -258,8 +330,9 @@ class ProtocolFooter(QStatusBar):
             short, tone = "CAN", view.status.role
         color = t.role_color(tone)
         badge_html = (
-            f'<span style="color:{color};font-family:{MONO_CSS};font-size:{scaled_px(10)}px;font-weight:700;">'
-            f'\u25cf {short}</span>'
+            f'<span style="color:{color};font-family:{MONO_CSS};'
+            f'font-size:{scaled_px(10)}px;font-weight:700;">'
+            f"\u25cf {short}</span>"
         )
         if badge_html != self._last_badge_html:
             self._last_badge_html = badge_html
@@ -267,7 +340,7 @@ class ProtocolFooter(QStatusBar):
 
         seg_tuple = tuple(plugin_segments)
         now_mono = time.monotonic()
-        static_sig = (
+        static_sig: tuple[object, ...] = (
             t.name,
             short,
             source_short,
@@ -287,11 +360,9 @@ class ProtocolFooter(QStatusBar):
         self._last_meta_static_sig = static_sig
         self._last_meta_update_mono = now_mono
 
-        sep = f'<span style="color:{t.muted};"> \u00b7 </span>'
         health_map = dict(view.health.items())
-        err_cnt = int(
-            health_map.get("errors", health_map.get("err", health_map.get("malformed", 0))) or 0
-        )
+        raw_err = health_map.get("errors", health_map.get("err", health_map.get("malformed", 0)))
+        err_cnt = int(raw_err) if isinstance(raw_err, (int, float)) else 0
 
         if not view.source_active and not in_replay:
             html = f'<span style="color:{t.muted};">Disconnected</span>'
@@ -301,41 +372,16 @@ class ProtocolFooter(QStatusBar):
                 "(Click for Protocol & Schema Info)",
             ]
         else:
-            parts: list[str] = [f'<span style="color:{t.cyan};">{source_short}</span>']
-            if not demo and not in_replay and bitrate > 0:
-                rate_k = f"{bitrate // 1000}k" if bitrate >= 1000 else f"{bitrate}bd"
-                parts.append(f'<span style="color:{t.muted};">{rate_k}</span>')
-            for seg_html, _seg_tip in seg_tuple:
-                if seg_html:
-                    parts.append(seg_html)
-            if not in_replay:
-                rate_short = (
-                    view.rate_text.replace("Groups: ", "")
-                    .replace(" | Frames: ", "/")
-                    .replace(" Hz/", "/")
-                )
-                if rate_short and rate_short != "--":
-                    parts.append(f'<b style="color:{t.soft};">{rate_short}</b>')
-            if err_cnt > 0:
-                parts.append(f'<span style="color:{t.red};font-weight:700;">Err {err_cnt}</span>')
-            html = sep.join(parts)
-            health_summary = " \u00b7 ".join(f"{k}={v}" for k, v in view.health.items()) or "ok"
-            tip_lines = [
-                f"Status:     {view.status.label}",
-                f"Source:     {source_short}"
-                + (f" \u00b7 {bitrate // 1000} kbit/s" if (not demo and not in_replay and bitrate > 0) else ""),
-            ]
-            for _seg_html, seg_tip in seg_tuple:
-                if seg_tip:
-                    tip_lines.append(seg_tip)
-            tip_lines.extend(
-                [
-                    f"Rate:       {view.rate_text}",
-                    f"Counters:   {view.loss_text} ({health_summary})",
-                    f"Control:    {control_status}",
-                    f"Recording:  {record_status}",
-                    "(Click for Protocol & Schema Info)",
-                ]
+            html, tip_lines = self._build_connected_meta(
+                view,
+                source_short=source_short,
+                bitrate=bitrate,
+                in_replay=in_replay,
+                demo=demo,
+                seg_tuple=seg_tuple,
+                err_cnt=err_cnt,
+                record_status=record_status,
+                control_status=control_status,
             )
 
         if html != self._last_meta_html:
@@ -343,16 +389,11 @@ class ProtocolFooter(QStatusBar):
             self.meta_label.setText(html)
             self.meta_label.set_dynamic_tooltip("\n".join(tip_lines))
         if self._expanded:
-            now_mono = time.monotonic()
-            if (now_mono - self._last_health_update_mono) >= 0.25 or not self._last_health_text:
-                self._last_health_update_mono = now_mono
-                health_parts = [f"{k} {v}" for k, v in view.health.items()]
-                health_parts.append(f"ctrl {control_status}")
-                health_parts.append(f"{record_status}")
-                health_txt = "  \u00b7  ".join(health_parts)
-                if health_txt != self._last_health_text:
-                    self._last_health_text = health_txt
-                    self.health_row.set_full_text(health_txt)
+            self._update_health_row(
+                view,
+                record_status=record_status,
+                control_status=control_status,
+            )
 
 
 class ToastStack(QWidget):
@@ -364,12 +405,10 @@ class ToastStack(QWidget):
 
     def __init__(self, parent: QWidget) -> None:
         super().__init__(parent)
-        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, on=True)
         self._interactive_count = 0
         self._keyed_removers: dict[str, Callable[[], None]] = {}
-        self._entries: list[
-            tuple[QFrame, QLabel, QPushButton | None, QToolButton | None]
-        ] = []
+        self._entries: list[tuple[QFrame, QLabel, QPushButton | None, QToolButton | None]] = []
         self._layout = QVBoxLayout(self)
         self._layout.setContentsMargins(0, 0, 0, 0)
         self._layout.setSpacing(6)
@@ -388,23 +427,16 @@ class ToastStack(QWidget):
         """Return whether a keyed toast is currently displayed."""
         return toast_key in self._keyed_removers
 
-    def push(
+    def _build_toast_frame(
         self,
         message: str,
         *,
-        duration_ms: int = 3200,
-        action_label: str | None = None,
-        on_action: Callable[[], None] | None = None,
-        persistent: bool = False,
-        toast_key: str | None = None,
-        dismiss_on_action: bool = True,
-    ) -> None:
-        if toast_key:
-            self.dismiss(toast_key)
-
+        persistent: bool,
+        toast_key: str | None,
+    ) -> tuple[QFrame, QHBoxLayout, QLabel]:
         frame = QFrame(self)
         frame.setObjectName("ToastItem")
-        if toast_key:
+        if toast_key is not None and toast_key != "":
             frame.setProperty("toast_key", toast_key)
         frame.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         box = QHBoxLayout(frame)
@@ -415,33 +447,59 @@ class ToastStack(QWidget):
         lbl.setWordWrap(True)
         lbl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         box.addWidget(lbl, 1)
+        return frame, box, lbl
 
-        has_action = bool(action_label and on_action is not None)
-        interactive = has_action or bool(persistent)
+    def _add_toast_action_btn(  # noqa: PLR0913
+        self,
+        frame: QFrame,
+        box: QHBoxLayout,
+        label: str,
+        on_action: Callable[[], None],
+        remove_fn: Callable[[], None],
+        *,
+        dismiss_on_action: bool,
+    ) -> QPushButton:
+        action_btn = QPushButton(label, frame)
+        action_btn.setObjectName("ToastActionBtn")
+        action_btn.setFixedHeight(scaled_px(22))
+
+        def _trigger() -> None:
+            if dismiss_on_action:
+                try:
+                    on_action()
+                finally:
+                    remove_fn()
+            else:
+                on_action()
+
+        action_btn.clicked.connect(_trigger)
+        box.addWidget(action_btn)
+        return action_btn
+
+    def _make_toast_remover(
+        self,
+        frame: QFrame,
+        entry_box: list[tuple[QFrame, QLabel, QPushButton | None, QToolButton | None]],
+        *,
+        active_key: str | None,
+        interactive: bool,
+    ) -> Callable[[], None]:
         removed = False
-        action_btn: QPushButton | None = None
-        close_btn: QToolButton | None = None
-
-        entry_box: list[
-            tuple[QFrame, QLabel, QPushButton | None, QToolButton | None]
-        ] = []
 
         def _remove() -> None:
             nonlocal removed
             if removed:
                 return
             removed = True
-            if toast_key and self._keyed_removers.get(toast_key) is _remove:
-                self._keyed_removers.pop(toast_key, None)
+            if active_key is not None and self._keyed_removers.get(active_key) is _remove:
+                self._keyed_removers.pop(active_key, None)
             if entry_box:
-                try:
+                with contextlib.suppress(ValueError):
                     self._entries.remove(entry_box[0])
-                except ValueError:
-                    pass
             if interactive:
                 self._interactive_count = max(0, self._interactive_count - 1)
                 if self._interactive_count == 0:
-                    self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+                    self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, on=True)
             frame.hide()
             frame.setParent(None)
             frame.deleteLater()
@@ -450,39 +508,67 @@ class ToastStack(QWidget):
             else:
                 self.reposition()
 
-        if toast_key:
-            self._keyed_removers[toast_key] = _remove
+        return _remove
 
+    def _add_toast_close_btn(
+        self, frame: QFrame, box: QHBoxLayout, remove_fn: Callable[[], None]
+    ) -> QToolButton:
+        close_btn = QToolButton(frame)
+        close_btn.setObjectName("ToastCloseBtn")
+        close_btn.setText("\u00d7")
+        close_btn.setToolTip("Dismiss")
+        close_sz = scaled_px(20)
+        close_btn.setFixedSize(close_sz, close_sz)
+        close_btn.clicked.connect(remove_fn)
+        box.addWidget(close_btn)
+        return close_btn
+
+    def push(  # noqa: PLR0913
+        self,
+        message: str,
+        *,
+        duration_ms: int = 3200,
+        action_label: str | None = None,
+        on_action: Callable[[], None] | None = None,
+        persistent: bool = False,
+        toast_key: str | None = None,
+        dismiss_on_action: bool = True,
+    ) -> None:
+        active_key = toast_key if (toast_key is not None and toast_key != "") else None
+        if active_key is not None:
+            self.dismiss(active_key)
+
+        frame, box, lbl = self._build_toast_frame(
+            message,
+            persistent=persistent,
+            toast_key=active_key,
+        )
+        has_action = action_label is not None and action_label != "" and on_action is not None
+        interactive = has_action or bool(persistent)
+        entry_box: list[tuple[QFrame, QLabel, QPushButton | None, QToolButton | None]] = []
+        remove_fn = self._make_toast_remover(
+            frame,
+            entry_box,
+            active_key=active_key,
+            interactive=interactive,
+        )
+        if active_key is not None:
+            self._keyed_removers[active_key] = remove_fn
         if interactive:
             self._interactive_count += 1
-            self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, False)
+            self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, on=False)
 
-        if has_action and on_action is not None:
-            action_btn = QPushButton(action_label or "", frame)
-            action_btn.setObjectName("ToastActionBtn")
-            action_btn.setFixedHeight(scaled_px(22))
-
-            def _trigger() -> None:
-                if dismiss_on_action:
-                    try:
-                        on_action()
-                    finally:
-                        _remove()
-                else:
-                    on_action()
-
-            action_btn.clicked.connect(_trigger)
-            box.addWidget(action_btn)
-
-        if persistent:
-            close_btn = QToolButton(frame)
-            close_btn.setObjectName("ToastCloseBtn")
-            close_btn.setText("\u00d7")
-            close_btn.setToolTip("Dismiss")
-            close_sz = scaled_px(20)
-            close_btn.setFixedSize(close_sz, close_sz)
-            close_btn.clicked.connect(_remove)
-            box.addWidget(close_btn)
+        action_btn: QPushButton | None = None
+        if action_label is not None and action_label != "" and on_action is not None:
+            action_btn = self._add_toast_action_btn(
+                frame,
+                box,
+                action_label,
+                on_action,
+                remove_fn,
+                dismiss_on_action=dismiss_on_action,
+            )
+        close_btn = self._add_toast_close_btn(frame, box, remove_fn) if persistent else None
 
         entry = (frame, lbl, action_btn, close_btn)
         entry_box.append(entry)
@@ -493,7 +579,7 @@ class ToastStack(QWidget):
         self.reposition()
         if not persistent:
             delay = max(duration_ms, 5000 if has_action else duration_ms)
-            QTimer.singleShot(delay, self, _remove)
+            QTimer.singleShot(delay, self, remove_fn)
 
     def reposition(self) -> None:
         parent = self.parentWidget()
@@ -538,7 +624,7 @@ class ToastStack(QWidget):
         if (
             replay_bar is not None
             and replay_bar.isVisible()
-            and hasattr(parent, "toolBarArea")
+            and isinstance(parent, QMainWindow)
             and parent.toolBarArea(replay_bar) == Qt.ToolBarArea.BottomToolBarArea
         ):
             bottom_inset += replay_bar.height()
@@ -547,172 +633,3 @@ class ToastStack(QWidget):
         y = max(48, parent.height() - self.height() - bottom_inset)
         self.move(x, y)
         self.raise_()
-
-
-class FpsOverlay(QWidget):
-    """Optional HUD showing live UI FPS (or IDLE state) and frametime sparkline.
-
-    When ``inline=True`` (the default inside the workspace tab bar), the widget
-    renders as a compact horizontal pill that never overlaps ``QScrollArea``,
-    preserving Qt's backing-store scroll-blit fast path.
-    """
-
-    def __init__(self, parent: QWidget, *, inline: bool = False) -> None:
-        super().__init__(parent)
-        self._inline: bool = bool(inline)
-        if not self._inline:
-            self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        self._theme: ThemeTokens = DARK_THEME
-        self._frame_times_ms: deque[float] = deque(maxlen=60)
-        self._tick_stamps: deque[float] = deque(maxlen=128)
-        self._fps: float = 0.0
-        self._avg_ms: float = 0.0
-        self._idle: bool = True
-        self._last_repaint: float = 0.0
-        self._apply_size()
-        self.hide()
-
-    def _apply_size(self) -> None:
-        if self._inline:
-            self.setFixedSize(scaled_px(164), scaled_px(20))
-        else:
-            self.setFixedSize(scaled_px(148), scaled_px(48))
-
-    def set_theme(self, theme: ThemeTokens) -> None:
-        self._theme = theme
-        self._apply_size()
-        self.reposition()
-        if self.isVisible():
-            self.update()
-
-    def record_frame(
-        self,
-        work_ms: float,
-        now_mono: float | None = None,
-        *,
-        idle: bool = False,
-    ) -> None:
-        now = time.monotonic() if now_mono is None else now_mono
-        idle_flag = bool(idle)
-        mode_changed = idle_flag != self._idle
-        if mode_changed:
-            self._idle = idle_flag
-            self._tick_stamps.clear()
-            self._fps = 0.0
-        self._frame_times_ms.append(max(0.0, float(work_ms)))
-        self._tick_stamps.append(now)
-        # Keep a 1-second sliding window so FPS responds immediately to mode/rate changes.
-        cutoff = now - 1.0
-        while len(self._tick_stamps) > 2 and self._tick_stamps[0] < cutoff:
-            self._tick_stamps.popleft()
-        if len(self._tick_stamps) >= 2:
-            span = self._tick_stamps[-1] - self._tick_stamps[0]
-            if span > 0.001:
-                self._fps = (len(self._tick_stamps) - 1) / span
-        if self._frame_times_ms:
-            self._avg_ms = sum(self._frame_times_ms) / len(self._frame_times_ms)
-        if self.isVisible() and (mode_changed or (now - self._last_repaint >= 0.125)):
-            self._last_repaint = now
-            self.update()
-
-    def reposition(self) -> None:
-        if self._inline:
-            return
-        parent = self.parentWidget()
-        if parent is None:
-            return
-        x = max(8, parent.width() - self.width() - 12)
-        y = 8
-        self.move(x, y)
-        self.raise_()
-
-    def paintEvent(self, _event) -> None:
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        t = self._theme
-        rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
-        bg = QColor(t.cell if self._inline else (t.dialog_bg if t.is_dark else t.surface))
-        if not self._inline:
-            bg.setAlpha(220)
-        painter.setBrush(bg)
-        painter.setPen(QPen(QColor(t.line), 1.0))
-        painter.drawRoundedRect(rect, 3.0, 3.0)
-
-        font = QFont(MONO_FONT_FAMILIES[0])
-        font.setStyleHint(QFont.StyleHint.Monospace)
-        font.setPixelSize(scaled_px(10))
-        font.setWeight(QFont.Weight.DemiBold)
-        painter.setFont(font)
-
-        if self._idle:
-            fps_col = QColor(t.soft)
-            fps_text = "IDLE"
-        else:
-            fps_col = QColor(
-                t.green if self._fps >= 50.0 else (t.amber if self._fps >= 28.0 else t.red)
-            )
-            fps_text = f"{self._fps:4.1f} FPS" if self._fps > 0.0 else "-- FPS"
-
-        pad_x = float(scaled_px(6))
-        if self._inline:
-            h = float(self.height())
-            fps_w = float(scaled_px(56))
-            ms_w = float(scaled_px(44))
-            painter.setPen(fps_col)
-            painter.drawText(
-                QRectF(pad_x, 0.0, fps_w, h),
-                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-                fps_text,
-            )
-            painter.setPen(QColor(t.soft))
-            painter.drawText(
-                QRectF(pad_x + fps_w, 0.0, ms_w, h),
-                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
-                f"{self._avg_ms:4.1f}ms",
-            )
-            plot_x = pad_x + fps_w + ms_w + 6.0
-            plot = QRectF(plot_x, 3.0, max(12.0, self.width() - plot_x - pad_x), max(8.0, h - 6.0))
-        else:
-            header_h = float(scaled_px(15))
-            top_y = float(scaled_px(3))
-            painter.setPen(fps_col)
-            painter.drawText(
-                QRectF(pad_x, top_y, self.width() * 0.52, header_h),
-                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-                fps_text,
-            )
-            painter.setPen(QColor(t.soft))
-            painter.drawText(
-                QRectF(self.width() * 0.48, top_y, self.width() * 0.52 - pad_x, header_h),
-                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
-                f"{self._avg_ms:4.1f} ms",
-            )
-            plot_top = top_y + header_h + 2.0
-            plot = QRectF(pad_x, plot_top, self.width() - 2.0 * pad_x, max(8.0, self.height() - plot_top - 4.0))
-
-        # Frametime sparkline (0..25 ms ceiling, 16.7ms 60Hz reference dashed rule).
-        ceiling = max(20.0, max(self._frame_times_ms, default=16.7) * 1.15)
-        ref_y = plot.bottom() - (16.7 / ceiling) * plot.height()
-        ref_pen = QPen(QColor(t.muted), 1.0, Qt.PenStyle.DotLine)
-        painter.setPen(ref_pen)
-        painter.drawLine(QPointF(plot.left(), ref_y), QPointF(plot.right(), ref_y))
-
-        samples = list(self._frame_times_ms)
-        if len(samples) >= 2:
-            path = QPainterPath()
-            n = len(samples)
-            for i, ms in enumerate(samples):
-                px = plot.left() + (i / max(1, n - 1)) * plot.width()
-                py = plot.bottom() - min(1.0, ms / ceiling) * plot.height()
-                if i == 0:
-                    path.moveTo(px, py)
-                else:
-                    path.lineTo(px, py)
-            line_col = QColor(
-                t.green if self._avg_ms <= 8.0 else (t.amber if self._avg_ms <= 16.7 else t.red)
-            )
-            painter.setPen(QPen(line_col, 1.3))
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawPath(path)
-        painter.end()
-

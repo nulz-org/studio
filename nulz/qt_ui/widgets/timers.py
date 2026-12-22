@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QFrame,
@@ -18,15 +20,20 @@ from PySide6.QtWidgets import (
 from nulz.acceleration import range_name
 from nulz.qt_ui.grid import WidgetCardBase, WidgetRenderContext
 from nulz.qt_ui.theme import DARK_THEME, MONO_CSS, ThemeTokens, scaled_px
+from nulz.qt_ui.widgets._common import as_controller
 from nulz.workspace import WidgetSpec, sanitize_timer_ranges
+
+if TYPE_CHECKING:
+    from nulz.acceleration import SpeedRun
+    from nulz.controller import DashboardController
 
 
 class AccelTimersWidgetCard(WidgetCardBase):
-    """Displays Last, Best, live elapsed, ARMED/RUNNING badges, and Reset for configured speed intervals."""
+    """Displays Last, Best, live elapsed, ARMED/RUNNING badges, and Reset for speed intervals."""
 
     def __init__(self, spec: WidgetSpec, parent: QWidget | None = None) -> None:
         super().__init__(spec, parent)
-        self._controller = None
+        self._controller: DashboardController | None = None
         self._theme: ThemeTokens = DARK_THEME
         self._rows: dict[str, tuple[QLabel, QLabel, QLabel, QLabel]] = {}
         self._hdr_labels: list[QLabel] = []
@@ -83,6 +90,8 @@ class AccelTimersWidgetCard(WidgetCardBase):
     def _rebuild_rows(self) -> None:
         while self._grid.count():
             item = self._grid.takeAt(0)
+            if item is None:
+                break
             w = item.widget()
             if w is not None:
                 w.hide()
@@ -142,18 +151,17 @@ class AccelTimersWidgetCard(WidgetCardBase):
         self._divider.setStyleSheet(f"background-color: {t.thin}; border: none;")
         for hdr in self._hdr_labels:
             hdr.setStyleSheet(
-                f"color: {t.muted}; font-size: {hdr_fs}px; font-weight: 600; "
-                f"letter-spacing: 0.4px;"
+                f"color: {t.muted}; font-size: {hdr_fs}px; font-weight: 600; letter-spacing: 0.4px;"
             )
         for name_lbl, state_lbl, last_lbl, best_lbl in self._rows.values():
-            name_lbl.setStyleSheet(
-                f"color: {t.text}; font-size: {val_fs}px; font-weight: 600;"
-            )
+            name_lbl.setStyleSheet(f"color: {t.text}; font-size: {val_fs}px; font-weight: 600;")
             last_lbl.setStyleSheet(
-                f"color: {t.text}; font-family: {MONO_CSS}; font-size: {val_fs}px; font-weight: 600;"
+                f"color: {t.text}; font-family: {MONO_CSS}; "
+                f"font-size: {val_fs}px; font-weight: 600;"
             )
             best_lbl.setStyleSheet(
-                f"color: {t.muted}; font-family: {MONO_CSS}; font-size: {val_fs}px; font-weight: 600;"
+                f"color: {t.muted}; font-family: {MONO_CSS}; "
+                f"font-size: {val_fs}px; font-weight: 600;"
             )
             state_lbl.setMinimumWidth(scaled_px(56))
             state_lbl.setFixedHeight(scaled_px(20))
@@ -168,7 +176,8 @@ class AccelTimersWidgetCard(WidgetCardBase):
         u_txt = unit or "km/h"
         val_txt = f"{spd:.1f} {u_txt}" if isinstance(spd, (int, float)) else f"-- {u_txt}"
         html_txt = (
-            f'<span style="color:{t.muted};font-size:{lbl_fs}px;font-weight:600;">VEHICLE SPEED</span>'
+            f'<span style="color:{t.muted};font-size:{lbl_fs}px;font-weight:600;">'
+            f"VEHICLE SPEED</span>"
             f'&nbsp;&nbsp;<span style="color:{t.text};font-family:{MONO_CSS};'
             f'font-size:{val_fs}px;font-weight:700;">{val_txt}</span>'
         )
@@ -188,68 +197,77 @@ class AccelTimersWidgetCard(WidgetCardBase):
         self._theme = theme
         self._apply_styles()
 
+    def _update_row(
+        self,
+        rname: str,
+        run: SpeedRun,
+        theme: ThemeTokens,
+        *,
+        badge_fs: int,
+        val_fs: int,
+    ) -> None:
+        widgets = self._rows.get(rname)
+        if widgets is None:
+            return
+        _name_lbl, state_lbl, last_lbl, best_lbl = widgets
+        state = run.state.upper()
+        if state == "RUNNING":
+            elapsed = run.elapsed()
+            state_txt = f"{elapsed:.2f}s" if elapsed is not None else "RUN"
+            col = theme.green
+        elif state == "ARMED":
+            state_txt = "ARMED"
+            col = theme.cyan
+        else:
+            state_txt = "IDLE"
+            col = theme.muted
+        has_best = run.best is not None
+        last_txt = f"{run.last.seconds:.2f} s" if run.last is not None else "--"
+        best_txt = f"{run.best.seconds:.2f} s" if run.best is not None else "--"
+        prev = self._row_render_cache.get(rname)
+        if prev is None or prev[0] != state_txt:
+            state_lbl.setText(state_txt)
+        if prev is None or prev[1] != col:
+            state_lbl.setStyleSheet(
+                f"color: {col}; background: {theme.cell}; border: 1px solid {col}; "
+                f"border-radius: 4px; padding: 0px {scaled_px(8)}px; "
+                f"font-family: {MONO_CSS}; font-size: {badge_fs}px; font-weight: 700;"
+            )
+        if prev is None or prev[2] != last_txt:
+            last_lbl.setText(last_txt)
+        if prev is None or prev[3] != best_txt:
+            best_lbl.setText(best_txt)
+        if prev is None or prev[4] != has_best:
+            best_col = theme.cyan if has_best else theme.muted
+            best_lbl.setStyleSheet(
+                f"color: {best_col}; font-family: {MONO_CSS}; "
+                f"font-size: {val_fs}px; font-weight: 700;"
+            )
+        self._row_render_cache[rname] = (state_txt, col, last_txt, best_txt, has_best)
+
     def refresh(self, ctx: WidgetRenderContext) -> None:
         super().refresh(ctx)
-        self._controller = ctx.controller
+        ctrl = as_controller(ctx.controller)
+        self._controller = ctrl
         ranges = sanitize_timer_ranges(self.spec.options.get("ranges"))
-        ctx.controller.ensure_timer_ranges([(tr.from_kph, tr.to_kph) for tr in ranges])
+        ctrl.ensure_timer_ranges([(tr.from_kph, tr.to_kph) for tr in ranges])
 
-        spd = ctx.controller.metric_value("vehicle_speed_kmh")
+        spd = ctrl.metric_value("vehicle_speed_kmh")
         spd_unit = (
-            ctx.catalog.unit_for("vehicle_speed_kmh")
-            if ctx.catalog is not None
-            else ""
+            ctx.catalog.unit_for("vehicle_speed_kmh") if ctx.catalog is not None else ""
         ) or "km/h"
         self._set_speed_html(
             spd if isinstance(spd, (int, float)) else None,
             unit=spd_unit,
         )
 
-        accel = ctx.controller.model.drive.acceleration
-        t = ctx.theme
+        accel = ctrl.model.drive.acceleration
         badge_fs = scaled_px(10)
         val_fs = scaled_px(12)
         for tr in ranges:
             rname = range_name(tr.from_kph, tr.to_kph)
-            widgets = self._rows.get(rname)
-            if widgets is None:
-                continue
-            _name_lbl, state_lbl, last_lbl, best_lbl = widgets
             try:
                 run = accel.run(rname)
             except KeyError:
                 continue
-            state = run.state.upper()
-            if state == "RUNNING":
-                elapsed = run.elapsed()
-                state_txt = f"{elapsed:.2f}s" if elapsed is not None else "RUN"
-                col = t.green
-            elif state == "ARMED":
-                state_txt = "ARMED"
-                col = t.cyan
-            else:
-                state_txt = "IDLE"
-                col = t.muted
-            has_best = run.best is not None
-            last_txt = f"{run.last.seconds:.2f} s" if run.last is not None else "--"
-            best_txt = f"{run.best.seconds:.2f} s" if has_best else "--"
-            prev = self._row_render_cache.get(rname)
-            if prev is None or prev[0] != state_txt:
-                state_lbl.setText(state_txt)
-            if prev is None or prev[1] != col:
-                state_lbl.setStyleSheet(
-                    f"color: {col}; background: {t.cell}; border: 1px solid {col}; "
-                    f"border-radius: 4px; padding: 0px {scaled_px(8)}px; "
-                    f"font-family: {MONO_CSS}; font-size: {badge_fs}px; font-weight: 700;"
-                )
-            if prev is None or prev[2] != last_txt:
-                last_lbl.setText(last_txt)
-            if prev is None or prev[3] != best_txt:
-                best_lbl.setText(best_txt)
-            if prev is None or prev[4] != has_best:
-                best_col = t.cyan if has_best else t.muted
-                best_lbl.setStyleSheet(
-                    f"color: {best_col}; font-family: {MONO_CSS}; "
-                    f"font-size: {val_fs}px; font-weight: 700;"
-                )
-            self._row_render_cache[rname] = (state_txt, col, last_txt, best_txt, has_best)
+            self._update_row(rname, run, ctx.theme, badge_fs=badge_fs, val_fs=val_fs)

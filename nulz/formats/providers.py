@@ -3,10 +3,33 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from nulz.csv_log import CsvLogProvider, LogFormatProvider
 from nulz.formats import mlvlg as core_mlvlg
 from nulz.formats import trc as core_trc
+
+if TYPE_CHECKING:
+    from nulz.replay import Timeline
+
+
+def _load_timeline_via_replay(
+    path: Path | str,
+    *,
+    catalog: Any = None,  # noqa: ANN401
+    can_decoders: Any = None,  # noqa: ANN401
+    rule_registry: Any = None,  # noqa: ANN401
+    progress: Any = None,  # noqa: ANN401
+) -> Timeline:
+    from nulz import replay as dashboard_replay  # noqa: PLC0415
+
+    return dashboard_replay.load_timeline(
+        path,
+        catalog=catalog,
+        can_decoders=can_decoders,
+        rule_registry=rule_registry,
+        progress=progress,
+    )
 
 
 class MlvlgLogFormatProvider(LogFormatProvider):
@@ -29,14 +52,13 @@ class MlvlgLogFormatProvider(LogFormatProvider):
         self,
         path: Path | str,
         *,
-        catalog=None,
-        can_decoders=None,
-        rule_registry=None,
-        progress=None,
-    ):
-        from nulz import replay as dashboard_replay
-
-        return dashboard_replay.load_timeline(
+        catalog: Any = None,  # noqa: ANN401
+        can_decoders: Any = None,  # noqa: ANN401
+        rule_registry: Any = None,  # noqa: ANN401
+        progress: Any = None,  # noqa: ANN401
+        **_kwargs: Any,  # noqa: ANN401
+    ) -> Timeline:
+        return _load_timeline_via_replay(
             path,
             catalog=catalog,
             can_decoders=can_decoders,
@@ -68,14 +90,13 @@ class PeakTrcLogFormatProvider(LogFormatProvider):
         self,
         path: Path | str,
         *,
-        catalog=None,
-        can_decoders=None,
-        rule_registry=None,
-        progress=None,
-    ):
-        from nulz import replay as dashboard_replay
-
-        return dashboard_replay.load_timeline(
+        catalog: Any = None,  # noqa: ANN401
+        can_decoders: Any = None,  # noqa: ANN401
+        rule_registry: Any = None,  # noqa: ANN401
+        progress: Any = None,  # noqa: ANN401
+        **_kwargs: Any,  # noqa: ANN401
+    ) -> Timeline:
+        return _load_timeline_via_replay(
             path,
             catalog=catalog,
             can_decoders=can_decoders,
@@ -98,14 +119,13 @@ class CandumpLogFormatProvider(LogFormatProvider):
         self,
         path: Path | str,
         *,
-        catalog=None,
-        can_decoders=None,
-        rule_registry=None,
-        progress=None,
-    ):
-        from nulz import replay as dashboard_replay
-
-        return dashboard_replay.load_timeline(
+        catalog: Any = None,  # noqa: ANN401
+        can_decoders: Any = None,  # noqa: ANN401
+        rule_registry: Any = None,  # noqa: ANN401
+        progress: Any = None,  # noqa: ANN401
+        **_kwargs: Any,  # noqa: ANN401
+    ) -> Timeline:
+        return _load_timeline_via_replay(
             path,
             catalog=catalog,
             can_decoders=can_decoders,

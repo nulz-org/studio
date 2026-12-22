@@ -192,9 +192,13 @@ class AxisProjectionTest(unittest.TestCase):
             [10.0, 20.0],
             [30.0, 50.0],
         ]
-        self.assertAlmostEqual(interpolate_map_output(mat, 0.5, 0.5), 27.5)
-        self.assertAlmostEqual(interpolate_map_output(mat, 0.0, 0.25), 12.5)
-        self.assertAlmostEqual(interpolate_map_output(mat, 10.0, -5.0), 30.0)
+        v1 = interpolate_map_output(mat, 0.5, 0.5)
+        v2 = interpolate_map_output(mat, 0.0, 0.25)
+        v3 = interpolate_map_output(mat, 10.0, -5.0)
+        assert v1 is not None and v2 is not None and v3 is not None
+        self.assertAlmostEqual(v1, 27.5)
+        self.assertAlmostEqual(v2, 12.5)
+        self.assertAlmostEqual(v3, 30.0)
 
 
 class RomLiveTrackerTest(unittest.TestCase):
@@ -243,13 +247,17 @@ class RomLiveTrackerTest(unittest.TestCase):
             timestamp=10.2,
         )
         self.assertGreaterEqual(state.hits[5][4], 2)
-        self.assertAlmostEqual(state.overlay_mean(5, 4), -2.0)
+        mean1 = state.overlay_mean(5, 4)
+        assert mean1 is not None
+        self.assertAlmostEqual(mean1, -2.0)
 
         # Reset trail only keeps hits & overlay intact.
         tracker.reset(tbl.id, scope="trail")
         self.assertEqual(len(state.trail), 0)
         self.assertGreaterEqual(state.hits[5][4], 2)
-        self.assertAlmostEqual(state.overlay_mean(5, 4), -2.0)
+        mean2 = state.overlay_mean(5, 4)
+        assert mean2 is not None
+        self.assertAlmostEqual(mean2, -2.0)
 
         # Reset hits clears hits & overlay while keeping trail if any.
         tracker.observe(
@@ -331,6 +339,7 @@ class RomLiveTrackerTest(unittest.TestCase):
         fc_state = tracker.state_for(fc.id)
         self.assertIsNotNone(fc_state.active_r)
         self.assertIsNotNone(fc_state.active_c)
+        assert fc_state.x_val is not None and fc_state.y_val is not None
         self.assertAlmostEqual(fc_state.x_val, 50.0, places=3)
         self.assertAlmostEqual(fc_state.y_val, 3200.0, places=3)
 
@@ -355,24 +364,51 @@ class RomLiveTrackerTest(unittest.TestCase):
         sc_pct = ScalingDef(units="Flow Quantity [%]", expression="x*100/256", to_raw="x*256/100")
         sc_raw = ScalingDef(units="Flow Quantity [raw]", expression="x", to_raw="x")
         ax_x = AxisDef(
-            kind="rom", name="Flow", address=0x10, storage_type="uint8", endian="big",
-            length=4, scaling=sc_pct, static_values=None, scalings=(sc_pct, sc_raw),
+            kind="rom",
+            name="Flow",
+            address=0x10,
+            storage_type="uint8",
+            endian="big",
+            length=4,
+            scaling=sc_pct,
+            static_values=None,
+            scalings=(sc_pct, sc_raw),
         )
         t1 = TableDef(
-            id="t1", type="2D", name="T1", category="Fuel", description="",
-            address=0x20, storage_type="uint8", endian="big", size_x=4, size_y=1,
-            scaling=ScalingDef(), x_axis=ax_x,
+            id="t1",
+            type="2D",
+            name="T1",
+            category="Fuel",
+            description="",
+            address=0x20,
+            storage_type="uint8",
+            endian="big",
+            size_x=4,
+            size_y=1,
+            scaling=ScalingDef(),
+            x_axis=ax_x,
         )
         t2 = TableDef(
-            id="t2", type="2D", name="T2", category="Fuel", description="",
-            address=0x24, storage_type="uint8", endian="big", size_x=4, size_y=1,
-            scaling=ScalingDef(), x_axis=ax_x,
+            id="t2",
+            type="2D",
+            name="T2",
+            category="Fuel",
+            description="",
+            address=0x24,
+            storage_type="uint8",
+            endian="big",
+            size_x=4,
+            size_y=1,
+            scaling=ScalingDef(),
+            x_axis=ax_x,
         )
         buf = bytearray(0x40)
         buf[0x10:0x14] = bytes([0, 64, 128, 255])
         sess = RomSession(
             RomDefinition(
-                rom_id=RomIdDef(xmlid="TK1", internal_id_address=0, internal_id_string="", file_size=0x40),
+                rom_id=RomIdDef(
+                    xmlid="TK1", internal_id_address=0, internal_id_string="", file_size=0x40
+                ),
                 checksum_layout=None,
                 tables=(t1, t2),
             ),
@@ -412,13 +448,28 @@ class RomLiveTrackerTest(unittest.TestCase):
     def test_round3_watch_guard_scale_crosshair_reset_and_nonfinite(self) -> None:
         sc_pct = ScalingDef(units="Flow Quantity [%]", expression="x*100/256", to_raw="x*256/100")
         ax_x = AxisDef(
-            kind="rom", name="Flow", address=0x10, storage_type="uint8", endian="big",
-            length=4, scaling=sc_pct, static_values=None,
+            kind="rom",
+            name="Flow",
+            address=0x10,
+            storage_type="uint8",
+            endian="big",
+            length=4,
+            scaling=sc_pct,
+            static_values=None,
         )
         t1 = TableDef(
-            id="t1", type="2D", name="Fuel Comp", category="Fuel", description="",
-            address=0x20, storage_type="uint8", endian="big", size_x=4, size_y=1,
-            scaling=ScalingDef(), x_axis=ax_x,
+            id="t1",
+            type="2D",
+            name="Fuel Comp",
+            category="Fuel",
+            description="",
+            address=0x20,
+            storage_type="uint8",
+            endian="big",
+            size_x=4,
+            size_y=1,
+            scaling=ScalingDef(),
+            x_axis=ax_x,
         )
         buf = bytearray(0x40)
         buf[0x10:0x14] = bytes([0, 64, 128, 255])
@@ -449,7 +500,9 @@ class RomLiveTrackerTest(unittest.TestCase):
         # set_binding preserving same auto channel retains x_scale (100/256).
         b0 = tr.binding_for("t1")
         self.assertAlmostEqual(b0.x_scale, 100.0 / 256.0)
-        b1 = tr.set_binding("t1", x_channel=b0.x_channel, y_channel=b0.y_channel, overlay_channel="afr")
+        b1 = tr.set_binding(
+            "t1", x_channel=b0.x_channel, y_channel=b0.y_channel, overlay_channel="afr"
+        )
         self.assertAlmostEqual(b1.x_scale, 100.0 / 256.0)
 
         # Changing/clearing axis channel resets stale crosshair coordinates.
@@ -479,13 +532,30 @@ class RomLiveTrackerTest(unittest.TestCase):
         sc_c = ScalingDef(name="C", units="C", expression="x-50", to_raw="x+50")
         sc_f = ScalingDef(name="F", units="F", expression="(x-50)*1.8+32", to_raw="(x-32)/1.8+50")
         ax_ect = AxisDef(
-            kind="rom", name="ECT", address=0x10, storage_type="uint8", endian="big",
-            length=4, scaling=sc_c, static_values=None, scalings=(sc_c, sc_f), channel_key="coolant_temp_c",
+            kind="rom",
+            name="ECT",
+            address=0x10,
+            storage_type="uint8",
+            endian="big",
+            length=4,
+            scaling=sc_c,
+            static_values=None,
+            scalings=(sc_c, sc_f),
+            channel_key="coolant_temp_c",
         )
         t_ect = TableDef(
-            id="t_ect", type="2D", name="ECT Comp", category="Fuel", description="",
-            address=0x20, storage_type="uint8", endian="big", size_x=4, size_y=1,
-            scaling=ScalingDef(), x_axis=ax_ect,
+            id="t_ect",
+            type="2D",
+            name="ECT Comp",
+            category="Fuel",
+            description="",
+            address=0x20,
+            storage_type="uint8",
+            endian="big",
+            size_x=4,
+            size_y=1,
+            scaling=ScalingDef(),
+            x_axis=ax_ect,
         )
         buf = bytearray(0x40)
         buf[0x10:0x14] = bytes([40, 60, 70, 100])  # -10C, 10C, 20C, 50C
@@ -500,7 +570,8 @@ class RomLiveTrackerTest(unittest.TestCase):
         self.assertAlmostEqual(tr.state_for("t_ect").fx or -1.0, 2.0, places=4)
         self.assertEqual(tr.state_for("t_ect").active_c, 2)
 
-        # Switch X axis display to F and raw: projection must remain locked on index 2 (20 C = 68 F = raw 70).
+        # Switch X axis display to F and raw: projection must stay locked on index 2
+        # (20 C = 68 F = raw 70).
         sess.set_axis_scaling("t_ect", "x", "F")
         tr.observe({"coolant_temp_c": 20.0}, 2.0)
         self.assertAlmostEqual(tr.state_for("t_ect").fx or -1.0, 2.0, places=4)
@@ -531,23 +602,55 @@ class RomLiveTrackerTest(unittest.TestCase):
             to_raw="x*65536",
         )
         ax_flow = AxisDef(
-            kind="rom", name="Flow", address=0x10, storage_type="uint16", endian="big",
-            length=4, scaling=sc_pct, static_values=None, scalings=(sc_pct, sc_frac),
+            kind="rom",
+            name="Flow",
+            address=0x10,
+            storage_type="uint16",
+            endian="big",
+            length=4,
+            scaling=sc_pct,
+            static_values=None,
+            scalings=(sc_pct, sc_frac),
         )
         ax_flow_ck = AxisDef(
-            kind="rom", name="Flow_CK", address=0x10, storage_type="uint16", endian="big",
-            length=4, scaling=sc_pct, static_values=None, scalings=(sc_pct, sc_frac),
+            kind="rom",
+            name="Flow_CK",
+            address=0x10,
+            storage_type="uint16",
+            endian="big",
+            length=4,
+            scaling=sc_pct,
+            static_values=None,
+            scalings=(sc_pct, sc_frac),
             channel_key="flow_pct_ch",
         )
         t_flow = TableDef(
-            id="t_flow", type="2D", name="Req Torque", category="Torque", description="",
-            address=0x20, storage_type="uint8", endian="big", size_x=4, size_y=1,
-            scaling=ScalingDef(), x_axis=ax_flow,
+            id="t_flow",
+            type="2D",
+            name="Req Torque",
+            category="Torque",
+            description="",
+            address=0x20,
+            storage_type="uint8",
+            endian="big",
+            size_x=4,
+            size_y=1,
+            scaling=ScalingDef(),
+            x_axis=ax_flow,
         )
         t_flow_ck = TableDef(
-            id="t_flow_ck", type="2D", name="Req Torque CK", category="Torque", description="",
-            address=0x24, storage_type="uint8", endian="big", size_x=4, size_y=1,
-            scaling=ScalingDef(), x_axis=ax_flow_ck,
+            id="t_flow_ck",
+            type="2D",
+            name="Req Torque CK",
+            category="Torque",
+            description="",
+            address=0x24,
+            storage_type="uint8",
+            endian="big",
+            size_x=4,
+            size_y=1,
+            scaling=ScalingDef(),
+            x_axis=ax_flow_ck,
         )
         buf = bytearray(0x40)
         struct.pack_into(">HHHH", buf, 0x10, 0, 16384, 32768, 65535)  # 0%, 25%, 50%, ~100%
@@ -576,18 +679,23 @@ class RomLiveTrackerTest(unittest.TestCase):
         self.assertAlmostEqual(st.fx or -1.0, 2.0, places=4)
         self.assertAlmostEqual(st.x_val or -1.0, 50.0, places=4)
 
-        # Switching axis to raw while paused converts displayed readout without waiting for a new frame.
+        # Switching axis to raw while paused converts displayed readout without a new frame.
         sess.set_axis_scaling("t_flow", "x", "raw")
-        disp_raw, u_raw = convert_axis_live_value(st.x_val or 0.0, sc_pct, sess.active_axis_scaling("t_flow", "x"))
+        disp_raw, u_raw = convert_axis_live_value(
+            st.x_val or 0.0, sc_pct, sess.active_axis_scaling("t_flow", "x")
+        )
         self.assertAlmostEqual(disp_raw, 32768.0, places=2)
         self.assertEqual(u_raw, "raw")
 
-        # Switching to custom fractional scaling keeps projection pinned at index 2 and converts readout to 0.5.
+        # Switching to custom fractional scaling keeps projection pinned at index 2 and
+        # converts readout to 0.5.
         sess.set_axis_scaling("t_flow", "x", "Flow frac")
         tr.observe({"request_flow": 32768.0}, 2.0)
         st2 = tr.state_for("t_flow")
         self.assertAlmostEqual(st2.fx or -1.0, 2.0, places=4)
-        disp_fr, u_fr = convert_axis_live_value(st2.x_val or 0.0, sc_pct, sess.active_axis_scaling("t_flow", "x"))
+        disp_fr, u_fr = convert_axis_live_value(
+            st2.x_val or 0.0, sc_pct, sess.active_axis_scaling("t_flow", "x")
+        )
         self.assertAlmostEqual(disp_fr, 0.5, places=4)
         self.assertEqual(u_fr, "Flow Potential [frac]")
 

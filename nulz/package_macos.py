@@ -1,28 +1,42 @@
-#!/usr/bin/env python3
 """Build and archive the native macOS arm64 nulz desktop application."""
 
 from __future__ import annotations
 
 import argparse
-from importlib import metadata
 import os
-from pathlib import Path
 import plistlib
-import re
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
 import zipfile
-
+from importlib import metadata
+from pathlib import Path
+from typing import TYPE_CHECKING
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from nulz import BUNDLE_IDENTIFIER, PRODUCT_NAME, PRODUCT_SLUG, __version__
-from nulz.package_locks import (
+from nulz import BUNDLE_IDENTIFIER, PRODUCT_NAME, PRODUCT_SLUG, __version__  # noqa: E402
+from nulz._package_macos_validate import (  # noqa: E402
+    ALLOWED_QT_PLUGINS,
+    FORBIDDEN_ICNS_OSTYPES,
+    FORBIDDEN_STOCK_ICON_NAMES,
+    REQUIRED_ICNS_OSTYPES,
+    SYSTEM_DYLIB_PREFIXES,
+    _expand_macho_path,
+    _is_macho_file,
+    check_macho_dependencies,
+    discover_qt_plugins,
+    parse_otool_dependencies,
+    parse_otool_rpaths,
+    validate_bundle_icon,
+    validate_macho_closure,
+    validate_qt_plugins,
+)
+from nulz.package_locks import (  # noqa: E402
     MACOSX_DEPLOYMENT_TARGET,
     TARGET_BY_NAME,
     bootstrap_text,
@@ -33,6 +47,8 @@ from nulz.package_locks import (
     requirement_pin,
 )
 
+if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping, Sequence
 
 APP_NAME = PRODUCT_NAME
 APP_BUNDLE_NAME = f"{APP_NAME}.app"
@@ -45,12 +61,6 @@ DATA_FILES = (
     (ROOT / "nulz/plugins/plugin-catalog.json", "nulz/plugins"),
     (ROOT / "nulz/plugins/SDK.md", "nulz/plugins"),
 )
-ALLOWED_QT_PLUGINS = frozenset({
-    "platforms/libqcocoa.dylib",
-    "platforms/libqoffscreen.dylib",
-    "iconengines/libqsvgicon.dylib",
-    "imageformats/libqsvg.dylib",
-})
 EXCLUDED_MODULES = (
     "tkinter",
     "_tkinter",
@@ -89,9 +99,6 @@ EXCLUDED_MODULES = (
     "numpy",
     "pyqtgraph",
 )
-SYSTEM_DYLIB_PREFIXES = ("/System/Library/", "/usr/lib/")
-_OTOOL_DEP_RE = re.compile(r"^\s+(\S+)\s+\(compatibility version ")
-_RPATH_PATH_RE = re.compile(r"^\s+path\s+(\S+)\s+\(offset ")
 
 
 def bundle_info_plist() -> dict[str, object]:
@@ -191,7 +198,10 @@ hiddenimports = [
     *collect_submodules("nulz.rom"),
     *collect_submodules("nulz.flashing"),
     *collect_submodules("nulz.formats"),
-    *collect_submodules("nulz.plugins", filter=lambda name: ".tests" not in name and not name.endswith(".tests")),
+    *collect_submodules(
+        "nulz.plugins",
+        filter=lambda name: ".tests" not in name and not name.endswith(".tests"),
+    ),
     *collect_submodules("nulz.plugins.subaru"),
     *collect_submodules("nulz.plugins.dbc_can"),
     *collect_submodules("nulz.plugins.flashers"),
@@ -254,7 +264,7 @@ app = BUNDLE(
 """
 
 
-def pyinstaller_arguments(dist_path, work_path, spec_file):
+def pyinstaller_arguments(dist_path: Path, work_path: Path, spec_file: Path) -> list[str]:
     return [
         "--clean",
         "--noconfirm",
@@ -268,7 +278,7 @@ def pyinstaller_arguments(dist_path, work_path, spec_file):
     ]
 
 
-def install_commands(interpreter, bootstrap):
+def install_commands(interpreter: Path, bootstrap: Path) -> list[tuple[str, ...]]:
     """Return the uv commands that install the build lock into an environment.
 
     The bootstrap wheels install first, so the pinned setuptools builds the
@@ -287,7 +297,7 @@ def install_commands(interpreter, bootstrap):
         "--only-binary",
         ":all:",
     )
-    sources = []
+    sources: list[str] = []
     for name in LOCK_TARGET.sources:
         sources.extend(("--no-binary", name))
     return [
@@ -302,84 +312,80 @@ def install_commands(interpreter, bootstrap):
     ]
 
 
-def prepare_environment(path):
+def prepare_environment(path: str | Path) -> Path:
     """Create the build environment from the macOS build lock."""
-    path = Path(path).resolve()
-    if path.exists() or path.is_symlink():
-        if not (path / "pyvenv.cfg").is_file():
-            raise FileExistsError(f"not a virtual environment: {path}")
-        shutil.rmtree(path)
-    _run(("uv", "venv", "--no-config", "--python", python_version(), path))
-    bootstrap = path / "bootstrap-requirements.txt"
+    target = Path(path).resolve()
+    if target.exists() or target.is_symlink():
+        if not (target / "pyvenv.cfg").is_file():
+            raise FileExistsError(f"not a virtual environment: {target}")
+        shutil.rmtree(target)
+    _run(("uv", "venv", "--no-config", "--python", python_version(), target))
+    bootstrap = target / "bootstrap-requirements.txt"
     lock = (ROOT / LOCK_TARGET.lock).read_text(encoding="utf-8")
     bootstrap.write_text(bootstrap_text(LOCK_TARGET, lock), encoding="utf-8")
-    interpreter = path / "bin/python"
+    interpreter = target / "bin/python"
     env = {**os.environ, "MACOSX_DEPLOYMENT_TARGET": MACOSX_DEPLOYMENT_TARGET}
     for command in install_commands(interpreter, bootstrap):
         _run(command, env=env)
     return interpreter
 
 
-def environment_differences(installed, lock_text):
+def environment_differences(installed: Mapping[str, str], lock_text: str) -> list[str]:
     """Describe how installed distributions differ from the lock entries."""
     locked = {
-        name: expected_installed_version(entry)
-        for name, entry in parse_lock(lock_text).items()
+        name: expected_installed_version(entry) for name, entry in parse_lock(lock_text).items()
     }
-    differences = []
+    differences: list[str] = []
     for name in sorted(set(locked) | set(installed)):
         if name not in installed:
             differences.append(f"missing {name} {locked[name]}")
         elif name not in locked:
             differences.append(f"unlocked {name} {installed[name]}")
         elif installed[name] != locked[name]:
-            differences.append(
-                f"{name} {installed[name]} instead of {locked[name]}"
-            )
+            differences.append(f"{name} {installed[name]} instead of {locked[name]}")
     return differences
 
 
-def _installed_distributions():
+def _installed_distributions() -> dict[str, str]:
     return {
         normalize(distribution.metadata["Name"]): distribution.version
         for distribution in metadata.distributions()
     }
 
 
-def _require_build_environment():
+def _require_build_environment() -> None:
     if sys.platform != "darwin":
         raise RuntimeError("the macOS application must be built on macOS")
     running = f"{sys.version_info.major}.{sys.version_info.minor}"
     if running != python_version():
-        raise RuntimeError(
-            f"Python {python_version()} is required, found {running}"
-        )
+        raise RuntimeError(f"Python {python_version()} is required, found {running}")
     try:
         installed = metadata.version("pyinstaller")
     except metadata.PackageNotFoundError as error:
-        raise RuntimeError(
-            "PyInstaller is missing; use the package-macos target"
-        ) from error
+        raise RuntimeError("PyInstaller is missing; use the package-macos target") from error
     if installed != PYINSTALLER_VERSION:
-        raise RuntimeError(
-            f"PyInstaller {PYINSTALLER_VERSION} is required, found {installed}"
-        )
+        raise RuntimeError(f"PyInstaller {PYINSTALLER_VERSION} is required, found {installed}")
     differences = environment_differences(
         _installed_distributions(),
         (ROOT / LOCK_TARGET.lock).read_text(encoding="utf-8"),
     )
     if differences:
         raise RuntimeError(
-            f"the build environment differs from {LOCK_TARGET.lock}: "
-            + "; ".join(differences)
+            f"the build environment differs from {LOCK_TARGET.lock}: " + "; ".join(differences)
         )
     for source, _destination in DATA_FILES:
         if not source.is_file():
             raise FileNotFoundError(source)
 
 
-def _run(command, *, cwd=ROOT, timeout=None, env=None):
-    return subprocess.run(
+def _run(
+    command: Sequence[str | Path],
+    *,
+    cwd: Path = ROOT,
+    timeout: float | None = None,
+    env: Mapping[str, str] | None = None,
+) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(  # noqa: S603
         [str(item) for item in command],
         cwd=cwd,
         env=env,
@@ -388,7 +394,7 @@ def _run(command, *, cwd=ROOT, timeout=None, env=None):
     )
 
 
-def _set_bundle_metadata(app_bundle):
+def _set_bundle_metadata(app_bundle: Path) -> None:
     info_path = app_bundle / "Contents/Info.plist"
     with info_path.open("rb") as source:
         info = plistlib.load(source)
@@ -397,265 +403,15 @@ def _set_bundle_metadata(app_bundle):
         plistlib.dump(info, destination, sort_keys=True)
 
 
-def discover_qt_plugins(app_bundle: Path) -> set[str]:
-    """Return the plugin-relative paths (e.g. ``platforms/libqcocoa.dylib``) in a bundle."""
-    app_bundle = Path(app_bundle).resolve()
-    found: set[str] = set()
-    for plugins_dir in app_bundle.rglob("Qt/plugins"):
-        if not plugins_dir.is_dir() or plugins_dir.is_symlink():
-            continue
-        for item in plugins_dir.rglob("*"):
-            if item.is_file() and not item.is_symlink():
-                found.add(item.relative_to(plugins_dir).as_posix())
-    return found
-
-
-REQUIRED_ICNS_OSTYPES = (
-    b"ic11",
-    b"ic12",
-    b"ic07",
-    b"ic13",
-    b"ic08",
-    b"ic14",
-    b"ic09",
-    b"ic10",
-)
-FORBIDDEN_ICNS_OSTYPES = (b"icp4", b"icp5", b"icp6")
-FORBIDDEN_STOCK_ICON_NAMES = frozenset({"icon-windowed.icns", "icon-console.icns"})
-
-
-def validate_bundle_icon(app_bundle: Path, info: dict[str, object]) -> None:
-    """Require a valid PNG-native custom .icns icon and reject PyInstaller stock fallback icons."""
-    resources_dir = Path(app_bundle).resolve() / "Contents/Resources"
-    for stock_name in sorted(FORBIDDEN_STOCK_ICON_NAMES):
-        if (resources_dir / stock_name).exists():
-            raise RuntimeError(f"forbidden stock PyInstaller icon present in bundle: {stock_name}")
-
-    icon_name = info.get("CFBundleIconFile")
-    if not isinstance(icon_name, str) or not icon_name.strip():
-        raise RuntimeError("Info.plist is missing CFBundleIconFile")
-    normalized = icon_name.strip()
-    if not normalized.lower().endswith(".icns"):
-        normalized = f"{normalized}.icns"
-    if normalized.lower() in FORBIDDEN_STOCK_ICON_NAMES:
-        raise RuntimeError(f"Info.plist references stock PyInstaller icon: {normalized!r}")
-    icon_file = resources_dir / normalized
-    if not icon_file.is_file():
-        raise RuntimeError(f"missing bundled macOS icon file: {icon_file}")
-    raw = icon_file.read_bytes()
-    if len(raw) < 16 or not raw.startswith(b"icns"):
-        raise RuntimeError(f"invalid ICNS header in bundled icon: {icon_file}")
-    found_tags: set[bytes] = set()
-    offset = 8
-    while offset + 8 <= len(raw):
-        tag = raw[offset : offset + 4]
-        chunk_len = int.from_bytes(raw[offset + 4 : offset + 8], "big")
-        if chunk_len < 8 or offset + chunk_len > len(raw):
-            raise RuntimeError(f"corrupt ICNS chunk in bundled icon: {icon_file}")
-        found_tags.add(tag)
-        offset += chunk_len
-    missing_tags = [tag.decode("ascii") for tag in REQUIRED_ICNS_OSTYPES if tag not in found_tags]
-    if missing_tags:
-        raise RuntimeError(
-            f"bundled ICNS is missing required PNG-native OSTypes: {', '.join(missing_tags)}"
-        )
-    forbidden_tags = [tag.decode("ascii") for tag in FORBIDDEN_ICNS_OSTYPES if tag in found_tags]
-    if forbidden_tags:
-        raise RuntimeError(
-            f"bundled ICNS contains legacy OSTypes: {', '.join(forbidden_tags)}"
-        )
-
-
-def validate_qt_plugins(app_bundle: Path) -> None:
-    """Require the bundle to carry the exact allowed Qt plugin set."""
-    found = discover_qt_plugins(app_bundle)
-    if found != ALLOWED_QT_PLUGINS:
-        unexpected = sorted(found - ALLOWED_QT_PLUGINS)
-        missing = sorted(ALLOWED_QT_PLUGINS - found)
-        raise RuntimeError(
-            f"Qt plugins differ from allowlist: missing={missing} unexpected={unexpected}"
-        )
-
-
-def parse_otool_dependencies(output: str) -> list[str]:
-    """Parse shared library install names from ``otool -L`` output."""
-    deps: list[str] = []
-    lines = output.splitlines()
-    for line in lines[1:]:
-        match = _OTOOL_DEP_RE.match(line)
-        if match is not None:
-            deps.append(match.group(1))
-    return deps
-
-
-def parse_otool_rpaths(output: str) -> list[str]:
-    """Parse ``LC_RPATH`` entries from ``otool -l`` output."""
-    rpaths: list[str] = []
-    in_rpath = False
-    for line in output.splitlines():
-        stripped = line.strip()
-        if stripped.startswith("cmd "):
-            in_rpath = stripped == "cmd LC_RPATH"
-            continue
-        if in_rpath:
-            match = _RPATH_PATH_RE.match(line)
-            if match is not None:
-                rpaths.append(match.group(1))
-                in_rpath = False
-    return rpaths
-
-
-def _expand_macho_path(
-    raw: str, *, executable_dir: Path, loader_dir: Path
-) -> Path | None:
-    if raw.startswith("@executable_path/"):
-        return (executable_dir / raw[len("@executable_path/"):]).resolve()
-    if raw == "@executable_path":
-        return executable_dir.resolve()
-    if raw.startswith("@loader_path/"):
-        return (loader_dir / raw[len("@loader_path/"):]).resolve()
-    if raw == "@loader_path":
-        return loader_dir.resolve()
-    return None
-
-
-def check_macho_dependencies(
-    binary: Path,
-    *,
-    app_bundle: Path,
-    executable_dir: Path,
-    dependencies: list[str],
-    rpaths: list[str],
-    inherited_rpaths: list[str] | None = None,
-) -> list[str]:
-    """Check that every Mach-O dependency resolves to system libs or inside the bundle."""
-    bundle_root = app_bundle.resolve()
-    loader_dir = binary.resolve().parent
-    all_rpaths = [*rpaths, *(inherited_rpaths or ())]
-    resolved_rpaths: list[Path] = []
-    problems: list[str] = []
-    for raw_rpath in all_rpaths:
-        expanded = _expand_macho_path(
-            raw_rpath, executable_dir=executable_dir, loader_dir=loader_dir
-        )
-        if expanded is None:
-            problems.append(f"{binary.name}: non-relocatable LC_RPATH {raw_rpath!r}")
-            continue
-        try:
-            expanded.relative_to(bundle_root)
-        except ValueError:
-            problems.append(f"{binary.name}: LC_RPATH escapes bundle: {raw_rpath!r}")
-            continue
-        resolved_rpaths.append(expanded)
-
-    for dep in dependencies:
-        if dep.startswith(SYSTEM_DYLIB_PREFIXES):
-            continue
-        if dep.startswith(("@executable_path/", "@loader_path/")):
-            target = _expand_macho_path(
-                dep, executable_dir=executable_dir, loader_dir=loader_dir
-            )
-            if target is None or not target.exists():
-                problems.append(f"{binary.name}: missing bundled dependency {dep!r}")
-                continue
-            try:
-                target.relative_to(bundle_root)
-            except ValueError:
-                problems.append(f"{binary.name}: dependency escapes bundle {dep!r}")
-            continue
-        if dep.startswith("@rpath/"):
-            rel = dep[len("@rpath/"):]
-            matched = False
-            for rpath_dir in resolved_rpaths:
-                candidate = (rpath_dir / rel).resolve()
-                if candidate.exists():
-                    try:
-                        candidate.relative_to(bundle_root)
-                        matched = True
-                        break
-                    except ValueError:
-                        pass
-            if not matched:
-                problems.append(f"{binary.name}: unresolved @rpath dependency {dep!r}")
-            continue
-        problems.append(f"{binary.name}: non-system absolute dependency {dep!r}")
-    return problems
-
-
-def _is_macho_file(path: Path) -> bool:
-    if path.is_symlink() or not path.is_file():
-        return False
-    try:
-        with path.open("rb") as handle:
-            magic = handle.read(4)
-    except OSError:
-        return False
-    return magic in (
-        b"\xcf\xfa\xed\xfe",  # MH_MAGIC_64
-        b"\xfe\xed\xfa\xcf",  # MH_CIGAM_64
-        b"\xca\xfe\xba\xbe",  # FAT_MAGIC
-        b"\xbe\xba\xfe\xca",  # FAT_CIGAM
-    )
-
-
-def validate_macho_closure(app_bundle: Path) -> None:
-    """Verify Mach-O dependency and LC_RPATH closure for the executable and Qt plugins."""
-    app_bundle = Path(app_bundle).resolve()
-    executable = app_bundle / "Contents/MacOS" / APP_NAME
-    executable_dir = executable.parent.resolve()
-    targets: list[Path] = []
-    if _is_macho_file(executable):
-        targets.append(executable)
-    for plugins_dir in app_bundle.rglob("Qt/plugins"):
-        if plugins_dir.is_dir() and not plugins_dir.is_symlink():
-            for item in sorted(plugins_dir.rglob("*.dylib")):
-                if _is_macho_file(item):
-                    targets.append(item)
-    if not targets:
-        return
-
-    exec_rpaths: list[str] = []
-    if executable in targets:
-        exec_l = subprocess.check_output(("otool", "-l", str(executable)), text=True)
-        exec_rpaths = parse_otool_rpaths(exec_l)
-
-    problems: list[str] = []
-    for binary in targets:
-        deps = parse_otool_dependencies(
-            subprocess.check_output(("otool", "-L", str(binary)), text=True)
-        )
-        rpaths = (
-            exec_rpaths
-            if binary == executable
-            else parse_otool_rpaths(
-                subprocess.check_output(("otool", "-l", str(binary)), text=True)
-            )
-        )
-        problems.extend(
-            check_macho_dependencies(
-                binary,
-                app_bundle=app_bundle,
-                executable_dir=executable_dir,
-                dependencies=deps,
-                rpaths=rpaths,
-                inherited_rpaths=exec_rpaths if binary != executable else None,
-            )
-        )
-    if problems:
-        raise RuntimeError(
-            "Mach-O closure failed: " + "; ".join(problems[:10])
-        )
-
-
 def _validate_app(
-    app_bundle,
+    app_bundle: str | Path,
     *,
-    run_smoke_test=True,
-    run_native_smoke=False,
-):
-    app_bundle = Path(app_bundle).resolve()
-    info_path = app_bundle / "Contents/Info.plist"
-    executable = app_bundle / "Contents/MacOS" / APP_NAME
+    run_smoke_test: bool = True,
+    run_native_smoke: bool = False,
+) -> None:
+    resolved = Path(app_bundle).resolve()
+    info_path = resolved / "Contents/Info.plist"
+    executable = resolved / "Contents/MacOS" / APP_NAME
     if not info_path.is_file() or not executable.is_file():
         raise RuntimeError("PyInstaller did not produce a complete app bundle")
     if not os.access(executable, os.X_OK):
@@ -674,66 +430,59 @@ def _validate_app(
     for key, value in expected.items():
         if info.get(key) != value:
             raise RuntimeError(f"Info.plist {key} differs: {info.get(key)!r}")
-    architecture = subprocess.check_output(
-        ("lipo", "-archs", executable),
+    architecture = subprocess.check_output(  # noqa: S603
+        ("lipo", "-archs", str(executable)),  # noqa: S607
         text=True,
     ).strip()
     if architecture != TARGET_ARCHITECTURE:
-        raise RuntimeError(
-            f"application architecture differs: {architecture!r}"
-        )
-    validate_qt_plugins(app_bundle)
-    validate_bundle_icon(app_bundle, info)
-    bundled_libusb = app_bundle / "Contents/Frameworks/libusb_package/libusb-1.0.dylib"
+        raise RuntimeError(f"application architecture differs: {architecture!r}")
+    validate_qt_plugins(resolved)
+    validate_bundle_icon(resolved, info)
+    bundled_libusb = resolved / "Contents/Frameworks/libusb_package/libusb-1.0.dylib"
     if not bundled_libusb.is_file():
         raise RuntimeError(f"missing bundled libusb library: {bundled_libusb}")
-    validate_macho_closure(app_bundle)
-    _run(("codesign", "--verify", "--deep", "--strict", app_bundle))
-    _run((executable, "--pcan-driver-check"), cwd=app_bundle.parent, timeout=10)
+    validate_macho_closure(resolved)
+    _run(("codesign", "--verify", "--deep", "--strict", resolved))
+    _run((executable, "--pcan-driver-check"), cwd=resolved.parent, timeout=10)
     if run_smoke_test:
         offscreen_env = {**os.environ, "QT_QPA_PLATFORM": "offscreen"}
         _run(
             (executable, "--smoke-test", "--expect-qpa", "offscreen"),
-            cwd=app_bundle.parent,
+            cwd=resolved.parent,
             env=offscreen_env,
             timeout=30,
         )
     if run_native_smoke:
-        native_env = {
-            key: val
-            for key, val in os.environ.items()
-            if key != "QT_QPA_PLATFORM"
-        }
+        native_env = {key: val for key, val in os.environ.items() if key != "QT_QPA_PLATFORM"}
         _run(
             (executable, "--smoke-test", "--expect-qpa", "cocoa"),
-            cwd=app_bundle.parent,
+            cwd=resolved.parent,
             env=native_env,
             timeout=30,
         )
 
 
-def _build_app(build_root, *, run_smoke_test=True, run_native_smoke=False):
+def _build_app(
+    build_root: str | Path,
+    *,
+    run_smoke_test: bool = True,
+    run_native_smoke: bool = False,
+) -> Path:
     _require_build_environment()
-    build_root = Path(build_root).resolve()
-    dist_path = build_root / "dist"
-    work_path = build_root / "work"
-    spec_path = build_root / "spec"
+    root = Path(build_root).resolve()
+    dist_path = root / "dist"
+    work_path = root / "work"
+    spec_path = root / "spec"
     for directory in (dist_path, work_path, spec_path):
         directory.mkdir(parents=True, exist_ok=True)
-    icon_dir = build_root / "icons"
+    icon_dir = root / "icons"
     icon_env = {**os.environ, "QT_QPA_PLATFORM": "offscreen"}
-    _run(
-        (sys.executable, "-m", "nulz.qt_ui.icons", str(icon_dir)),
-        env=icon_env,
-    )
+    _run((sys.executable, "-m", "nulz.qt_ui.icons", str(icon_dir)), env=icon_env)
     icns_path = icon_dir / f"{PRODUCT_SLUG}.icns"
     if not icns_path.is_file() or icns_path.stat().st_size == 0:
         raise RuntimeError(f"failed to generate macOS application icon: {icns_path}")
     spec_file = spec_path / f"{PRODUCT_SLUG}.spec"
-    spec_file.write_text(
-        render_spec(icon_path=icns_path),
-        encoding="utf-8",
-    )
+    spec_file.write_text(render_spec(icon_path=icns_path), encoding="utf-8")
     build_env = {**os.environ, "MACOSX_DEPLOYMENT_TARGET": MACOSX_DEPLOYMENT_TARGET}
     _run(
         (
@@ -755,7 +504,7 @@ def _build_app(build_root, *, run_smoke_test=True, run_native_smoke=False):
     return app_bundle
 
 
-def _zip_member(name, mode):
+def _zip_member(name: str, mode: int) -> zipfile.ZipInfo:
     member = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
     member.create_system = 3
     member.external_attr = mode << 16
@@ -763,28 +512,25 @@ def _zip_member(name, mode):
     return member
 
 
-def archive_app(app_bundle, output):
-    app_bundle = Path(app_bundle)
-    output = Path(output)
+def archive_app(app_bundle: str | Path, output: str | Path) -> None:
+    bundle = Path(app_bundle)
+    target = Path(output)
     with zipfile.ZipFile(
-        output,
+        target,
         "w",
         compression=zipfile.ZIP_DEFLATED,
         compresslevel=9,
     ) as archive:
-        paths = (app_bundle, *sorted(app_bundle.rglob("*")))
+        paths = (bundle, *sorted(bundle.rglob("*")))
         for path in paths:
-            relative = path.relative_to(app_bundle.parent).as_posix()
+            relative = path.relative_to(bundle.parent).as_posix()
             details = path.lstat()
             if stat.S_ISDIR(details.st_mode):
-                archive.writestr(
-                    _zip_member(relative + "/", stat.S_IFDIR | 0o755),
-                    b"",
-                )
+                archive.writestr(_zip_member(relative + "/", stat.S_IFDIR | 0o755), b"")
             elif stat.S_ISLNK(details.st_mode):
                 archive.writestr(
                     _zip_member(relative, stat.S_IFLNK | 0o777),
-                    os.readlink(path).encode("utf-8"),
+                    str(path.readlink()).encode("utf-8"),
                 )
             elif stat.S_ISREG(details.st_mode):
                 permissions = 0o755 if details.st_mode & 0o111 else 0o644
@@ -796,55 +542,61 @@ def archive_app(app_bundle, output):
                 raise RuntimeError(f"unsupported app bundle entry: {path}")
 
 
-def _remove_path(path):
+def _remove_path(path: Path) -> None:
     if path.is_symlink() or path.is_file():
         path.unlink()
     elif path.exists():
         shutil.rmtree(path)
 
 
-def _replace_app(source, destination, *, validate=None):
-    source = Path(source)
-    destination = Path(destination)
-    staging = destination.with_name(
-        f"{destination.stem}.staging{destination.suffix}"
-    )
-    backup = destination.with_name(
-        f"{destination.stem}.backup{destination.suffix}"
-    )
+def _replace_app(
+    source: str | Path,
+    destination: str | Path,
+    *,
+    validate: Callable[[Path], object] | None = None,
+) -> None:
+    src = Path(source)
+    dst = Path(destination)
+    staging = dst.with_name(f"{dst.stem}.staging{dst.suffix}")
+    backup = dst.with_name(f"{dst.stem}.backup{dst.suffix}")
     _remove_path(staging)
     _remove_path(backup)
     try:
-        shutil.copytree(source, staging, symlinks=True)
+        shutil.copytree(src, staging, symlinks=True)
         if validate is not None:
             validate(staging)
     except Exception:
         _remove_path(staging)
         raise
 
-    had_destination = destination.exists() or destination.is_symlink()
+    had_destination = dst.exists() or dst.is_symlink()
     try:
         if had_destination:
-            destination.replace(backup)
+            dst.replace(backup)
     except Exception:
         _remove_path(staging)
         raise
     try:
-        staging.replace(destination)
+        staging.replace(dst)
     except Exception:
         if had_destination:
-            backup.replace(destination)
+            backup.replace(dst)
         _remove_path(staging)
         raise
     else:
         _remove_path(backup)
 
 
-def _validate_archive(archive_path, extraction_root, *, run_smoke_test=True):
-    extraction_root = Path(extraction_root)
-    extraction_root.mkdir(parents=True, exist_ok=True)
-    _run(("ditto", "-x", "-k", archive_path, extraction_root))
-    extracted_app = extraction_root / APP_BUNDLE_NAME
+def _validate_archive(
+    archive_path: str | Path,
+    extraction_root: str | Path,
+    *,
+    run_smoke_test: bool = True,
+) -> None:
+    root = Path(extraction_root)
+    root.mkdir(parents=True, exist_ok=True)
+    _run(("ditto", "-x", "-k", Path(archive_path), root))
+    extracted_app = root / APP_BUNDLE_NAME
     _validate_app(
         extracted_app,
         run_smoke_test=run_smoke_test,
@@ -853,27 +605,27 @@ def _validate_archive(archive_path, extraction_root, *, run_smoke_test=True):
 
 
 def build_package(
-    output,
+    output: str | Path,
     *,
-    app_output=None,
-    force=False,
-    run_smoke_test=True,
-    run_native_smoke=False,
-):
-    output = Path(output)
-    app_output = Path(app_output) if app_output is not None else None
-    if app_output is not None and output.resolve() == app_output.resolve():
+    app_output: str | Path | None = None,
+    force: bool = False,
+    run_smoke_test: bool = True,
+    run_native_smoke: bool = False,
+) -> Path:
+    target = Path(output)
+    app_target = Path(app_output) if app_output is not None else None
+    if app_target is not None and target.resolve() == app_target.resolve():
         raise ValueError("archive and application outputs must differ")
-    if output.exists() and not force:
-        raise FileExistsError(f"output already exists: {output}")
-    if app_output is not None and app_output.exists() and not force:
-        raise FileExistsError(f"app output already exists: {app_output}")
-    output.parent.mkdir(parents=True, exist_ok=True)
-    if app_output is not None:
-        app_output.parent.mkdir(parents=True, exist_ok=True)
+    if target.exists() and not force:
+        raise FileExistsError(f"output already exists: {target}")
+    if app_target is not None and app_target.exists() and not force:
+        raise FileExistsError(f"app output already exists: {app_target}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if app_target is not None:
+        app_target.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(
         prefix=f"{PRODUCT_SLUG}-macos-",
-        dir=output.parent,
+        dir=target.parent,
     ) as directory:
         build_root = Path(directory)
         app_bundle = _build_app(
@@ -881,28 +633,28 @@ def build_package(
             run_smoke_test=run_smoke_test,
             run_native_smoke=run_native_smoke,
         )
-        archive_path = build_root / output.name
+        archive_path = build_root / target.name
         archive_app(app_bundle, archive_path)
         _validate_archive(
             archive_path,
             build_root / "archive-validation",
             run_smoke_test=run_smoke_test,
         )
-        if app_output is not None:
+        if app_target is not None:
             _replace_app(
                 app_bundle,
-                app_output,
+                app_target,
                 validate=lambda app: _validate_app(
                     app,
                     run_smoke_test=False,
                     run_native_smoke=False,
                 ),
             )
-        os.replace(archive_path, output)
-    return output
+        archive_path.replace(target)
+    return target
 
 
-def main(argv=None):
+def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--version",
@@ -927,7 +679,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.prepare_environment is not None:
         interpreter = prepare_environment(args.prepare_environment)
-        print(f"status=PASS environment={interpreter}")
+        sys.stdout.write(f"status=PASS environment={interpreter}\n")
         return 0
     if args.output is None:
         parser.error("--output is required")
@@ -939,11 +691,49 @@ def main(argv=None):
         run_native_smoke=args.native_smoke,
     )
     app_detail = f" app={args.app_output}" if args.app_output else ""
-    print(
-        f"status=PASS output={output} bytes={output.stat().st_size}"
-        f"{app_detail}"
-    )
+    sys.stdout.write(f"status=PASS output={output} bytes={output.stat().st_size}{app_detail}\n")
     return 0
+
+
+__all__ = [
+    "ALLOWED_QT_PLUGINS",
+    "APP_BUNDLE_NAME",
+    "APP_NAME",
+    "BUILD_REQUIREMENTS",
+    "BUNDLE_IDENTIFIER",
+    "DATA_FILES",
+    "ENTRY_POINT",
+    "EXCLUDED_MODULES",
+    "FORBIDDEN_ICNS_OSTYPES",
+    "FORBIDDEN_STOCK_ICON_NAMES",
+    "LOCK_TARGET",
+    "MACOSX_DEPLOYMENT_TARGET",
+    "PRODUCT_NAME",
+    "PRODUCT_SLUG",
+    "PYINSTALLER_VERSION",
+    "REQUIRED_ICNS_OSTYPES",
+    "ROOT",
+    "SYSTEM_DYLIB_PREFIXES",
+    "TARGET_ARCHITECTURE",
+    "_expand_macho_path",
+    "_is_macho_file",
+    "archive_app",
+    "build_package",
+    "bundle_info_plist",
+    "check_macho_dependencies",
+    "discover_qt_plugins",
+    "environment_differences",
+    "install_commands",
+    "main",
+    "parse_otool_dependencies",
+    "parse_otool_rpaths",
+    "prepare_environment",
+    "pyinstaller_arguments",
+    "render_spec",
+    "validate_bundle_icon",
+    "validate_macho_closure",
+    "validate_qt_plugins",
+]
 
 
 if __name__ == "__main__":

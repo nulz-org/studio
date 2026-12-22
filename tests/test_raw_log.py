@@ -2,20 +2,20 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
 import io
-from pathlib import Path
 import struct
 import tempfile
 import threading
 import time
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from nulz.channels import ChannelCatalog
 from nulz.formats import mlvlg, trc
 from nulz.model import FrameRecord, TelemetryModel
-from nulz.raw_log import LOG as RAW_LOG_LOGGER, BusRecording, RawLogWriter, row
+from nulz.raw_log import LOG as RAW_LOG_LOGGER
+from nulz.raw_log import BusRecording, RawLogWriter, row
 from nulz.recording import TelemetryMlgRecorder
 
 
@@ -46,9 +46,7 @@ def _read_mlg_records(path: Path) -> list[dict[str, float | int]]:
             for field_type, name in fields:
                 fmt = mlvlg.FIELD_STRUCTS[field_type]
                 size = struct.calcsize(fmt)
-                values[name] = struct.unpack(
-                    fmt, payload[value_offset : value_offset + size]
-                )[0]
+                values[name] = struct.unpack(fmt, payload[value_offset : value_offset + size])[0]
                 value_offset += size
             records.append(values)
             offset += 4 + record_length + 1
@@ -93,15 +91,23 @@ class RawLogTest(unittest.TestCase):
             stamped = [capture.capture(frame) for frame in frames]
             self.finish(capture)
             trace = trc.load_trace(path)
-            self.assertEqual([frame.can_id for frame in trace.frames], [0x123, 0x1ABCDE, 0x321, 0x456])
-            self.assertEqual([frame.data for frame in trace.frames], [frame.data for frame in frames[:4]])
+            self.assertEqual(
+                [frame.can_id for frame in trace.frames], [0x123, 0x1ABCDE, 0x321, 0x456]
+            )
+            self.assertEqual(
+                [frame.data for frame in trace.frames], [frame.data for frame in frames[:4]]
+            )
             self.assertTrue(trace.frames[1].extended)
             self.assertTrue(trace.frames[2].remote)
             self.assertEqual(trace.frames[2].dlc, 8)
-            for result, stamp in zip(trace.frames, stamped):
+            for result, stamp in zip(trace.frames, stamped, strict=False):
+                assert stamp.recording_elapsed is not None
                 self.assertAlmostEqual(result.offset_ms / 1000, stamp.recording_elapsed, places=8)
             self.assertGreater(trace.frames[-1].offset_ms, 400000)
-            self.assertIn("data=0102030405", trace.status_records[0].description)
+            description = trace.status_records[0].description
+            assert description is not None
+            self.assertIn("data=0102030405", description)
+            assert capture.writer is not None
             self.assertEqual(capture.writer.frames, len(frames))
             self.assertIn("1000001)", row(1000001, 400, frames[0]))
 
@@ -121,6 +127,7 @@ class RawLogTest(unittest.TestCase):
                 raw = FrameRecord(0x280, payload, source_time, 10.1 + tick * 0.02)
                 stamped = capture.capture(raw)
                 if model.ingest_frame(stamped, now=stamped.received_monotonic):
+                    assert stamped.recording_elapsed is not None
                     recorder.append(model, stamped.recording_elapsed)
                     snapshots.append(stamped.recording_elapsed)
             recorder.close()
@@ -130,7 +137,7 @@ class RawLogTest(unittest.TestCase):
             records = _read_mlg_records(path)
             self.assertEqual(len(trace.frames), 20)
             self.assertEqual(len(records), len(snapshots))
-            for record, frame, elapsed in zip(records, trace.frames, snapshots):
+            for record, frame, elapsed in zip(records, trace.frames, snapshots, strict=True):
                 self.assertAlmostEqual(record["Elapsed"], elapsed, places=6)
                 self.assertAlmostEqual(frame.offset_ms / 1000.0, elapsed, places=8)
 
@@ -159,12 +166,16 @@ class RawLogTest(unittest.TestCase):
             self.assertEqual(writer.frames, 1)
 
     def test_disk_error_stops_raw_only_and_is_visible(self):
-        with mock.patch.object(Path, "open", side_effect=OSError("disk full")), \
-                self.assertLogs(RAW_LOG_LOGGER.name, level="ERROR"):
+        with (
+            mock.patch.object(Path, "open", side_effect=OSError("disk full")),
+            self.assertLogs(RAW_LOG_LOGGER.name, level="ERROR"),
+        ):
             capture = BusRecording()
             capture.start(Path("drive.trc"), 1700000000, 10)
+            assert capture.writer is not None
             self.assertTrue(capture.writer.done.wait(2))
             stamped = capture.capture(FrameRecord(0x123, b"\x01", 1000, 10.1))
+            assert stamped.recording_elapsed is not None
             self.assertAlmostEqual(stamped.recording_elapsed, 0.1)
             self.assertIn("TRC incomplete", capture.writer.status())
             self.assertIn("disk full", capture.writer.status())
@@ -207,6 +218,7 @@ class RawLogTest(unittest.TestCase):
             path.write_text("previous capture")
             with self.assertLogs(RAW_LOG_LOGGER.name, level="ERROR"):
                 capture.start(path, 1700000000, 10)
+                assert capture.writer is not None
                 self.assertTrue(capture.writer.done.wait(2))
             capture.stop()
             capture.start(Path(directory) / "new.trc", 1700000001, 11)
@@ -228,6 +240,7 @@ class RawLogTest(unittest.TestCase):
                 returned = capture.capture(raw, stamp=False)
                 self.assertIs(returned, raw)
             self.finish(capture)
+            assert capture.writer is not None
             self.assertEqual(capture.writer.frames, total)
             trace = trc.load_trace(path)
             self.assertEqual(len(trace.frames), total)

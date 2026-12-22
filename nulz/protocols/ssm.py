@@ -17,10 +17,10 @@ Implements:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import math
 import time
-from typing import Any, Callable, Sequence
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
 
 from nulz.protocols.base import (
     DtcEntry,
@@ -41,6 +41,11 @@ from nulz.protocols.logger_xml import (
     decode_logger_raw_bytes,
 )
 from nulz.transport.base import TransportConnection, TransportError
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
+
+    from nulz.protocols.logger_xml_models import LoggerResolvedItem
 
 SSM_HEADER_BYTE = 0x80
 SSM_ECU_DST = 0x10
@@ -147,7 +152,7 @@ class SsmSession(ProtocolSession):
 
     protocol_id = "ssm"
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         connection: TransportConnection,
         *,
@@ -223,16 +228,51 @@ class SsmSession(ProtocolSession):
                 self._isotp.reset_hw_filters()
             super().close()
 
+    def _require_active_tx(self, action: str) -> None:
+        if not self.is_open:
+            raise ProtocolError("SSM2 session is closed")
+        if getattr(self.connection.config, "listen_only", False):
+            raise ProtocolError(f"cannot {action} in listen-only mode")
+        if not getattr(self.connection, "is_open", True):
+            raise ProtocolError("SSM2 transport connection is not open")
+
+    def _read_kline_response(self, payload: bytes, deadline: float) -> bytes:
+        while True:
+            rem_t = deadline - self._clock()
+            if rem_t <= 0.0:
+                raise ProtocolError("SSM2 K-Line response timeout")
+            hdr = self.connection.read_bytes(4, timeout_s=rem_t)
+            if len(hdr) < 4:
+                raise ProtocolError(
+                    f"SSM2 K-Line header timeout (got {len(hdr)}/4 bytes: {hdr.hex(' ')})"
+                )
+            if hdr[0] != SSM_HEADER_BYTE:
+                raise ProtocolError(f"SSM2 K-Line invalid header byte 0x{hdr[0]:02X}")
+            plen = hdr[3]
+            if plen < 1:
+                raise ProtocolError("SSM2 K-Line response has zero payload length")
+            rem_t = deadline - self._clock()
+            if rem_t <= 0.0:
+                raise ProtocolError("SSM2 K-Line body timeout")
+            rem = self.connection.read_bytes(plen + 1, timeout_s=rem_t)
+            if len(rem) < plen + 1:
+                raise ProtocolError(
+                    f"SSM2 K-Line body timeout (expected {plen + 1} bytes, got {len(rem)})"
+                )
+            dst, src, resp_payload = decode_ssm_kline_packet(hdr + rem)
+            # Skip unstripped TX echo (e.g. J2534 or strip_echo=False) or unrelated bus nodes.
+            if dst == self.kline_dst and src == self.kline_src and resp_payload == payload:
+                continue
+            if dst != self.kline_src or src != self.kline_dst:
+                continue
+            return resp_payload
+
     def _exchange(self, payload: bytes, *, timeout_s: float = 1.0) -> bytes:
         with self._lock:
-            if not self.is_open:
-                raise ProtocolError("SSM2 session is closed")
-            if getattr(self.connection.config, "listen_only", False):
-                raise ProtocolError("cannot transmit SSM2 request in listen-only mode")
-            if not getattr(self.connection, "is_open", True):
-                raise ProtocolError("SSM2 transport connection is not open")
+            self._require_active_tx("transmit SSM2 request")
             if self.transport_mode == "can":
-                assert self._isotp is not None
+                if self._isotp is None:
+                    raise ProtocolError("SSM2 ISO-TP client is not initialized")
                 return self._isotp.request(payload, timeout_s=timeout_s, handle_nrc78=False)
 
             pkt = encode_ssm_kline_packet(payload, dst=self.kline_dst, src=self.kline_src)
@@ -242,35 +282,7 @@ class SsmSession(ProtocolSession):
                 # Start response deadline after TX (+ wire echo) completes so slow 4800-baud
                 # multi-address packets do not exhaust the receive budget before the ECU replies.
                 deadline = self._clock() + max(0.05, float(timeout_s))
-                while True:
-                    rem_t = deadline - self._clock()
-                    if rem_t <= 0.0:
-                        raise ProtocolError("SSM2 K-Line response timeout")
-                    hdr = self.connection.read_bytes(4, timeout_s=rem_t)
-                    if len(hdr) < 4:
-                        raise ProtocolError(
-                            f"SSM2 K-Line header timeout (got {len(hdr)}/4 bytes: {hdr.hex(' ')})"
-                        )
-                    if hdr[0] != SSM_HEADER_BYTE:
-                        raise ProtocolError(f"SSM2 K-Line invalid header byte 0x{hdr[0]:02X}")
-                    plen = hdr[3]
-                    if plen < 1:
-                        raise ProtocolError("SSM2 K-Line response has zero payload length")
-                    rem_t = deadline - self._clock()
-                    if rem_t <= 0.0:
-                        raise ProtocolError("SSM2 K-Line body timeout")
-                    rem = self.connection.read_bytes(plen + 1, timeout_s=rem_t)
-                    if len(rem) < plen + 1:
-                        raise ProtocolError(
-                            f"SSM2 K-Line body timeout (expected {plen + 1} bytes, got {len(rem)})"
-                        )
-                    dst, src, resp_payload = decode_ssm_kline_packet(hdr + rem)
-                    # Skip unstripped TX echo (e.g. J2534 or strip_echo=False) or unrelated bus nodes.
-                    if dst == self.kline_dst and src == self.kline_src and resp_payload == payload:
-                        continue
-                    if dst != self.kline_src or src != self.kline_dst:
-                        continue
-                    return resp_payload
+                return self._read_kline_response(payload, deadline)
             except TransportError as exc:
                 raise ProtocolError(str(exc)) from exc
 
@@ -332,11 +344,7 @@ class SsmSession(ProtocolSession):
                 raise ProtocolError(
                     f"SSM2 0xA0 range 0x{cur_addr:06X}+{remaining} exceeds 24-bit address space"
                 )
-            max_chunk = (
-                SSM_MAX_BLOCK_CAN
-                if self.transport_mode == "can"
-                else SSM_MAX_BLOCK_KLINE
-            )
+            max_chunk = SSM_MAX_BLOCK_CAN if self.transport_mode == "can" else SSM_MAX_BLOCK_KLINE
             out = bytearray()
             while remaining > 0:
                 chunk_len = min(remaining, max_chunk)
@@ -386,9 +394,7 @@ class SsmSession(ProtocolSession):
             if self.logger_def is None:
                 return ()
             # RomRaider ecubyteindex is relative to ecuInitBytes (payload[1:] after 0xFF).
-            init_bytes = (
-                self._init_info.raw[1:] if self._init_info is not None else None
-            )
+            init_bytes = self._init_info.raw[1:] if self._init_info is not None else None
             return self.logger_def.parameters_for_ecu(
                 ecu_id=self.ecu_id or None,
                 capability_bytes=init_bytes,
@@ -423,12 +429,7 @@ class SsmSession(ProtocolSession):
     def read_dtcs(self, *, timeout_s: float = 1.0) -> list[DtcEntry]:
         """Read Subaru SSM stored and temporary DTC flags defined in ``logger_*.xml``."""
         with self._lock:
-            if not self.is_open:
-                raise ProtocolError("SSM2 session is closed")
-            if getattr(self.connection.config, "listen_only", False):
-                raise ProtocolError("cannot read SSM2 DTCs in listen-only mode")
-            if not getattr(self.connection, "is_open", True):
-                raise ProtocolError("SSM2 transport connection is not open")
+            self._require_active_tx("read SSM2 DTCs")
             if self.logger_def is None or not self.logger_def.dtcodes:
                 return []
             unique_addrs: list[int] = []
@@ -444,28 +445,20 @@ class SsmSession(ProtocolSession):
             entries: list[DtcEntry] = []
             for dtc in self.logger_def.dtcodes:
                 bit_mask = 1 << (dtc.bit & 7)
-                stored_set = (
-                    dtc.mem_addr is not None
-                    and bool(raw_vals[addr_index[dtc.mem_addr]] & bit_mask)
-                )
-                tmp_set = (
-                    dtc.tmp_addr is not None
-                    and bool(raw_vals[addr_index[dtc.tmp_addr]] & bit_mask)
-                )
-                if stored_set:
+                if dtc.mem_addr is not None and (raw_vals[addr_index[dtc.mem_addr]] & bit_mask):
                     entries.append(
                         DtcEntry(
                             code=dtc.dtc_code,
-                            raw_code=dtc.mem_addr or 0,
+                            raw_code=dtc.mem_addr,
                             status="confirmed",
                             description=dtc.name,
                         )
                     )
-                elif tmp_set:
+                elif dtc.tmp_addr is not None and (raw_vals[addr_index[dtc.tmp_addr]] & bit_mask):
                     entries.append(
                         DtcEntry(
                             code=dtc.dtc_code,
-                            raw_code=dtc.tmp_addr or 0,
+                            raw_code=dtc.tmp_addr,
                             status="pending",
                             description=dtc.name,
                         )
@@ -478,14 +471,102 @@ class SsmSession(ProtocolSession):
             self.write_address(SSM_RESET_ADDR, SSM_RESET_VALUE, timeout_s=timeout_s)
             return True
 
+    def _build_poll_chunks(
+        self,
+        selected: Sequence[str],
+        avail: dict[str, LoggerResolvedItem],
+    ) -> list[
+        tuple[
+            list[int],
+            list[
+                tuple[
+                    ProtocolParameter,
+                    LoggerParamDef | LoggerEcuParamDef | LoggerSwitchDef,
+                    list[int],
+                ]
+            ],
+        ]
+    ]:
+        max_chunk = (
+            SSM_MAX_ADDRS_PER_CAN_REQ
+            if self.transport_mode == "can"
+            else SSM_MAX_ADDRS_PER_KLINE_REQ
+        )
+        chunks: list[
+            tuple[
+                list[int],
+                list[
+                    tuple[
+                        ProtocolParameter,
+                        LoggerParamDef | LoggerEcuParamDef | LoggerSwitchDef,
+                        list[int],
+                    ]
+                ],
+            ]
+        ] = []
+        cur_addrs: list[int] = []
+        cur_addr_pos: dict[int, int] = {}
+        cur_params: list[
+            tuple[
+                ProtocolParameter,
+                LoggerParamDef | LoggerEcuParamDef | LoggerSwitchDef,
+                list[int],
+            ]
+        ] = []
+
+        for key in selected:
+            param, defn = avail[key]
+            if param.address is None:
+                continue
+            p_addrs = [param.address + off for off in range(max(1, param.length))]
+            new_needed = sum(1 for a in p_addrs if a not in cur_addr_pos)
+            if cur_params and (len(cur_addrs) + new_needed) > max_chunk:
+                chunks.append((cur_addrs, cur_params))
+                cur_addrs = []
+                cur_addr_pos = {}
+                cur_params = []
+            indices: list[int] = []
+            for a in p_addrs:
+                if a not in cur_addr_pos:
+                    cur_addr_pos[a] = len(cur_addrs)
+                    cur_addrs.append(a)
+                indices.append(cur_addr_pos[a])
+            cur_params.append((param, defn, indices))
+        if cur_params:
+            chunks.append((cur_addrs, cur_params))
+        return chunks
+
+    def _decode_poll_value(
+        self,
+        param: ProtocolParameter,
+        defn: LoggerParamDef | LoggerEcuParamDef | LoggerSwitchDef,
+        chunk: bytes,
+    ) -> float | None:
+        try:
+            raw_num = decode_logger_raw_bytes(
+                chunk,
+                storage_type=param.storage_type,
+                endian=param.endian,
+                bit=param.bit,
+            )
+            if isinstance(defn, (LoggerParamDef, LoggerEcuParamDef)):
+                conv = defn.select_conversion(unit_system=self.unit_system)
+                val = conv.evaluate(raw_num)
+            else:
+                val = raw_num
+            val_f = float(val)
+        except (ZeroDivisionError, ValueError, OverflowError):
+            return None
+        return val_f if math.isfinite(val_f) else None
+
     def poll_once(self, *, timeout_s: float = 1.0) -> ProtocolSample:
-        """Batch-poll selected ``P*``/``E*``/``S*`` parameters via parameter-aligned ``0xA8`` chunks."""
+        """Batch-poll selected ``P*``/``E*``/``S*`` parameters via ``0xA8`` chunks."""
         with self._lock:
             if self.logger_def is None:
-                return ProtocolSample(protocol_id=self.protocol_id, timestamp=self._clock(), values={})
-            init_bytes = (
-                self._init_info.raw[1:] if self._init_info is not None else None
-            )
+                return ProtocolSample(
+                    protocol_id=self.protocol_id, timestamp=self._clock(), values={}
+                )
+            init_bytes = self._init_info.raw[1:] if self._init_info is not None else None
             resolved_list = self.logger_def.resolve_parameters_for_ecu(
                 ecu_id=self.ecu_id or None,
                 capability_bytes=init_bytes,
@@ -499,79 +580,23 @@ class SsmSession(ProtocolSession):
                 if self._selected_keys
                 else [p.key for p, _d in resolved_list[:16]]
             )
-            if not selected:
-                return ProtocolSample(protocol_id=self.protocol_id, timestamp=self._clock(), values={})
-
-            max_chunk = (
-                SSM_MAX_ADDRS_PER_CAN_REQ
-                if self.transport_mode == "can"
-                else SSM_MAX_ADDRS_PER_KLINE_REQ
-            )
-
-            # Group parameters into 0xA8 chunks so multi-byte values are never torn across requests.
-            chunks: list[
-                tuple[
-                    list[int],
-                    list[tuple[ProtocolParameter, LoggerParamDef | LoggerEcuParamDef | LoggerSwitchDef, list[int]]],
-                ]
-            ] = []
-            cur_addrs: list[int] = []
-            cur_addr_pos: dict[int, int] = {}
-            cur_params: list[
-                tuple[ProtocolParameter, LoggerParamDef | LoggerEcuParamDef | LoggerSwitchDef, list[int]]
-            ] = []
-
-            for key in selected:
-                param, defn = avail[key]
-                if param.address is None:
-                    continue
-                p_addrs = [param.address + off for off in range(max(1, param.length))]
-                new_needed = sum(1 for a in p_addrs if a not in cur_addr_pos)
-                if cur_params and (len(cur_addrs) + new_needed) > max_chunk:
-                    chunks.append((cur_addrs, cur_params))
-                    cur_addrs = []
-                    cur_addr_pos = {}
-                    cur_params = []
-                indices: list[int] = []
-                for a in p_addrs:
-                    if a not in cur_addr_pos:
-                        cur_addr_pos[a] = len(cur_addrs)
-                        cur_addrs.append(a)
-                    indices.append(cur_addr_pos[a])
-                cur_params.append((param, defn, indices))
-            if cur_params:
-                chunks.append((cur_addrs, cur_params))
-
+            chunks = self._build_poll_chunks(selected, avail) if selected else []
             if not chunks:
-                return ProtocolSample(protocol_id=self.protocol_id, timestamp=self._clock(), values={})
+                return ProtocolSample(
+                    protocol_id=self.protocol_id, timestamp=self._clock(), values={}
+                )
 
             values: dict[str, float] = {}
             logparam_values: dict[str, float] = {}
-
             for chunk_addrs, chunk_params in chunks:
                 raw_bytes = self.read_addresses(chunk_addrs, timeout_s=timeout_s)
                 for param, defn, indices in chunk_params:
                     chunk = bytes(raw_bytes[i] for i in indices)
-                    try:
-                        raw_num = decode_logger_raw_bytes(
-                            chunk,
-                            storage_type=param.storage_type,
-                            endian=param.endian,
-                            bit=param.bit,
-                        )
-                        val = raw_num
-                        if isinstance(defn, (LoggerParamDef, LoggerEcuParamDef)):
-                            conv = defn.select_conversion(unit_system=self.unit_system)
-                            val = conv.evaluate(raw_num)
-                        elif isinstance(defn, LoggerSwitchDef):
-                            val = raw_num
-                        val_f = float(val)
-                    except (ZeroDivisionError, ValueError, OverflowError):
-                        continue
-                    if not math.isfinite(val_f):
+                    val_f = self._decode_poll_value(param, defn, chunk)
+                    if val_f is None:
                         continue
                     values[param.key] = val_f
-                    if param.logparam:
+                    if param.logparam is not None and param.logparam:
                         logparam_values[param.logparam] = val_f
 
             return ProtocolSample(
@@ -600,7 +625,7 @@ class SsmProtocol(ProtocolProvider):
     def create_session(
         self,
         connection: TransportConnection,
-        **options: Any,
+        **options: Any,  # noqa: ANN401
     ) -> SsmSession:
         return SsmSession(
             connection,

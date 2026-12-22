@@ -1,8 +1,10 @@
-"""Native QTabBar-backed workspace tab strip with drag-reorder, overflow scroll, and right HUD/tools."""
+"""Native QTabBar-backed workspace tab strip with drag-reorder, scroll, and right HUD/tools."""
 
 from __future__ import annotations
 
-from PySide6.QtCore import QPoint, QSize, Qt, Signal
+from typing import TYPE_CHECKING
+
+from PySide6.QtCore import QPoint, QSignalBlocker, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import (
     QHBoxLayout,
@@ -15,7 +17,9 @@ from PySide6.QtWidgets import (
 
 from nulz.qt_ui.icons import render_icon
 from nulz.qt_ui.theme import DARK_THEME, ThemeTokens, scaled_px
-from nulz.workspace import TabSpec
+
+if TYPE_CHECKING:
+    from nulz.workspace import TabSpec
 
 
 class WorkspaceTabBar(QWidget):
@@ -32,7 +36,7 @@ class WorkspaceTabBar(QWidget):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("WorkspaceTabBar")
-        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, on=True)
         self.setMinimumWidth(240)
         self._theme: ThemeTokens = DARK_THEME
         self._tabs: tuple[TabSpec, ...] = ()
@@ -68,7 +72,7 @@ class WorkspaceTabBar(QWidget):
         self.new_tab_btn.clicked.connect(self.new_tab_requested.emit)
         self._layout.addWidget(self.new_tab_btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        # Stretch keeps '+' directly beside the last tab and pushes HUD + tool buttons to the right edge.
+        # Stretch keeps '+' beside the last tab and pushes HUD + tool buttons to the right edge.
         self._layout.addStretch(1)
 
         self._hud_box = QHBoxLayout()
@@ -87,7 +91,7 @@ class WorkspaceTabBar(QWidget):
 
     def set_theme(self, theme: ThemeTokens) -> None:
         self._theme = theme
-        # Clear any stale QMacStyle-polished palette mask so Fusion inherits the active QPalette cleanly.
+        # Clear stale QMacStyle palette masks so Fusion inherits the active QPalette cleanly.
         self.qtabbar.setPalette(QPalette())
         btn_s = scaled_px(24)
         ico_s = scaled_px(13)
@@ -103,12 +107,10 @@ class WorkspaceTabBar(QWidget):
         inactive_color = QColor(self._theme.soft)
         cur = self.qtabbar.currentIndex()
         for idx in range(self.qtabbar.count()):
-            self.qtabbar.setTabTextColor(
-                idx, active_color if idx == cur else inactive_color
-            )
+            self.qtabbar.setTabTextColor(idx, active_color if idx == cur else inactive_color)
 
     def add_hud_widget(self, widget: QWidget) -> None:
-        """Mount a compact non-overlapping HUD widget (e.g. FPS pill) before the right tool buttons."""
+        """Mount a compact HUD widget (e.g. FPS pill) before the right tool buttons."""
         self._hud_box.addWidget(widget, 0, Qt.AlignmentFlag.AlignVCenter)
 
     def add_tool_button(self, widget: QWidget, *, prepend: bool = False) -> None:
@@ -130,8 +132,7 @@ class WorkspaceTabBar(QWidget):
     def set_tabs(self, tabs: tuple[TabSpec, ...], active_tab_id: str | None) -> None:
         self._tabs = tuple(tabs)
         self._active_id = active_tab_id
-        self.qtabbar.blockSignals(True)
-        try:
+        with QSignalBlocker(self.qtabbar):
             while self.qtabbar.count() > 0:
                 self.qtabbar.removeTab(0)
             active_idx = -1
@@ -147,15 +148,13 @@ class WorkspaceTabBar(QWidget):
                     active_idx = idx
             if active_idx >= 0:
                 self.qtabbar.setCurrentIndex(active_idx)
-        finally:
-            self.qtabbar.blockSignals(False)
         self._sync_tab_text_colors()
         self.qtabbar.updateGeometry()
         self._layout.invalidate()
         self._layout.activate()
 
     def tab_rect_in_bar(self, tab_id: str) -> tuple[int, int] | None:
-        """Return ``(left, right)`` x-coordinates in ``WorkspaceTabBar`` coordinates for ``tab_id``."""
+        """Return ``(left, right)`` x-coords in ``WorkspaceTabBar`` coordinates for ``tab_id``."""
         for idx in range(self.qtabbar.count()):
             if self.qtabbar.tabData(idx) == tab_id:
                 rect = self.qtabbar.tabRect(idx)

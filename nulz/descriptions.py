@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-from typing import Mapping
+from typing import TYPE_CHECKING
 
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 DESCRIPTIONS: dict[str, str] = {
     "engine_rpm": "Engine rotational speed in revolutions per minute (RPM).",
@@ -14,7 +16,9 @@ DESCRIPTIONS: dict[str, str] = {
     "coolant": "Engine coolant temperature in degrees Celsius.",
     "intake_air_temp_c": "Intake air temperature (IAT) in degrees Celsius.",
     "engine_load_pct": "Calculated engine load in percent (0-100%).",
-    "ignition_timing_deg": "Commanded ignition spark advance in degrees before top dead center (deg BTDC).",
+    "ignition_timing_deg": (
+        "Commanded ignition spark advance in degrees before top dead center (deg BTDC)."
+    ),
     "afr": "Measured or estimated air-fuel ratio (stoichiometric gasoline ~= 14.7).",
     "stft_pct": "Short-term closed-loop fuel trim correction in percent.",
     "ltft_pct": "Long-term learned fuel trim correction in percent.",
@@ -41,7 +45,7 @@ def describe(
     extra_descriptions: Mapping[str, str] | None = None,
 ) -> str:
     """Return the description of ``key``, checking optional plugin descriptions first."""
-    if extra_descriptions and key in extra_descriptions:
+    if extra_descriptions is not None and key in extra_descriptions:
         text = str(extra_descriptions[key] or "").strip()
         if text:
             return text

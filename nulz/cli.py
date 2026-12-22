@@ -3,17 +3,21 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
 import math
-from pathlib import Path
 import sys
-from typing import Callable, Protocol, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Protocol
 
 from nulz import PRODUCT_NAME, PRODUCT_SLUG, __version__
 from nulz import logfile as dashboard_log
 from nulz import settings as dashboard_settings
 from nulz.model import DEFAULT_BITRATE
 from nulz.recording import RecoverySummary, recover_recording
+
+if TYPE_CHECKING:
+    import logging
+    from collections.abc import Callable, Sequence
 
 DESCRIPTION = (
     "nulz - universal multi-ECU telemetry, ROM calibration, flashing, and AI/MCP workbench."
@@ -32,9 +36,7 @@ def parse_standard_can_id(value: str) -> int:
             f"standard CAN ID must be in 0x001..0x{MAX_STANDARD_CAN_ID:03X}"
         ) from error
     if not 1 <= can_id <= MAX_STANDARD_CAN_ID:
-        raise ValueError(
-            f"standard CAN ID must be in 0x001..0x{MAX_STANDARD_CAN_ID:03X}"
-        )
+        raise ValueError(f"standard CAN ID must be in 0x001..0x{MAX_STANDARD_CAN_ID:03X}")
     return can_id
 
 
@@ -127,12 +129,12 @@ class CliServices(Protocol):
 
 class DefaultCliServices:
     def check_pcan_driver(self) -> None:
-        from nulz.sources import _check_pcan_driver
+        from nulz.sources import _check_pcan_driver  # noqa: PLC0415
 
         _check_pcan_driver()
 
     def run_mcp_stdio(self, config_dir: Path | None) -> int:
-        from nulz.mcp.stdio_proxy import run_stdio_proxy
+        from nulz.mcp.stdio_proxy import run_stdio_proxy  # noqa: PLC0415
 
         return run_stdio_proxy(config_dir=config_dir)
 
@@ -141,12 +143,10 @@ class DefaultCliServices:
 
     def configure_log(self, path: Path) -> None:
         dashboard_log.configure(path)
-        dashboard_log.configure_flasher(
-            path.with_name(dashboard_log.FLASHER_FILE_NAME)
-        )
+        dashboard_log.configure_flasher(path.with_name(dashboard_log.FLASHER_FILE_NAME))
 
     def write_stdout(self, text: str) -> None:
-        print(text)
+        sys.stdout.write(f"{text}\n")
 
 
 def build_parser(
@@ -216,8 +216,7 @@ def build_parser(
     parser.add_argument(
         "--log-file",
         type=Path,
-        help="log file of this run (default: the per-user file beside the "
-        "settings file)",
+        help="log file of this run (default: the per-user file beside the settings file)",
     )
     parser.add_argument(
         "--no-log-file",
@@ -278,6 +277,59 @@ def build_parser(
     return parser
 
 
+def _validate_exclusive_modes(
+    parser: argparse.ArgumentParser,
+    args: argparse.Namespace,
+) -> McpStdioProxy | None:
+    has_session_flags = (
+        args.record is not None
+        or args.replay is not None
+        or args.demo
+        or args.pcan_driver_check
+        or args.smoke_test
+    )
+    if args.mcp_stdio:
+        if (
+            args.recover_recording is not None
+            or args.recovery_output is not None
+            or has_session_flags
+        ):
+            parser.error(
+                "--mcp-stdio cannot be combined with live, replay, recovery, or diagnostic modes"
+            )
+        config_dir = args.settings.parent if args.settings is not None else None
+        return McpStdioProxy(config_dir=config_dir)
+    if (args.recover_recording is None) != (args.recovery_output is None):
+        parser.error("--recover-recording and --recovery-output are required together")
+    if args.recover_recording is not None and has_session_flags:
+        parser.error("recording recovery cannot be combined with live, replay or diagnostic modes")
+    return None
+
+
+def _resolve_paths(
+    args: argparse.Namespace,
+) -> tuple[bool, bool, Path | None, Path | None, bool]:
+    demo = bool(args.demo)
+    no_auto_connect = bool(args.no_auto_connect)
+    settings: Path | None = args.settings if isinstance(args.settings, Path) else None
+    no_log_file = bool(args.no_log_file)
+    if args.smoke_test:
+        demo = True
+        no_auto_connect = True
+        settings = None
+        no_log_file = True
+    elif settings is None:
+        settings = Path(dashboard_settings.default_path(PRODUCT_NAME, PRODUCT_SLUG))
+
+    if no_log_file:
+        log_file: Path | None = None
+    elif isinstance(args.log_file, Path):
+        log_file = args.log_file
+    else:
+        log_file = dashboard_log.default_path(PRODUCT_NAME, PRODUCT_SLUG)
+    return demo, no_auto_connect, settings, log_file, no_log_file
+
+
 def parse_cli(
     argv: Sequence[str] | None = None,
     *,
@@ -291,33 +343,10 @@ def parse_cli(
         description=description,
     )
     args = parser.parse_args(argv)
-    if args.mcp_stdio:
-        if (
-            args.recover_recording is not None
-            or args.recovery_output is not None
-            or args.record is not None
-            or args.replay is not None
-            or args.demo
-            or args.pcan_driver_check
-            or args.smoke_test
-        ):
-            parser.error(
-                "--mcp-stdio cannot be combined with live, replay, recovery, or diagnostic modes"
-            )
-        config_dir = args.settings.parent if args.settings is not None else None
-        return McpStdioProxy(config_dir=config_dir)
-    if (args.recover_recording is None) != (args.recovery_output is None):
-        parser.error("--recover-recording and --recovery-output are required together")
-    if args.recover_recording is not None and (
-        args.record is not None
-        or args.replay is not None
-        or args.demo
-        or args.pcan_driver_check
-        or args.smoke_test
-    ):
-        parser.error(
-            "recording recovery cannot be combined with live, replay or diagnostic modes"
-        )
+    mcp_plan = _validate_exclusive_modes(parser, args)
+    if mcp_plan is not None:
+        return mcp_plan
+
     bitrate = DEFAULT_BITRATE if args.bitrate is None else args.bitrate
     if bitrate <= 0:
         raise SystemExit("bitrate must be positive")
@@ -326,31 +355,7 @@ def parse_cli(
     if args.pcan_driver_check:
         return DriverCheck()
 
-    demo = args.demo
-    no_auto_connect = args.no_auto_connect
-    settings = args.settings
-    no_log_file = args.no_log_file
-    if args.smoke_test:
-        demo = True
-        no_auto_connect = True
-        settings = None
-        no_log_file = True
-    elif settings is None:
-        settings = dashboard_settings.default_path(
-            PRODUCT_NAME,
-            PRODUCT_SLUG,
-        )
-
-    if no_log_file:
-        log_file = None
-    elif args.log_file is None:
-        log_file = dashboard_log.default_path(
-            PRODUCT_NAME,
-            PRODUCT_SLUG,
-        )
-    else:
-        log_file = args.log_file
-
+    demo, no_auto_connect, settings, log_file, no_log_file = _resolve_paths(args)
     if args.recover_recording is not None:
         return RecoverRecording(
             source=args.recover_recording,
@@ -381,14 +386,10 @@ def parse_cli(
         expect_qpa=args.expect_qpa,
         plugin_dirs=tuple(args.plugin_dir or ()),
         enabled_plugins=tuple(
-            str(pid).strip().lower()
-            for pid in (args.enable_plugin or ())
-            if str(pid).strip()
+            str(pid).strip().lower() for pid in (args.enable_plugin or ()) if str(pid).strip()
         ),
         disabled_plugins=tuple(
-            str(pid).strip().lower()
-            for pid in (args.disable_plugin or ())
-            if str(pid).strip()
+            str(pid).strip().lower() for pid in (args.disable_plugin or ()) if str(pid).strip()
         ),
         channel_explicit=channel_explicit,
         transport_explicit=transport_explicit,
@@ -421,7 +422,7 @@ def run_plan(
     *,
     launch: Callable[[LaunchDashboard], int],
     services: CliServices | None = None,
-    log=None,
+    log: logging.Logger | None = None,
 ) -> int:
     active_services = DefaultCliServices() if services is None else services
     active_log = LOG if log is None else log
@@ -453,12 +454,12 @@ def run_plan(
 
 
 def _default_launch(plan: LaunchDashboard) -> int:
-    from nulz.qt_ui.launch import launch_qt
+    from nulz.qt_ui.launch import launch_qt  # noqa: PLC0415
 
     return launch_qt(plan)
 
 
-def main(
+def main(  # noqa: PLR0913
     argv: Sequence[str] | None = None,
     *,
     launch: Callable[[LaunchDashboard], int] | None = None,
@@ -466,7 +467,7 @@ def main(
     prog: str | None = None,
     description: str | None = None,
     services: CliServices | None = None,
-    log=None,
+    log: logging.Logger | None = None,
 ) -> int:
     plan = parse_cli(
         argv,

@@ -7,14 +7,21 @@ for both the tray icon and notification banners across macOS, Windows, and Linux
 
 from __future__ import annotations
 
+import contextlib
 import os
-from typing import Callable
+from typing import TYPE_CHECKING
 
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon, QWidget
 
 from nulz import PRODUCT_NAME
+from nulz import logfile as dashboard_log
 from nulz.qt_ui.icons import render_app_icon, render_tray_icon
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+LOG = dashboard_log.logger()
 
 
 def _is_headless() -> bool:
@@ -23,7 +30,7 @@ def _is_headless() -> bool:
 
 
 class DesktopNotifier:
-    """Delivers unobtrusive OS notifications when the window is unfocused or the chat dock is hidden."""
+    """Delivers OS notifications when the window is unfocused or the chat dock is hidden."""
 
     def __init__(self, window: QWidget) -> None:
         self._window = window
@@ -35,12 +42,13 @@ class DesktopNotifier:
         icon = self._window.windowIcon()
         if icon.isNull():
             app = QApplication.instance()
-            if app is not None:
+            if isinstance(app, QApplication):
                 icon = app.windowIcon()
         if icon.isNull():
             try:
                 icon = render_app_icon()
             except Exception:
+                LOG.debug("failed to render fallback app icon for notification", exc_info=True)
                 icon = QIcon()
         return icon
 
@@ -85,18 +93,16 @@ class DesktopNotifier:
             try:
                 cb()
             except Exception:
-                pass
+                LOG.debug("notification click callback raised", exc_info=True)
 
     def _activate_window(self) -> None:
-        try:
+        with contextlib.suppress(RuntimeError):
             if self._window.isMinimized():
                 self._window.showNormal()
             else:
                 self._window.show()
             self._window.raise_()
             self._window.activateWindow()
-        except Exception:
-            pass
 
     def should_notify(
         self,
@@ -114,7 +120,7 @@ class DesktopNotifier:
         window_active = bool(self._window.isActiveWindow())
         return (not window_active) or (not is_surface_visible)
 
-    def notify(
+    def notify(  # noqa: PLR0913
         self,
         title: str,
         body: str,
@@ -141,10 +147,8 @@ class DesktopNotifier:
         self._pending_on_click = on_click
 
         if not self._window.isActiveWindow():
-            try:
+            with contextlib.suppress(RuntimeError):
                 QApplication.alert(self._window, 0)
-            except Exception:
-                pass
 
         tray = self._ensure_tray()
         if tray is not None:
@@ -159,23 +163,20 @@ class DesktopNotifier:
                         QSystemTrayIcon.MessageIcon.Information,
                         5000,
                     )
-                return True
-            except Exception:
+            except RuntimeError:
                 return False
+            else:
+                return True
         return False
 
     def shutdown(self) -> None:
         self._pending_on_click = None
         if self._tray is not None:
-            try:
+            with contextlib.suppress(RuntimeError):
                 self._tray.hide()
                 self._tray.deleteLater()
-            except Exception:
-                pass
             self._tray = None
         if self._tray_menu is not None:
-            try:
+            with contextlib.suppress(RuntimeError):
                 self._tray_menu.deleteLater()
-            except Exception:
-                pass
             self._tray_menu = None

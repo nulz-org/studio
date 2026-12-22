@@ -6,9 +6,12 @@ import hashlib
 import json
 import threading
 import time
-from typing import Any, Callable
+from typing import TYPE_CHECKING
 
 from nulz.mcp.errors import ConflictError, ValidationError
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 READ_RESULT_LIMIT = 20_000
 DEFAULT_TTL_SECONDS = 600.0
@@ -16,7 +19,7 @@ DEFAULT_MAX_CHARACTERS = 20_000_000
 DEFAULT_MAX_SNAPSHOTS = 16
 
 
-def read_page_schema_properties() -> dict[str, Any]:
+def read_page_schema_properties() -> dict[str, object]:
     """Return JSON Schema properties for optional paginated snapshot reading."""
     return {
         "offset": {
@@ -42,10 +45,10 @@ def read_page_schema_properties() -> dict[str, Any]:
     }
 
 
-def extract_read_page(arguments: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+def extract_read_page(arguments: dict[str, object]) -> tuple[dict[str, object], dict[str, object]]:
     """Split pagination fields from tool filter arguments."""
-    page: dict[str, Any] = {}
-    rest: dict[str, Any] = {}
+    page: dict[str, object] = {}
+    rest: dict[str, object] = {}
     for key, value in arguments.items():
         if key in {"offset", "limit", "expected_revision"}:
             if value is not None:
@@ -97,33 +100,52 @@ class ReadResults:
         for key in expired:
             self._remove_locked(key)
 
+    def _store_snapshot(
+        self,
+        snapshot_key: str,
+        snapshot: tuple[str, str, float],
+    ) -> None:
+        text_len = len(snapshot[0])
+        with self._lock:
+            self._prune_locked(self._clock())
+            self._remove_locked(snapshot_key)
+            while self._snapshots and (
+                self._characters + text_len > self._max_characters
+                or len(self._snapshots) >= self._max_snapshots
+            ):
+                oldest_key = next(iter(self._snapshots))
+                self._remove_locked(oldest_key)
+            self._snapshots[snapshot_key] = snapshot
+            self._characters += text_len
+
     def read(
         self,
-        producer: Callable[[], Any],
-        page: dict[str, Any],
+        producer: Callable[[], object],
+        page: dict[str, object],
         *,
         tool: str,
-        args: dict[str, Any],
-    ) -> Any:
+        args: dict[str, object],
+    ) -> object:
         query_key = json.dumps([tool, args], sort_keys=True, separators=(",", ":"))
-        expected_revision: str | None = page.get("expected_revision")
-        offset: int | None = page.get("offset")
-        limit: int | None = page.get("limit")
+        raw_rev = page.get("expected_revision")
+        expected_revision = raw_rev if isinstance(raw_rev, str) and raw_rev else None
+        raw_offset = page.get("offset")
+        offset = raw_offset if type(raw_offset) is int else None
+        raw_limit = page.get("limit")
+        limit = raw_limit if type(raw_limit) is int else None
 
         now = self._clock()
         snapshot: tuple[str, str, float] | None = None
-        if expected_revision:
+        if expected_revision is not None:
             with self._lock:
                 self._prune_locked(now)
                 snapshot = self._snapshots.get(f"{query_key}:{expected_revision}")
 
         if snapshot is None:
             result = producer()
-            text = json.dumps(
-                result, ensure_ascii=False, separators=(",", ":"), allow_nan=False
-            )
+            text = json.dumps(result, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
             revision = hashlib.sha256(text.encode("utf-8")).hexdigest()
-            if expected_revision and expected_revision != revision:
+            if expected_revision is not None and expected_revision != revision:
                 raise ConflictError(
                     "Snapshot state changed; repeat the read starting from offset=0."
                 )
@@ -133,30 +155,15 @@ class ReadResults:
                 raise ConflictError(
                     "Response exceeds paginated snapshot capacity; narrow the filters or section."
                 )
-            expires_at = self._clock() + self._ttl_seconds
-            snapshot = (text, revision, expires_at)
-            snapshot_key = f"{query_key}:{revision}"
-            with self._lock:
-                self._prune_locked(self._clock())
-                self._remove_locked(snapshot_key)
-                while (
-                    self._snapshots
-                    and (
-                        self._characters + len(text) > self._max_characters
-                        or len(self._snapshots) >= self._max_snapshots
-                    )
-                ):
-                    oldest_key = next(iter(self._snapshots))
-                    self._remove_locked(oldest_key)
-                self._snapshots[snapshot_key] = snapshot
-                self._characters += len(text)
+            snapshot = (text, revision, self._clock() + self._ttl_seconds)
+            self._store_snapshot(f"{query_key}:{revision}", snapshot)
 
         text, revision, _expires_at = snapshot
         start = 0 if offset is None else offset
         size = READ_RESULT_LIMIT if limit is None else limit
         end = min(len(text), start + size)
         next_offset = end if end < len(text) else None
-        payload: dict[str, Any] = {
+        payload: dict[str, object] = {
             "text": text[start:end],
             "total": len(text),
             "nextOffset": next_offset,

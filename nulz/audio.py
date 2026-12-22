@@ -7,11 +7,9 @@ with optional per-event customization and a soft synthesized PCM WAV fallback.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
 import io
 import math
 import os
-from pathlib import Path
 import shutil
 import struct
 import subprocess
@@ -19,8 +17,18 @@ import sys
 import tempfile
 import threading
 import wave
+from pathlib import Path
+from typing import TYPE_CHECKING
 
 from nulz import PRODUCT_SLUG
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+
+if sys.platform == "win32":
+    import winsound
+else:
+    winsound = None
 
 
 SAMPLE_RATE = 22050
@@ -148,7 +156,8 @@ def available_system_sounds(platform: str | None = None) -> tuple[str, ...]:
     if plat == "darwin":
         if MACOS_SOUNDS_DIR.is_dir():
             found = sorted(
-                p.stem for p in MACOS_SOUNDS_DIR.iterdir()
+                p.stem
+                for p in MACOS_SOUNDS_DIR.iterdir()
                 if p.is_file() and p.suffix.lower() in {".aiff", ".aif", ".caf", ".wav"}
             )
             if found:
@@ -158,7 +167,8 @@ def available_system_sounds(platform: str | None = None) -> tuple[str, ...]:
         return tuple(name for name, _fn, _alias in WINDOWS_SYSTEM_SOUNDS)
     if LINUX_SOUNDS_DIR.is_dir():
         found = sorted(
-            p.stem for p in LINUX_SOUNDS_DIR.iterdir()
+            p.stem
+            for p in LINUX_SOUNDS_DIR.iterdir()
             if p.is_file() and p.suffix.lower() in {".oga", ".ogg", ".wav"}
         )
         if found:
@@ -182,12 +192,6 @@ def resolve_system_sound_path(sound_name: str, platform: str | None = None) -> P
     clean = (sound_name or "").strip()
     if not clean:
         return None
-    if plat == "darwin":
-        for ext in (".aiff", ".aif", ".caf", ".wav"):
-            cand = MACOS_SOUNDS_DIR / f"{clean}{ext}"
-            if cand.is_file():
-                return cand
-        return None
     if plat.startswith("win"):
         entry = WINDOWS_SOUND_BY_NAME.get(clean)
         if entry is None:
@@ -195,8 +199,13 @@ def resolve_system_sound_path(sound_name: str, platform: str | None = None) -> P
         windir = Path(os.environ.get("WINDIR", r"C:\Windows"))
         cand = windir / "Media" / entry[0]
         return cand if cand.is_file() else None
-    for ext in (".oga", ".ogg", ".wav"):
-        cand = LINUX_SOUNDS_DIR / f"{clean}{ext}"
+    sounds_dir, exts = (
+        (MACOS_SOUNDS_DIR, (".aiff", ".aif", ".caf", ".wav"))
+        if plat == "darwin"
+        else (LINUX_SOUNDS_DIR, (".oga", ".ogg", ".wav"))
+    )
+    for ext in exts:
+        cand = sounds_dir / f"{clean}{ext}"
         if cand.is_file():
             return cand
     return None
@@ -224,8 +233,10 @@ def synthesize_wav(
             else:
                 env = 1.0
             t = i / sample_rate
-            sig = 0.85 * math.sin(two_pi * freq_hz * t) + 0.15 * math.sin(two_pi * 2.0 * freq_hz * t)
-            val = int(round(amp * env * sig))
+            sig = 0.85 * math.sin(two_pi * freq_hz * t) + 0.15 * math.sin(
+                two_pi * 2.0 * freq_hz * t
+            )
+            val = round(amp * env * sig)
             samples.append(max(-32768, min(32767, val)))
         if pause_ms > 0:
             samples.extend([0] * int(sample_rate * pause_ms / 1000.0))
@@ -322,7 +333,7 @@ class AudioCuePlayer:
             return path
 
     def resolve_choice(self, cue: str, *, override_choice: str | None = None) -> tuple[str, str]:
-        """Resolve effective ``(mode, value)`` for ``cue``: ``('off','') | ('synth',cue) | ('system',name)``."""
+        """Resolve effective ``(mode, value)`` for ``cue``: off, synth, or system sound."""
         choice = (
             override_choice.strip()
             if isinstance(override_choice, str) and override_choice.strip()
@@ -354,9 +365,8 @@ class AudioCuePlayer:
         mode, value = self.resolve_choice(cue, override_choice=override_choice)
         if mode == "off":
             return False
-        if mode == "system":
-            if self._play_system_sound(value):
-                return True
+        if mode == "system" and self._play_system_sound(value):
+            return True
         if sys.platform == "win32":
             return self._play_windows_synth(cue)
         return self._play_unix_file(self._wav_file(cue))
@@ -370,9 +380,7 @@ class AudioCuePlayer:
         return self._play_unix_file(path, volume=0.75)
 
     def _play_windows_system(self, sound_name: str) -> bool:
-        try:
-            import winsound
-        except Exception:
+        if sys.platform != "win32" or winsound is None:
             return False
         path = resolve_system_sound_path(sound_name)
         if path is not None:
@@ -381,9 +389,10 @@ class AudioCuePlayer:
                     str(path),
                     winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT,
                 )
-                return True
-            except Exception:
+            except (OSError, RuntimeError):
                 pass
+            else:
+                return True
         entry = WINDOWS_SOUND_BY_NAME.get(sound_name)
         alias = entry[1] if entry is not None else "SystemDefault"
         try:
@@ -391,41 +400,44 @@ class AudioCuePlayer:
                 alias,
                 winsound.SND_ALIAS | winsound.SND_ASYNC | winsound.SND_NODEFAULT,
             )
-            return True
-        except Exception:
+        except (OSError, RuntimeError):
             return False
+        else:
+            return True
 
     def _play_windows_synth(self, cue: str) -> bool:
+        if sys.platform != "win32" or winsound is None:
+            return False
         raw = self.wav_bytes(cue)
         if raw is None:
             return False
         try:
-            import winsound
-
             winsound.PlaySound(
                 raw,
                 winsound.SND_MEMORY | winsound.SND_ASYNC | winsound.SND_NODEFAULT,
             )
-            return True
-        except Exception:
+        except (OSError, RuntimeError):
             return False
+        else:
+            return True
 
     def _play_unix_file(self, path: Path | None, *, volume: float | None = None) -> bool:
         player = self._unix_player
-        if not player or path is None or not path.is_file():
+        if player is None or not player or path is None or not path.is_file():
             return False
         cmd = [player]
         if sys.platform == "darwin" and volume is not None and Path(player).name == "afplay":
             cmd.extend(["-v", f"{max(0.05, min(1.0, float(volume))):.2f}"])
         cmd.append(str(path))
         try:
-            subprocess.Popen(
+            subprocess.Popen(  # noqa: S603
                 cmd,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 close_fds=True,
             )
-            return True
         except OSError:
             return False
+        else:
+            return True

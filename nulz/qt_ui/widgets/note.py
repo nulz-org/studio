@@ -3,26 +3,29 @@
 from __future__ import annotations
 
 import base64
+import binascii
+import contextlib
+import re
+import uuid
 from dataclasses import replace
 from pathlib import Path
-import re
-from typing import Any
-from urllib.parse import unquote
-import uuid
+from typing import TYPE_CHECKING, Any
 
 from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QSize, Qt, QUrl, Signal
 from PySide6.QtGui import (
     QDesktopServices,
     QDragEnterEvent,
+    QDragMoveEvent,
     QDropEvent,
     QImage,
+    QImageWriter,
     QKeyEvent,
     QMouseEvent,
+    QResizeEvent,
     QTextDocument,
     QTextOption,
 )
 from PySide6.QtWidgets import (
-    QApplication,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -41,8 +44,11 @@ from nulz.qt_ui.agent.markdown_view import (
 )
 from nulz.qt_ui.card_base import WidgetCardBase, WidgetRenderContext
 from nulz.qt_ui.icons import render_icon
-from nulz.qt_ui.theme import DARK_THEME, MONO_CSS, ThemeTokens, scaled_px
-from nulz.workspace import WidgetSpec
+from nulz.qt_ui.theme import MONO_CSS, ThemeTokens, scaled_px
+from nulz.qt_ui.widgets._common import clipboard_image, opt_scrollbar
+
+if TYPE_CHECKING:
+    from nulz.workspace import WidgetSpec
 
 MAX_NOTE_IMAGE_EDGE = 1600
 MAX_NOTE_IMAGES = 24
@@ -68,7 +74,7 @@ def encode_qimage_to_note_entry(
     ba = QByteArray()
     buf = QBuffer(ba)
     buf.open(QIODevice.OpenModeFlag.WriteOnly)
-    ok = scaled.save(buf, "PNG")
+    ok = QImageWriter(buf, QByteArray(b"PNG")).write(scaled)
     buf.close()
     if not ok or ba.isEmpty():
         return None
@@ -131,13 +137,11 @@ class _NoteBrowser(QTextBrowser):
             event.modifiers()
             & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.MetaModifier)
         ):
-            clipboard = QApplication.clipboard()
-            if clipboard is not None and clipboard.mimeData() is not None and clipboard.mimeData().hasImage():
-                img = clipboard.image()
-                if not img.isNull():
-                    self.image_pasted.emit(img)
-                    event.accept()
-                    return
+            img = clipboard_image()
+            if img is not None:
+                self.image_pasted.emit(img)
+                event.accept()
+                return
         super().keyPressEvent(event)
 
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:
@@ -146,7 +150,7 @@ class _NoteBrowser(QTextBrowser):
             return
         super().dragEnterEvent(event)
 
-    def dragMoveEvent(self, event) -> None:
+    def dragMoveEvent(self, event: QDragMoveEvent) -> None:
         if event.mimeData().hasUrls():
             event.acceptProposedAction()
             return
@@ -155,9 +159,7 @@ class _NoteBrowser(QTextBrowser):
     def dropEvent(self, event: QDropEvent) -> None:
         if event.mimeData().hasUrls():
             paths = [
-                Path(url.toLocalFile())
-                for url in event.mimeData().urls()
-                if url.isLocalFile()
+                Path(url.toLocalFile()) for url in event.mimeData().urls() if url.isLocalFile()
             ]
             if paths:
                 self.files_dropped.emit(paths)
@@ -167,7 +169,7 @@ class _NoteBrowser(QTextBrowser):
 
 
 class _NoteEditor(QPlainTextEdit):
-    """Inline Markdown editor supporting Ctrl+Enter finish, Esc cancel/finish, image paste, and drop."""
+    """Inline Markdown editor with Ctrl+Enter/Esc finish, image paste, and file drop."""
 
     finish_requested = Signal()
     image_pasted = Signal(object)  # QImage
@@ -199,13 +201,11 @@ class _NoteEditor(QPlainTextEdit):
         if event.key() == Qt.Key.Key_V and (
             mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.MetaModifier)
         ):
-            clipboard = QApplication.clipboard()
-            if clipboard is not None and clipboard.mimeData() is not None and clipboard.mimeData().hasImage():
-                img = clipboard.image()
-                if not img.isNull():
-                    self.image_pasted.emit(img)
-                    event.accept()
-                    return
+            img = clipboard_image()
+            if img is not None:
+                self.image_pasted.emit(img)
+                event.accept()
+                return
         super().keyPressEvent(event)
 
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:
@@ -214,7 +214,7 @@ class _NoteEditor(QPlainTextEdit):
             return
         super().dragEnterEvent(event)
 
-    def dragMoveEvent(self, event) -> None:
+    def dragMoveEvent(self, event: QDragMoveEvent) -> None:
         if event.mimeData().hasUrls():
             event.acceptProposedAction()
             return
@@ -223,9 +223,7 @@ class _NoteEditor(QPlainTextEdit):
     def dropEvent(self, event: QDropEvent) -> None:
         if event.mimeData().hasUrls():
             paths = [
-                Path(url.toLocalFile())
-                for url in event.mimeData().urls()
-                if url.isLocalFile()
+                Path(url.toLocalFile()) for url in event.mimeData().urls() if url.isLocalFile()
             ]
             if paths:
                 self.files_dropped.emit(paths)
@@ -301,7 +299,7 @@ class NoteWidgetCard(WidgetCardBase):
     def is_editing(self) -> bool:
         return self._editing
 
-    def set_edit_mode(self, editing: bool) -> None:
+    def set_edit_mode(self, editing: bool) -> None:  # noqa: FBT001
         if editing == self._editing:
             return
         self._editing = bool(editing)
@@ -352,7 +350,11 @@ class NoteWidgetCard(WidgetCardBase):
         raw = self.spec.options.get("images")
         if not isinstance(raw, list):
             return []
-        return [dict(item) for item in raw if isinstance(item, dict) and item.get("id") and item.get("data_b64")]
+        return [
+            dict(item)
+            for item in raw
+            if isinstance(item, dict) and item.get("id") and item.get("data_b64")
+        ]
 
     def _rebuild_decoded_images(self) -> None:
         self._decoded_images.clear()
@@ -364,7 +366,9 @@ class NoteWidgetCard(WidgetCardBase):
                 continue
             try:
                 raw_bytes = base64.b64decode(b64)
-            except Exception:
+            except (binascii.Error, ValueError):
+                raw_bytes = b""
+            if not raw_bytes:
                 continue
             qimg = QImage.fromData(raw_bytes)
             if not qimg.isNull():
@@ -393,7 +397,11 @@ class NoteWidgetCard(WidgetCardBase):
         if not entries:
             return
         images = self._current_images()
-        md = self.editor.toPlainText() if self._editing else str(self.spec.options.get("markdown", ""))
+        md = (
+            self.editor.toPlainText()
+            if self._editing
+            else str(self.spec.options.get("markdown", ""))
+        )
         added_refs: list[str] = []
         for entry in entries:
             if len(images) >= MAX_NOTE_IMAGES:
@@ -422,11 +430,7 @@ class NoteWidgetCard(WidgetCardBase):
         )
         if not files:
             return
-        entries = [
-            e
-            for f in files
-            if (e := encode_image_file_to_note_entry(Path(f))) is not None
-        ]
+        entries = [e for f in files if (e := encode_image_file_to_note_entry(Path(f))) is not None]
         self._append_image_entries(entries)
 
     def _on_image_pasted(self, image: QImage) -> None:
@@ -434,7 +438,7 @@ class NoteWidgetCard(WidgetCardBase):
         if entry is not None:
             self._append_image_entries([entry])
 
-    def _on_files_dropped(self, paths: list[Path]) -> None:
+    def _collect_dropped_content(self, paths: list[Path]) -> tuple[list[dict[str, str]], list[str]]:
         img_entries: list[dict[str, str]] = []
         md_chunks: list[str] = []
         for p in paths:
@@ -446,12 +450,18 @@ class NoteWidgetCard(WidgetCardBase):
                 if entry is not None:
                     img_entries.append(entry)
             elif suf in _TEXT_SUFFIXES:
-                try:
+                with contextlib.suppress(OSError):
                     md_chunks.append(p.read_text(encoding="utf-8", errors="replace"))
-                except OSError:
-                    pass
+        return img_entries, md_chunks
+
+    def _on_files_dropped(self, paths: list[Path]) -> None:
+        img_entries, md_chunks = self._collect_dropped_content(paths)
         if md_chunks:
-            cur_md = self.editor.toPlainText() if self._editing else str(self.spec.options.get("markdown", ""))
+            cur_md = (
+                self.editor.toPlainText()
+                if self._editing
+                else str(self.spec.options.get("markdown", ""))
+            )
             joined = "\n\n".join(chunk.strip() for chunk in md_chunks if chunk.strip())
             if joined:
                 next_md = f"{cur_md.rstrip()}\n\n{joined}" if cur_md.strip() else joined
@@ -486,7 +496,7 @@ class NoteWidgetCard(WidgetCardBase):
         if not effective_md.strip():
             self.viewer.setHtml(
                 f'<div style="color:{self._theme.muted};font-size:11px;padding:6px 2px;">'
-                f'Double-click to write Markdown, or drop / paste images here.</div>'
+                "Double-click to write Markdown, or drop / paste images here.</div>"
             )
             return
 
@@ -501,42 +511,47 @@ class NoteWidgetCard(WidgetCardBase):
             image_widths=image_widths,
             interactive_tasks=True,
         )
-        vbar = self.viewer.verticalScrollBar()
+        vbar = opt_scrollbar(self.viewer.verticalScrollBar())
         prev_scroll = vbar.value() if vbar is not None else 0
         self.viewer.setHtml(html_out)
         if vbar is not None:
             vbar.setValue(min(prev_scroll, vbar.maximum()))
 
+    def _toggle_task_link(self, target: str) -> None:
+        try:
+            task_idx = int(target)
+        except ValueError:
+            return
+        cur_md = str(self.spec.options.get("markdown", ""))
+        next_md = toggle_markdown_task(cur_md, task_idx)
+        if next_md != cur_md:
+            self._commit_options(next_md, self._current_images())
+            self._render_preview(force=True)
+
+    def _open_rom_deeplink(self, target: str) -> None:
+        win = self.window()
+        rom_plugin = getattr(win, "rom_plugin", None)
+        if rom_plugin is None:
+            return
+        try:
+            rom_plugin.open_table_widget(target)
+        except (KeyError, LookupError, RuntimeError, ValueError) as error:
+            toasts = getattr(win, "toasts", None)
+            if toasts is not None:
+                toasts.push(f"Cannot open ROM table {target}: {error}")
+
     def _on_link_clicked(self, url: QUrl) -> None:
         scheme, target = decode_deeplink_target(url.toString())
-        win = self.window()
         if scheme == "note-task" and target:
-            try:
-                task_idx = int(target)
-            except ValueError:
-                return
-            cur_md = str(self.spec.options.get("markdown", ""))
-            next_md = toggle_markdown_task(cur_md, task_idx)
-            if next_md != cur_md:
-                self._commit_options(next_md, self._current_images())
-                self._render_preview(force=True)
+            self._toggle_task_link(target)
             return
         if scheme == "rom" and target:
-            rom_plugin = getattr(win, "rom_plugin", None)
-            if rom_plugin is not None:
-                try:
-                    rom_plugin.open_table_widget(target)
-                except Exception as error:
-                    toasts = getattr(win, "toasts", None)
-                    if toasts is not None:
-                        toasts.push(f"Cannot open ROM table {target}: {error}")
+            self._open_rom_deeplink(target)
         elif scheme == "replay" and target:
-            ctrl = getattr(win, "controller", None)
+            ctrl = getattr(self.window(), "controller", None)
             if ctrl is not None and ctrl.player is not None:
-                try:
+                with contextlib.suppress(ValueError):
                     ctrl.replay_seek(float(target), keep_recording=True)
-                except ValueError:
-                    pass
         elif scheme in ("http", "https"):
             QDesktopServices.openUrl(url)
 
@@ -549,16 +564,13 @@ class NoteWidgetCard(WidgetCardBase):
             self._render_preview(force=True)
 
     def apply_theme(self, theme: ThemeTokens) -> None:
-        super().apply_theme(theme)
-        self._sync_header_icons()
-        self._sync_theme_styles()
-        self._render_preview(force=True)
+        self.set_theme(theme)
 
     def render_data(self, ctx: WidgetRenderContext) -> None:
         if ctx.theme.name != self._theme.name:
-            self.apply_theme(ctx.theme)
+            self.set_theme(ctx.theme)
 
-    def resizeEvent(self, event) -> None:
+    def resizeEvent(self, event: QResizeEvent) -> None:
         super().resizeEvent(event)
         if not self._editing:
             self._render_preview()
@@ -572,9 +584,7 @@ class NoteWidgetCard(WidgetCardBase):
     def dropEvent(self, event: QDropEvent) -> None:
         if event.mimeData().hasUrls():
             paths = [
-                Path(url.toLocalFile())
-                for url in event.mimeData().urls()
-                if url.isLocalFile()
+                Path(url.toLocalFile()) for url in event.mimeData().urls() if url.isLocalFile()
             ]
             if paths:
                 self._on_files_dropped(paths)

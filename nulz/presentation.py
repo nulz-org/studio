@@ -4,9 +4,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Mapping
+from typing import TYPE_CHECKING
 
 from nulz.descriptions import DESCRIPTIONS, describe
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 
 @dataclass(frozen=True)
@@ -34,14 +37,16 @@ HERO: tuple[Metric, ...] = (
     Metric("hundred_to_200_s", "100-200 KM/H", "s", 2),
 )
 
-OPTIONAL_HERO_KEYS = frozenset({
-    "manifold_kpa",
-    "intake_air_temp_c",
-    "battery_v",
-    "oil_temp_c",
-    "zero_to_100_s",
-    "hundred_to_200_s",
-})
+OPTIONAL_HERO_KEYS = frozenset(
+    {
+        "manifold_kpa",
+        "intake_air_temp_c",
+        "battery_v",
+        "oil_temp_c",
+        "zero_to_100_s",
+        "hundred_to_200_s",
+    }
+)
 
 TABS: tuple[tuple[str, tuple[str, ...]], ...] = (
     (
@@ -90,11 +95,7 @@ class Presentation:
 
     @property
     def default_hero(self) -> tuple[str, ...]:
-        return tuple(
-            metric.key
-            for metric in self.hero
-            if metric.key not in OPTIONAL_HERO_KEYS
-        )
+        return tuple(metric.key for metric in self.hero if metric.key not in OPTIONAL_HERO_KEYS)
 
     def describe(self, key: str) -> str:
         return self.descriptions.get(key) or describe(key)
@@ -108,14 +109,13 @@ def build(
         (
             tab_name,
             tuple(
-                (panel_title, PANEL_METRICS.get(panel_title, ()))
-                for panel_title in panel_titles
+                (panel_title, PANEL_METRICS.get(panel_title, ())) for panel_title in panel_titles
             ),
         )
         for tab_name, panel_titles in TABS
     )
     merged_descriptions = dict(DESCRIPTIONS)
-    if extra_descriptions:
+    if extra_descriptions is not None:
         for k, v in extra_descriptions.items():
             if k and v:
                 merged_descriptions[str(k)] = str(v)
@@ -129,11 +129,11 @@ def default() -> Presentation:
 
 __all__ = [
     "HERO",
-    "Metric",
     "OPTIONAL_HERO_KEYS",
     "PANEL_METRICS",
-    "Presentation",
     "TABS",
+    "Metric",
+    "Presentation",
     "build",
     "default",
 ]

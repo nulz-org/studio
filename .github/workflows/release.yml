@@ -33,7 +33,7 @@ jobs:
   preflight:
     name: Release preflight
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 20
     permissions:
       contents: read
     outputs:
@@ -51,9 +51,37 @@ jobs:
         with:
           version: "0.12.19"
           python-version: "3.11"
-          enable-cache: false
-      - name: Run hygiene and lock checks
-        run: uv run --no-project python scripts/check_hygiene.py
+          enable-cache: true
+      - name: Sync locked environment
+        run: uv sync --frozen
+      - name: Run hygiene, file limits, and static analysis suite
+        run: make check
+      - name: Verify hash-locked requirements
+        run: uv run --no-project python nulz/package_locks.py --check
+      - name: Run toolkit-free unit tests
+        run: uv run --frozen pytest -q -n auto tests
+      - name: Install headless Qt system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libdbus-1-3 libegl1 libfontconfig1 libgl1 libglib2.0-0t64 libxkbcommon0
+      - name: Create locked Qt environment for Qt typecheck and offscreen tests
+        run: |
+          uv venv --no-config --python 3.11 tmp/qt-test-env
+          uv pip install --no-config --python tmp/qt-test-env/bin/python \
+            --require-hashes --no-deps --only-binary :all: \
+            -r nulz/requirements-qt-test-linux.lock
+          uv pip install --no-config --python tmp/qt-test-env/bin/python "pytest>=8.3,<9"
+      - name: Typecheck Qt UI and Qt tests against locked PySide6 stubs
+        run: |
+          uv run --frozen ty check --python tmp/qt-test-env \
+            nulz/qt_ui qt_tests nulz/plugins/dbc_can/plugin.py nulz/plugins/starter_template/plugin.py
+      - name: Run offscreen Qt tests and startup smoke check
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          tmp/qt-test-env/bin/python -m pytest -q qt_tests
+          tmp/qt-test-env/bin/python -m nulz --smoke-test --expect-qpa offscreen
       - name: Resolve and validate release metadata
         id: meta
         env:
@@ -85,12 +113,14 @@ jobs:
             prerelease="true"
           fi
 
-          echo "sha=${GITHUB_SHA}" >> "${GITHUB_OUTPUT}"
-          echo "version=${version}" >> "${GITHUB_OUTPUT}"
-          echo "slug=${slug}" >> "${GITHUB_OUTPUT}"
-          echo "product_name=${product_name}" >> "${GITHUB_OUTPUT}"
-          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
-          echo "prerelease=${prerelease}" >> "${GITHUB_OUTPUT}"
+          {
+            echo "sha=${GITHUB_SHA}"
+            echo "version=${version}"
+            echo "slug=${slug}"
+            echo "product_name=${product_name}"
+            echo "tag=${tag}"
+            echo "prerelease=${prerelease}"
+          } >> "${GITHUB_OUTPUT}"
 
   package-windows:
     name: Package Windows x64 installer

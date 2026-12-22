@@ -2,18 +2,22 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Callable
+from typing import TYPE_CHECKING, ClassVar
 
-from PySide6.QtCore import QPoint, QSize, Qt, Signal
+from PySide6.QtCore import QEvent, QPoint, QSize, Qt, Signal
 from PySide6.QtGui import (
     QColor,
     QDragEnterEvent,
     QDropEvent,
+    QEnterEvent,
     QFont,
     QMouseEvent,
     QPainter,
+    QPaintEvent,
     QPen,
+    QResizeEvent,
     QWheelEvent,
 )
 from PySide6.QtWidgets import (
@@ -36,10 +40,12 @@ from nulz.qt_ui.theme import (
     DARK_THEME,
     MONO_FONT_FAMILIES,
     ThemeTokens,
-    current_ui_scale,
     scaled_px,
 )
 from nulz.workspace import GRID_COLS, WidgetSpec
+
+if TYPE_CHECKING:
+    from nulz.controller import DashboardController
 
 GRID_MIN_COLS = GRID_COLS
 GRID_MIN_WIDTH_PX = 1060
@@ -56,7 +62,7 @@ QUICK_CLOSE_WIDGET_TYPES = frozenset({"rom3d", "rom2d", "romparams"})
 class _EdgeResizeHandle(QWidget):
     """Thin invisible resize handle along a card edge or corner."""
 
-    _CURSORS = {
+    _CURSORS: ClassVar[dict[str, Qt.CursorShape]] = {
         "l": Qt.CursorShape.SizeHorCursor,
         "r": Qt.CursorShape.SizeHorCursor,
         "t": Qt.CursorShape.SizeVerCursor,
@@ -73,9 +79,13 @@ class _EdgeResizeHandle(QWidget):
         self._edge = edge
         self._active = False
         self.setCursor(self._CURSORS[edge])
-        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, on=True)
 
-    def paintEvent(self, _event) -> None:
+    @property
+    def is_active(self) -> bool:
+        return self._active
+
+    def paintEvent(self, _event: QPaintEvent) -> None:
         return
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
@@ -91,9 +101,7 @@ class _EdgeResizeHandle(QWidget):
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         if self._active:
-            self._card.resize_updated.emit(
-                self._card.spec.id, event.globalPosition().toPoint()
-            )
+            self._card.resize_updated.emit(self._card.spec.id, event.globalPosition().toPoint())
             event.accept()
             return
         super().mouseMoveEvent(event)
@@ -111,14 +119,14 @@ class _EdgeResizeHandle(QWidget):
 class WidgetRenderContext:
     """Data bundle passed to every widget card on each UI paint tick."""
 
-    controller: object
+    controller: DashboardController
     catalog: ChannelCatalog | None
     theme: ThemeTokens
     colors: dict[str, str]
     replay_active: bool
 
 
-def base_metric_value(controller, key: str):
+def base_metric_value(controller: DashboardController, key: str) -> object:
     """Fetch canonical base-unit value for alert evaluation (fallback for test stubs)."""
     try:
         return controller.metric_value(key, convert_units=False)
@@ -126,7 +134,7 @@ def base_metric_value(controller, key: str):
         return controller.metric_value(key)
 
 
-def display_threshold_value(controller, key: str, base_value: float) -> float:
+def display_threshold_value(controller: DashboardController, key: str, base_value: float) -> float:
     """Convert a base-unit threshold or axis limit into active display units."""
     fn = getattr(controller, "convert_display_value", None)
     if callable(fn):
@@ -151,10 +159,12 @@ class _ElidedTitleLabel(QLabel):
         base = super().minimumSizeHint()
         return QSize(min(24, base.width()), base.height())
 
-    def paintEvent(self, _event) -> None:
+    def paintEvent(self, _event: QPaintEvent) -> None:
         painter = QPainter(self)
         painter.setFont(self.font())
-        pen_col = self._color if self._color is not None else self.palette().color(self.foregroundRole())
+        pen_col = (
+            self._color if self._color is not None else self.palette().color(self.foregroundRole())
+        )
         painter.setPen(pen_col)
         rect = self.contentsRect()
         elided = self.fontMetrics().elidedText(
@@ -195,6 +205,7 @@ class WidgetCardBase(QFrame):
         self._is_compact = spec.type in COMPACT_WIDGET_TYPES
         self._card_collapsed = bool(spec.options.get("collapsed", False))
         self._title_accent: str | None = None
+        self._nulz_factory_ref: WidgetFactory | None = None
 
         self.setObjectName("WidgetCard")
         self.setProperty("compact", "true" if self._is_compact else "false")
@@ -206,58 +217,7 @@ class WidgetCardBase(QFrame):
         self._root.setContentsMargins(1, 1, 1, 1)
         self._root.setSpacing(0)
 
-        self._header = QWidget(self)
-        self._header.setObjectName("WidgetHead")
-        self._header.setProperty("compact", "true" if self._is_compact else "false")
-        self._header.setFixedHeight(20 if self._is_compact else 26)
-        self._header.setCursor(Qt.CursorShape.OpenHandCursor)
-
-        hbox = QHBoxLayout(self._header)
-        hbox.setContentsMargins(
-            8 if self._is_compact else 9,
-            0,
-            5,
-            0 if self._is_compact else 1,
-        )
-        hbox.setSpacing(5)
-
-        self._title_label = _ElidedTitleLabel(self._format_title(spec), self._header)
-        hbox.addWidget(self._title_label, 0, Qt.AlignmentFlag.AlignVCenter)
-        hbox.addStretch(1)
-
-        self._collapse_btn = QToolButton(self._header)
-        self._collapse_btn.setObjectName("WidgetMenuBtn")
-        self._collapse_btn.setFixedSize(18, 18)
-        self._collapse_btn.setIconSize(QSize(11, 11))
-        self._collapse_btn.setCursor(Qt.CursorShape.ArrowCursor)
-        self._collapse_btn.setToolTip("Collapse widget")
-        self._collapse_btn.clicked.connect(
-            lambda _c=False: self.collapse_toggled.emit(self.spec.id)
-        )
-        hbox.addWidget(self._collapse_btn, 0, Qt.AlignmentFlag.AlignVCenter)
-
-        self._menu_btn = QToolButton(self._header)
-        self._menu_btn.setObjectName("WidgetMenuBtn")
-        self._menu_btn.setFixedSize(20, 18)
-        self._menu_btn.setIconSize(QSize(14, 14))
-        self._menu_btn.setCursor(Qt.CursorShape.ArrowCursor)
-        self._menu_btn.setToolTip("Widget actions")
-        self._menu_btn.clicked.connect(self._open_context_menu)
-        hbox.addWidget(self._menu_btn, 0, Qt.AlignmentFlag.AlignVCenter)
-
-        self._close_btn: QToolButton | None = None
-        if spec.type in QUICK_CLOSE_WIDGET_TYPES:
-            self._close_btn = QToolButton(self._header)
-            self._close_btn.setObjectName("WidgetMenuBtn")
-            self._close_btn.setFixedSize(18, 18)
-            self._close_btn.setIconSize(QSize(11, 11))
-            self._close_btn.setCursor(Qt.CursorShape.ArrowCursor)
-            self._close_btn.setToolTip("Close widget (Ctrl+W)")
-            self._close_btn.clicked.connect(
-                lambda _c=False: self.quick_close_requested.emit(self.spec.id)
-            )
-            hbox.addWidget(self._close_btn, 0, Qt.AlignmentFlag.AlignVCenter)
-
+        self._header = self._build_header(spec)
         self._root.addWidget(self._header)
 
         self.body = QWidget(self)
@@ -275,6 +235,76 @@ class WidgetCardBase(QFrame):
 
         self._apply_title_style()
         self._apply_collapsed_state()
+
+    def set_factory_ref(self, factory: WidgetFactory | None) -> None:
+        """Record the factory that created this card for live-replacement tracking."""
+        self._nulz_factory_ref = factory
+
+    @property
+    def factory_ref(self) -> WidgetFactory | None:
+        return self._nulz_factory_ref
+
+    @property
+    def header_height(self) -> int:
+        return self._header.height()
+
+    @property
+    def theme(self) -> ThemeTokens:
+        return self._theme
+
+    def _build_header(self, spec: WidgetSpec) -> QWidget:
+        header = QWidget(self)
+        header.setObjectName("WidgetHead")
+        header.setProperty("compact", "true" if self._is_compact else "false")
+        header.setFixedHeight(20 if self._is_compact else 26)
+        header.setCursor(Qt.CursorShape.OpenHandCursor)
+
+        hbox = QHBoxLayout(header)
+        hbox.setContentsMargins(
+            8 if self._is_compact else 9,
+            0,
+            5,
+            0 if self._is_compact else 1,
+        )
+        hbox.setSpacing(5)
+
+        self._title_label = _ElidedTitleLabel(self._format_title(spec), header)
+        hbox.addWidget(self._title_label, 0, Qt.AlignmentFlag.AlignVCenter)
+        hbox.addStretch(1)
+
+        self._collapse_btn = QToolButton(header)
+        self._collapse_btn.setObjectName("WidgetMenuBtn")
+        self._collapse_btn.setFixedSize(18, 18)
+        self._collapse_btn.setIconSize(QSize(11, 11))
+        self._collapse_btn.setCursor(Qt.CursorShape.ArrowCursor)
+        self._collapse_btn.setToolTip("Collapse widget")
+        self._collapse_btn.clicked.connect(
+            lambda _c=False: self.collapse_toggled.emit(self.spec.id)
+        )
+        hbox.addWidget(self._collapse_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._menu_btn = QToolButton(header)
+        self._menu_btn.setObjectName("WidgetMenuBtn")
+        self._menu_btn.setFixedSize(20, 18)
+        self._menu_btn.setIconSize(QSize(14, 14))
+        self._menu_btn.setCursor(Qt.CursorShape.ArrowCursor)
+        self._menu_btn.setToolTip("Widget actions")
+        self._menu_btn.clicked.connect(self._open_context_menu)
+        hbox.addWidget(self._menu_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._close_btn: QToolButton | None = None
+        if spec.type in QUICK_CLOSE_WIDGET_TYPES:
+            self._close_btn = QToolButton(header)
+            self._close_btn.setObjectName("WidgetMenuBtn")
+            self._close_btn.setFixedSize(18, 18)
+            self._close_btn.setIconSize(QSize(11, 11))
+            self._close_btn.setCursor(Qt.CursorShape.ArrowCursor)
+            self._close_btn.setToolTip("Close widget (Ctrl+W)")
+            self._close_btn.clicked.connect(
+                lambda _c=False: self.quick_close_requested.emit(self.spec.id)
+            )
+            hbox.addWidget(self._close_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        return header
 
     @property
     def is_collapsed(self) -> bool:
@@ -303,7 +333,7 @@ class WidgetCardBase(QFrame):
         if self._card_collapsed:
             for edge in ("t", "b", "tl", "tr", "bl", "br"):
                 h = self._resize_handles.get(edge)
-                if h is not None and not h._active:
+                if h is not None and not h.is_active:
                     h.hide()
         self.update()
 
@@ -315,9 +345,7 @@ class WidgetCardBase(QFrame):
         self._header.setFixedHeight(scaled_px(20 if self._is_compact else 26))
         if self._is_compact:
             color = (
-                self._theme.red
-                if self._alert_active
-                else (self._title_accent or self._theme.cyan)
+                self._theme.red if self._alert_active else (self._title_accent or self._theme.cyan)
             )
             font = QFont(MONO_FONT_FAMILIES[0])
             font.setStyleHint(QFont.StyleHint.Monospace)
@@ -356,9 +384,7 @@ class WidgetCardBase(QFrame):
     def _update_title_color_only(self) -> None:
         if self._is_compact:
             color = (
-                self._theme.red
-                if self._alert_active
-                else (self._title_accent or self._theme.cyan)
+                self._theme.red if self._alert_active else (self._title_accent or self._theme.cyan)
             )
         else:
             color = self._theme.red if self._alert_active else self._theme.text
@@ -382,39 +408,7 @@ class WidgetCardBase(QFrame):
         self._apply_title_style()
         self._apply_collapsed_state()
 
-    @property
-    def is_collapsed(self) -> bool:
-        return self._card_collapsed
-
-    def _apply_collapsed_state(self) -> None:
-        self.body.setVisible(not self._card_collapsed)
-        prop_val = "true" if self._card_collapsed else "false"
-        self.setProperty("collapsed", prop_val)
-        self._header.setProperty("collapsed", prop_val)
-        self._header.style().unpolish(self._header)
-        self._header.style().polish(self._header)
-        ico_col = scaled_px(11)
-        self._collapse_btn.setFixedSize(scaled_px(18), scaled_px(18))
-        self._collapse_btn.setIconSize(QSize(ico_col, ico_col))
-        self._collapse_btn.setIcon(
-            render_icon(
-                "right" if self._card_collapsed else "down",
-                self._theme.muted,
-                ico_col,
-            )
-        )
-        self._collapse_btn.setToolTip(
-            "Expand widget" if self._card_collapsed else "Collapse widget"
-        )
-        if self._card_collapsed:
-            for edge in ("t", "b", "tl", "tr", "bl", "br"):
-                h = self._resize_handles.get(edge)
-                if h is not None and not h._active:
-                    h.hide()
-        self.update()
-        self.update()
-
-    def set_selected(self, selected: bool) -> None:
+    def set_selected(self, selected: bool) -> None:  # noqa: FBT001
         if self._selected == selected:
             return
         self._selected = selected
@@ -422,7 +416,7 @@ class WidgetCardBase(QFrame):
         self.style().unpolish(self)
         self.style().polish(self)
 
-    def set_alert_active(self, active: bool) -> None:
+    def set_alert_active(self, active: bool) -> None:  # noqa: FBT001
         if self._alert_active == active:
             return
         self._alert_active = active
@@ -463,8 +457,11 @@ class WidgetCardBase(QFrame):
         menu.addSeparator()
         agent_plugin = getattr(self.window(), "agent_plugin", None)
         if agent_plugin is not None:
+
             def _attach_widget() -> None:
-                from nulz.qt_ui.agent.element_picker import build_widget_attachment
+                from nulz.qt_ui.agent.element_picker import (  # noqa: PLC0415
+                    build_widget_attachment,
+                )
 
                 agent_plugin.attach_to_chat(build_widget_attachment(self))
 
@@ -476,7 +473,7 @@ class WidgetCardBase(QFrame):
         del_act.triggered.connect(lambda: self.remove_requested.emit(self.spec.id))
         menu.exec(self._menu_btn.mapToGlobal(QPoint(0, self._menu_btn.height())))
 
-    def resizeEvent(self, event) -> None:
+    def resizeEvent(self, event: QResizeEvent) -> None:
         super().resizeEvent(event)
         w, h = self.width(), self.height()
         e = 4
@@ -492,27 +489,27 @@ class WidgetCardBase(QFrame):
         for handle in self._resize_handles.values():
             handle.raise_()
 
-    def _set_resize_handles_visible(self, visible: bool) -> None:
+    def _set_resize_handles_visible(self, *, visible: bool) -> None:
         for edge, handle in self._resize_handles.items():
             if visible and self._card_collapsed and edge not in ("l", "r"):
-                if not handle._active and handle.isVisible():
+                if not handle.is_active and handle.isVisible():
                     handle.hide()
                 continue
             if visible:
                 if not handle.isVisible():
                     handle.show()
                     handle.raise_()
-            elif not handle._active and handle.isVisible():
+            elif not handle.is_active and handle.isVisible():
                 handle.hide()
 
-    def enterEvent(self, event) -> None:
+    def enterEvent(self, event: QEnterEvent) -> None:
         super().enterEvent(event)
-        self._set_resize_handles_visible(True)
+        self._set_resize_handles_visible(visible=True)
 
-    def leaveEvent(self, event) -> None:
+    def leaveEvent(self, event: QEvent) -> None:
         super().leaveEvent(event)
-        if not any(h._active for h in self._resize_handles.values()):
-            self._set_resize_handles_visible(False)
+        if not any(h.is_active for h in self._resize_handles.values()):
+            self._set_resize_handles_visible(visible=False)
 
     def wheelEvent(self, event: QWheelEvent) -> None:
         """Keep wheel scroll isolated inside cards that own scrollable content."""
@@ -522,15 +519,13 @@ class WidgetCardBase(QFrame):
             if isinstance(child, QAbstractScrollArea):
                 vbar = child.verticalScrollBar()
                 hbar = child.horizontalScrollBar()
-                if (vbar is not None and vbar.maximum() > vbar.minimum()) or (
-                    hbar is not None and hbar.maximum() > hbar.minimum()
-                ):
+                if vbar.maximum() > vbar.minimum() or hbar.maximum() > hbar.minimum():
                     event.accept()
                     return
             child = child.parentWidget()
         super().wheelEvent(event)
 
-    def paintEvent(self, event) -> None:
+    def paintEvent(self, event: QPaintEvent) -> None:
         super().paintEvent(event)
         if self._card_collapsed:
             return
@@ -557,7 +552,11 @@ class WidgetCardBase(QFrame):
         if event.button() == Qt.MouseButton.LeftButton:
             self.selected_changed.emit(self.spec.id)
             pos = event.position().toPoint()
-            if not self._card_collapsed and pos.x() >= self.width() - 14 and pos.y() >= self.height() - 14:
+            if (
+                not self._card_collapsed
+                and pos.x() >= self.width() - 14
+                and pos.y() >= self.height() - 14
+            ):
                 self._resizing = True
                 self.resize_started.emit(self.spec.id, event.globalPosition().toPoint(), "br")
                 event.accept()
@@ -604,7 +603,7 @@ class WidgetCardBase(QFrame):
 
     def dropEvent(self, event: QDropEvent) -> None:
         if event.mimeData().hasFormat(CHANNEL_MIME_TYPE):
-            raw = bytes(event.mimeData().data(CHANNEL_MIME_TYPE)).decode("utf-8", "ignore")
+            raw = bytes(event.mimeData().data(CHANNEL_MIME_TYPE).data()).decode("utf-8", "ignore")
             if raw:
                 self.channel_dropped.emit(self.spec.id, raw, event.position().toPoint())
                 event.acceptProposedAction()
@@ -671,5 +670,5 @@ class WidgetFactoryRegistry:
     def create(self, spec: WidgetSpec, parent: QWidget | None = None) -> WidgetCardBase:
         factory = self._factories.get(spec.type)
         card = factory(spec, parent) if factory is not None else PlaceholderWidgetCard(spec, parent)
-        card._nulz_factory_ref = factory  # type: ignore[attr-defined]
+        card.set_factory_ref(factory)
         return card

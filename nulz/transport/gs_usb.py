@@ -9,9 +9,14 @@ dependencies) can still import ``nulz.transport``.
 from __future__ import annotations
 
 import logging
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any
 
 from nulz.transport.base import TransportError
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from nulz_gsusb import GsUsbFrame as _RealGsUsbFrame
 
 try:
     import nulz_gsusb as _gs
@@ -49,8 +54,57 @@ if _gs is not None:
     ensure_pyusb_libusb_backend = _gs.ensure_pyusb_libusb_backend
     find_gs_usb_devices = _gs.find_gs_usb_devices
     read_usb_product_safe = _gs.read_usb_product_safe
-    _BaseNativeGsUsbBus: type = _gs.NativeGsUsbBus
     _GsUsbError: type[Exception] = _gs.GsUsbError
+
+    class NativeGsUsbBus(_gs.NativeGsUsbBus):
+        """``nulz_gsusb.NativeGsUsbBus`` raising ``TransportError`` on USB/CAN failures."""
+
+        def __init__(
+            self,
+            *args: Any,  # noqa: ANN401
+            find_fn: Callable[..., list[Any]] | None = None,
+            **kwargs: Any,  # noqa: ANN401
+        ) -> None:
+            if find_fn is None and kwargs.get("device") is None:
+                find_fn = find_gs_usb_devices
+            try:
+                super().__init__(*args, find_fn=find_fn, **kwargs)
+            except _GsUsbError as exc:
+                raise TransportError(str(exc)) from exc
+
+        def _recover_ep1_after_timeout(self) -> None:
+            try:
+                super()._recover_ep1_after_timeout()
+            except _GsUsbError as exc:
+                raise TransportError(str(exc)) from exc
+
+        def send_frame(  # noqa: PLR0913
+            self,
+            can_id: int,
+            data: bytes,
+            *,
+            is_extended_id: bool = False,
+            is_remote_frame: bool = False,
+            is_error_frame: bool = False,
+            timeout_s: float | None = 1.0,
+        ) -> None:
+            try:
+                super().send_frame(
+                    can_id,
+                    data,
+                    is_extended_id=is_extended_id,
+                    is_remote_frame=is_remote_frame,
+                    is_error_frame=is_error_frame,
+                    timeout_s=timeout_s,
+                )
+            except _GsUsbError as exc:
+                raise TransportError(str(exc)) from exc
+
+        def recv(self, timeout: float | None = None) -> _RealGsUsbFrame | None:
+            try:
+                return super().recv(timeout=timeout)
+            except _GsUsbError as exc:
+                raise TransportError(str(exc)) from exc
 else:  # pragma: no cover - minimal Qt-only environments
     CAN_EFF_FLAG = 0x80000000
     CAN_EFF_MASK = 0x1FFFFFFF
@@ -86,27 +140,25 @@ else:  # pragma: no cover - minimal Qt-only environments
     class _GsUsbError(RuntimeError):
         pass
 
-    class _BaseNativeGsUsbBus:
-        def __init__(self, *args: Any, **kwargs: Any) -> None:
+    class NativeGsUsbBus:  # type: ignore[no-redef]
+        def __init__(self, *args: Any, **kwargs: Any) -> None:  # noqa: ANN401
+            _ = (args, kwargs)
             raise TransportError("nulz-gsusb is not installed")
 
     def ensure_pyusb_libusb_backend() -> bool:
         return False
 
     def find_gs_usb_devices(*, bus: int | None = None, address: int | None = None) -> list[Any]:
+        _ = (bus, address)
         raise TransportError("nulz-gsusb is not installed")
 
-    def ctrl_transfer_bounded(*args: Any, **kwargs: Any) -> Any:
+    def ctrl_transfer_bounded(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+        _ = (args, kwargs)
         raise TransportError("nulz-gsusb is not installed")
 
-    def read_usb_product_safe(*args: Any, **kwargs: Any) -> tuple[str, bool]:
+    def read_usb_product_safe(*args: Any, **kwargs: Any) -> tuple[str, bool]:  # noqa: ANN401
+        _ = (args, kwargs)
         return "", False
-
-
-def _require_gs() -> Any:
-    if _gs is None:
-        raise TransportError("nulz-gsusb is not installed")
-    return _gs
 
 
 def candidate_gs_usb_devices(
@@ -117,9 +169,10 @@ def candidate_gs_usb_devices(
     find_fn: Callable[..., list[Any]] | None = None,
 ) -> tuple[list[Any], int]:
     """Resolve ``channel`` into ``(devices, target_live_index)`` using ``TransportError``."""
-    gs = _require_gs()
+    if _gs is None:
+        raise TransportError("nulz-gsusb is not installed")
     try:
-        return gs.candidate_gs_usb_devices(
+        return _gs.candidate_gs_usb_devices(
             channel,
             bus=bus,
             address=address,
@@ -129,7 +182,7 @@ def candidate_gs_usb_devices(
         raise TransportError(str(exc)) from exc
 
 
-def compute_gs_usb_bittiming(
+def compute_gs_usb_bittiming(  # noqa: PLR0913
     fclk_can: int,
     bitrate: int,
     *,
@@ -144,9 +197,10 @@ def compute_gs_usb_bittiming(
     target_sample_point: float = 0.875,
 ) -> tuple[int, int, int, int, int]:
     """Compute ``(prop_seg, phase_seg1, phase_seg2, sjw, brp)`` using ``TransportError``."""
-    gs = _require_gs()
+    if _gs is None:
+        raise TransportError("nulz-gsusb is not installed")
     try:
-        return gs.compute_gs_usb_bittiming(
+        return _gs.compute_gs_usb_bittiming(
             fclk_can,
             bitrate,
             tseg1_min=tseg1_min,
@@ -161,53 +215,6 @@ def compute_gs_usb_bittiming(
         )
     except _GsUsbError as exc:
         raise TransportError(str(exc)) from exc
-
-
-class NativeGsUsbBus(_BaseNativeGsUsbBus):  # type: ignore[valid-type, misc]
-    """``nulz_gsusb.NativeGsUsbBus`` raising ``TransportError`` on USB/CAN failures."""
-
-    def __init__(self, *args: Any, find_fn: Callable[..., list[Any]] | None = None, **kwargs: Any) -> None:
-        _require_gs()
-        if find_fn is None and kwargs.get("device") is None:
-            find_fn = find_gs_usb_devices
-        try:
-            super().__init__(*args, find_fn=find_fn, **kwargs)
-        except _GsUsbError as exc:
-            raise TransportError(str(exc)) from exc
-
-    def _recover_ep1_after_timeout(self) -> None:
-        try:
-            super()._recover_ep1_after_timeout()
-        except _GsUsbError as exc:
-            raise TransportError(str(exc)) from exc
-
-    def send_frame(
-        self,
-        can_id: int,
-        data: bytes,
-        *,
-        is_extended_id: bool = False,
-        is_remote_frame: bool = False,
-        is_error_frame: bool = False,
-        timeout_s: float | None = 1.0,
-    ) -> None:
-        try:
-            super().send_frame(
-                can_id,
-                data,
-                is_extended_id=is_extended_id,
-                is_remote_frame=is_remote_frame,
-                is_error_frame=is_error_frame,
-                timeout_s=timeout_s,
-            )
-        except _GsUsbError as exc:
-            raise TransportError(str(exc)) from exc
-
-    def recv(self, timeout: float | None = None) -> GsUsbFrame | None:
-        try:
-            return super().recv(timeout=timeout)
-        except _GsUsbError as exc:
-            raise TransportError(str(exc)) from exc
 
 
 __all__ = [

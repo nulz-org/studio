@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 import re
 import threading
-import time
-from typing import Any
+from typing import IO, TYPE_CHECKING, Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -19,6 +17,10 @@ from nulz.agent.cli_discovery import (
 )
 from nulz.agent.types import ContextUsage, ModelOption
 
+if TYPE_CHECKING:
+    import subprocess
+    from pathlib import Path
+
 _URL_RE = re.compile(r"https?://(?:127\.0\.0\.1|localhost):\d+")
 
 
@@ -26,9 +28,9 @@ class OpenCodeHttpHelper:
     """Manages an optional loopback ``opencode serve`` process for models, context, and compact."""
 
     def __init__(self, *, base_url: str | None = None) -> None:
-        self._explicit_url = base_url.rstrip("/") if base_url else None
+        self._explicit_url = base_url.rstrip("/") if (base_url is not None and base_url) else None
         self._lock = threading.Lock()
-        self._proc = None
+        self._proc: subprocess.Popen[bytes] | None = None
         self._url: str | None = self._explicit_url
 
     @property
@@ -45,20 +47,23 @@ class OpenCodeHttpHelper:
         timeout_s: float = 10.0,
     ) -> str | None:
         with self._lock:
-            if self._explicit_url:
+            if self._explicit_url is not None and self._explicit_url:
                 return self._explicit_url
-            if self._proc is not None and self._proc.poll() is None and self._url:
+            if (
+                self._proc is not None
+                and self._proc.poll() is None
+                and self._url is not None
+                and self._url
+            ):
                 return self._url
             self._close_locked()
-            cmd = build_cli_command(
-                binary, ["serve", "--hostname", "127.0.0.1", "--port", "0"]
-            )
+            cmd = build_cli_command(binary, ["serve", "--hostname", "127.0.0.1", "--port", "0"])
             env = build_subprocess_env(extra_env=extra_env)
             proc = spawn_cli_process(cmd, cwd=cwd, env=env)
             found_url: list[str] = []
             ready = threading.Event()
 
-            def _scan(stream) -> None:
+            def _scan(stream: IO[bytes] | None) -> None:
                 if stream is None:
                     return
                 for raw in stream:
@@ -86,19 +91,15 @@ class OpenCodeHttpHelper:
         timeout_s: float = 10.0,
     ) -> tuple[int, Any]:
         url = self.base_url
-        if not url:
+        if url is None or not url:
             return 0, None
-        data = (
-            json.dumps(body, ensure_ascii=False).encode("utf-8")
-            if body is not None
-            else None
-        )
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
         headers = {"Accept": "application/json"}
         if data is not None:
             headers["Content-Type"] = "application/json"
-        req = Request(f"{url}{path}", data=data, method=method, headers=headers)
+        req = Request(f"{url}{path}", data=data, method=method, headers=headers)  # noqa: S310
         try:
-            with urlopen(req, timeout=timeout_s) as resp:
+            with urlopen(req, timeout=timeout_s) as resp:  # noqa: S310
                 raw = resp.read().decode("utf-8", errors="replace").strip()
                 return resp.status, (json.loads(raw) if raw else {})
         except HTTPError as err:
@@ -106,71 +107,95 @@ class OpenCodeHttpHelper:
         except (URLError, OSError, ValueError):
             return 0, None
 
-    def list_models(self) -> tuple[list[ModelOption], str]:
-        """Query v2 ``/api/model`` or v1 ``/provider`` + ``/config`` for OpenCode models."""
-        models: list[ModelOption] = []
-        default_model = ""
-
-        # Try v2 first
+    def _list_models_v2(self) -> tuple[list[ModelOption], str]:
         status, doc = self._http_json("GET", "/api/model")
-        if status == 200 and isinstance(doc, (dict, list)):
-            items = doc.get("models") if isinstance(doc, dict) else doc
-            if isinstance(doc, dict) and doc.get("default"):
-                default_model = str(doc["default"])
-            if isinstance(items, list):
-                for item in items:
-                    if not isinstance(item, dict):
-                        continue
-                    mid = str(item.get("id") or "").strip()
-                    if not mid:
-                        continue
-                    ctx = item.get("contextWindow") or item.get("context_window") or (item.get("limit") or {}).get("context")
-                    models.append(
-                        ModelOption(
-                            id=mid,
-                            name=str(item.get("name") or mid),
-                            context_window=int(ctx) if isinstance(ctx, (int, float)) and ctx > 0 else None,
-                        )
+        if status != 200 or not isinstance(doc, (dict, list)):
+            return [], ""
+        items = doc.get("models") if isinstance(doc, dict) else doc
+        default_model = str(doc["default"]) if isinstance(doc, dict) and doc.get("default") else ""
+        models: list[ModelOption] = []
+        if isinstance(items, list):
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                mid = str(item.get("id") or "").strip()
+                if not mid:
+                    continue
+                limit_tbl = item.get("limit") if isinstance(item.get("limit"), dict) else {}
+                ctx = (
+                    item.get("contextWindow")
+                    or item.get("context_window")
+                    or limit_tbl.get("context")
+                )
+                models.append(
+                    ModelOption(
+                        id=mid,
+                        name=str(item.get("name") or mid),
+                        context_window=(
+                            int(ctx) if isinstance(ctx, (int, float)) and ctx > 0 else None
+                        ),
                     )
-            if models:
-                return models, default_model or models[0].id
+                )
+        return models, default_model
 
-        # Fallback to v1 /provider + /config
+    def _list_models_v1(self) -> tuple[list[ModelOption], str]:
         st_p, prov_doc = self._http_json("GET", "/provider")
         st_c, cfg_doc = self._http_json("GET", "/config")
-        if st_c == 200 and isinstance(cfg_doc, dict) and cfg_doc.get("model"):
-            default_model = str(cfg_doc["model"])
-        if st_p == 200 and isinstance(prov_doc, dict):
-            providers = prov_doc.get("all") or prov_doc.get("providers") or []
-            if isinstance(providers, list):
-                for prov in providers:
-                    if not isinstance(prov, dict):
-                        continue
-                    pid = str(prov.get("id") or "").strip()
-                    p_models = prov.get("models") or {}
-                    iterable = p_models.values() if isinstance(p_models, dict) else (p_models if isinstance(p_models, list) else [])
-                    for item in iterable:
-                        if not isinstance(item, dict):
-                            continue
-                        raw_mid = str(item.get("id") or "").strip()
-                        if not raw_mid:
-                            continue
-                        full_id = f"{pid}/{raw_mid}" if pid and "/" not in raw_mid else raw_mid
-                        ctx = (item.get("limit") or {}).get("context") or item.get("contextWindow")
-                        models.append(
-                            ModelOption(
-                                id=full_id,
-                                name=str(item.get("name") or full_id),
-                                context_window=int(ctx) if isinstance(ctx, (int, float)) and ctx > 0 else None,
-                            )
-                        )
+        default_model = (
+            str(cfg_doc["model"])
+            if st_c == 200 and isinstance(cfg_doc, dict) and cfg_doc.get("model")
+            else ""
+        )
+        models: list[ModelOption] = []
+        if st_p != 200 or not isinstance(prov_doc, dict):
+            return models, default_model
+        providers = prov_doc.get("all") or prov_doc.get("providers") or []
+        if not isinstance(providers, list):
+            return models, default_model
+        for prov in providers:
+            if not isinstance(prov, dict):
+                continue
+            pid = str(prov.get("id") or "").strip()
+            p_models = prov.get("models") or {}
+            iterable = (
+                p_models.values()
+                if isinstance(p_models, dict)
+                else (p_models if isinstance(p_models, list) else [])
+            )
+            for item in iterable:
+                if not isinstance(item, dict):
+                    continue
+                raw_mid = str(item.get("id") or "").strip()
+                if not raw_mid:
+                    continue
+                full_id = f"{pid}/{raw_mid}" if pid and "/" not in raw_mid else raw_mid
+                limit_tbl = item.get("limit") if isinstance(item.get("limit"), dict) else {}
+                ctx = limit_tbl.get("context") or item.get("contextWindow")
+                models.append(
+                    ModelOption(
+                        id=full_id,
+                        name=str(item.get("name") or full_id),
+                        context_window=(
+                            int(ctx) if isinstance(ctx, (int, float)) and ctx > 0 else None
+                        ),
+                    )
+                )
+        return models, default_model
+
+    def list_models(self) -> tuple[list[ModelOption], str]:
+        """Query v2 ``/api/model`` or v1 ``/provider`` + ``/config`` for OpenCode models."""
+        models, default_model = self._list_models_v2()
+        if models:
+            return models, default_model or models[0].id
+        models, default_model = self._list_models_v1()
         if not default_model and models:
             default_model = models[0].id
         return models, default_model
 
     def get_context_usage(self, session_id: str) -> ContextUsage | None:
         """Query v2 ``/api/session/:id/context`` or v1 ``/session/:id/message``."""
-        if not session_id or not self.base_url:
+        base = self.base_url
+        if not session_id or base is None or not base:
             return None
         st, doc = self._http_json("GET", f"/api/session/{session_id}/context")
         if st == 200 and isinstance(doc, dict):
@@ -191,12 +216,14 @@ class OpenCodeHttpHelper:
             for item in reversed(msgs):
                 if not isinstance(item, dict):
                     continue
-                info = item.get("info") if isinstance(item.get("info"), dict) else item
+                raw_info = item.get("info")
+                info: dict[str, Any] = raw_info if isinstance(raw_info, dict) else item
                 tokens = info.get("tokens")
                 if isinstance(tokens, dict):
                     inp = int(tokens.get("input", 0) or 0)
                     out = int(tokens.get("output", 0) or 0)
-                    cache = tokens.get("cache") if isinstance(tokens.get("cache"), dict) else {}
+                    raw_cache = tokens.get("cache")
+                    cache: dict[str, Any] = raw_cache if isinstance(raw_cache, dict) else {}
                     cached = int(cache.get("read", 0) or 0)
                     window = int(info.get("contextWindow", tokens.get("limit", 0)) or 0)
                     return ContextUsage(
@@ -211,7 +238,8 @@ class OpenCodeHttpHelper:
 
     def compact(self, session_id: str) -> tuple[bool, str]:
         """Trigger OpenCode compaction via v2 ``/compact`` + ``/wait`` or v1 ``/summarize``."""
-        if not session_id or not self.base_url:
+        base = self.base_url
+        if not session_id or base is None or not base:
             return False, "OpenCode HTTP sidecar is not running."
         st2, _ = self._http_json("POST", f"/api/session/{session_id}/compact", {}, timeout_s=30.0)
         if st2 in (200, 202, 204):
@@ -226,7 +254,7 @@ class OpenCodeHttpHelper:
         if self._proc is not None:
             terminate_process_tree(self._proc)
             self._proc = None
-        if not self._explicit_url:
+        if self._explicit_url is None or not self._explicit_url:
             self._url = None
 
     def close(self) -> None:

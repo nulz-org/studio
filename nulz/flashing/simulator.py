@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import hashlib
-from typing import Any, Callable, Sequence
+from typing import TYPE_CHECKING, Any
 
 from nulz.flashing.types import FlashCapabilities, FlashEcuIdentity
 from nulz.plugins.api import FlashResult
 
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
+
 
 class SimulatedFlashProvider:
-    """In-memory ECU flash simulator supporting read, verify, block write, fault injection, and recovery."""
+    """In-memory ECU flash simulator for read, verify, block write, faults, and recovery."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         initial_rom: bytes | bytearray,
         *,
@@ -65,10 +68,13 @@ class SimulatedFlashProvider:
             supported_transports=("simulated",),
             expected_rom_sizes=(len(self._memory),),
             block_size=self.block_size,
-            notes="Deterministic in-memory simulator for automated tests and workflow verification.",
+            notes=(
+                "Deterministic in-memory simulator for automated tests and workflow verification."
+            ),
         )
 
-    def identify_ecu(self, connection: Any = None) -> FlashEcuIdentity:
+    def identify_ecu(self, connection: Any = None) -> FlashEcuIdentity:  # noqa: ANN401
+        _ = connection
         return FlashEcuIdentity(
             ecu_id=self.ecu_id,
             rom_id=self.rom_id,
@@ -79,15 +85,17 @@ class SimulatedFlashProvider:
             in_bootloader=self.corrupted,
         )
 
-    def read_battery_voltage(self, connection: Any = None) -> float | None:
+    def read_battery_voltage(self, connection: Any = None) -> float | None:  # noqa: ANN401
+        _ = connection
         return self.battery_voltage
 
     def read_rom(
         self,
-        connection: Any,
+        connection: Any,  # noqa: ANN401
         *,
         on_progress: Callable[[int, int], None] | None = None,
     ) -> bytes:
+        _ = connection
         self.read_calls += 1
         total = len(self._memory)
         out = bytearray()
@@ -98,32 +106,50 @@ class SimulatedFlashProvider:
                 on_progress(end, total)
         return bytes(out)
 
+    def _validate_write_blocks(
+        self,
+        image: bytes,
+        blocks: Sequence[int],
+        *,
+        confirmed: bool,
+    ) -> tuple[tuple[int, ...] | None, FlashResult | None]:
+        if not confirmed:
+            return None, FlashResult(
+                ok=False, detail="write_blocks rejected: confirmed=True required"
+            )
+        if not image:
+            return None, FlashResult(ok=False, detail="write_blocks rejected: image is empty")
+        if len(image) != len(self._memory):
+            return None, FlashResult(
+                ok=False,
+                detail=(
+                    f"image size {len(image)} does not match "
+                    f"simulated flash size {len(self._memory)}"
+                ),
+            )
+        block_list = tuple(sorted({int(b) for b in blocks}))
+        if not block_list:
+            return None, FlashResult(ok=False, detail="write_blocks rejected: block list is empty")
+        if any(b < 0 or (b * self.block_size) >= len(image) for b in block_list):
+            return None, FlashResult(
+                ok=False,
+                detail=f"write_blocks rejected: out-of-range block index in {block_list!r}",
+            )
+        return block_list, None
+
     def write_blocks(
         self,
-        connection: Any,
+        connection: Any,  # noqa: ANN401
         image: bytes,
         blocks: Sequence[int],
         *,
         confirmed: bool = False,
         on_progress: Callable[[int, int], None] | None = None,
     ) -> FlashResult:
-        if not confirmed:
-            return FlashResult(ok=False, detail="write_blocks rejected: confirmed=True required")
-        if not image:
-            return FlashResult(ok=False, detail="write_blocks rejected: image is empty")
-        if len(image) != len(self._memory):
-            return FlashResult(
-                ok=False,
-                detail=f"image size {len(image)} does not match simulated flash size {len(self._memory)}",
-            )
-        block_list = tuple(sorted({int(b) for b in blocks}))
-        if not block_list:
-            return FlashResult(ok=False, detail="write_blocks rejected: block list is empty")
-        if any(b < 0 or (b * self.block_size) >= len(image) for b in block_list):
-            return FlashResult(
-                ok=False,
-                detail=f"write_blocks rejected: out-of-range block index in {block_list!r}",
-            )
+        _ = connection
+        block_list, err_res = self._validate_write_blocks(image, blocks, confirmed=confirmed)
+        if err_res is not None or block_list is None:
+            return err_res or FlashResult(ok=False, detail="write_blocks validation failed")
         self.write_calls += 1
         total = len(image)
         written_bytes = 0
@@ -143,7 +169,10 @@ class SimulatedFlashProvider:
                     return FlashResult(
                         ok=False,
                         bytes_transferred=written_bytes,
-                        detail=f"simulated write fault at block {blk} (ECU flash corrupted; recovery required)",
+                        detail=(
+                            f"simulated write fault at block {blk} "
+                            "(ECU flash corrupted; recovery required)"
+                        ),
                     )
                 self._memory[start:end] = image[start:end]
                 modified = True
@@ -167,7 +196,7 @@ class SimulatedFlashProvider:
 
     def write_rom(
         self,
-        connection: Any,
+        connection: Any,  # noqa: ANN401
         image: bytes,
         *,
         confirmed: bool = False,
@@ -184,12 +213,13 @@ class SimulatedFlashProvider:
 
     def recover_ecu(
         self,
-        connection: Any,
+        connection: Any,  # noqa: ANN401
         backup_image: bytes,
         *,
         confirmed: bool = False,
         on_progress: Callable[[int, int], None] | None = None,
     ) -> FlashResult:
+        _ = connection
         if not confirmed:
             return FlashResult(ok=False, detail="recover_ecu rejected: confirmed=True required")
         if len(backup_image) != len(self._memory):
@@ -214,11 +244,12 @@ class SimulatedFlashProvider:
 
     def verify_rom(
         self,
-        connection: Any,
+        connection: Any,  # noqa: ANN401
         image: bytes,
         *,
         on_progress: Callable[[int, int], None] | None = None,
     ) -> FlashResult:
+        _ = connection
         if self.fail_verify:
             return FlashResult(ok=False, detail="simulated verification failure")
         total = len(self._memory)

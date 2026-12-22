@@ -1,13 +1,18 @@
-"""python-can multi-interface CAN TransportProvider (PCAN, SocketCAN, slcan, gs_usb, Kvaser, Vector, virtual)."""
+"""python-can multi-interface CAN TransportProvider.
+
+Supports PCAN, SocketCAN, slcan, gs_usb, Kvaser, Vector, and virtual backends.
+"""
 
 from __future__ import annotations
 
-from pathlib import Path
+import contextlib
 import sys
 import time
-from typing import Any, Callable
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from nulz.model import DEFAULT_BITRATE, FrameRecord
+from nulz.transport import gs_usb as _gs_usb_mod
 from nulz.transport.base import (
     DiscoveredDevice,
     TransportCapabilities,
@@ -17,6 +22,9 @@ from nulz.transport.base import (
     TransportOptionSpec,
     TransportProvider,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 SUPPORTED_PYTHON_CAN_INTERFACES: tuple[str, ...] = (
     "pcan",
@@ -40,10 +48,16 @@ _TRANSIENT_PCAN_MARKERS: tuple[str, ...] = (
     "BUSWARNING",
 )
 
+_SLCAN_DEFAULT_CHANNEL = (
+    "COM3"
+    if sys.platform == "win32"
+    else ("/dev/cu.usbmodem0" if sys.platform == "darwin" else "/dev/ttyACM0")
+)
+
 _INTERFACE_DEFAULT_CHANNELS: dict[str, str] = {
     "pcan": "PCAN_USBBUS1",
     "socketcan": "can0",
-    "slcan": "COM3" if sys.platform == "win32" else ("/dev/cu.usbmodem0" if sys.platform == "darwin" else "/dev/ttyACM0"),
+    "slcan": _SLCAN_DEFAULT_CHANNEL,
     "gs_usb": "0",
     "kvaser": "0",
     "vector": "0",
@@ -59,7 +73,10 @@ def is_transient_pcan_error(error: Exception) -> bool:
 
 def reset_pcan_channel(channel: str) -> None:
     """Explicitly uninitialize a PCAN-Basic handle before/after opening (MacCAN safety)."""
-    from can.interfaces.pcan.basic import PCANBasic, PCAN_CHANNEL_NAMES
+    from can.interfaces.pcan.basic import (  # noqa: PLC0415  # ty: ignore[import-not-found]
+        PCAN_CHANNEL_NAMES,
+        PCANBasic,
+    )
 
     normalized = channel.strip().upper()
     try:
@@ -71,9 +88,7 @@ def reset_pcan_channel(channel: str) -> None:
 
 def ensure_pyusb_libusb_backend() -> bool:
     """Wire bundled ``libusb_package`` into ``pyusb``'s ``libusb1`` backend when installed."""
-    from nulz.transport.gs_usb import ensure_pyusb_libusb_backend as _ensure
-
-    return _ensure()
+    return _gs_usb_mod.ensure_pyusb_libusb_backend()
 
 
 _HARDWARE_LISTEN_ONLY_INTERFACES: frozenset[str] = frozenset(
@@ -81,7 +96,7 @@ _HARDWARE_LISTEN_ONLY_INTERFACES: frozenset[str] = frozenset(
 )
 
 
-def _normalize_channel_for_interface(interface: str, channel: str) -> Any:
+def _normalize_channel_for_interface(interface: str, channel: str) -> int | str:
     cleaned = channel.strip()
     if interface in ("gs_usb", "kvaser", "vector"):
         try:
@@ -102,17 +117,21 @@ def format_gs_usb_label(product: str, channel: str) -> str:
     return f"{prod} ({ch})"
 
 
+def _dispose_usb_device(dev: Any) -> None:  # noqa: ANN401
+    with contextlib.suppress(Exception):
+        import usb.util  # noqa: PLC0415
+
+        usb.util.dispose_resources(dev)
+
+
 def resolve_channel_display_name(interface: str, channel: str) -> str:
-    """Resolve a friendly display label for ``gs_usb`` channels (e.g. ``canable F072 gs_usb (128:5)``)."""
+    """Resolve a friendly display label for ``gs_usb`` channels (e.g. ``canable (128:5)``)."""
     ch = str(channel or "").strip()
     if not ch or (interface or "").strip().lower() != "gs_usb":
         return ch
-    try:
+    with contextlib.suppress(Exception):
         ensure_pyusb_libusb_backend()
-        from nulz.transport.gs_usb import find_gs_usb_devices, read_usb_product_safe
-        import usb.util
-
-        for idx, dev in enumerate(find_gs_usb_devices()):
+        for idx, dev in enumerate(_gs_usb_mod.find_gs_usb_devices()):
             hung = False
             try:
                 bus_val = getattr(dev, "bus", None)
@@ -124,21 +143,56 @@ def resolve_channel_display_name(interface: str, channel: str) -> str:
                 )
                 if dev_ch != ch and str(idx) != ch:
                     continue
-                prod, hung = read_usb_product_safe(dev, timeout_ms=200)
+                prod, hung = _gs_usb_mod.read_usb_product_safe(dev, timeout_ms=200)
                 if prod:
                     return format_gs_usb_label(prod, ch)
             finally:
                 if not hung:
-                    try:
-                        usb.util.dispose_resources(dev)
-                    except Exception:
-                        pass
-    except Exception:
-        pass
+                    _dispose_usb_device(dev)
     return ch
 
 
-def _build_python_can_kwargs(config: TransportConfig, can_module: Any) -> dict[str, Any]:
+def _apply_gs_usb_kwargs(
+    config: TransportConfig, channel: int | str, kwargs: dict[str, Any]
+) -> None:
+    kwargs["bitrate"] = int(config.bitrate)
+    bus_idx = config.option("bus")
+    addr_idx = config.option("address")
+    if bus_idx is None and addr_idx is None and isinstance(channel, str) and ":" in channel:
+        parts = channel.split(":", 1)
+        try:
+            bus_idx = int(parts[0].strip(), 0)
+            addr_idx = int(parts[1].strip(), 0)
+        except ValueError:
+            bus_idx = None
+            addr_idx = None
+        else:
+            kwargs["channel"] = 0
+    if bus_idx is not None:
+        kwargs["bus"] = int(bus_idx)
+    if addr_idx is not None:
+        kwargs["address"] = int(addr_idx)
+
+
+def _apply_slcan_or_vector_kwargs(
+    iface: str, config: TransportConfig, kwargs: dict[str, Any]
+) -> None:
+    kwargs["bitrate"] = int(config.bitrate)
+    kwargs["listen_only"] = bool(config.listen_only)
+    if iface == "slcan":
+        tty_baud = config.option("tty_baudrate")
+        if tty_baud is not None:
+            kwargs["tty_baudrate"] = int(tty_baud)
+    elif iface == "vector":
+        app_name = config.option("app_name")
+        if app_name:
+            kwargs["app_name"] = str(app_name)
+
+
+def _build_python_can_kwargs(
+    config: TransportConfig,
+    can_module: Any,  # noqa: ANN401
+) -> dict[str, Any]:
     iface = (config.interface or "pcan").strip().lower()
     channel = _normalize_channel_for_interface(iface, config.channel)
     kwargs: dict[str, Any] = {
@@ -156,40 +210,14 @@ def _build_python_can_kwargs(config: TransportConfig, can_module: Any) -> dict[s
     elif iface == "socketcan":
         # SocketCAN bitrate and listen-only are configured at the OS netlink level (ip link).
         kwargs["can_filters"] = None
-    elif iface == "slcan":
-        kwargs["bitrate"] = int(config.bitrate)
-        kwargs["listen_only"] = bool(config.listen_only)
-        tty_baud = config.option("tty_baudrate")
-        if tty_baud is not None:
-            kwargs["tty_baudrate"] = int(tty_baud)
+    elif iface in ("slcan", "vector"):
+        _apply_slcan_or_vector_kwargs(iface, config, kwargs)
     elif iface == "gs_usb":
-        kwargs["bitrate"] = int(config.bitrate)
-        bus_idx = config.option("bus")
-        addr_idx = config.option("address")
-        if bus_idx is None and addr_idx is None and isinstance(channel, str) and ":" in channel:
-            parts = channel.split(":", 1)
-            try:
-                bus_idx = int(parts[0].strip(), 0)
-                addr_idx = int(parts[1].strip(), 0)
-            except ValueError:
-                bus_idx = None
-                addr_idx = None
-            else:
-                kwargs["channel"] = 0
-        if bus_idx is not None:
-            kwargs["bus"] = int(bus_idx)
-        if addr_idx is not None:
-            kwargs["address"] = int(addr_idx)
+        _apply_gs_usb_kwargs(config, channel, kwargs)
     elif iface == "kvaser":
         kwargs["bitrate"] = int(config.bitrate)
         # python-can KvaserBus uses driver_mode (False=DRIVER_MODE_SILENT, True=DRIVER_MODE_NORMAL).
         kwargs["driver_mode"] = not bool(config.listen_only)
-    elif iface == "vector":
-        kwargs["bitrate"] = int(config.bitrate)
-        kwargs["listen_only"] = bool(config.listen_only)
-        app_name = config.option("app_name")
-        if app_name:
-            kwargs["app_name"] = str(app_name)
     elif iface == "virtual":
         kwargs["preserve_timestamps"] = False
     else:
@@ -204,7 +232,7 @@ class PythonCanConnection(TransportConnection):
         self,
         config: TransportConfig,
         *,
-        can_module: Any = None,
+        can_module: Any = None,  # noqa: ANN401
         reset_pcan_fn: Callable[[str], None] | None = None,
     ) -> None:
         super().__init__(config)
@@ -213,18 +241,36 @@ class PythonCanConnection(TransportConnection):
         self._bus: Any = None
 
     @property
-    def bus(self) -> Any:
+    def bus(self) -> Any:  # noqa: ANN401
         return self._bus
 
-    def _import_can(self) -> Any:
+    def _import_can(self) -> Any:  # noqa: ANN401
         if self._can_module is not None:
             return self._can_module
         try:
-            import can
+            import can  # noqa: PLC0415  # ty: ignore[import-not-found]
         except ImportError as exc:
             raise TransportError("python-can is not installed") from exc
         self._can_module = can
         return can
+
+    def _open_native_gs_usb(self) -> None:
+        try:
+            bus_opt = self.config.option("bus")
+            addr_opt = self.config.option("address")
+            self._bus = _gs_usb_mod.NativeGsUsbBus(
+                channel=self.config.channel.strip(),
+                bitrate=int(self.config.bitrate),
+                bus=int(bus_opt) if bus_opt is not None else None,
+                address=int(addr_opt) if addr_opt is not None else None,
+                receive_own_messages=False,
+            )
+        except TransportError:
+            raise
+        except Exception as exc:
+            raise TransportError(f"gs_usb initialization failed: {exc}") from exc
+        else:
+            self._open = True
 
     def open(self) -> None:
         if self._open:
@@ -233,24 +279,8 @@ class PythonCanConnection(TransportConnection):
         if not self.config.channel.strip():
             raise TransportError(f"{iface} channel is empty")
         if iface == "gs_usb" and self._can_module is None:
-            try:
-                from nulz.transport.gs_usb import NativeGsUsbBus
-
-                bus_opt = self.config.option("bus")
-                addr_opt = self.config.option("address")
-                self._bus = NativeGsUsbBus(
-                    channel=self.config.channel.strip(),
-                    bitrate=int(self.config.bitrate),
-                    bus=int(bus_opt) if bus_opt is not None else None,
-                    address=int(addr_opt) if addr_opt is not None else None,
-                    receive_own_messages=False,
-                )
-                self._open = True
-                return
-            except TransportError:
-                raise
-            except Exception as exc:
-                raise TransportError(f"gs_usb initialization failed: {exc}") from exc
+            self._open_native_gs_usb()
+            return
 
         can_mod = self._import_can()
         did_pcan_reset = False
@@ -263,10 +293,8 @@ class PythonCanConnection(TransportConnection):
             self._open = True
         except Exception as exc:
             if did_pcan_reset:
-                try:
+                with contextlib.suppress(Exception):
                     self._reset_pcan_fn(self.config.channel)
-                except Exception:
-                    pass
             raise TransportError(f"{iface} initialization failed: {exc}") from exc
 
     def close(self) -> None:
@@ -278,13 +306,13 @@ class PythonCanConnection(TransportConnection):
         if bus is not None:
             try:
                 bus.shutdown()
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 errors.append(f"shutdown failed: {exc}")
         iface = (self.config.interface or "pcan").strip().lower()
         if was_open and iface == "pcan" and self.config.reset_channel:
             try:
                 self._reset_pcan_fn(self.config.channel)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 errors.append(f"channel release failed: {exc}")
         if errors:
             raise TransportError("; ".join(errors))
@@ -375,6 +403,52 @@ class PythonCanConnection(TransportConnection):
         bus.send(msg, timeout=timeout_s)
 
 
+def _format_detected_channel(iface: str, cfg: dict[str, Any]) -> tuple[str, str]:
+    raw_ch = cfg.get("channel", "")
+    ch = str(raw_ch).strip()
+    label_suffix = ch
+    if iface == "gs_usb":
+        bus_val = cfg.get("bus")
+        addr_val = cfg.get("address")
+        idx_val = cfg.get("index")
+        try:
+            int(ch, 0)
+        except ValueError:
+            if bus_val is not None and addr_val is not None:
+                ch = f"{int(bus_val)}:{int(addr_val)}"
+                label_suffix = f"{raw_ch} ({ch})" if raw_ch else ch
+            elif idx_val is not None:
+                ch = str(int(idx_val))
+    return ch, label_suffix
+
+
+def _probe_gs_usb_device(idx: int, dev: Any) -> tuple[str, str, dict[str, Any]] | None:  # noqa: ANN401
+    hung = False
+    try:
+        bus_val = getattr(dev, "bus", None)
+        addr_val = getattr(dev, "address", None)
+        prod, hung = _gs_usb_mod.read_usb_product_safe(dev, timeout_ms=200)
+        if hung:
+            return None
+        ch = (
+            f"{int(bus_val)}:{int(addr_val)}"
+            if bus_val is not None and addr_val is not None
+            else str(idx)
+        )
+        label = f"gs_usb: {format_gs_usb_label(prod, ch)}"
+        details = {
+            "interface": "gs_usb",
+            "bus": bus_val,
+            "address": addr_val,
+            "index": idx,
+            "product": prod,
+        }
+        return ch, label, details
+    finally:
+        if not hung:
+            _dispose_usb_device(dev)
+
+
 class PythonCanTransport(TransportProvider):
     """Multi-interface CAN TransportProvider backed by ``python-can``."""
 
@@ -390,7 +464,7 @@ class PythonCanTransport(TransportProvider):
     def __init__(
         self,
         *,
-        can_module: Any = None,
+        can_module: Any = None,  # noqa: ANN401
         reset_pcan_fn: Callable[[str], None] | None = None,
     ) -> None:
         self._can_module = can_module
@@ -440,12 +514,55 @@ class PythonCanTransport(TransportProvider):
         if self._can_module is not None:
             return True, "python-can (injected)"
         try:
-            import can
+            import can  # noqa: PLC0415  # ty: ignore[import-not-found]
 
             ver = getattr(can, "__version__", "")
             return True, f"python-can {ver}".strip()
         except ImportError:
             return False, "python-can is not installed"
+
+    def _discover_python_can_configs(
+        self, add_fn: Callable[[str, str, str, dict[str, Any] | None], None]
+    ) -> None:
+        can_mod = self._can_module
+        if can_mod is None:
+            try:
+                import can as can_mod  # noqa: PLC0415  # ty: ignore[import-not-found]
+            except ImportError:
+                can_mod = None
+        if can_mod is None or not hasattr(can_mod, "detect_available_configs"):
+            return
+        # Probe safe local backends; skip slow or crash-prone vendor DLLs when absent.
+        # Real gs_usb adapters are discovered natively via pyusb below (skip gs_usb in
+        # python-can's scanner unless a mock can_module is injected for unit tests).
+        raw_probe_ifaces = (
+            ("pcan", "socketcan", "gs_usb", "kvaser", "vector")
+            if self._can_module is not None
+            else ("pcan", "socketcan", "kvaser", "vector")
+        )
+        probe_ifaces = [
+            iface
+            for iface in raw_probe_ifaces
+            if not (iface == "socketcan" and sys.platform != "linux")
+        ]
+        for iface in probe_ifaces:
+            cfgs: Any = None
+            with contextlib.suppress(Exception):
+                cfgs = can_mod.detect_available_configs(interfaces=[iface])
+            for cfg in cfgs or ():
+                ch, label_suffix = _format_detected_channel(iface, cfg)
+                if ch:
+                    add_fn(iface, ch, f"{iface}: {label_suffix}", dict(cfg))
+
+    def _discover_native_gs_usb(
+        self, add_fn: Callable[[str, str, str, dict[str, Any] | None], None]
+    ) -> None:
+        with contextlib.suppress(Exception):
+            for idx, dev in enumerate(_gs_usb_mod.find_gs_usb_devices()):
+                probed = _probe_gs_usb_device(idx, dev)
+                if probed is not None:
+                    ch, label, details = probed
+                    add_fn("gs_usb", ch, label, details)
 
     def discover(self) -> list[DiscoveredDevice]:
         found: list[DiscoveredDevice] = []
@@ -467,103 +584,19 @@ class PythonCanTransport(TransportProvider):
                 )
             )
 
-        can_mod = self._can_module
-        if can_mod is None:
-            try:
-                import can as can_mod
-            except ImportError:
-                can_mod = None
-
-        if can_mod is not None and hasattr(can_mod, "detect_available_configs"):
-            # Probe safe local backends; skip slow or crash-prone vendor DLLs when absent.
-            # Real gs_usb adapters are discovered natively via pyusb below (skip gs_usb in
-            # python-can's scanner unless a mock can_module is injected for unit tests).
-            raw_probe_ifaces = (
-                ("pcan", "socketcan", "gs_usb", "kvaser", "vector")
-                if self._can_module is not None
-                else ("pcan", "socketcan", "kvaser", "vector")
-            )
-            probe_ifaces = [
-                iface for iface in raw_probe_ifaces
-                if not (iface == "socketcan" and sys.platform != "linux")
-            ]
-            for iface in probe_ifaces:
-                try:
-                    cfgs = can_mod.detect_available_configs(interfaces=[iface])
-                except Exception:
-                    continue
-                for cfg in cfgs or ():
-                    raw_ch = cfg.get("channel", "")
-                    ch = str(raw_ch).strip()
-                    label_suffix = ch
-                    if iface == "gs_usb":
-                        bus_val = cfg.get("bus")
-                        addr_val = cfg.get("address")
-                        idx_val = cfg.get("index")
-                        try:
-                            int(ch, 0)
-                        except ValueError:
-                            if bus_val is not None and addr_val is not None:
-                                ch = f"{int(bus_val)}:{int(addr_val)}"
-                                label_suffix = f"{raw_ch} ({ch})" if raw_ch else ch
-                            elif idx_val is not None:
-                                ch = str(int(idx_val))
-                    if ch:
-                        _add(iface, ch, f"{iface}: {label_suffix}", details=dict(cfg))
-
-        # Native pyusb/libusb_package discovery for gs_usb / candleLight adapters.
-        # Skip when a mock can_module is injected so unit tests never touch host USB.
+        self._discover_python_can_configs(_add)
         if self._can_module is None and not any(d.interface == "gs_usb" for d in found):
-            try:
-                from nulz.transport.gs_usb import find_gs_usb_devices, read_usb_product_safe
-                import usb.util
+            self._discover_native_gs_usb(_add)
 
-                for idx, dev in enumerate(find_gs_usb_devices()):
-                    hung = False
-                    try:
-                        bus_val = getattr(dev, "bus", None)
-                        addr_val = getattr(dev, "address", None)
-                        prod, hung = read_usb_product_safe(dev, timeout_ms=200)
-                        if hung:
-                            continue
-                        ch = (
-                            f"{int(bus_val)}:{int(addr_val)}"
-                            if bus_val is not None and addr_val is not None
-                            else str(idx)
-                        )
-                        label = f"gs_usb: {format_gs_usb_label(prod, ch)}"
-                        _add(
-                            "gs_usb",
-                            ch,
-                            label,
-                            details={
-                                "interface": "gs_usb",
-                                "bus": bus_val,
-                                "address": addr_val,
-                                "index": idx,
-                                "product": prod,
-                            },
-                        )
-                    finally:
-                        if not hung:
-                            try:
-                                usb.util.dispose_resources(dev)
-                            except Exception:
-                                pass
-            except Exception:
-                pass
-
-        # Linux sysfs SocketCAN discovery fallback (can*, vcan*, slcan*).
         if sys.platform == "linux":
             net_dir = Path("/sys/class/net")
             if net_dir.is_dir():
                 for item in sorted(net_dir.iterdir()):
-                    name = item.name
-                    if name.startswith(("can", "vcan", "slcan")):
-                        _add("socketcan", name, f"socketcan: {name}")
+                    if item.name.startswith(("can", "vcan", "slcan")):
+                        _add("socketcan", item.name, f"socketcan: {item.name}", None)
 
         # Expose virtual loopback bus for offline testing without fabricating absent PCAN channels.
-        _add("virtual", "vcan0", "virtual: vcan0 (loopback)")
+        _add("virtual", "vcan0", "virtual: vcan0 (loopback)", None)
         return found
 
     def open(self, config: TransportConfig) -> PythonCanConnection:

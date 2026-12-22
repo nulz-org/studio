@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Sequence
+from typing import TYPE_CHECKING, Any
 
 from nulz.extensions import MenuContribution, MenuItemSpec
 from nulz.plugins.api import PLUGIN_API_VERSION, PluginManifest
 from nulz.plugins.dbc_can.protocol import DbcCanProtocol
-from nulz.plugins.host import PluginContext, UiPluginContext
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from nulz.plugins.host import PluginContext, UiPluginContext
 
 DBC_CAN_PLUGIN_ID = "dbc_can"
 DBC_CAN_PLUGIN_VERSION = "1.0.0"
@@ -38,7 +42,10 @@ class DbcCanPlugin:
     def register_core(self, ctx: PluginContext) -> None:
         ctx.register_protocol(self.protocol)
 
-    def _attach_live_tap(self, window: Any) -> None:
+    def _attach_live_tap(
+        self,
+        window: Any,  # noqa: ANN401
+    ) -> None:
         controller = getattr(window, "controller", None)
         if controller is None or not hasattr(controller, "register_can_protocol_tap"):
             return
@@ -48,10 +55,11 @@ class DbcCanPlugin:
                 controller.unregister_can_protocol_tap(DBC_CAN_PLUGIN_ID)
             return
 
-        def _decode_live_frame(frame: Any, now: float) -> Any:
-            if getattr(frame, "is_error_frame", False) or getattr(
-                frame, "is_remote_frame", False
-            ):
+        def _decode_live_frame(
+            frame: Any,  # noqa: ANN401
+            now: float,
+        ) -> Any:  # noqa: ANN401
+            if getattr(frame, "is_error_frame", False) or getattr(frame, "is_remote_frame", False):
                 return None
             return self.protocol.decode_frame(
                 int(frame.arbitration_id),
@@ -79,7 +87,7 @@ class DbcCanPlugin:
         self._attach_live_tap(window)
 
         def _open_dbc_file() -> None:
-            from PySide6.QtWidgets import QFileDialog, QMessageBox
+            from PySide6.QtWidgets import QFileDialog, QMessageBox  # noqa: PLC0415
 
             start_dir = window.dialog_dir("defs") if hasattr(window, "dialog_dir") else ""
             chosen, _ = QFileDialog.getOpenFileName(
@@ -94,16 +102,18 @@ class DbcCanPlugin:
                 window.remember_dialog_dir("defs", chosen)
             try:
                 parsed = self.protocol.load_dbc(chosen)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 QMessageBox.warning(window, "DBC Load Error", f"Failed to load DBC file:\n{exc}")
                 return
             self._attach_live_tap(window)
-            if hasattr(window, "_sync_workspace_ui"):
-                window._sync_workspace_ui()
+            sync_fn = getattr(window, "_sync_workspace_ui", None)
+            if callable(sync_fn):
+                sync_fn()
             if hasattr(window, "toasts"):
                 sig_count = sum(len(m.signals) for m in parsed.messages())
                 window.toasts.push(
-                    f"Loaded DBC {Path(chosen).name} ({len(parsed.messages())} msgs, {sig_count} signals)"
+                    f"Loaded DBC {Path(chosen).name} "
+                    f"({len(parsed.messages())} msgs, {sig_count} signals)"
                 )
 
         ctx.register_menu(

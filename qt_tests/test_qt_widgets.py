@@ -1,10 +1,10 @@
-"""Offscreen PySide6 tests covering all 6 QPainter telemetry widgets, alerts, fx editor, and colors."""
+"""Offscreen PySide6 tests covering all 6 QPainter telemetry widgets and editors."""
 
 from __future__ import annotations
 
-from pathlib import Path
 import tempfile
 import unittest
+from pathlib import Path
 
 from PySide6.QtCore import QPoint
 from PySide6.QtGui import QImage, QPainter
@@ -31,7 +31,7 @@ from nulz.workspace import TabSpec, WidgetSpec, Workspace
 
 def _ensure_app() -> QApplication:
     app = QApplication.instance()
-    if app is None:
+    if not isinstance(app, QApplication):
         app = QApplication(["pytest"])
     return app
 
@@ -60,7 +60,9 @@ class TelemetryWidgetsOffscreenTest(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.app = _ensure_app()
 
-    def test_all_six_widgets_render_in_dark_and_daylight_with_alerts_and_inactive_channels(self) -> None:
+    def test_all_six_widgets_render_in_dark_and_daylight_with_alerts_and_inactive_channels(
+        self,
+    ) -> None:
         ws = Workspace(
             version=1,
             active_tab_id="tab-all",
@@ -121,7 +123,12 @@ class TelemetryWidgetsOffscreenTest(unittest.TestCase):
                             y=0,
                             w=12,
                             h=8,
-                            options={"paired": True, "minMax": True, "mean": True, "sparkline": True},
+                            options={
+                                "paired": True,
+                                "minMax": True,
+                                "mean": True,
+                                "sparkline": True,
+                            },
                         ),
                         WidgetSpec(
                             id="w-bars",
@@ -157,12 +164,16 @@ class TelemetryWidgetsOffscreenTest(unittest.TestCase):
                 win.commit_workspace(ws)
                 canvas = win.workspace_area.canvas
 
-                self.assertIsInstance(canvas.card("w-num"), NumberWidgetCard)
+                num_card = canvas.card("w-num")
+                table_card = canvas.card("w-table")
+                self.assertIsInstance(num_card, NumberWidgetCard)
                 self.assertIsInstance(canvas.card("w-scale"), ScaleWidgetCard)
                 self.assertIsInstance(canvas.card("w-plot"), TimePlotWidgetCard)
-                self.assertIsInstance(canvas.card("w-table"), ChannelTableWidgetCard)
+                self.assertIsInstance(table_card, ChannelTableWidgetCard)
                 self.assertIsInstance(canvas.card("w-bars"), CombinedBarsWidgetCard)
                 self.assertIsInstance(canvas.card("w-timers"), AccelTimersWidgetCard)
+                assert isinstance(num_card, NumberWidgetCard)
+                assert isinstance(table_card, ChannelTableWidgetCard)
 
                 # Pump synthetic demo snapshots so live history, alerts, and virtuals populate.
                 gen = model.DemoGenerator()
@@ -180,17 +191,17 @@ class TelemetryWidgetsOffscreenTest(unittest.TestCase):
                         win.apply_theme_name(theme_name)
                         win._paint_tick()
                         # Alert on engine_rpm > 500 must trigger on w-num.
-                        self.assertTrue(canvas.card("w-num")._alert_active)
+                        self.assertTrue(num_card._alert_active)
                         # Table renders live values and placeholder for inactive channel.
-                        tbl = canvas.card("w-table").table
-                        cells = [
-                            tbl.item(r, c).text()
-                            for r in range(tbl.rowCount())
-                            for c in range(tbl.columnCount())
-                            if tbl.item(r, c) is not None
-                        ]
+                        tbl = table_card.table
+                        cells = []
+                        for r in range(tbl.rowCount()):
+                            for c in range(tbl.columnCount()):
+                                item = tbl.item(r, c)
+                                if item is not None:
+                                    cells.append(item.text())
                         self.assertTrue(any("--" in txt for txt in cells))
-                        # Render every widget onto an offscreen QImage to exercise full QPainter paths.
+                        # Render every widget onto an offscreen QImage to exercise QPainter paths.
                         for wid in ("w-num", "w-scale", "w-plot", "w-table", "w-bars", "w-timers"):
                             img = _render_to_image(canvas.card(wid))
                             self.assertFalse(img.isNull())
@@ -201,10 +212,13 @@ class TelemetryWidgetsOffscreenTest(unittest.TestCase):
                 updated_opts = plot_card.handle_channel_drop_options(
                     plot_card.spec.options, "coolant_temp_c", QPoint(100, 30)
                 )
-                self.assertIn("coolant_temp_c", updated_opts["panes"][0])
+                panes = updated_opts["panes"]
+                assert isinstance(panes, list)
+                self.assertIn("coolant_temp_c", panes[0])
 
-                # Test AccelTimers custom 60-130 range is registered on controller acceleration timer.
-                self.assertEqual(win.controller.model.drive.acceleration.run("60-130").start_kmh, 60.0)
+                # Test AccelTimers custom 60-130 range is registered on acceleration timer.
+                run_60_130 = win.controller.model.drive.acceleration.run("60-130")
+                self.assertEqual(run_60_130.start_kmh, 60.0)
             finally:
                 win.shutdown()
                 win.deleteLater()
@@ -215,6 +229,8 @@ class TelemetryWidgetsOffscreenTest(unittest.TestCase):
             win = DashboardMainWindow(_make_plan(Path(td) / "settings.json", demo=False))
             try:
                 base_catalog = win.controller.base_catalog(include_replay=False)
+                catalog = win.controller.catalog
+                assert catalog is not None
 
                 # VirtualsDialog: add, validate formula, preview, save.
                 vdlg = VirtualsDialog(
@@ -230,6 +246,7 @@ class TelemetryWidgetsOffscreenTest(unittest.TestCase):
                 self.assertTrue(vdlg._validate_and_preview())
                 vdlg._on_save()
                 self.assertIsNotNone(vdlg.result_virtuals)
+                assert vdlg.result_virtuals is not None
                 self.assertTrue(any(v.key == "fx:rpm_half" for v in vdlg.result_virtuals))
                 vdlg.close()
 
@@ -239,7 +256,7 @@ class TelemetryWidgetsOffscreenTest(unittest.TestCase):
                 )
                 wed = WidgetEditorDialog(
                     widget=plot_spec,
-                    catalog=win.controller.catalog,
+                    catalog=catalog,
                     widget_registry=win.widget_registry,
                     colors={},
                     theme=win.theme,
@@ -250,13 +267,14 @@ class TelemetryWidgetsOffscreenTest(unittest.TestCase):
                 wed._add_alert()
                 wed._on_save()
                 self.assertIsNotNone(wed.result_spec)
+                assert wed.result_spec is not None
                 self.assertGreaterEqual(len(wed.result_spec.alerts), 1)
                 wed.close()
 
                 # ColorsDialog & ColorPickerDialog: pick override and reset to Auto.
                 cdlg = ColorsDialog(
                     workspace=win.workspace,
-                    catalog=win.controller.catalog,
+                    catalog=catalog,
                     theme=win.theme,
                     parent=win,
                 )

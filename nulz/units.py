@@ -9,9 +9,13 @@ mutating recorded history.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import math
-from typing import Literal, Mapping, Sequence
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Literal
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 UnitSystem = Literal["metric", "imperial"]
 UNIT_SYSTEMS: tuple[UnitSystem, ...] = ("metric", "imperial")
@@ -186,9 +190,8 @@ _METRIC_FOR_IMPERIAL: dict[str, str] = {
     "lb/hr": "cc/min",
 }
 
-# Unit family membership -> canonical family base unit and affine mapping TO family base:
-#   base_val = val * to_base_scale + to_base_offset
-#   val = (base_val - to_base_offset) / to_base_scale
+# Unit family membership mapped to canonical family base unit and affine parameters
+# converting to the family base: base = value * to_base_scale + to_base_offset.
 _FAMILY_BASE: dict[str, tuple[str, float, float]] = {
     # Temperature (base: degC)
     "degc": ("temp", 1.0, 0.0),
@@ -356,8 +359,7 @@ def conversion_between(from_unit: str | None, to_unit: str | None) -> UnitConver
         return None
     _, s_scale, s_off = src_info
     _, d_scale, d_off = dst_info
-    # base = x * s_scale + s_off
-    # y = (base - d_off) / d_scale = x * (s_scale / d_scale) + (s_off - d_off) / d_scale
+    # Convert via family base: y = x * (s_scale / d_scale) + (s_off - d_off) / d_scale.
     scale = s_scale / d_scale
     offset = (s_off - d_off) / d_scale
     return UnitConversion(
@@ -373,7 +375,7 @@ def convert_value(
     from_unit: str | None,
     to_unit: str | None,
 ) -> float:
-    """Convert ``value`` from ``from_unit`` to ``to_unit``; returns ``value`` unchanged if incompatible."""
+    """Convert ``value`` from ``from_unit`` to ``to_unit``, or return it unchanged."""
     fval = float(value)
     if not math.isfinite(fval):
         return fval
@@ -381,6 +383,24 @@ def convert_value(
     if conv is None:
         return fval
     return conv.apply(fval)
+
+
+def _system_conversion(
+    raw_base: str,
+    base_key: str,
+    unit_system: UnitSystem,
+) -> tuple[str, UnitConversion | None]:
+    norm_sys = normalize_unit_system(unit_system)
+    target_key = (
+        _IMPERIAL_FOR_METRIC.get(base_key)
+        if norm_sys == "imperial"
+        else _METRIC_FOR_IMPERIAL.get(base_key)
+    )
+    if target_key is not None and target_key:
+        conv = conversion_between(raw_base, target_key)
+        if conv is not None:
+            return conv.target_unit, conv
+    return raw_base, None
 
 
 def resolve_display_unit(
@@ -393,29 +413,16 @@ def resolve_display_unit(
     raw_base = str(base_unit or "").strip()
     if not raw_base:
         return "", None
-    base_key = normalize_unit_key(raw_base)
-    if override_unit:
+    if override_unit is not None:
         ov_clean = str(override_unit).strip()
         if ov_clean:
             conv = conversion_between(raw_base, ov_clean)
             if conv is not None:
                 return conv.target_unit, conv
+    base_key = normalize_unit_key(raw_base)
     if not base_key:
         return raw_base, None
-    norm_sys = normalize_unit_system(unit_system)
-    if norm_sys == "imperial":
-        imp_key = _IMPERIAL_FOR_METRIC.get(base_key)
-        if imp_key:
-            conv = conversion_between(raw_base, imp_key)
-            if conv is not None:
-                return conv.target_unit, conv
-    else:
-        met_key = _METRIC_FOR_IMPERIAL.get(base_key)
-        if met_key:
-            conv = conversion_between(raw_base, met_key)
-            if conv is not None:
-                return conv.target_unit, conv
-    return raw_base, None
+    return _system_conversion(raw_base, base_key, unit_system)
 
 
 def sanitize_channel_units(raw: object) -> dict[str, str]:

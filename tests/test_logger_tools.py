@@ -15,17 +15,16 @@ Covers:
 from __future__ import annotations
 
 import math
-from pathlib import Path
 import struct
 import tempfile
+import threading
 import unittest
+from pathlib import Path
+from typing import Any, cast
 
-from nulz import channels
-from nulz import csv_log
+from nulz import channels, csv_log, excerpt, replay
 from nulz import events as dashboard_events
-from nulz import excerpt
 from nulz import recording as dashboard_recording
-from nulz import replay
 from nulz import virtuals as dashboard_virtuals
 from nulz.controller import DashboardController
 from nulz.csv_log import CsvLogRecorder, parse_csv_log
@@ -69,18 +68,19 @@ from tests.test_protocols import (
     _IsoTpLoopbackEcuConnection,
 )
 
-
-ROMRAIDER_PULL_CSV = """\
-Time (msec),Engine Speed (RPM),Engine Coolant Temperature (F),Vehicle Speed (mph),Throttle Opening Angle (%),Mass Airflow (g/s),A/F Sensor #1 (AFR),Fine Learning Knock Correction (degrees),IAM (multiplier)
-1000,2500,194.0,40.0,100.0,45.2,12.80,-1.40,1.00
-1200,3000,194.0,48.0,100.0,62.5,12.60,-1.40,1.00
-1400,3500,194.0,56.0,100.0,81.0,12.50,-0.70,1.00
-1600,4000,195.8,64.0,100.0,104.2,12.40,0.00,1.00
-1800,4500,195.8,72.0,100.0,126.8,12.30,0.00,1.00
-2000,5000,197.6,80.0,100.0,148.0,12.20,0.00,1.00
-2200,5500,197.6,88.0,100.0,165.0,12.10,0.00,1.00
-2400,6000,197.6,96.0,100.0,179.0,12.00,0.00,1.00
-"""
+ROMRAIDER_PULL_CSV = (
+    "Time (msec),Engine Speed (RPM),Engine Coolant Temperature (F),Vehicle Speed (mph),"
+    "Throttle Opening Angle (%),Mass Airflow (g/s),A/F Sensor #1 (AFR),"
+    "Fine Learning Knock Correction (degrees),IAM (multiplier)\n"
+    "1000,2500,194.0,40.0,100.0,45.2,12.80,-1.40,1.00\n"
+    "1200,3000,194.0,48.0,100.0,62.5,12.60,-1.40,1.00\n"
+    "1400,3500,194.0,56.0,100.0,81.0,12.50,-0.70,1.00\n"
+    "1600,4000,195.8,64.0,100.0,104.2,12.40,0.00,1.00\n"
+    "1800,4500,195.8,72.0,100.0,126.8,12.30,0.00,1.00\n"
+    "2000,5000,197.6,80.0,100.0,148.0,12.20,0.00,1.00\n"
+    "2200,5500,197.6,88.0,100.0,165.0,12.10,0.00,1.00\n"
+    "2400,6000,197.6,96.0,100.0,179.0,12.00,0.00,1.00\n"
+)
 
 
 class CsvLogAndReplayParityTests(unittest.TestCase):
@@ -131,13 +131,18 @@ class CsvLogAndReplayParityTests(unittest.TestCase):
                 tl = replay.load_timeline(csv_path, catalog=ctrl.base_catalog())
                 self.assertEqual(tl.kind, "CSV")
                 self.assertAlmostEqual(tl.duration, 1.4, places=3)
+                assert isinstance(tl, replay.CsvTimeline)
                 assert tl.series is not None
 
-                # Imperial F and mph headers converted into canonical Metric base units (degC, km/h).
+                # Imperial F and mph headers converted to canonical Metric base units (degC, km/h).
                 self.assertAlmostEqual(tl.columns["coolant_temp_c"][0], 90.0, places=1)
-                self.assertAlmostEqual(tl.columns["vehicle_speed_kmh"][0], 40.0 * 1.609344, places=1)
+                self.assertAlmostEqual(
+                    tl.columns["vehicle_speed_kmh"][0], 40.0 * 1.609344, places=1
+                )
                 # Unknown RomRaider columns are preserved as csv:* channel_defs.
-                self.assertTrue(any(d.key.startswith("csv:") for d in tl.channel_defs))
+                self.assertTrue(
+                    any(getattr(d, "key", "").startswith("csv:") for d in tl.channel_defs)
+                )
 
                 # Open replay in controller and drive RomLiveTracker overlays.
                 tracker = RomLiveTracker(session, default_overlay_channel="afr")
@@ -148,6 +153,7 @@ class CsvLogAndReplayParityTests(unittest.TestCase):
                 st.reset_hits()
                 for idx in range(len(tl)):
                     item = tl.item(idx, tl.times[idx])
+                    assert isinstance(item, SnapshotRecord)
                     ctrl.model.ingest_snapshot(item, now=tl.times[idx])
                     tracker.observe(
                         ctrl.model.numeric_values(),
@@ -156,7 +162,7 @@ class CsvLogAndReplayParityTests(unittest.TestCase):
                     )
 
                 self.assertGreater(st.max_hits(), 0)
-                # 194 F = 90 C -> row 1; 2500..6000 RPM -> columns 0..2 populated with AFR overlay mean.
+                # 194 F = 90 C -> row 1; 2500..6000 RPM -> columns 0..2 get AFR overlay mean.
                 row1_hits = sum(st.hits[1])
                 self.assertEqual(row1_hits, len(tl))
                 mean_10 = st.overlay_mean(1, 0)
@@ -205,6 +211,7 @@ class CsvLogAndReplayParityTests(unittest.TestCase):
                 self.assertTrue(out_csv.is_file())
                 # Reload recorded Imperial CSV -> degF converted back to Metric degC (~90..93 C).
                 tl_csv = replay.load_timeline(out_csv, catalog=ctrl.base_catalog())
+                assert isinstance(tl_csv, replay.CsvTimeline)
                 self.assertEqual(len(tl_csv), 4)
                 self.assertAlmostEqual(tl_csv.columns["coolant_temp_c"][0], 90.0, places=1)
                 self.assertAlmostEqual(tl_csv.columns["coolant_temp_c"][-1], 93.0, places=1)
@@ -247,22 +254,19 @@ class DiagnosticsAndEcuToolsTests(unittest.TestCase):
         cleared = [False]
         tx_seen: list[bytes] = []
 
-        def obd_ecu(req: bytes):
+        def obd_ecu(req: bytes) -> bytes:
             tx_seen.append(bytes(req))
-            if req == b"\x03":
-                return b"\x43\x01\x03\x00"  # P0300
-            if req == b"\x07":
-                return b"\x47\x01\x01\x71"  # P0171
-            if req == b"\x02\x02\x00":
-                return b"\x42\x02\x00\x03\x00"  # Freeze frame DTC P0300
-            if req == b"\x02\x05\x00":
-                return b"\x42\x05\x00\x82"  # ECT = 90 C
-            if req == b"\x02\x0C\x00":
-                return b"\x42\x0C\x00\x2E\xE0"  # RPM = 3000
+            table: dict[bytes, bytes] = {
+                b"\x03": b"\x43\x01\x03\x00",  # P0300
+                b"\x07": b"\x47\x01\x01\x71",  # P0171
+                b"\x02\x02\x00": b"\x42\x02\x00\x03\x00",  # Freeze frame DTC P0300
+                b"\x02\x05\x00": b"\x42\x05\x00\x82",  # ECT = 90 C
+                b"\x02\x0c\x00": b"\x42\x0c\x00\x2e\xe0",  # RPM = 3000
+            }
             if req == b"\x04":
                 cleared[0] = True
                 return b"\x44"
-            return bytes([0x7F, req[0], 0x12])
+            return table.get(req, bytes([0x7F, req[0], 0x12]))
 
         conn = _IsoTpLoopbackEcuConnection(obd_ecu)
         sess = Obd2Protocol().create_session(conn)
@@ -275,8 +279,12 @@ class DiagnosticsAndEcuToolsTests(unittest.TestCase):
             ff = diag.read_freeze_frame()
             self.assertEqual(ff.dtc_code, "P0300")
             ff_map = {f.name: f.value for f in ff.fields}
-            self.assertAlmostEqual(ff_map["Coolant Temperature"], 90.0, places=1)
-            self.assertAlmostEqual(ff_map["Engine Speed"], 3000.0, places=1)
+            ect = ff_map["Coolant Temperature"]
+            rpm = ff_map["Engine Speed"]
+            assert isinstance(ect, (int, float))
+            assert isinstance(rpm, (int, float))
+            self.assertAlmostEqual(ect, 90.0, places=1)
+            self.assertAlmostEqual(rpm, 3000.0, places=1)
 
             # Clear DTCs without confirmed=True MUST fail without transmitting Mode 04.
             tx_before = len(tx_seen)
@@ -317,17 +325,17 @@ class DiagnosticsAndEcuToolsTests(unittest.TestCase):
         def ssm_ecu(req: bytes):
             if req[0] == 0xA8:
                 addrs = [int.from_bytes(req[i : i + 3], "big") for i in range(2, len(req), 3)]
-                return b"\xE8" + bytes(mem.get(a, 0) for a in addrs)
+                return b"\xe8" + bytes(mem.get(a, 0) for a in addrs)
             if req[0] == 0xA0:
                 base = int.from_bytes(req[2:5], "big")
                 cnt = req[5] + 1
-                return b"\xE0" + bytes(mem.get(base + i, 0) for i in range(cnt))
+                return b"\xe0" + bytes(mem.get(base + i, 0) for i in range(cnt))
             if req[0] == 0xB8:
                 addr = int.from_bytes(req[1:4], "big")
                 val = req[4]
                 reset_written.append((addr, val))
                 return bytes([0xF8, val])
-            return b"\x7F"
+            return b"\x7f"
 
         conn = _IsoTpLoopbackEcuConnection(ssm_ecu)
         ssm = SsmProtocol().create_session(conn, transport_mode="can")
@@ -452,7 +460,12 @@ class RoadDynoPhysicsTests(unittest.TestCase):
 
         # SAE J1349 correction on hot/high-altitude air scales power upward (> 1.0).
         hot_prof = VehicleDynoProfile.from_dict(
-            {**prof.to_dict(), "ambient_temp_c": 35.0, "baro_kpa": 92.0, "correction_std": "sae_j1349"}
+            {
+                **prof.to_dict(),
+                "ambient_temp_c": 35.0,
+                "baro_kpa": 92.0,
+                "correction_std": "sae_j1349",
+            }
         )
         self.assertGreater(hot_prof.atmospheric_correction_factor(), 1.08)
         res_sae = compute_road_dyno_pull(times, rpms, speeds_kmh=speeds_kmh, profile=hot_prof)
@@ -521,8 +534,12 @@ class RoadDynoPhysicsTests(unittest.TestCase):
         self.assertLess(res_short.peak_kw, 170.0)
 
         # 4) DIN 70020 depends on total baro_kpa, not humidity.
-        din_dry = VehicleDynoProfile(ambient_temp_c=30.0, baro_kpa=101.325, humidity_pct=0.0, correction_std="din_70020")
-        din_wet = VehicleDynoProfile(ambient_temp_c=30.0, baro_kpa=101.325, humidity_pct=80.0, correction_std="din_70020")
+        din_dry = VehicleDynoProfile(
+            ambient_temp_c=30.0, baro_kpa=101.325, humidity_pct=0.0, correction_std="din_70020"
+        )
+        din_wet = VehicleDynoProfile(
+            ambient_temp_c=30.0, baro_kpa=101.325, humidity_pct=80.0, correction_std="din_70020"
+        )
         self.assertAlmostEqual(
             din_dry.atmospheric_correction_factor(),
             din_wet.atmospheric_correction_factor(),
@@ -560,15 +577,19 @@ class LoggerToolsHardeningTests(unittest.TestCase):
             rec.close()
 
             tl = replay.load_timeline(csv_path, catalog=catalog)
+            assert tl.series is not None
             self.assertIn("intake_air_temp_c", tl.series.columns)
             self.assertIn("afr", tl.series.columns)
             self.assertIn("battery_v", tl.series.columns)
 
             ctrl = DashboardController()
             try:
-                seen_snaps: list[tuple[float, dict]] = []
-                ctrl.add_snapshot_listener(lambda vals, t, is_seek=False: seen_snaps.append((t, dict(vals))))
+                seen_snaps: list[tuple[float, dict[str, Any]]] = []
+                ctrl.add_snapshot_listener(
+                    lambda vals, t, is_seek=False: seen_snaps.append((t, dict(vals)))
+                )
                 ctrl.open_replay(tl)
+                assert ctrl.player is not None
                 ctrl.player.play(0.0)
                 ctrl.advance_replay(0.65)
                 # Mid-replay status is CSV REPLAY.
@@ -577,9 +598,15 @@ class LoggerToolsHardeningTests(unittest.TestCase):
                 ctrl.advance_replay(1.5)
                 # Playback notifies listeners and keeps decoded channels fresh.
                 self.assertGreater(len(seen_snaps), 1)
-                self.assertAlmostEqual(ctrl.metric_value("engine_rpm"), 3500.0, delta=1.0)
-                self.assertAlmostEqual(ctrl.metric_value("intake_air_temp_c"), 35.0, delta=0.2)
-                self.assertAlmostEqual(ctrl.metric_value("afr"), 13.2, delta=0.2)
+                rpm_val = ctrl.metric_value("engine_rpm")
+                iat_val = ctrl.metric_value("intake_air_temp_c")
+                afr_val = ctrl.metric_value("afr")
+                assert isinstance(rpm_val, (int, float))
+                assert isinstance(iat_val, (int, float))
+                assert isinstance(afr_val, (int, float))
+                self.assertAlmostEqual(rpm_val, 3500.0, delta=1.0)
+                self.assertAlmostEqual(iat_val, 35.0, delta=0.2)
+                self.assertAlmostEqual(afr_val, 13.2, delta=0.2)
 
                 # Live CSV recording: 0-row capture discards temp file and leaves no orphan sidecar.
                 ctrl.stop_source()
@@ -602,11 +629,12 @@ class LoggerToolsHardeningTests(unittest.TestCase):
                 ctrl.stop_recording()
                 self.assertTrue(live_csv.is_file())
 
-                # CP1252 degree sign + European semicolon decimals + quoted comma header + incompatible unit.
+                # CP1252 degree sign + European semicolon decimals + quoted header + unit mismatch.
                 euro_csv = Path(td) / "euro.csv"
                 euro_csv.write_bytes(
                     (
-                        '"Time (s)";"Engine Speed, raw (RPM)";"Coolant (\xb0C)";"Engine Load (g/rev)";"gear"\n'
+                        '"Time (s)";"Engine Speed, raw (RPM)";"Coolant (\xb0C)";'
+                        '"Engine Load (g/rev)";"gear"\n'
                         "0,0;2500,5;90,5;1,85;3\n"
                         "0,5;3000,0;91,0;2,10;3\n"
                     ).encode("cp1252")
@@ -627,12 +655,14 @@ class LoggerToolsHardeningTests(unittest.TestCase):
                 bad_csv = Path(td) / "bad.csv"
                 bad_csv.write_text("colA,colB\n1,2\n", encoding="utf-8")
                 with self.assertRaises(excerpt.ExcerptError):
-                    excerpt.save_excerpt(excerpt.SourceFile(bad_csv, "CSV"), 0.0, 1.0, Path(td) / "o.csv")
+                    excerpt.save_excerpt(
+                        excerpt.SourceFile(bad_csv, "CSV"), 0.0, 1.0, Path(td) / "o.csv"
+                    )
             finally:
                 ctrl.close(timeout=2.0)
 
     def test_diagnostics_protocols_and_confirmation_hardening(self) -> None:
-        # 1) DtcDescriptionCatalog: no overwrite by empty logger.xml, hex validation, SAE B/C/U scope, FTB.
+        # 1) DtcDescriptionCatalog: empty logger.xml kept out, hex checks, SAE B/C/U scope, FTB.
         from nulz.protocols.logger_xml import LoggerDtcDef, LoggerXmlDefinition
 
         ldef = LoggerXmlDefinition(
@@ -666,9 +696,9 @@ class LoggerToolsHardeningTests(unittest.TestCase):
             tools = EcuToolsProvider(uds)
             for bad_confirm in ("false", "yes", 1, [True]):
                 with self.assertRaises(ConfirmationRequiredError):
-                    diag.clear_dtcs(confirmed=bad_confirm)  # type: ignore[arg-type]
+                    diag.clear_dtcs(confirmed=cast("Any", bad_confirm))
                 with self.assertRaises(ConfirmationRequiredError):
-                    tools.reset_ecu(mode="learned", confirmed=bad_confirm)  # type: ignore[arg-type]
+                    tools.reset_ecu(mode="learned", confirmed=cast("Any", bad_confirm))
             self.assertEqual(tx_log, [])
 
             # Standard UDS learned reset sends 0x14 directly.
@@ -716,12 +746,12 @@ class LoggerToolsHardeningTests(unittest.TestCase):
 
         def ssm_nan_ecu(req: bytes):
             if req[0] == 0xBF:
-                return b"\xFF\x00\x00\x00\x2F\x12\x78\x52\x06"
+                return b"\xff\x00\x00\x00\x2f\x12\x78\x52\x06"
             if req[0] == 0xA0:
                 base = int.from_bytes(req[2:5], "big")
                 cnt = req[5] + 1
-                return b"\xE0" + bytes(nan_mem.get(base + i, 0) for i in range(cnt))
-            return b"\x7F"
+                return b"\xe0" + bytes(nan_mem.get(base + i, 0) for i in range(cnt))
+            return b"\x7f"
 
         sconn = _IsoTpLoopbackEcuConnection(ssm_nan_ecu)
         ssm = SsmProtocol().create_session(sconn, transport_mode="can")
@@ -771,7 +801,8 @@ class LoggerToolsHardeningTests(unittest.TestCase):
             tdir = Path(tmp)
             p_lp = tdir / "lp_conflict.csv"
             p_lp.write_text(
-                "time_s,Mass Airflow (V),Mass Airflow (g/s),Engine Coolant Temperature (C),Coolant Temp (C)\n"
+                "time_s,Mass Airflow (V),Mass Airflow (g/s),"
+                "Engine Coolant Temperature (C),Coolant Temp (C)\n"
                 "0.0,1.5,12.3,88,89\n",
                 encoding="utf-8",
             )
@@ -806,9 +837,15 @@ class LoggerToolsHardeningTests(unittest.TestCase):
             try:
                 ctrl.open_replay(tl)
                 ctrl.replay_seek(0.0, keep_recording=True)
-                self.assertAlmostEqual(ctrl.metric_value("proto:my_ram"), 123.5, places=3)
-                self.assertAlmostEqual(ctrl.metric_value("gps_lat"), 35.6895, places=4)
-                self.assertAlmostEqual(ctrl.metric_value("gps_lon"), 139.6917, places=4)
+                ram_val = ctrl.metric_value("proto:my_ram")
+                lat_val = ctrl.metric_value("gps_lat")
+                lon_val = ctrl.metric_value("gps_lon")
+                assert isinstance(ram_val, (int, float))
+                assert isinstance(lat_val, (int, float))
+                assert isinstance(lon_val, (int, float))
+                self.assertAlmostEqual(ram_val, 123.5, places=3)
+                self.assertAlmostEqual(lat_val, 35.6895, places=4)
+                self.assertAlmostEqual(lon_val, 139.6917, places=4)
 
                 # 3) base_catalog(include_replay=False) isolates synthetic csv:* between replays.
                 p_c1 = tdir / "c1.csv"
@@ -817,11 +854,13 @@ class LoggerToolsHardeningTests(unittest.TestCase):
                 p_c2.write_text("time_s,Custom Sensor (psi)\n0.0,12.0\n", encoding="utf-8")
                 tl1 = replay.load_timeline(p_c1, catalog=ctrl.base_catalog(include_replay=False))
                 ctrl.open_replay(tl1)
+                assert ctrl.catalog is not None
                 self.assertIsNotNone(ctrl.catalog.get("csv:custom_sensor"))
                 tl2 = replay.load_timeline(p_c2, catalog=ctrl.base_catalog(include_replay=False))
                 ctrl.stop_source()
                 ctrl.new_model()
                 ctrl.open_replay(tl2)
+                assert ctrl.catalog is not None
                 self.assertIsNotNone(ctrl.catalog.get("csv:custom_sensor"))
 
                 # 4) CSV rename_marker preserves sidecar markers; 0-row CSV discards orphan sidecar.
@@ -853,7 +892,10 @@ class LoggerToolsHardeningTests(unittest.TestCase):
                 rec_model = TelemetryModel()
                 rec_model.values["engine_rpm"] = 3200.0
                 rec = dashboard_recording.TelemetryMlgRecorder(
-                    mlg_path, 1700000000.0, force=True, channels=tuple(channels.ChannelCatalog.default())
+                    mlg_path,
+                    1700000000.0,
+                    force=True,
+                    channels=tuple(channels.ChannelCatalog.default()),
                 )
                 rec.append(rec_model, 0.0)
                 rec.append_marker("Launch Start", 0.25)
@@ -901,12 +943,12 @@ class LoggerToolsHardeningTests(unittest.TestCase):
 
         def ssm_u8_ecu(req: bytes):
             if req[0] == 0xBF:
-                return b"\xFF\x00\x00\x00\x2F\x12\x78\x52\x06"
+                return b"\xff\x00\x00\x00\x2f\x12\x78\x52\x06"
             if req[0] == 0xA0:
                 base = int.from_bytes(req[2:5], "big")
                 cnt = req[5] + 1
-                return b"\xE0" + bytes(u8_mem.get(base + i, 0) for i in range(cnt))
-            return b"\x7F"
+                return b"\xe0" + bytes(u8_mem.get(base + i, 0) for i in range(cnt))
+            return b"\x7f"
 
         shared_sconn = _IsoTpLoopbackEcuConnection(ssm_u8_ecu)
         shared_sconn.open()
@@ -944,20 +986,20 @@ class LoggerToolsHardeningTests(unittest.TestCase):
         # Mode 02 freeze frame leaves dtc_code=None when ff_dtc is None and breaks after 3 timeouts.
         obd_ff_calls = 0
 
-        def obd_single_bank(req: bytes):
+        def obd_single_bank(req: bytes) -> bytes | None:
             nonlocal obd_ff_calls
-            if req == b"\x01\x06":
-                return b"\x41\x06\x88"
-            if req == b"\x01\x07":
-                return b"\x41\x07\x80"
-            if req in (b"\x01\x08", b"\x01\x09"):
-                return None  # silent timeout for unsupported Bank 2
-            if req == b"\x01\x0E":
-                return b"\x41\x0E\x90"
+            fixed: dict[bytes, bytes | None] = {
+                b"\x01\x06": b"\x41\x06\x88",
+                b"\x01\x07": b"\x41\x07\x80",
+                b"\x01\x08": None,  # silent timeout for unsupported Bank 2
+                b"\x01\x09": None,
+                b"\x01\x0e": b"\x41\x0e\x90",
+                b"\x02\x02\x00": bytes([0x7F, 0x02, 0x12]),
+            }
+            if req in fixed:
+                return fixed[req]
             if req[0] == 0x01:
                 return bytes([0x7F, 0x01, 0x12])
-            if req == b"\x02\x02\x00":
-                return bytes([0x7F, 0x02, 0x12])
             if req[0] == 0x02:
                 obd_ff_calls += 1
                 return None  # ECU stops responding mid-readout
@@ -985,7 +1027,7 @@ class LoggerToolsHardeningTests(unittest.TestCase):
         try:
             obd_conn_live = _IsoTpLoopbackEcuConnection(lambda req: None)
             obd_live = Obd2Protocol().create_session(obd_conn_live)
-            ctrl._protocol_sessions["obd_live"] = (obd_live, None, None, None, None)
+            ctrl._protocol_sessions["obd_live"] = (obd_live, threading.Event(), None, None, None)
             ctrl._rebuild_protocol_channel_defs()
             self.assertIsNotNone(ctrl.base_catalog(include_replay=False).get("obd:maf"))
             self.assertIsNone(
@@ -1014,7 +1056,7 @@ class LoggerToolsHardeningTests(unittest.TestCase):
                 assert reverted is not None
                 self.assertEqual(reverted.label, "Marker 1")
 
-                # 3) excerpt._write_csv propagates logparam_to_key for fx:* and aligns sidecar markers
+                # 3) excerpt._write_csv propagates logparam_to_key for fx:* and aligns markers
                 # when origin < window.times[0].
                 src_csv = tdir / "lp_excerpt_src.csv"
                 src_csv.write_text(
@@ -1053,8 +1095,16 @@ class LoggerToolsHardeningTests(unittest.TestCase):
         base_cat = channels.ChannelCatalog.default()
         cat_loads = base_cat.with_protocol_channels(
             (
-                ProtocolParameter(key="calculated_load", param_id="cl", label="Calculated Load", group="T", unit="%"),
-                ProtocolParameter(key="engine_load", param_id="el", label="Engine Load", group="T", unit="g/rev"),
+                ProtocolParameter(
+                    key="calculated_load",
+                    param_id="cl",
+                    label="Calculated Load",
+                    group="T",
+                    unit="%",
+                ),
+                ProtocolParameter(
+                    key="engine_load", param_id="el", label="Engine Load", group="T", unit="g/rev"
+                ),
             )
         )
         mappings, _defs, lp_map = csv_log.map_csv_columns_to_catalog(
@@ -1090,35 +1140,28 @@ class LoggerToolsHardeningTests(unittest.TestCase):
         self.assertEqual(dm.value("vehicle_speed_kmh"), 10.0)
         self.assertAlmostEqual(dm.value("afr"), dm.numeric_values()["afr"], places=4)
 
-        # 6) MAF-only single-bank OBD-II freeze frame without MAP/B2 still reads VSS/Timing/IAT/MAF/TPS;
-        # open-loop OBD-II LTV without 0x06/0x07 still reads ECT/Timing; Mode 07 TransportError propagates.
-        def obd_maf_only_ecu(req: bytes):
-            if req == b"\x02\x02\x00":
-                return b"\x42\x02\x00\x03\x00"
-            if req == b"\x02\x00\x00":
-                return bytes([0x7F, 0x02, 0x12])
-            if req == b"\x02\x0C\x00":
-                return b"\x42\x0C\x00\x1F\x40"
-            if req == b"\x02\x0D\x00":
-                return b"\x42\x0D\x00\x50"
-            if req == b"\x02\x10\x00":
-                return b"\x42\x10\x00\x04\xE2"
-            if req == b"\x02\x11\x00":
-                return b"\x42\x11\x00\xD0"
+        # 6) MAF-only single-bank OBD-II freeze frame reads VSS/Timing/IAT/MAF/TPS without MAP/B2;
+        # open-loop OBD-II LTV reads ECT/Timing; Mode 07 TransportError propagates.
+        def obd_maf_only_ecu(req: bytes) -> bytes | None:
+            fixed: dict[bytes, bytes | None] = {
+                b"\x02\x02\x00": b"\x42\x02\x00\x03\x00",
+                b"\x02\x00\x00": bytes([0x7F, 0x02, 0x12]),
+                b"\x02\x0c\x00": b"\x42\x0c\x00\x1f\x40",
+                b"\x02\x0d\x00": b"\x42\x0d\x00\x50",
+                b"\x02\x10\x00": b"\x42\x10\x00\x04\xe2",
+                b"\x02\x11\x00": b"\x42\x11\x00\xd0",
+                b"\x01\x05": b"\x41\x05\x82",
+                b"\x01\x0e": b"\x41\x0e\x90",
+                b"\x03": b"\x43\x00\x00",
+            }
+            if req == b"\x07":
+                raise TransportError("adapter disconnected")
+            if req in fixed:
+                return fixed[req]
             if req[0] == 0x02 and req[1] in (0x08, 0x09, 0x0B):
                 return None  # 3 optional sensors absent & silent
             if req[0] == 0x02:
                 return bytes([0x7F, 0x02, 0x12])
-            if req == b"\x01\x05":
-                return b"\x41\x05\x82"
-            if req == b"\x01\x0E":
-                return b"\x41\x0E\x90"
-            if req[0] == 0x01:
-                return None  # open-loop ECU ignores trims silently
-            if req == b"\x03":
-                return b"\x43\x00\x00"
-            if req == b"\x07":
-                raise TransportError("adapter disconnected")
             return None
 
         mconn = _IsoTpLoopbackEcuConnection(obd_maf_only_ecu)
@@ -1138,9 +1181,8 @@ class LoggerToolsHardeningTests(unittest.TestCase):
         lo_conn = _IsoTpLoopbackEcuConnection(lambda req: b"\x54")
         lo_conn.config = TransportConfig(provider_id="mock", channel="loop0", listen_only=True)
         lo_obd = Obd2Protocol().create_session(lo_conn)
-        with lo_obd:
-            with self.assertRaises(ProtocolError):
-                EcuToolsProvider(lo_obd).read_learning_table_values(model=None)
+        with lo_obd, self.assertRaises(ProtocolError):
+            EcuToolsProvider(lo_obd).read_learning_table_values(model=None)
 
         shared_uconn = _IsoTpLoopbackEcuConnection(lambda req: b"\x70\x01\x00")
         shared_uconn.open()

@@ -1,0 +1,561 @@
+"""Offscreen PySide6 tests for PluginManagerDialog, catalog install/update, and isolation."""
+
+from __future__ import annotations
+
+import importlib
+import shutil
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+from PySide6.QtWidgets import QLabel
+
+from nulz import settings as dash_settings
+from nulz.plugins.api import PluginManifest
+from nulz.plugins.catalog import (
+    CatalogEntry,
+    PluginInstallMeta,
+    PluginInstallResult,
+    PluginUpdateInfo,
+    write_install_meta,
+)
+from nulz.qt_ui.dialogs.plugins_dialog import PluginManagerDialog
+from nulz.qt_ui.shell import DashboardMainWindow
+from nulz.workspace import TabSpec, WidgetSpec, Workspace
+from qt_tests._qt_workbench_helpers import ensure_qt_app, make_plan
+
+
+class QtWorkbenchPluginManagerTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.app = ensure_qt_app()
+
+    def test_phase4e_plugin_manager_ui_persistence_and_isolation(self) -> None:
+        # Phase 4E Plugin Manager UI: Installed + Catalog tabs, opt-in subaru toggle
+        # (enabled_plugins / disabled_plugins persistence + live reload), mocked 1-click
+        # Catalog install & plugin update, local starter install, contract verification,
+        # and broken/incompatible plugin isolation.
+        def _wait_until(predicate: Any, timeout_s: float = 4.0) -> None:
+            deadline = time.monotonic() + timeout_s
+            while time.monotonic() < deadline:
+                self.app.processEvents()
+                if predicate():
+                    return
+                time.sleep(0.01)
+            self.fail("timed out waiting for async PluginManagerDialog operation")
+
+        def _plugin_state(host: Any, pid: str) -> str:
+            status = host.status(pid)
+            assert status is not None
+            return str(status.state)
+
+        def _pill_text(win_obj: DashboardMainWindow, pill_id: str) -> str:
+            pill = win_obj._mounted_plugin_pills[pill_id]
+            assert isinstance(pill, QLabel)
+            return pill.text()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pm_settings = root / "pm_env" / "settings.json"
+            pm_plugins_dir = pm_settings.parent / "plugins"
+            pm_plugins_dir.mkdir(parents=True, exist_ok=True)
+            # Place one broken plugin and one API-2.0 incompatible plugin before startup.
+            broken_dir = pm_plugins_dir / "broken_ext"
+            broken_dir.mkdir()
+            (broken_dir / "plugin.toml").write_text(
+                '[plugin]\nid = "acme.broken"\nname = "Broken"\nversion = "1.0.0"\n'
+                'api_version = "1.0"\nentrypoint = "missing_mod:create_plugin"\n',
+                encoding="utf-8",
+            )
+            incompat_dir = pm_plugins_dir / "incompat_ext"
+            incompat_dir.mkdir()
+            (incompat_dir / "plugin.toml").write_text(
+                '[plugin]\nid = "acme.future"\nname = "Future"\nversion = "1.0.0"\n'
+                'api_version = "2.0"\nentrypoint = "mod:create_plugin"\n',
+                encoding="utf-8",
+            )
+            bad_upper_dir = pm_plugins_dir / "BadUpper"
+            bad_upper_dir.mkdir()
+            (bad_upper_dir / "plugin.toml").write_text("invalid toml [[[", encoding="utf-8")
+
+            cat_entry = CatalogEntry(
+                plugin_id="acme.catalog_demo",
+                name="Acme Catalog Demo",
+                description="Mocked catalog plugin for 1-click install and update tests.",
+                author="Acme",
+                github_repo="acme-org/nulz-catalog-demo",
+                asset_prefix="acme-catalog-demo",
+                capabilities=("status_pill",),
+                tags=("demo", "catalog"),
+            )
+
+            pm_win = DashboardMainWindow(make_plan(pm_settings))
+            try:
+                self.app.processEvents()
+                self.assertIn("tools.plugins", pm_win._menu_actions)
+                self.assertIn("dbc.load_file", pm_win._menu_actions)
+                self.assertEqual(_plugin_state(pm_win.plugin_host, "acme.broken"), "failed")
+                self.assertEqual(_plugin_state(pm_win.plugin_host, "acme.future"), "incompatible")
+                self.assertEqual(_plugin_state(pm_win.plugin_host, "dir:BadUpper"), "failed")
+                # Built-in opt-in subaru plugin starts disabled by default.
+                self.assertEqual(_plugin_state(pm_win.plugin_host, "subaru"), "disabled")
+                self.assertIsNone(pm_win.plugin_host.dyno_presets.get("subaru_wrx_5mt"))
+
+                # Load a DBC file via DbcCanPlugin tap and verify unloading clears channels.
+                dbc_plugin = pm_win.plugin_host.get_plugin("dbc_can")
+                assert dbc_plugin is not None
+                dbc_plugin.protocol.add_dbc_text(
+                    'BO_ 256 TEST_MSG: 8 ECU\n SG_ SigA : 0|8@1+ (1,0) [0|255] "" Vector__XXX\n'
+                )
+                dbc_plugin._attach_live_tap(pm_win)
+                assert pm_win.controller.catalog is not None
+                self.assertIn("dbc:test_msg.siga", pm_win.controller.catalog)
+
+                dlg = PluginManagerDialog(
+                    pm_win.plugin_host,
+                    plugins_dir=pm_win._plugins_dir,
+                    plugin_dirs=pm_win._plugin_dirs,
+                    disabled_plugins=pm_win.controller.settings.disabled_plugins,
+                    enabled_plugins=pm_win.controller.settings.enabled_plugins,
+                    cli_disabled_plugins=("acme.cli_locked",),
+                    on_toggle_state_changed=pm_win._store_plugin_toggle_state,
+                    on_reload_plugins=pm_win._reload_plugins_live,
+                    catalog_entries=(cat_entry,),
+                    parent=pm_win,
+                )
+                try:
+                    # Both Installed and Catalog tabs are populated.
+                    self.assertEqual(dlg.tabs.count(), 2)
+                    self.assertIn("Installed", dlg.tabs.tabText(0))
+                    self.assertIn("Catalog", dlg.tabs.tabText(1))
+                    self.assertEqual(dlg.catalog_table.rowCount(), 1)
+                    cat_item = dlg.catalog_table.item(0, 1)
+                    assert cat_item is not None
+                    self.assertEqual(cat_item.text(), "acme.catalog_demo")
+                    self.assertTrue(dlg.install_catalog_btn.isEnabled())
+
+                    # Install starter template directory live via Plugin Manager.
+                    starter_dir = (
+                        Path(__file__).resolve().parents[1]
+                        / "nulz"
+                        / "plugins"
+                        / "starter_template"
+                    )
+                    ok, _msg = dlg.install_from_path(starter_dir)
+                    self.assertTrue(ok)
+                    self.assertEqual(_plugin_state(pm_win.plugin_host, "example.starter"), "loaded")
+                    self.assertIn("example.starter.pill", pm_win._mounted_plugin_pills)
+
+                    # Verify contract on installed starter plugin.
+                    report = dlg.verify_selected_plugin()
+                    assert report is not None
+                    self.assertTrue(report.passed)
+
+                    # Remove uppercase broken plugin cleanly via Plugin Manager.
+                    self.assertTrue(dlg.remove_plugin("dir:BadUpper"))
+                    self.assertIsNone(pm_win.plugin_host.status("dir:BadUpper"))
+                    self.assertFalse(bad_upper_dir.exists())
+
+                    # CLI-disabled plugin cannot be re-enabled in UI.
+                    self.assertFalse(dlg.set_plugin_enabled("acme.cli_locked", True))
+                    self.assertIn("--disable-plugin", dlg.status_label.text())
+
+                    # Installing an external plugin with a reserved built-in ID must be rejected
+                    # without unloading the live built-in or wiping its loaded DBC state.
+                    spoof_dbc = root / "spoof_dbc"
+                    spoof_dbc.mkdir()
+                    (spoof_dbc / "plugin.toml").write_text(
+                        '[plugin]\nid = "dbc_can"\nname = "Spoof DBC"\nversion = "1.0.0"\n'
+                        'api_version = "1.0"\nentrypoint = "p:create_plugin"\n',
+                        encoding="utf-8",
+                    )
+                    (spoof_dbc / "p.py").write_text("x = 1\n", encoding="utf-8")
+                    ok_spoof, msg_spoof = dlg.install_from_path(spoof_dbc)
+                    self.assertFalse(ok_spoof)
+                    self.assertIn("reserved", msg_spoof.lower())
+                    assert pm_win.controller.catalog is not None
+                    self.assertIn("dbc:test_msg.siga", pm_win.controller.catalog)
+
+                    # Failing to enable a broken plugin rolls back disabled_plugins cleanly.
+                    dlg._disabled.add("acme.broken")
+                    self.assertFalse(dlg.set_plugin_enabled("acme.broken", True))
+                    self.assertIn("acme.broken", dlg.disabled_plugins)
+                    dlg._disabled.discard("acme.broken")
+
+                    # Toggle opt-in subaru plugin ON -> registers SSM2, checksums, dyno preset.
+                    self.assertTrue(dlg.set_plugin_enabled("subaru", True))
+                    self.assertEqual(_plugin_state(pm_win.plugin_host, "subaru"), "loaded")
+                    self.assertIn("subaru", pm_win.controller.settings.enabled_plugins)
+                    self.assertIsNotNone(pm_win.plugin_host.protocols.get("ssm"))
+                    self.assertIsNotNone(pm_win.plugin_host.dyno_presets.get("subaru_wrx_5mt"))
+
+                    # Mocked 1-click Catalog install -> v1.0.0, reloads live, Installed tab.
+                    def _write_catalog_plugin(
+                        dest: Path, ver: str
+                    ) -> tuple[PluginManifest, PluginInstallMeta]:
+                        shutil.rmtree(dest, ignore_errors=True)
+                        dest.mkdir(parents=True, exist_ok=True)
+                        (dest / "plugin.toml").write_text(
+                            f'[plugin]\nid = "acme.catalog_demo"\nname = "Acme Catalog Demo"\n'
+                            f'version = "{ver}"\napi_version = "1.0"\n'
+                            'entrypoint = "mod:create_plugin"\n'
+                            'capabilities = ["status_pill"]\n',
+                            encoding="utf-8",
+                        )
+                        (dest / "mod.py").write_text(
+                            "from PySide6.QtWidgets import QLabel\n"
+                            "from nulz.extensions import StatusPillSpec\n"
+                            "from nulz.plugins.api import PluginManifest\n"
+                            f"VER = {ver!r}\n"
+                            "class _P:\n"
+                            "    manifest = PluginManifest(\n"
+                            "        plugin_id='acme.catalog_demo', name='Acme Catalog Demo',\n"
+                            "        version=VER, capabilities=('status_pill',),\n"
+                            "    )\n"
+                            "    def register_core(self, ctx): pass\n"
+                            "    def register_ui(self, ctx):\n"
+                            "        ctx.register_status_pill(StatusPillSpec(\n"
+                            "            pill_id='acme.catalog_demo.pill', label='Catalog',\n"
+                            "            factory=lambda w, v=VER: QLabel(f'cat-{v}', w),\n"
+                            "        ))\n"
+                            "def create_plugin(): return _P()\n",
+                            encoding="utf-8",
+                        )
+                        importlib.invalidate_caches()
+                        meta = PluginInstallMeta(
+                            plugin_id="acme.catalog_demo",
+                            version=ver,
+                            github_repo=cat_entry.github_repo,
+                            release_tag=f"v{ver}",
+                            asset_name=f"acme-catalog-demo-v{ver}.zip",
+                            sha256="a" * 64,
+                            source="catalog",
+                        )
+                        write_install_meta(dest, meta)
+                        man = PluginManifest(
+                            plugin_id="acme.catalog_demo",
+                            name="Acme Catalog Demo",
+                            version=ver,
+                            capabilities=("status_pill",),
+                        )
+                        return man, meta
+
+                    def _mock_install_from_catalog(
+                        entry: CatalogEntry, plugins_dir: Path, **kwargs: Any
+                    ) -> PluginInstallResult:
+                        cb = kwargs.get("progress_cb")
+                        if cb is not None:
+                            cb("download", 512, 512)
+                        dest = Path(plugins_dir) / entry.plugin_id
+                        man, meta = _write_catalog_plugin(dest, "1.0.0")
+                        return PluginInstallResult(
+                            ok=True,
+                            plugin_id=entry.plugin_id,
+                            version="1.0.0",
+                            install_path=dest,
+                            sha256="a" * 64,
+                            manifest=man,
+                            meta=meta,
+                            detail="Installed v1.0.0",
+                        )
+
+                    dlg.tabs.setCurrentIndex(1)
+                    dlg.catalog_table.selectRow(0)
+                    with mock.patch(
+                        "nulz.qt_ui.dialogs.plugins_dialog.install_from_catalog",
+                        side_effect=_mock_install_from_catalog,
+                    ):
+                        dlg.install_catalog_btn.click()
+                        _wait_until(
+                            lambda: (
+                                (not dlg._busy)
+                                and pm_win.plugin_host.status("acme.catalog_demo") is not None
+                            )
+                        )
+                    self.assertEqual(dlg.tabs.currentIndex(), 0)
+                    self.assertEqual(
+                        _plugin_state(pm_win.plugin_host, "acme.catalog_demo"), "loaded"
+                    )
+                    self.assertEqual(_pill_text(pm_win, "acme.catalog_demo.pill"), "cat-1.0.0")
+                    self.assertEqual(dlg.catalog_table.rowCount(), 0)
+
+                    # Mocked plugin update check + Update Selected -> upgrades v1.0.0 -> v1.1.0!
+                    def _mock_check_updates(
+                        _plugins_dir: Path, _catalog: Any, **_kwargs: Any
+                    ) -> list[PluginUpdateInfo]:
+                        return [
+                            PluginUpdateInfo(
+                                plugin_id="acme.catalog_demo",
+                                installed_version="1.0.0",
+                                latest_version="1.1.0",
+                                status="update_available",
+                                github_repo=cat_entry.github_repo,
+                            )
+                        ]
+
+                    def _mock_update_plugin(
+                        pid: str, plugins_dir: Path, _catalog: Any, **kwargs: Any
+                    ) -> PluginInstallResult:
+                        cb = kwargs.get("progress_cb")
+                        if cb is not None:
+                            cb("install", 100, 100)
+                        dest = Path(plugins_dir) / pid
+                        man, meta = _write_catalog_plugin(dest, "1.1.0")
+                        return PluginInstallResult(
+                            ok=True,
+                            plugin_id=pid,
+                            version="1.1.0",
+                            install_path=dest,
+                            sha256="b" * 64,
+                            manifest=man,
+                            meta=meta,
+                            upgraded=True,
+                            previous_version="1.0.0",
+                            detail="Upgraded to v1.1.0",
+                        )
+
+                    with mock.patch(
+                        "nulz.qt_ui.dialogs.plugins_dialog.check_plugin_updates",
+                        side_effect=_mock_check_updates,
+                    ):
+                        dlg.check_updates_btn.click()
+                        _wait_until(lambda: (not dlg._busy) and dlg.update_all_btn.isEnabled())
+                    self.assertIn("1.1.0", dlg.status_label.text())
+                    # Select acme.catalog_demo row so Update Selected button is enabled.
+                    cat_row = next(
+                        r
+                        for r in range(dlg.table.rowCount())
+                        if (it := dlg.table.item(r, 1)) is not None
+                        and it.text() == "acme.catalog_demo"
+                    )
+                    dlg.table.selectRow(cat_row)
+                    self.assertTrue(dlg.update_selected_btn.isEnabled())
+
+                    with mock.patch(
+                        "nulz.qt_ui.dialogs.plugins_dialog.update_installed_plugin",
+                        side_effect=_mock_update_plugin,
+                    ):
+                        dlg.update_selected_btn.click()
+                        _wait_until(
+                            lambda: (
+                                (not dlg._busy)
+                                and _pill_text(pm_win, "acme.catalog_demo.pill") == "cat-1.1.0"
+                            )
+                        )
+                    self.assertFalse(dlg.update_all_btn.isEnabled())
+                    self.assertIn("1.1.0", dlg.status_label.text())
+
+                    # Disable dbc_can live: menu unmounted, DBC channels cleaned up, persisted.
+                    self.assertTrue(dlg.set_plugin_enabled("dbc_can", False))
+                    self.assertEqual(_plugin_state(pm_win.plugin_host, "dbc_can"), "disabled")
+                    self.assertNotIn("dbc.load_file", pm_win._menu_actions)
+                    assert pm_win.controller.catalog is not None
+                    self.assertNotIn("dbc:test_msg.siga", pm_win.controller.catalog)
+                    self.assertIn("dbc_can", pm_win.controller.settings.disabled_plugins)
+
+                    # Persist non-empty hero; relaunch must keep hero + toggle state.
+                    pm_win.controller.store_settings(hero=("engine_rpm", "coolant_temp_c"))
+
+                    # Core plugin cannot be disabled.
+                    self.assertFalse(dlg.set_plugin_enabled("core.workbench", False))
+
+                    # Remove installed starter & catalog plugins cleanly.
+                    self.assertTrue(dlg.remove_plugin("example.starter"))
+                    self.assertIsNone(pm_win.plugin_host.status("example.starter"))
+                    self.assertNotIn("example.starter.pill", pm_win._mounted_plugin_pills)
+                    self.assertTrue(dlg.remove_plugin("acme.catalog_demo"))
+                    self.assertIsNone(pm_win.plugin_host.status("acme.catalog_demo"))
+                finally:
+                    dlg.deleteLater()
+                pm_win.controller.flush_settings(timeout=2.0)
+            finally:
+                pm_win.shutdown()
+                pm_win.deleteLater()
+                self.app.processEvents()
+
+            # Relaunch with persisted settings: subaru stays enabled, dbc_can stays disabled.
+            pm_win2 = DashboardMainWindow(make_plan(pm_settings))
+            try:
+                self.app.processEvents()
+                self.assertEqual(_plugin_state(pm_win2.plugin_host, "subaru"), "loaded")
+                self.assertEqual(_plugin_state(pm_win2.plugin_host, "dbc_can"), "disabled")
+                self.assertIn("subaru", pm_win2.controller.settings.enabled_plugins)
+                self.assertIn("dbc_can", pm_win2.controller.settings.disabled_plugins)
+                self.assertIsNotNone(pm_win2.plugin_host.dyno_presets.get("subaru_wrx_5mt"))
+                self.assertEqual(pm_win2.controller.settings.hero, ("engine_rpm", "coolant_temp_c"))
+                self.assertNotIn("dbc.load_file", pm_win2._menu_actions)
+                self.assertEqual(_plugin_state(pm_win2.plugin_host, "acme.broken"), "failed")
+                self.assertEqual(_plugin_state(pm_win2.plugin_host, "acme.future"), "incompatible")
+
+                # Toggle subaru back OFF live -> unregistered and persisted in disabled_plugins.
+                dlg_off = PluginManagerDialog(
+                    pm_win2.plugin_host,
+                    plugins_dir=pm_win2._plugins_dir,
+                    plugin_dirs=pm_win2._plugin_dirs,
+                    disabled_plugins=pm_win2.controller.settings.disabled_plugins,
+                    enabled_plugins=pm_win2.controller.settings.enabled_plugins,
+                    on_toggle_state_changed=pm_win2._store_plugin_toggle_state,
+                    on_reload_plugins=pm_win2._reload_plugins_live,
+                    parent=pm_win2,
+                )
+                try:
+                    self.assertTrue(dlg_off.set_plugin_enabled("subaru", False))
+                    self.assertEqual(_plugin_state(pm_win2.plugin_host, "subaru"), "disabled")
+                    self.assertNotIn("subaru", pm_win2.controller.settings.enabled_plugins)
+                    self.assertIn("subaru", pm_win2.controller.settings.disabled_plugins)
+                    self.assertIsNone(pm_win2.plugin_host.dyno_presets.get("subaru_wrx_5mt"))
+                finally:
+                    dlg_off.deleteLater()
+            finally:
+                pm_win2.shutdown()
+                pm_win2.deleteLater()
+                self.app.processEvents()
+
+            # Round-3 Qt regressions:
+            # 1) Live upgrade (v1 -> v2) remounts pills, toolbar items, docks, cards, and menus.
+            # 2) Failed remove without on_reload_plugins restores the plugin.
+            live_settings = root / "live_upgrade_env" / "settings.json"
+            live_plugins_dir = live_settings.parent / "plugins"
+            live_plugins_dir.mkdir(parents=True, exist_ok=True)
+            v1_src = root / "acme_live_v1"
+            v2_src = root / "acme_live_v2"
+            for src_dir, ver in ((v1_src, "1.0.0"), (v2_src, "2.0.0")):
+                src_dir.mkdir()
+                (src_dir / "plugin.toml").write_text(
+                    f'[plugin]\nid = "acme.live"\nname = "Live {ver}"\nversion = "{ver}"\n'
+                    'api_version = "1.0"\nentrypoint = "mod:create_plugin"\n'
+                    'capabilities = ["status_pill", "menu", "widget"]\n',
+                    encoding="utf-8",
+                )
+                (src_dir / "mod.py").write_text(
+                    "from PySide6.QtWidgets import QLabel\n"
+                    "from nulz.extensions import (\n"
+                    "    MenuContribution, MenuItemSpec, StatusPillSpec, WidgetTypeSpec,\n"
+                    ")\n"
+                    "from nulz.plugins.api import PluginManifest\n"
+                    "from nulz.qt_ui.card_base import WidgetCardBase\n"
+                    f"VER = {ver!r}\n"
+                    "class _Card(WidgetCardBase):\n"
+                    "    def __init__(self, spec, parent=None):\n"
+                    "        super().__init__(spec, parent)\n"
+                    "        self.plugin_ver = VER\n"
+                    "class _Plugin:\n"
+                    "    manifest = PluginManifest(\n"
+                    "        plugin_id='acme.live', name='Live', version=VER,\n"
+                    "        capabilities=('status_pill', 'menu', 'widget'),\n"
+                    "    )\n"
+                    "    def register_core(self, ctx): pass\n"
+                    "    def register_ui(self, ctx):\n"
+                    "        win = ctx.window\n"
+                    "        ctx.register_status_pill(StatusPillSpec(\n"
+                    "            pill_id='acme.live.pill', label='Live',\n"
+                    "            factory=lambda w, v=VER: QLabel(f'v{v}', w),\n"
+                    "        ))\n"
+                    "        ctx.register_widget(WidgetTypeSpec(\n"
+                    "            type_id='acme.live_card', label='Live Card',\n"
+                    "            default_w=6, default_h=4,\n"
+                    "            factory=lambda spec, parent=None: _Card(spec, parent),\n"
+                    "        ))\n"
+                    "        ctx.register_menu(MenuContribution(\n"
+                    "            menu_id='tools', title='Tools',\n"
+                    "            items=(MenuItemSpec(\n"
+                    "                item_id='acme.live.ping', action_id='acme.live.ping',\n"
+                    "                label=f'Ping {VER}',\n"
+                    "                handler=lambda w=win, v=VER:\n"
+                    "                    setattr(w, '_last_live_ping', v),\n"
+                    "            ),),\n"
+                    "        ))\n"
+                    "def create_plugin(): return _Plugin()\n",
+                    encoding="utf-8",
+                )
+
+            ui_ws = Workspace(
+                active_tab_id="tab-live",
+                tabs=(
+                    TabSpec(
+                        id="tab-live",
+                        name="Live Tab",
+                        widgets=(
+                            WidgetSpec(
+                                id="w-live",
+                                type="acme.live_card",
+                                title="Live Card",
+                                ids=("rpm",),
+                                x=0,
+                                y=0,
+                                w=6,
+                                h=4,
+                            ),
+                        ),
+                    ),
+                ),
+            )
+            dash_settings.save(live_settings, dash_settings.Settings(workspace=ui_ws))
+
+            live_win = DashboardMainWindow(make_plan(live_settings))
+            try:
+                self.app.processEvents()
+                # Workspace with UI-only plugin widget survived load before plugin was installed!
+                self.assertEqual(live_win._workspace.tabs[0].widgets[0].type, "acme.live_card")
+
+                def _store_disabled(ids: tuple[str, ...]) -> None:
+                    live_win.controller.store_settings(disabled_plugins=ids)
+
+                dlg2 = PluginManagerDialog(
+                    live_win.plugin_host,
+                    plugins_dir=live_win._plugins_dir,
+                    plugin_dirs=live_win._plugin_dirs,
+                    disabled_plugins=live_win.controller.settings.disabled_plugins,
+                    on_disabled_changed=_store_disabled,
+                    on_reload_plugins=live_win._reload_plugins_live,
+                    parent=live_win,
+                )
+                try:
+                    ok1, _ = dlg2.install_from_path(v1_src)
+                    self.assertTrue(ok1)
+                    self.app.processEvents()
+                    self.assertEqual(_pill_text(live_win, "acme.live.pill"), "v1.0.0")
+                    live_win._menu_actions["acme.live.ping"].trigger()
+                    self.assertEqual(getattr(live_win, "_last_live_ping", None), "1.0.0")
+                    card_v1 = live_win.workspace_area.canvas._cards["w-live"]
+                    self.assertEqual(getattr(card_v1, "plugin_ver", None), "1.0.0")
+
+                    # Live overwrite upgrade v1 -> v2 must remount pill, menu handler, and card.
+                    ok2, _ = dlg2.install_from_path(v2_src, overwrite=True)
+                    self.assertTrue(ok2)
+                    self.app.processEvents()
+                    self.assertEqual(_pill_text(live_win, "acme.live.pill"), "v2.0.0")
+                    live_win._menu_actions["acme.live.ping"].trigger()
+                    self.assertEqual(getattr(live_win, "_last_live_ping", None), "2.0.0")
+                    card_v2 = live_win.workspace_area.canvas._cards["w-live"]
+                    self.assertEqual(getattr(card_v2, "plugin_ver", None), "2.0.0")
+
+                    # Failed remove without on_reload_plugins restores plugin via fallback load.
+                    dlg_no_cb = PluginManagerDialog(
+                        live_win.plugin_host,
+                        plugins_dir=live_win._plugins_dir,
+                        plugin_dirs=live_win._plugin_dirs,
+                        parent=live_win,
+                    )
+                    try:
+                        with mock.patch(
+                            "nulz.qt_ui.dialogs.plugins_dialog.uninstall_plugin_package",
+                            side_effect=PermissionError("busy"),
+                        ):
+                            self.assertFalse(dlg_no_cb.remove_plugin("acme.live"))
+                        self.assertEqual(_plugin_state(live_win.plugin_host, "acme.live"), "loaded")
+                    finally:
+                        dlg_no_cb.deleteLater()
+                finally:
+                    dlg2.deleteLater()
+            finally:
+                live_win.shutdown()
+                live_win.deleteLater()
+                self.app.processEvents()
+
+
+if __name__ == "__main__":
+    unittest.main()

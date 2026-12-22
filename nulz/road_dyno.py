@@ -8,9 +8,13 @@ and atmospheric SAE J1349 / DIN 70020 correction factors.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
 import math
-from typing import Any, Literal, Mapping, Sequence
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Any, Literal
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 
 GRAVITY_MPS2 = 9.80665
@@ -19,6 +23,43 @@ WATTS_PER_HP = 745.699872
 NM_TO_LBFT = 0.737562149
 
 CorrectionStandard = Literal["none", "sae_j1349", "din_70020"]
+
+
+def _parse_float(raw: Mapping[str, Any], key: str, default: float) -> float:
+    val = raw.get(key)
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return default
+    else:
+        return num if math.isfinite(num) else default
+
+
+def _parse_int(raw: Mapping[str, Any], key: str, default: int) -> int:
+    val = raw.get(key)
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(num):
+        return default
+    try:
+        return round(num)
+    except OverflowError:
+        return default
+
+
+def _normalize_correction_std(value: object) -> CorrectionStandard:
+    std = str(value or "sae_j1349").strip().lower()
+    if std == "none":
+        return "none"
+    if std == "din_70020":
+        return "din_70020"
+    return "sae_j1349"
 
 
 def tire_diameter_mm_from_size(width_mm: float, aspect_pct: float, rim_inches: float) -> float:
@@ -53,9 +94,7 @@ class VehicleDynoProfile:
     min_throttle_pct: float = 70.0
 
     def validated(self) -> VehicleDynoProfile:
-        std = str(self.correction_std or "sae_j1349").strip().lower()
-        if std not in ("none", "sae_j1349", "din_70020"):
-            std = "sae_j1349"
+        std = _normalize_correction_std(self.correction_std)
         win = int(self.smoothing_window)
         if win < 1:
             win = 1
@@ -78,7 +117,7 @@ class VehicleDynoProfile:
             ambient_temp_c=max(-40.0, min(70.0, float(self.ambient_temp_c))),
             baro_kpa=max(60.0, min(115.0, float(self.baro_kpa))),
             humidity_pct=max(0.0, min(100.0, float(self.humidity_pct))),
-            correction_std=std,  # type: ignore[arg-type]
+            correction_std=std,
             smoothing_window=win,
             min_rpm=min_r,
             max_rpm=max_r,
@@ -96,7 +135,9 @@ class VehicleDynoProfile:
         """Moist air density in kg/m^3 at ambient temperature, baro, and relative humidity."""
         temp_k = self.ambient_temp_c + 273.15
         # Buck/Tetens saturation vapor pressure (kPa)
-        p_sat_kpa = 0.61078 * math.exp((17.27 * self.ambient_temp_c) / (self.ambient_temp_c + 237.3))
+        p_sat_kpa = 0.61078 * math.exp(
+            (17.27 * self.ambient_temp_c) / (self.ambient_temp_c + 237.3)
+        )
         pv_kpa = (self.humidity_pct / 100.0) * p_sat_kpa
         pd_pa = max(1000.0, (self.baro_kpa - pv_kpa) * 1000.0)
         pv_pa = max(0.0, pv_kpa * 1000.0)
@@ -107,7 +148,9 @@ class VehicleDynoProfile:
         if self.correction_std == "none":
             return 1.0
         temp_k = self.ambient_temp_c + 273.15
-        p_sat_kpa = 0.61078 * math.exp((17.27 * self.ambient_temp_c) / (self.ambient_temp_c + 237.3))
+        p_sat_kpa = 0.61078 * math.exp(
+            (17.27 * self.ambient_temp_c) / (self.ambient_temp_c + 237.3)
+        )
         pv_kpa = (self.humidity_pct / 100.0) * p_sat_kpa
         pd_kpa = max(50.0, self.baro_kpa - pv_kpa)
         if self.correction_std == "din_70020":
@@ -150,54 +193,32 @@ class VehicleDynoProfile:
         if not isinstance(raw, Mapping):
             return cls().validated()
         preset_key = str(raw.get("preset", "") or "").strip().lower()
-        base = None
-        if extra_presets:
-            base = extra_presets.get(preset_key)
+        base = extra_presets.get(preset_key) if extra_presets is not None else None
         if base is None:
             base = VEHICLE_DYNO_PRESETS.get(preset_key, cls())
-
-        def _f(key: str, default: float) -> float:
-            val = raw.get(key)
-            if val is None or isinstance(val, bool):
-                return default
-            try:
-                num = float(val)
-                return num if math.isfinite(num) else default
-            except (TypeError, ValueError):
-                return default
-
-        def _i(key: str, default: int) -> int:
-            val = raw.get(key)
-            if val is None or isinstance(val, bool):
-                return default
-            try:
-                num = float(val)
-                if not math.isfinite(num):
-                    return default
-                return int(round(num))
-            except (TypeError, ValueError, OverflowError):
-                return default
 
         return replace(
             base,
             name=str(raw.get("name", base.name) or base.name),
-            mass_kg=_f("mass_kg", base.mass_kg),
-            cd=_f("cd", base.cd),
-            frontal_area_m2=_f("frontal_area_m2", base.frontal_area_m2),
-            crr=_f("crr", base.crr),
-            gear_ratio=_f("gear_ratio", base.gear_ratio),
-            final_drive=_f("final_drive", base.final_drive),
-            tire_diameter_mm=_f("tire_diameter_mm", base.tire_diameter_mm),
-            drivetrain_loss_pct=_f("drivetrain_loss_pct", base.drivetrain_loss_pct),
-            ambient_temp_c=_f("ambient_temp_c", base.ambient_temp_c),
-            baro_kpa=_f("baro_kpa", base.baro_kpa),
-            humidity_pct=_f("humidity_pct", base.humidity_pct),
-            correction_std=str(raw.get("correction_std", base.correction_std) or base.correction_std),  # type: ignore[arg-type]
-            smoothing_window=_i("smoothing_window", base.smoothing_window),
-            min_rpm=_f("min_rpm", base.min_rpm),
-            max_rpm=_f("max_rpm", base.max_rpm),
-            rpm_step=_f("rpm_step", base.rpm_step),
-            min_throttle_pct=_f("min_throttle_pct", base.min_throttle_pct),
+            mass_kg=_parse_float(raw, "mass_kg", base.mass_kg),
+            cd=_parse_float(raw, "cd", base.cd),
+            frontal_area_m2=_parse_float(raw, "frontal_area_m2", base.frontal_area_m2),
+            crr=_parse_float(raw, "crr", base.crr),
+            gear_ratio=_parse_float(raw, "gear_ratio", base.gear_ratio),
+            final_drive=_parse_float(raw, "final_drive", base.final_drive),
+            tire_diameter_mm=_parse_float(raw, "tire_diameter_mm", base.tire_diameter_mm),
+            drivetrain_loss_pct=_parse_float(raw, "drivetrain_loss_pct", base.drivetrain_loss_pct),
+            ambient_temp_c=_parse_float(raw, "ambient_temp_c", base.ambient_temp_c),
+            baro_kpa=_parse_float(raw, "baro_kpa", base.baro_kpa),
+            humidity_pct=_parse_float(raw, "humidity_pct", base.humidity_pct),
+            correction_std=_normalize_correction_std(
+                raw.get("correction_std", base.correction_std)
+            ),
+            smoothing_window=_parse_int(raw, "smoothing_window", base.smoothing_window),
+            min_rpm=_parse_float(raw, "min_rpm", base.min_rpm),
+            max_rpm=_parse_float(raw, "max_rpm", base.max_rpm),
+            rpm_step=_parse_float(raw, "rpm_step", base.rpm_step),
+            min_throttle_pct=_parse_float(raw, "min_throttle_pct", base.min_throttle_pct),
         ).validated()
 
 
@@ -357,6 +378,12 @@ def _local_linear_smooth_and_slope(
     return smooth_vals, slopes
 
 
+def _segment_score(seg: Sequence[tuple[float, float, float]]) -> float:
+    if len(seg) < 5:
+        return 0.0
+    return max(0.0, seg[-1][1] - seg[0][1])
+
+
 def _extract_best_pull_segment(
     samples: Sequence[tuple[float, float, float]],
     *,
@@ -370,14 +397,9 @@ def _extract_best_pull_segment(
     cur: list[tuple[float, float, float]] = []
     peak_rpm = -math.inf
 
-    def _score(seg: Sequence[tuple[float, float, float]]) -> float:
-        if len(seg) < 5:
-            return 0.0
-        return max(0.0, seg[-1][1] - seg[0][1])
-
     for t, rpm, v_mps in samples:
         if rpm < min_rpm or rpm > max_rpm or v_mps <= 0.5:
-            if _score(cur) > _score(best):
+            if _segment_score(cur) > _segment_score(best):
                 best = cur
             cur = []
             peak_rpm = -math.inf
@@ -387,108 +409,111 @@ def _extract_best_pull_segment(
             if abs(dt) <= 1e-6:
                 prev_t, prev_rpm, prev_v = cur[-1]
                 merged_rpm = 0.5 * (prev_rpm + rpm)
-                merged_v = 0.5 * (prev_v + v_mps)
-                cur[-1] = (prev_t, merged_rpm, merged_v)
-                if merged_rpm > peak_rpm:
-                    peak_rpm = merged_rpm
+                cur[-1] = (prev_t, merged_rpm, 0.5 * (prev_v + v_mps))
+                peak_rpm = max(peak_rpm, merged_rpm)
                 continue
             if dt < -1e-6 or dt > max_gap_s or rpm < (peak_rpm - rpm_drop_tol):
-                if _score(cur) > _score(best):
+                if _segment_score(cur) > _segment_score(best):
                     best = cur
                 cur = [(t, rpm, v_mps)]
                 peak_rpm = rpm
                 continue
         cur.append((t, rpm, v_mps))
-        if rpm > peak_rpm:
-            peak_rpm = rpm
+        peak_rpm = max(peak_rpm, rpm)
 
-    if _score(cur) > _score(best):
-        best = cur
-    return best
+    return cur if _segment_score(cur) > _segment_score(best) else best
 
 
-def compute_road_dyno_pull(
-    times: Sequence[float],
-    rpms: Sequence[float | None],
-    *,
-    speeds_kmh: Sequence[float | None] | None = None,
-    throttle_pct: Sequence[float | None] | None = None,
-    profile: VehicleDynoProfile | None = None,
-    prefer_rpm_speed: bool = False,
-) -> DynoPullResult | None:
-    """Compute a smoothed HP & Torque vs RPM pull curve from time-series arrays.
+def _count_valid_positive(values: Sequence[float | None], limit: int, min_val: float) -> int:
+    count = 0
+    for i in range(min(limit, len(values))):
+        val = values[i]
+        if val is not None:
+            fval = float(val)
+            if math.isfinite(fval) and fval > min_val:
+                count += 1
+    return count
 
-    When ``speeds_kmh`` is omitted, has fewer than 4 finite positive samples, or
-    ``prefer_rpm_speed=True``, vehicle speed is derived from ``rpm`` and the
-    profile's ``gear_ratio`` / ``final_drive`` / ``tire_diameter_mm`` (matching
-    RomRaider Road Dyno's gear-ratio mode).
-    """
-    prof = (profile or VehicleDynoProfile()).validated()
-    n = min(len(times), len(rpms))
-    if n < 5:
+
+def _count_valid_finite(values: Sequence[float | None], limit: int) -> int:
+    count = 0
+    for i in range(min(limit, len(values))):
+        val = values[i]
+        if val is not None and math.isfinite(float(val)):
+            count += 1
+    return count
+
+
+def _sample_passes_throttle(
+    throttle_pct: Sequence[float | None] | None,
+    idx: int,
+    min_throttle_pct: float,
+) -> bool:
+    if throttle_pct is None:
+        return True
+    if idx >= len(throttle_pct):
+        return False
+    tv = throttle_pct[idx]
+    return tv is not None and math.isfinite(float(tv)) and float(tv) >= min_throttle_pct
+
+
+def _sample_speed_mps(
+    speeds_kmh: Sequence[float | None] | None,
+    idx: int,
+    rpm: float,
+    prof: VehicleDynoProfile,
+) -> float | None:
+    if speeds_kmh is None:
+        return prof.speed_mps_for_rpm(rpm)
+    if idx >= len(speeds_kmh):
         return None
+    sv = speeds_kmh[idx]
+    if sv is None or not math.isfinite(float(sv)):
+        return None
+    return float(sv) / 3.6
 
-    # Decide whether to use measured VSS or RPM+gear speed.
-    use_vss = False
-    if speeds_kmh is not None and not prefer_rpm_speed:
-        valid_vss = sum(
-            1
-            for i in range(min(n, len(speeds_kmh)))
-            if speeds_kmh[i] is not None
-            and math.isfinite(float(speeds_kmh[i]))
-            and float(speeds_kmh[i]) > 2.0
+
+def _collect_dyno_samples(
+    times: Sequence[float | None],
+    rpms: Sequence[float | None],
+    prof: VehicleDynoProfile,
+    *,
+    active_speeds: Sequence[float | None] | None,
+    throttle_pct: Sequence[float | None] | None,
+) -> list[tuple[float, float, float]]:
+    n = min(len(times), len(rpms))
+    active_tps = (
+        throttle_pct
+        if (
+            throttle_pct is not None
+            and prof.min_throttle_pct > 0.0
+            and _count_valid_finite(throttle_pct, n) >= 5
         )
-        use_vss = valid_vss >= 5
-
-    use_tps = False
-    if throttle_pct is not None and prof.min_throttle_pct > 0.0:
-        valid_tps = sum(
-            1
-            for i in range(min(n, len(throttle_pct)))
-            if throttle_pct[i] is not None and math.isfinite(float(throttle_pct[i]))
-        )
-        use_tps = valid_tps >= 5
-
+        else None
+    )
     raw_samples: list[tuple[float, float, float]] = []
     for i in range(n):
-        t = times[i]
-        r = rpms[i]
-        if t is None or r is None:
+        t_val = times[i]
+        r_val = rpms[i]
+        if t_val is None or r_val is None:
             continue
-        tf = float(t)
-        rf = float(r)
+        tf = float(t_val)
+        rf = float(r_val)
         if not (math.isfinite(tf) and math.isfinite(rf)) or rf <= 0.0:
             continue
-        if use_tps:
-            if throttle_pct is None or i >= len(throttle_pct):
-                continue
-            tv = throttle_pct[i]
-            if tv is None or not math.isfinite(float(tv)) or float(tv) < prof.min_throttle_pct:
-                continue
-        if use_vss:
-            if speeds_kmh is None or i >= len(speeds_kmh):
-                continue
-            sv = speeds_kmh[i]
-            if sv is None or not math.isfinite(float(sv)):
-                continue
-            v_mps = float(sv) / 3.6
-        else:
-            v_mps = prof.speed_mps_for_rpm(rf)
-        if v_mps <= 0.5:
+        if not _sample_passes_throttle(active_tps, i, prof.min_throttle_pct):
             continue
-        raw_samples.append((tf, rf, v_mps))
+        v_mps = _sample_speed_mps(active_speeds, i, rf, prof)
+        if v_mps is not None and v_mps > 0.5:
+            raw_samples.append((tf, rf, v_mps))
+    return raw_samples
 
-    if len(raw_samples) < 5:
-        return None
 
-    seg = _extract_best_pull_segment(
-        raw_samples,
-        min_rpm=prof.min_rpm,
-        max_rpm=prof.max_rpm,
-    )
-    if len(seg) < 5 or (seg[-1][1] - seg[0][1]) < max(300.0, prof.rpm_step * 2.0):
-        return None
-
+def _compute_raw_power_points(
+    seg: Sequence[tuple[float, float, float]],
+    prof: VehicleDynoProfile,
+    cf: float,
+) -> list[tuple[float, float, float, float, float, float]]:
     seg_t = [s[0] for s in seg]
     seg_rpm_raw = [s[1] for s in seg]
     seg_v_raw = [s[2] for s in seg]
@@ -498,14 +523,12 @@ def compute_road_dyno_pull(
     seg_a = _weighted_smooth(seg_a_raw, prof.smoothing_window)
 
     rho = prof.air_density_kg_m3()
-    cf = prof.atmospheric_correction_factor()
     drivetrain_mult = 1.0 / (1.0 - prof.drivetrain_loss_pct / 100.0)
     f_roll = prof.crr * prof.mass_kg * GRAVITY_MPS2
     aero_k = 0.5 * rho * prof.cd * prof.frontal_area_m2
 
-    # Compute raw (rpm, hp, kw, torque_nm, speed_kmh, accel) per sample.
     computed: list[tuple[float, float, float, float, float, float]] = []
-    for rpm, v, a in zip(seg_rpm, seg_v, seg_a):
+    for rpm, v, a in zip(seg_rpm, seg_v, seg_a, strict=True):
         if rpm <= 100.0 or v <= 0.5:
             continue
         f_total = (prof.mass_kg * a) + (aero_k * v * v) + f_roll
@@ -517,31 +540,39 @@ def compute_road_dyno_pull(
         omega = (2.0 * math.pi * rpm) / 60.0
         tq_nm = power_w / omega
         computed.append((rpm, hp, kw, tq_nm, v * 3.6, a))
+    return computed
 
-    if len(computed) < 3:
-        return None
 
-    # Sort by RPM and resample onto uniform rpm_step grid via linear interpolation.
+def _resample_dyno_grid(
+    computed: list[tuple[float, float, float, float, float, float]],
+    rpm_step: float,
+) -> list[DynoPoint]:
     computed.sort(key=lambda item: item[0])
-    # Deduplicate near-identical RPMs by averaging.
     dedup: list[tuple[float, float, float, float, float, float]] = []
     for pt in computed:
         if dedup and abs(pt[0] - dedup[-1][0]) < 1.0:
             prev = dedup[-1]
-            dedup[-1] = tuple((a + b) * 0.5 for a, b in zip(prev, pt))  # type: ignore[assignment]
+            dedup[-1] = (
+                (prev[0] + pt[0]) * 0.5,
+                (prev[1] + pt[1]) * 0.5,
+                (prev[2] + pt[2]) * 0.5,
+                (prev[3] + pt[3]) * 0.5,
+                (prev[4] + pt[4]) * 0.5,
+                (prev[5] + pt[5]) * 0.5,
+            )
         else:
             dedup.append(pt)
     if len(dedup) < 2:
-        return None
+        return []
 
-    r_min = math.ceil(dedup[0][0] / prof.rpm_step) * prof.rpm_step
-    r_max = math.floor(dedup[-1][0] / prof.rpm_step) * prof.rpm_step
+    r_min = math.ceil(dedup[0][0] / rpm_step) * rpm_step
+    r_max = math.floor(dedup[-1][0] / rpm_step) * rpm_step
     grid_rpms: list[float] = []
-    if r_max >= r_min + prof.rpm_step:
+    if r_max >= r_min + rpm_step:
         r_cur = r_min
         while r_cur <= r_max + 1e-6:
             grid_rpms.append(r_cur)
-            r_cur += prof.rpm_step
+            r_cur += rpm_step
     else:
         grid_rpms = [pt[0] for pt in dedup]
 
@@ -572,7 +603,59 @@ def compute_road_dyno_pull(
                 accel_mps2=acc,
             )
         )
+    return points
 
+
+def compute_road_dyno_pull(  # noqa: PLR0913
+    times: Sequence[float | None],
+    rpms: Sequence[float | None],
+    *,
+    speeds_kmh: Sequence[float | None] | None = None,
+    throttle_pct: Sequence[float | None] | None = None,
+    profile: VehicleDynoProfile | None = None,
+    prefer_rpm_speed: bool = False,
+) -> DynoPullResult | None:
+    """Compute a smoothed HP & Torque vs RPM pull curve from time-series arrays.
+
+    When ``speeds_kmh`` is omitted, has fewer than 4 finite positive samples, or
+    ``prefer_rpm_speed=True``, vehicle speed is derived from ``rpm`` and the
+    profile's ``gear_ratio`` / ``final_drive`` / ``tire_diameter_mm`` (matching
+    RomRaider Road Dyno's gear-ratio mode).
+    """
+    prof = (profile or VehicleDynoProfile()).validated()
+    n = min(len(times), len(rpms))
+    if n < 5:
+        return None
+
+    use_vss = (
+        speeds_kmh is not None
+        and not prefer_rpm_speed
+        and _count_valid_positive(speeds_kmh, n, 2.0) >= 5
+    )
+    raw_samples = _collect_dyno_samples(
+        times,
+        rpms,
+        prof,
+        active_speeds=speeds_kmh if use_vss else None,
+        throttle_pct=throttle_pct,
+    )
+    if len(raw_samples) < 5:
+        return None
+
+    seg = _extract_best_pull_segment(
+        raw_samples,
+        min_rpm=prof.min_rpm,
+        max_rpm=prof.max_rpm,
+    )
+    if len(seg) < 5 or (seg[-1][1] - seg[0][1]) < max(300.0, prof.rpm_step * 2.0):
+        return None
+
+    cf = prof.atmospheric_correction_factor()
+    computed = _compute_raw_power_points(seg, prof, cf)
+    if len(computed) < 3:
+        return None
+
+    points = _resample_dyno_grid(computed, prof.rpm_step)
     if not points:
         return None
 
@@ -588,8 +671,8 @@ def compute_road_dyno_pull(
         peak_torque_lbft=peak_tq_pt.torque_lbft,
         peak_torque_rpm=peak_tq_pt.rpm,
         correction_factor=cf,
-        t_start=seg_t[0],
-        t_end=seg_t[-1],
+        t_start=seg[0][0],
+        t_end=seg[-1][0],
         speed_source="vss" if use_vss else "rpm_gear",
         sample_count=len(seg),
     )

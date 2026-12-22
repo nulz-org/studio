@@ -15,10 +15,10 @@ Implements:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import contextlib
 import struct
 import time
-from typing import Any, Callable, Sequence
+from typing import TYPE_CHECKING, Any
 
 from nulz.protocols.base import (
     DtcEntry,
@@ -33,107 +33,24 @@ from nulz.protocols.base import (
     ProtocolSession,
     decode_uds_dtc,
 )
-from nulz.transport.base import TransportConnection
+from nulz.protocols.uds_types import (
+    UDS_DDDI_DEFAULT_ID,
+    UDS_DEFAULT_RX_ID,
+    UDS_DEFAULT_TX_ID,
+    UDS_SESSION_DEFAULT,
+    UDS_SESSION_EXTENDED,
+    UDS_SESSION_PROGRAMMING,
+    UDS_STANDARD_INFO_DIDS,
+    UdsDidSpec,
+    _clean_ascii,
+    _decode_dtc_status_label,
+)
 from nulz.transport.isotp import IsoTpTimeoutError
 
-UDS_DEFAULT_TX_ID = 0x7E0
-UDS_DEFAULT_RX_ID = 0x7E8
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
 
-UDS_SESSION_DEFAULT = 0x01
-UDS_SESSION_PROGRAMMING = 0x02
-UDS_SESSION_EXTENDED = 0x03
-
-UDS_DDDI_DEFAULT_ID = 0xF200
-
-
-@dataclass(frozen=True)
-class UdsDidSpec:
-    """Descriptor for a UDS DID (0x22) or memory-backed parameter (0x2C/0x23)."""
-
-    key: str
-    label: str
-    group: str = "UDS"
-    unit: str = ""
-    digits: int = 2
-    did: int | None = None
-    ram_address: int | None = None
-    length: int = 1
-    signed: bool = False
-    endian: str = "big"
-    scale: float = 1.0
-    offset: float = 0.0
-    decoder: Callable[[bytes], float] | None = None
-    logparam: str | None = None
-    description: str = ""
-
-    def decode(self, raw: bytes) -> float:
-        if len(raw) < self.length:
-            raise ProtocolError(
-                f"parameter {self.key!r} expected {self.length} bytes, got {len(raw)}"
-            )
-        chunk = raw[: self.length]
-        if self.decoder is not None:
-            return float(self.decoder(chunk))
-        if self.length == 1:
-            val = struct.unpack(">b" if self.signed else ">B", chunk)[0]
-        elif self.length == 2:
-            fmt = (">" if self.endian == "big" else "<") + ("h" if self.signed else "H")
-            val = struct.unpack(fmt, chunk)[0]
-        elif self.length == 4:
-            fmt = (">" if self.endian == "big" else "<") + ("i" if self.signed else "I")
-            val = struct.unpack(fmt, chunk)[0]
-        else:
-            val = int.from_bytes(
-                chunk,
-                byteorder="big" if self.endian == "big" else "little",
-                signed=self.signed,
-            )
-        return float(val) * self.scale + self.offset
-
-    def to_parameter(self, prefix: str = "uds") -> ProtocolParameter:
-        param_id = (
-            f"22_{self.did:04X}"
-            if self.did is not None
-            else (f"RAM_{self.ram_address:08X}" if self.ram_address is not None else self.key)
-        )
-        return ProtocolParameter(
-            key=f"{prefix}:{self.key}" if not self.key.startswith(f"{prefix}:") else self.key,
-            param_id=param_id,
-            label=self.label,
-            group=self.group,
-            unit=self.unit,
-            digits=self.digits,
-            numeric=True,
-            description=self.description or f"UDS {param_id}",
-            logparam=self.logparam,
-            address=self.ram_address if self.ram_address is not None else self.did,
-            length=self.length,
-            endian=self.endian,
-        )
-
-
-# Standard ISO 14229-1 identification DIDs (0xF1xx).
-UDS_STANDARD_INFO_DIDS: dict[str, int] = {
-    "vin": 0xF190,
-    "ecu_hw_number": 0xF191,
-    "ecu_sw_number": 0xF195,
-    "part_number": 0xF187,
-    "cal_id": 0xF181,
-}
-
-
-def _decode_dtc_status_label(status_byte: int) -> str:
-    if status_byte & 0x08:
-        return "confirmed"
-    if status_byte & 0x04:
-        return "pending"
-    if status_byte & 0x01:
-        return "active"
-    return "stored"
-
-
-def _clean_ascii(raw: bytes) -> str:
-    return bytes(b for b in raw if 0x20 <= b <= 0x7E).decode("ascii", errors="ignore").strip()
+    from nulz.transport.base import TransportConnection
 
 
 class UdsSession(ProtocolSession):
@@ -141,7 +58,7 @@ class UdsSession(ProtocolSession):
 
     protocol_id = "uds"
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         connection: TransportConnection,
         *,
@@ -185,6 +102,14 @@ class UdsSession(ProtocolSession):
         for spec in dids:
             param = spec.to_parameter(prefix="uds")
             self._specs_by_key[param.key] = (spec, param)
+
+    def _require_active_tx(self, action: str) -> None:
+        if not self.is_open:
+            raise ProtocolError("UDS session is closed")
+        if getattr(self.connection.config, "listen_only", False):
+            raise ProtocolError(f"cannot {action} in listen-only mode")
+        if not getattr(self.connection, "is_open", True):
+            raise ProtocolError("UDS transport connection is not open")
 
     def close(self) -> None:
         with self._lock:
@@ -269,7 +194,7 @@ class UdsSession(ProtocolSession):
         suppress_response: bool = False,
         timeout_s: float = 0.5,
     ) -> None:
-        """Service 0x3E TesterPresent keep-alive (0x00 normal, 0x80 suppressPosRspMsgIndicationBit)."""
+        """Service 0x3E TesterPresent keep-alive (0x00 normal, 0x80 suppress)."""
         with self._lock:
             sub = 0x80 if suppress_response else 0x00
             if suppress_response:
@@ -310,7 +235,7 @@ class UdsSession(ProtocolSession):
                 req.extend(struct.pack(">H", did_i))
             return self.uds_request(0x22, bytes(req), timeout_s=timeout_s)
 
-    def read_memory_by_address(
+    def read_memory_by_address(  # noqa: PLR0913
         self,
         address: int,
         size: int,
@@ -328,7 +253,9 @@ class UdsSession(ProtocolSession):
             if not (1 <= addr_bytes <= 4) or not (1 <= eff_size_bytes <= 4):
                 raise ProtocolError("addr_bytes and size_bytes must be in 1..4")
             if addr_i < 0 or addr_i >= (1 << (8 * addr_bytes)):
-                raise ProtocolError(f"address 0x{addr_i:X} out of range for {addr_bytes}-byte address")
+                raise ProtocolError(
+                    f"address 0x{addr_i:X} out of range for {addr_bytes}-byte address"
+                )
             if size_i <= 0 or size_i >= (1 << (8 * eff_size_bytes)):
                 raise ProtocolError(f"size {size_i} out of range for {eff_size_bytes}-byte length")
             addr_raw = addr_i.to_bytes(addr_bytes, "big")
@@ -379,15 +306,13 @@ class UdsSession(ProtocolSession):
                     raise ProtocolError(f"memory_size must be 1..255, got {mem_size}")
                 req.extend(struct.pack(">HBB", d_i, p_i, s_i))
             if clear_first:
-                try:
+                with contextlib.suppress(NegativeResponseError):
                     self.clear_dddi(target, timeout_s=timeout_s)
-                except NegativeResponseError:
-                    pass
             self._dddi_configured_sig = ()
             self.uds_request(0x2C, bytes(req), timeout_s=timeout_s)
             return target
 
-    def define_dddi_by_memory_addresses(
+    def define_dddi_by_memory_addresses(  # noqa: PLR0913
         self,
         entries: Sequence[tuple[int, int]],
         *,
@@ -415,16 +340,16 @@ class UdsSession(ProtocolSession):
             for addr, length in entries:
                 a_i, l_i = int(addr), int(length)
                 if a_i < 0 or a_i >= max_addr:
-                    raise ProtocolError(f"address 0x{a_i:X} out of range for {addr_bytes}-byte address")
+                    raise ProtocolError(
+                        f"address 0x{a_i:X} out of range for {addr_bytes}-byte address"
+                    )
                 if l_i <= 0 or l_i >= max_size:
                     raise ProtocolError(f"length {l_i} out of range for {size_bytes}-byte size")
                 req.extend(a_i.to_bytes(addr_bytes, "big"))
                 req.extend(l_i.to_bytes(size_bytes, "big"))
             if clear_first:
-                try:
+                with contextlib.suppress(NegativeResponseError):
                     self.clear_dddi(target, timeout_s=timeout_s)
-                except NegativeResponseError:
-                    pass
             self._dddi_configured_sig = ()
             self.uds_request(0x2C, bytes(req), timeout_s=timeout_s)
             return target
@@ -439,12 +364,7 @@ class UdsSession(ProtocolSession):
     ) -> bytes:
         """Service 0x31 RoutineControl (0x01 start, 0x02 stop, 0x03 requestResults)."""
         with self._lock:
-            if not self.is_open:
-                raise ProtocolError("UDS session is closed")
-            if getattr(self.connection.config, "listen_only", False):
-                raise ProtocolError("cannot run RoutineControl (0x31) in listen-only mode")
-            if not getattr(self.connection, "is_open", True):
-                raise ProtocolError("UDS transport connection is not open")
+            self._require_active_tx("run RoutineControl (0x31)")
             sub_i, rid_i = int(subfunction), int(routine_id)
             if not (0 <= sub_i <= 0xFF) or not (0 <= rid_i <= 0xFFFF):
                 raise ProtocolError(
@@ -493,12 +413,7 @@ class UdsSession(ProtocolSession):
     ) -> bool:
         """Service 0x14 ClearDiagnosticInformation (default 0xFFFFFF)."""
         with self._lock:
-            if not self.is_open:
-                raise ProtocolError("UDS session is closed")
-            if getattr(self.connection.config, "listen_only", False):
-                raise ProtocolError("cannot clear UDS DTCs in listen-only mode")
-            if not getattr(self.connection, "is_open", True):
-                raise ProtocolError("UDS transport connection is not open")
+            self._require_active_tx("clear UDS DTCs")
             eff_bytes = int(group_bytes)
             if eff_bytes not in (2, 3):
                 raise ProtocolError(f"group_bytes must be 2 or 3, got {eff_bytes}")
@@ -526,17 +441,10 @@ class UdsSession(ProtocolSession):
     ) -> bytes:
         """Service 0x11 ECUReset (0x01 hardReset, 0x02 keyOffOnReset, 0x03 softReset)."""
         with self._lock:
-            if not self.is_open:
-                raise ProtocolError("UDS session is closed")
-            if getattr(self.connection.config, "listen_only", False):
-                raise ProtocolError("cannot issue UDS ECUReset in listen-only mode")
-            if not getattr(self.connection, "is_open", True):
-                raise ProtocolError("UDS transport connection is not open")
+            self._require_active_tx("issue UDS ECUReset")
             rt = int(reset_type)
             if rt < 1 or rt > 0x7F:
-                raise ProtocolError(
-                    f"UDS ECUReset subfunction 0x{rt:X} must be in 0x01..0x7F"
-                )
+                raise ProtocolError(f"UDS ECUReset subfunction 0x{rt:X} must be in 0x01..0x7F")
             try:
                 body = self.uds_request(0x11, bytes([rt]), timeout_s=timeout_s)
             except NegativeResponseError:
@@ -547,9 +455,7 @@ class UdsSession(ProtocolSession):
                     self._invalidate_session_cache()
                 raise
             if not body or body[0] != rt:
-                raise ProtocolError(
-                    f"unexpected UDS ECUReset response payload: {body.hex(' ')}"
-                )
+                raise ProtocolError(f"unexpected UDS ECUReset response payload: {body.hex(' ')}")
             self._invalidate_session_cache()
             return body
 
@@ -563,12 +469,7 @@ class UdsSession(ProtocolSession):
     ) -> bytes:
         """Read DTC snapshot / freeze frame via ISO 14229-1 Service 0x19 0x04."""
         with self._lock:
-            if not self.is_open:
-                raise ProtocolError("UDS session is closed")
-            if getattr(self.connection.config, "listen_only", False):
-                raise ProtocolError("cannot read UDS freeze frame in listen-only mode")
-            if not getattr(self.connection, "is_open", True):
-                raise ProtocolError("UDS transport connection is not open")
+            self._require_active_tx("read UDS freeze frame")
             rec = int(record_number)
             if rec < 0 or rec > 0xFF:
                 raise ProtocolError(f"freeze frame record_number {rec} out of 8-bit range")
@@ -585,51 +486,55 @@ class UdsSession(ProtocolSession):
                 )
             return body
 
+    def _query_info_did(
+        self,
+        did: int,
+        *,
+        timeout_s: float,
+    ) -> tuple[str | None, bool, ProtocolError | None]:
+        try:
+            body = self.read_data_by_identifier([did], timeout_s=timeout_s)
+        except NegativeResponseError:
+            return None, True, None
+        except ProtocolError as exc:
+            if (
+                getattr(self.connection.config, "listen_only", False)
+                or not getattr(self.connection, "is_open", True)
+                or not isinstance(exc.__cause__, IsoTpTimeoutError)
+            ):
+                raise
+            return None, False, exc
+        if len(body) >= 2 and struct.unpack(">H", body[:2])[0] == did:
+            val = _clean_ascii(body[2:])
+            return (val or None), True, None
+        return None, True, None
+
     def read_ecu_info(self, *, timeout_s: float = 1.0) -> EcuInfo:
         """Query standard ISO 14229-1 0xF1xx identification DIDs."""
         with self._lock:
-            if not self.is_open:
-                raise ProtocolError("UDS session is closed")
-            if getattr(self.connection.config, "listen_only", False):
-                raise ProtocolError("cannot read UDS ECU info in listen-only mode")
-            if not getattr(self.connection, "is_open", True):
-                raise ProtocolError("UDS transport connection is not open")
+            self._require_active_tx("read UDS ECU info")
             vin = ""
             cal_id = ""
             part_number = ""
-            ecu_id = ""
             extra: dict[str, str] = {}
             saw_ecu_reply = False
             first_timeout: ProtocolError | None = None
 
             for field_name, did in UDS_STANDARD_INFO_DIDS.items():
-                try:
-                    body = self.read_data_by_identifier([did], timeout_s=timeout_s)
-                    saw_ecu_reply = True
-                    if len(body) >= 2 and struct.unpack(">H", body[:2])[0] == did:
-                        val = _clean_ascii(body[2:])
-                        if val:
-                            if field_name == "vin":
-                                vin = val[:17]
-                            elif field_name == "cal_id":
-                                cal_id = val
-                            elif field_name == "part_number" and not part_number:
-                                part_number = val
-                            else:
-                                extra[field_name] = val
-                except NegativeResponseError:
-                    saw_ecu_reply = True
+                val, replied, err = self._query_info_did(did, timeout_s=timeout_s)
+                saw_ecu_reply = saw_ecu_reply or replied
+                if err is not None and first_timeout is None:
+                    first_timeout = err
+                if val is None:
                     continue
-                except ProtocolError as exc:
-                    if (
-                        getattr(self.connection.config, "listen_only", False)
-                        or not getattr(self.connection, "is_open", True)
-                        or not isinstance(exc.__cause__, IsoTpTimeoutError)
-                    ):
-                        raise
-                    if first_timeout is None:
-                        first_timeout = exc
-                    continue
+                if field_name == "vin":
+                    vin = val[:17]
+                elif field_name == "cal_id":
+                    cal_id = val
+                elif field_name == "part_number" and not part_number:
+                    part_number = val
+                else:
+                    extra[field_name] = val
 
             if not saw_ecu_reply and first_timeout is not None:
                 raise first_timeout
@@ -638,10 +543,31 @@ class UdsSession(ProtocolSession):
                 protocol_id=self.protocol_id,
                 vin=vin,
                 cal_id=cal_id,
-                ecu_id=ecu_id,
+                ecu_id="",
                 part_number=part_number,
                 extra=extra,
             )
+
+    def _configure_dddi(
+        self,
+        specs: Sequence[tuple[str, UdsDidSpec]],
+        spec_sig: tuple[tuple[str, int | None, int | None, int], ...],
+        *,
+        timeout_s: float,
+    ) -> bool:
+        did_entries = [(int(sp.did), 1, sp.length) for _k, sp in specs if sp.did is not None]
+        if len(did_entries) == len(specs):
+            self.define_dddi_by_identifiers(did_entries, timeout_s=timeout_s)
+            self._dddi_configured_sig = spec_sig
+            return True
+        mem_entries = [
+            (int(sp.ram_address), sp.length) for _k, sp in specs if sp.ram_address is not None
+        ]
+        if len(mem_entries) == len(specs):
+            self.define_dddi_by_memory_addresses(mem_entries, timeout_s=timeout_s)
+            self._dddi_configured_sig = spec_sig
+            return True
+        return False
 
     def _poll_via_dddi(
         self,
@@ -652,22 +578,9 @@ class UdsSession(ProtocolSession):
         spec_sig = tuple((k, sp.did, sp.ram_address, sp.length) for k, sp in specs)
         total_bytes = sum(sp.length for _k, sp in specs)
 
-        def _configure() -> bool:
-            if all(sp.did is not None for _k, sp in specs):
-                entries = [(int(sp.did), 1, sp.length) for _k, sp in specs]  # type: ignore[arg-type]
-                self.define_dddi_by_identifiers(entries, timeout_s=timeout_s)
-            elif all(sp.ram_address is not None for _k, sp in specs):
-                entries_mem = [(int(sp.ram_address), sp.length) for _k, sp in specs]  # type: ignore[arg-type]
-                self.define_dddi_by_memory_addresses(entries_mem, timeout_s=timeout_s)
-            else:
-                return False
-            self._dddi_configured_sig = spec_sig
-            return True
-
         was_cached = self._dddi_configured_sig == spec_sig
-        if not was_cached:
-            if not _configure():
-                return None
+        if not was_cached and not self._configure_dddi(specs, spec_sig, timeout_s=timeout_s):
+            return None
         try:
             body = self.read_data_by_identifier([self.dddi_id], timeout_s=timeout_s)
         except NegativeResponseError:
@@ -675,13 +588,11 @@ class UdsSession(ProtocolSession):
                 raise
             # ECU may have reset / timed out S3; reconfigure DDDI once.
             self._dddi_configured_sig = ()
-            if not _configure():
+            if not self._configure_dddi(specs, spec_sig, timeout_s=timeout_s):
                 return None
             body = self.read_data_by_identifier([self.dddi_id], timeout_s=timeout_s)
         if len(body) < 2 or struct.unpack(">H", body[:2])[0] != self.dddi_id:
-            raise ProtocolError(
-                f"unexpected DDDI 0x{self.dddi_id:04X} response: {body.hex(' ')}"
-            )
+            raise ProtocolError(f"unexpected DDDI 0x{self.dddi_id:04X} response: {body.hex(' ')}")
         raw = body[2:]
         if len(raw) < total_bytes:
             raise ProtocolError(
@@ -694,6 +605,38 @@ class UdsSession(ProtocolSession):
             pos += sp.length
         return out
 
+    def _try_multi_did_read(
+        self,
+        did_specs: Sequence[tuple[str, int, UdsDidSpec]],
+        out: dict[str, float],
+        *,
+        timeout_s: float,
+    ) -> bool:
+        try:
+            body = self.read_data_by_identifier(
+                [did for _k, did, _sp in did_specs],
+                timeout_s=timeout_s,
+            )
+        except NegativeResponseError:
+            self._multi_did_supported = False
+            return False
+        pos = 0
+        matched = 0
+        for key, did, sp in did_specs:
+            if pos + 2 + sp.length > len(body):
+                break
+            resp_did = struct.unpack(">H", body[pos : pos + 2])[0]
+            if resp_did != did:
+                break
+            pos += 2
+            out[key] = sp.decode(body[pos : pos + sp.length])
+            pos += sp.length
+            matched += 1
+        if matched == len(did_specs):
+            return True
+        self._multi_did_supported = False
+        return False
+
     def _poll_via_direct_reads(
         self,
         specs: Sequence[tuple[str, UdsDidSpec]],
@@ -701,46 +644,32 @@ class UdsSession(ProtocolSession):
         timeout_s: float,
     ) -> dict[str, float]:
         out: dict[str, float] = {}
-        did_specs = [(k, sp) for k, sp in specs if sp.did is not None]
-        mem_specs = [(k, sp) for k, sp in specs if sp.did is None and sp.ram_address is not None]
+        did_specs: list[tuple[str, int, UdsDidSpec]] = [
+            (k, sp.did, sp) for k, sp in specs if sp.did is not None
+        ]
+        mem_specs: list[tuple[str, int, UdsDidSpec]] = [
+            (k, sp.ram_address, sp)
+            for k, sp in specs
+            if sp.did is None and sp.ram_address is not None
+        ]
 
-        if did_specs and self._multi_did_supported and len(did_specs) > 1:
-            try:
-                body = self.read_data_by_identifier(
-                    [int(sp.did) for _k, sp in did_specs],  # type: ignore[arg-type]
-                    timeout_s=timeout_s,
-                )
-                pos = 0
-                matched = 0
-                for key, sp in did_specs:
-                    if pos + 2 + sp.length > len(body):
-                        break
-                    resp_did = struct.unpack(">H", body[pos : pos + 2])[0]
-                    if resp_did != sp.did:
-                        break
-                    pos += 2
-                    out[key] = sp.decode(body[pos : pos + sp.length])
-                    pos += sp.length
-                    matched += 1
-                if matched == len(did_specs):
-                    did_specs = []
-                else:
-                    self._multi_did_supported = False
-            except NegativeResponseError:
-                self._multi_did_supported = False
+        if (
+            len(did_specs) > 1
+            and self._multi_did_supported
+            and self._try_multi_did_read(did_specs, out, timeout_s=timeout_s)
+        ):
+            did_specs = []
 
-        for key, sp in did_specs:
+        for key, did, sp in did_specs:
             if key in out:
                 continue
-            assert sp.did is not None
-            body = self.read_data_by_identifier([sp.did], timeout_s=timeout_s)
-            if len(body) < 2 + sp.length or struct.unpack(">H", body[:2])[0] != sp.did:
-                raise ProtocolError(f"DID 0x{sp.did:04X} response mismatch: {body.hex(' ')}")
+            body = self.read_data_by_identifier([did], timeout_s=timeout_s)
+            if len(body) < 2 + sp.length or struct.unpack(">H", body[:2])[0] != did:
+                raise ProtocolError(f"DID 0x{did:04X} response mismatch: {body.hex(' ')}")
             out[key] = sp.decode(body[2 : 2 + sp.length])
 
-        for key, sp in mem_specs:
-            assert sp.ram_address is not None
-            raw = self.read_memory_by_address(sp.ram_address, sp.length, timeout_s=timeout_s)
+        for key, ram_address, sp in mem_specs:
+            raw = self.read_memory_by_address(ram_address, sp.length, timeout_s=timeout_s)
             out[key] = sp.decode(raw)
 
         return out
@@ -758,14 +687,15 @@ class UdsSession(ProtocolSession):
                 (k, self._specs_by_key[k][0]) for k in selected if k in self._specs_by_key
             ]
             if not specs:
-                return ProtocolSample(protocol_id=self.protocol_id, timestamp=self._clock(), values={})
+                return ProtocolSample(
+                    protocol_id=self.protocol_id, timestamp=self._clock(), values={}
+                )
 
             values: dict[str, float] | None = None
             mode = self.fast_poll_mode
 
             if (
-                values is None
-                and mode in ("auto", "dddi")
+                mode in ("auto", "dddi")
                 and (mode == "dddi" or self._dddi_supported is not False)
                 and len(specs) >= 2
             ):
@@ -783,7 +713,7 @@ class UdsSession(ProtocolSession):
 
             logparam_values: dict[str, float] = {}
             for key, sp in specs:
-                if sp.logparam and key in values:
+                if sp.logparam is not None and sp.logparam and key in values:
                     logparam_values[sp.logparam] = values[key]
 
             return ProtocolSample(
@@ -814,7 +744,7 @@ class UdsProtocol(ProtocolProvider):
     def create_session(
         self,
         connection: TransportConnection,
-        **options: Any,
+        **options: Any,  # noqa: ANN401
     ) -> UdsSession:
         return UdsSession(
             connection,
@@ -827,3 +757,17 @@ class UdsProtocol(ProtocolProvider):
             fast_poll_mode=str(options.get("fast_poll_mode", "auto")),
             tester_present_interval_s=float(options.get("tester_present_interval_s", 2.0)),
         )
+
+
+__all__ = [
+    "UDS_DDDI_DEFAULT_ID",
+    "UDS_DEFAULT_RX_ID",
+    "UDS_DEFAULT_TX_ID",
+    "UDS_SESSION_DEFAULT",
+    "UDS_SESSION_EXTENDED",
+    "UDS_SESSION_PROGRAMMING",
+    "UDS_STANDARD_INFO_DIDS",
+    "UdsDidSpec",
+    "UdsProtocol",
+    "UdsSession",
+]

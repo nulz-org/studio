@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
+import threading
+import time
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
-import threading
-import time
-from typing import Callable, Literal
+from typing import TYPE_CHECKING, Literal, Protocol
 
 from nulz import excerpt as replay_excerpt
 from nulz import settings as dashboard_settings
@@ -17,8 +17,24 @@ from nulz.inbox import (
     WriterFailed,
     WriterReady,
     WriterSaved,
+    WriterStage,
 )
 from nulz.recording import FieldBinding, TelemetryMlgRecorder
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
+
+    from nulz.channels import ChannelCatalog
+    from nulz.virtuals import VirtualParam
+
+
+class _ExcerptTimeline(Protocol):
+    @property
+    def path(self) -> Path: ...
+
+    @property
+    def kind(self) -> str: ...
+
 
 TryOffer = Literal["accepted", "busy", "full", "closed"]
 DEFAULT_MLG_BACKLOG = 16_384
@@ -41,7 +57,7 @@ class MlgMarker:
 class AsyncMlgWriter:
     """Single non-daemon background writer owning one TelemetryMlgRecorder."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         *,
         recording_id: int,
@@ -50,10 +66,10 @@ class AsyncMlgWriter:
         force: bool,
         bindings: tuple[FieldBinding, ...],
         port: ProducerPort,
-        external_channels: tuple = (),
-        protocol_channels: tuple = (),
+        external_channels: tuple[object, ...] = (),
+        protocol_channels: tuple[object, ...] = (),
         backlog: int = DEFAULT_MLG_BACKLOG,
-        recorder_factory=TelemetryMlgRecorder,
+        recorder_factory: Callable[..., TelemetryMlgRecorder] = TelemetryMlgRecorder,
     ) -> None:
         self.recording_id = recording_id
         self.output = Path(output)
@@ -110,22 +126,40 @@ class AsyncMlgWriter:
             self._abort_reason = reason
             self._wakeup.notify()
 
-    def _run(self) -> None:
-        recorder = None
+    def _open_recorder(self) -> TelemetryMlgRecorder | None:
         try:
-            rec_kwargs: dict[str, object] = {
-                "force": self.force,
-                "bindings": self.bindings,
-            }
-            if self.external_channels:
-                rec_kwargs["external_channels"] = self.external_channels
-            if self.protocol_channels:
-                rec_kwargs["protocol_channels"] = self.protocol_channels
-            recorder = self._recorder_factory(
-                self.output,
-                self.start_epoch,
-                **rec_kwargs,
-            )
+            if self.external_channels and self.protocol_channels:
+                recorder = self._recorder_factory(
+                    self.output,
+                    self.start_epoch,
+                    force=self.force,
+                    bindings=self.bindings,
+                    external_channels=self.external_channels,
+                    protocol_channels=self.protocol_channels,
+                )
+            elif self.external_channels:
+                recorder = self._recorder_factory(
+                    self.output,
+                    self.start_epoch,
+                    force=self.force,
+                    bindings=self.bindings,
+                    external_channels=self.external_channels,
+                )
+            elif self.protocol_channels:
+                recorder = self._recorder_factory(
+                    self.output,
+                    self.start_epoch,
+                    force=self.force,
+                    bindings=self.bindings,
+                    protocol_channels=self.protocol_channels,
+                )
+            else:
+                recorder = self._recorder_factory(
+                    self.output,
+                    self.start_epoch,
+                    force=self.force,
+                    bindings=self.bindings,
+                )
             self.port.post(WriterReady(self.output), recording_id=self.recording_id)
         except (OSError, ValueError) as error:
             with self._lock:
@@ -141,95 +175,80 @@ class AsyncMlgWriter:
                 ),
                 recording_id=self.recording_id,
             )
+            return None
+        return recorder
+
+    def _abort_recorder(
+        self,
+        recorder: TelemetryMlgRecorder,
+        *,
+        stage: WriterStage,
+        detail: str,
+    ) -> None:
+        retained = recorder.abort()
+        close_err = None if recorder.close_error is None else str(recorder.close_error)
+        self.port.post(
+            WriterFailed(
+                stage=stage,
+                detail=detail,
+                output=self.output,
+                retained=retained,
+                close_error=close_err,
+                terminal=True,
+            ),
+            recording_id=self.recording_id,
+        )
+
+    def _next_item(
+        self,
+    ) -> tuple[Literal["item", "finish", "abort"], MlgRow | MlgMarker | str | None]:
+        with self._lock:
+            while not self._rows and not self._finish_requested and not self._abort_requested:
+                self._wakeup.wait(timeout=0.1)
+            if self._abort_requested:
+                reason = self._abort_reason or "recording aborted"
+                self._closed = True
+                self._rows.clear()
+                return ("abort", reason)
+            if self._rows:
+                return ("item", self._rows.popleft())
+            self._closed = True
+            return ("finish", None)
+
+    def _drain_loop(self, recorder: TelemetryMlgRecorder) -> bool:
+        while True:
+            action, payload = self._next_item()
+            if action == "abort":
+                detail = payload if isinstance(payload, str) else "recording aborted"
+                self._abort_recorder(recorder, stage="backlog", detail=detail)
+                return False
+            if action == "finish":
+                return True
+            try:
+                if isinstance(payload, MlgMarker):
+                    recorder.append_marker(payload.message, payload.elapsed)
+                elif isinstance(payload, MlgRow):
+                    recorder.append_values(payload.values, payload.elapsed)
+            except (OSError, ValueError) as error:
+                with self._lock:
+                    self._closed = True
+                    self._rows.clear()
+                self._abort_recorder(recorder, stage="append", detail=str(error))
+                return False
+
+    def _run(self) -> None:
+        recorder = self._open_recorder()
+        if recorder is None:
             self.done.set()
             return
 
         try:
-            while True:
-                with self._lock:
-                    while (
-                        not self._rows
-                        and not self._finish_requested
-                        and not self._abort_requested
-                    ):
-                        self._wakeup.wait(timeout=0.1)
-                    if self._abort_requested:
-                        reason = self._abort_reason or "recording aborted"
-                        self._closed = True
-                        self._rows.clear()
-                        retained = recorder.abort()
-                        close_err = (
-                            None
-                            if recorder.close_error is None
-                            else str(recorder.close_error)
-                        )
-                        self.port.post(
-                            WriterFailed(
-                                stage="backlog",
-                                detail=reason,
-                                output=self.output,
-                                retained=retained,
-                                close_error=close_err,
-                                terminal=True,
-                            ),
-                            recording_id=self.recording_id,
-                        )
-                        return
-                    if self._rows:
-                        row = self._rows.popleft()
-                    elif self._finish_requested:
-                        self._closed = True
-                        break
-                    else:
-                        continue
-                try:
-                    if isinstance(row, MlgMarker):
-                        recorder.append_marker(row.message, row.elapsed)
-                    else:
-                        recorder.append_values(row.values, row.elapsed)
-                except (OSError, ValueError) as error:
-                    with self._lock:
-                        self._closed = True
-                        self._rows.clear()
-                    retained = recorder.abort()
-                    close_err = (
-                        None
-                        if recorder.close_error is None
-                        else str(recorder.close_error)
-                    )
-                    self.port.post(
-                        WriterFailed(
-                            stage="append",
-                            detail=str(error),
-                            output=self.output,
-                            retained=retained,
-                            close_error=close_err,
-                            terminal=True,
-                        ),
-                        recording_id=self.recording_id,
-                    )
-                    return
-
+            if not self._drain_loop(recorder):
+                return
             try:
                 summary = recorder.close()
             except (OSError, ValueError) as error:
-                retained = recorder.abort()
-                close_err = (
-                    None
-                    if recorder.close_error is None
-                    else str(recorder.close_error)
-                )
-                self.port.post(
-                    WriterFailed(
-                        stage="finalize",
-                        detail=str(error),
-                        output=self.output,
-                        retained=retained,
-                        close_error=close_err,
-                        terminal=True,
-                    ),
-                    recording_id=self.recording_id,
-                )
+                self._abort_recorder(recorder, stage="finalize", detail=str(error))
                 return
 
             self.port.post(
@@ -248,16 +267,16 @@ class AsyncMlgWriter:
             self.done.set()
 
 
-def start_excerpt_worker(
+def start_excerpt_worker(  # noqa: PLR0913
     *,
-    timeline,
+    timeline: _ExcerptTimeline,
     start: float,
     stop: float,
     output: Path,
     force: bool,
     port: ProducerPort,
-    virtuals: tuple = (),
-    catalog=None,
+    virtuals: Sequence[VirtualParam] = (),
+    catalog: ChannelCatalog | None = None,
 ) -> threading.Thread:
     """Run replay excerpt export (MLG, TRC, candump, or CSV) on a non-daemon thread."""
 
@@ -306,7 +325,12 @@ class AsyncSettingsWriter:
     saves survive interpreter shutdown without leaving an idle thread running.
     """
 
-    def __init__(self, port: ProducerPort, *, clock: Callable[[], float] = time.monotonic) -> None:
+    def __init__(
+        self,
+        port: ProducerPort,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
         self.port = port
         self._clock = clock
         self._lock = threading.Lock()
@@ -384,8 +408,8 @@ class AsyncSettingsWriter:
 
 
 def run_source_with_exit(
-    target,
-    args: tuple,
+    target: Callable[..., object],
+    args: tuple[object, ...],
     port: ProducerPort,
     clock: Callable[[], float] = time.monotonic,
 ) -> None:

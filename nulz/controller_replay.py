@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-from collections import deque
-from pathlib import Path
 import threading
 import time
-from typing import Callable, Literal
+from collections import deque
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Literal, cast
 
 from nulz import settings as dashboard_settings
+from nulz._controller_host import _ControllerHost
 from nulz.controller_types import (
     DEFAULT_REPLAY_BUDGET,
     SeekToken,
@@ -18,23 +20,39 @@ from nulz.controller_types import (
 from nulz.inbox import Origin
 from nulz.model import FrameRecord, SnapshotRecord, TelemetryModel
 from nulz.replay import (
-    AdvancePlan,
     MAX_ITEMS_PER_STEP,
+    AdvancePlan,
     ReplayPlayer,
     ReplayProgress,
+    Timeline,
     load_replay,
     next_speed,
 )
 from nulz.runtime import start_excerpt_worker
 
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterable
 
-def _run_replay_loader(
-    path,
-    emit,
-    stop_event,
-    catalog=None,
-    can_decoders=None,
-    rule_registry=None,
+    from nulz import channels as dashboard_channels
+    from nulz import virtuals as dashboard_virtuals
+    from nulz.plugins.api import EventRuleRegistry
+    from nulz.protocols import ProtocolParameter
+
+
+@dataclass(frozen=True, slots=True)
+class _ReplayBudget:
+    limit: int
+    start_ns: int
+    max_ns: int
+
+
+def _run_replay_loader(  # noqa: PLR0913, PLR0917
+    path: Path | str,
+    emit: Callable[[object], object],
+    stop_event: threading.Event | None,
+    catalog: dashboard_channels.ChannelCatalog | None = None,
+    can_decoders: object = None,
+    rule_registry: EventRuleRegistry | None = None,
 ) -> None:
     load_replay(
         path,
@@ -47,8 +65,8 @@ def _run_replay_loader(
     )
 
 
-class _ControllerReplayMixin:
-    """Replay timeline, budgeted seek, transport, and excerpt export methods for DashboardController."""
+class _ControllerReplayMixin(_ControllerHost):
+    """Replay timeline, budgeted seek, transport, and excerpt export methods for controller."""
 
     def start_replay(
         self,
@@ -110,7 +128,7 @@ class _ControllerReplayMixin:
             return
         try:
             snap_model = self.model.clone()
-        except Exception:
+        except Exception:  # noqa: BLE001
             self._loop_start_cache = None
             return
         self._loop_start_cache = (
@@ -123,24 +141,21 @@ class _ControllerReplayMixin:
     def _try_instant_loop_wrap(self, target: float, host_now: float) -> bool:
         """Restore a cached warmed model for ``target`` in <1 ms to eliminate loop-start stutter."""
         player = self.player
-        cache = getattr(self, "_loop_start_cache", None)
+        cache = self._loop_start_cache
         if player is None or cache is None:
             return False
         tl_id, cached_target, cached_host, cached_model = cache
-        if (
-            tl_id != id(player.timeline)
-            or abs(cached_target - round(float(target), 6)) > 1e-6
-        ):
+        if tl_id != id(player.timeline) or abs(cached_target - round(float(target), 6)) > 1e-6:
             return False
         try:
             cloned = cached_model.clone()
-        except Exception:
+        except Exception:  # noqa: BLE001
             return False
         dt = float(host_now) - float(cached_host)
-        if cloned._last_snapshot_monotonic is not None:
-            cloned._last_snapshot_monotonic = float(cloned._last_snapshot_monotonic) + dt
-        cloned._snapshot_times = deque(t + dt for t in cloned._snapshot_times)
-        cloned._frame_times = deque(t + dt for t in cloned._frame_times)
+        if cloned._last_snapshot_monotonic is not None:  # noqa: SLF001
+            cloned._last_snapshot_monotonic = float(cloned._last_snapshot_monotonic) + dt  # noqa: SLF001
+        cloned._snapshot_times = deque(t + dt for t in cloned._snapshot_times)  # noqa: SLF001
+        cloned._frame_times = deque(t + dt for t in cloned._frame_times)  # noqa: SLF001
         self.model = cloned
         self.data_epoch += 1
         self.last_ui_group = 0
@@ -149,47 +164,36 @@ class _ControllerReplayMixin:
         for history in self.hero_history.values():
             history.clear()
         if self._snapshot_listeners:
-            self._notify_snapshot_listeners(
-                self._current_numeric_values(), target, is_seek=True
-            )
+            self._notify_snapshot_listeners(self._current_numeric_values(), target, is_seek=True)
         if self._on_replay_controls is not None:
             self._on_replay_controls()
         return True
 
-    def open_replay(self, timeline) -> None:
+    def open_replay(self, timeline: Timeline) -> None:
         self.replay_loading = None
         self._pending_seek = None
         self._loop_start_cache = None
         extra_defs = tuple(getattr(timeline, "channel_defs", ()) or ())
-        self._replay_channel_defs = {ch.key: ch for ch in extra_defs}
-        self._replay_logparam_aliases = dict(
-            getattr(timeline, "logparam_to_key", {}) or {}
-        )
+        self._replay_channel_defs = {ch.key: cast("ProtocolParameter", ch) for ch in extra_defs}
+        self._replay_logparam_aliases = dict(timeline.logparam_to_key)
         self._rebuild_protocol_channel_defs()
         self._rebuild_external_runtime()
         timeline.ensure_timer_ranges(self._timer_ranges)
         self.history.clear()
-        self.player = ReplayPlayer(
-            timeline,
-            self.replay_speed,
-            loop=self.replay_loop,
-        )
+        self.player = ReplayPlayer(timeline, self.replay_speed, loop=self.replay_loop)
         self._set_replay_note("")
         self.replay_seek(0.0, keep_recording=True)
         host_now = self.clock.monotonic()
-        if self._pending_seek is None:
+        if not self.replay_seeking:
             self._cache_loop_start(0.0, host_now)
         self.player.play(host_now)
         tail = timeline.incomplete_tail
+        tail_line = getattr(tail, "line_number", None)
+        tail_note = "" if tail_line is None else f", incomplete last row {tail_line} excluded"
         self.set_source_status(
             "connected",
             f"replay {timeline.path.name}, {timeline.kind}, "
-            f"{format_replay_time(timeline.duration)}"
-            + (
-                ""
-                if tail is None
-                else f", incomplete last row {tail.line_number} excluded"
-            ),
+            f"{format_replay_time(timeline.duration)}{tail_note}",
         )
         if self._on_replay_bar is not None:
             self._on_replay_bar()
@@ -211,14 +215,16 @@ class _ControllerReplayMixin:
         return "playing" if self.player.playing else "paused"
 
     @staticmethod
-    def _process_model_item(target_model: TelemetryModel, item, now: float) -> bool:
+    def _process_model_item(
+        target_model: TelemetryModel,
+        item: FrameRecord | SnapshotRecord,
+        now: float,
+    ) -> bool:
         if isinstance(item, SnapshotRecord):
             return target_model.ingest_snapshot(item, now=now)
-        if isinstance(item, FrameRecord):
-            return target_model.ingest_frame(item, now=now)
-        return False
+        return target_model.ingest_frame(item, now=now)
 
-    def process_item(self, item, now: float) -> bool:
+    def process_item(self, item: FrameRecord | SnapshotRecord, now: float) -> bool:
         return self._process_model_item(self.model, item, now)
 
     def start_seek(
@@ -241,12 +247,10 @@ class _ControllerReplayMixin:
         token = SeekToken(generation=self.generation, serial=self._next_seek_serial)
         candidate = TelemetryModel(
             can_decoders=self.plugin_host.can_decoders,
-            acceleration_ranges=timeline._timer_ranges,
+            acceleration_ranges=timeline.timer_ranges,
         )
         obs_index, candidate.drive = timeline.checkpoint_before(warmup_first)
-        phase: Literal["observe", "warmup"] = (
-            "observe" if obs_index < warmup_first else "warmup"
-        )
+        phase: Literal["observe", "warmup"] = "observe" if obs_index < warmup_first else "warmup"
         self._pending_seek = _PendingSeek(
             token=token,
             timeline=timeline,
@@ -264,6 +268,79 @@ class _ControllerReplayMixin:
     @staticmethod
     def _budget_exhausted(start_ns: int, max_ns: int) -> bool:
         return max_ns > 0 and (time.perf_counter_ns() - start_ns) >= max_ns
+
+    def _run_pending_seek_slice(
+        self,
+        pending: _PendingSeek,
+        player: ReplayPlayer,
+        *,
+        max_items: int,
+        start_ns: int,
+        max_ns: int,
+    ) -> int:
+        timeline = pending.timeline
+        consumed = 0
+        limit = max(1, max_items)
+        while consumed < limit:
+            if consumed > 0 and self._budget_exhausted(start_ns, max_ns):
+                break
+            if pending.phase == "observe":
+                if pending.obs_index < pending.warmup_first:
+                    timeline.observe(pending.candidate_model.drive, pending.obs_index)
+                    pending.obs_index += 1
+                    consumed += 1
+                else:
+                    pending.phase = "warmup"
+            elif pending.warmup_index < pending.warmup_last:
+                idx = pending.warmup_index
+                item_now = min(
+                    pending.anchor_host,
+                    pending.anchor_host + (timeline.times[idx] - pending.target) / player.speed,
+                )
+                self._process_model_item(
+                    pending.candidate_model,
+                    timeline.item(idx, item_now),
+                    item_now,
+                )
+                pending.warmup_index += 1
+                consumed += 1
+            else:
+                break
+        if pending.phase == "observe" and pending.obs_index >= pending.warmup_first:
+            pending.phase = "warmup"
+        return consumed
+
+    def _commit_pending_seek(
+        self,
+        pending: _PendingSeek,
+        player: ReplayPlayer,
+        host_now: float,
+    ) -> bool:
+        if (
+            self._pending_seek is not pending
+            or pending.token.generation != self.generation
+            or self.player is not player
+            or player.timeline is not pending.timeline
+        ):
+            return False
+        self.model = pending.candidate_model
+        self.sync_workspace_runtime()
+        self.data_epoch += 1
+        self.last_ui_group = 0
+        self.source_drops = 0
+        player.apply_seek(pending.target, host_now)
+        for history in self.hero_history.values():
+            history.clear()
+        self._pending_seek = None
+        if abs(pending.target - player.region()[0]) <= 1e-6:
+            self._cache_loop_start(pending.target, host_now)
+        if self._snapshot_listeners:
+            self._notify_snapshot_listeners(
+                self._current_numeric_values(), pending.target, is_seek=True
+            )
+        if self._on_replay_controls is not None:
+            self._on_replay_controls()
+        return True
 
     def _step_pending_seek(
         self,
@@ -285,67 +362,15 @@ class _ControllerReplayMixin:
             self._pending_seek = None
             return 0, False, False
 
-        timeline = pending.timeline
-        consumed = 0
-        limit = max(1, max_items)
-        while consumed < limit:
-            if consumed > 0 and self._budget_exhausted(start_ns, max_ns):
-                break
-            if pending.phase == "observe":
-                if pending.obs_index < pending.warmup_first:
-                    timeline.observe(pending.candidate_model.drive, pending.obs_index)
-                    pending.obs_index += 1
-                    consumed += 1
-                else:
-                    pending.phase = "warmup"
-            else:
-                if pending.warmup_index < pending.warmup_last:
-                    idx = pending.warmup_index
-                    item_now = min(
-                        pending.anchor_host,
-                        pending.anchor_host
-                        + (timeline.times[idx] - pending.target) / player.speed,
-                    )
-                    self._process_model_item(
-                        pending.candidate_model,
-                        timeline.item(idx, item_now),
-                        item_now,
-                    )
-                    pending.warmup_index += 1
-                    consumed += 1
-                else:
-                    break
-
-        if pending.phase == "observe" and pending.obs_index >= pending.warmup_first:
-            pending.phase = "warmup"
-
+        consumed = self._run_pending_seek_slice(
+            pending,
+            player,
+            max_items=max_items,
+            start_ns=start_ns,
+            max_ns=max_ns,
+        )
         if pending.phase == "warmup" and pending.warmup_index >= pending.warmup_last:
-            if (
-                self._pending_seek is not pending
-                or pending.token.generation != self.generation
-                or self.player is not player
-                or player.timeline is not pending.timeline
-            ):
-                return consumed, False, False
-            self.model = pending.candidate_model
-            self.sync_workspace_runtime()
-            self.data_epoch += 1
-            self.last_ui_group = 0
-            self.source_drops = 0
-            player.apply_seek(pending.target, host_now)
-            for history in self.hero_history.values():
-                history.clear()
-            self._pending_seek = None
-            if abs(pending.target - player.region()[0]) <= 1e-6:
-                self._cache_loop_start(pending.target, host_now)
-            if self._snapshot_listeners:
-                self._notify_snapshot_listeners(
-                    self._current_numeric_values(), pending.target, is_seek=True
-                )
-            if self._on_replay_controls is not None:
-                self._on_replay_controls()
-            return consumed, False, True
-
+            return consumed, False, self._commit_pending_seek(pending, player, host_now)
         return consumed, True, False
 
     def replay_seek(self, target: float, *, keep_recording: bool = False) -> None:
@@ -361,30 +386,53 @@ class _ControllerReplayMixin:
             host_now=host,
         )
 
-    def _advance_replay_budgeted(
+    def _handle_replay_loop_end(
         self,
+        player: ReplayPlayer,
         now: float,
         *,
-        max_items: int,
+        remaining: int,
         start_ns: int,
         max_ns: int,
-    ) -> tuple[bool, int, bool]:
-        player = self.player
-        if player is None or self._pending_seek is not None:
-            return False, 0, self._pending_seek is not None
-        timeline = player.timeline
-        plan: AdvancePlan = player.plan_advance(now)
-        if not player.playing or (plan.first == plan.due_end and not plan.at_stop):
-            return False, 0, False
+    ) -> tuple[int, bool]:
+        if not player.loop:
+            player.pause()
+            if self._on_replay_controls is not None:
+                self._on_replay_controls()
+            return 0, False
+        loop_start = player.region()[0]
+        if (
+            remaining > 0
+            and not self._budget_exhausted(start_ns, max_ns)
+            and self._try_instant_loop_wrap(loop_start, now)
+        ):
+            return 0, False
+        self.start_seek(loop_start, now=now)
+        if remaining > 0 and not self._budget_exhausted(start_ns, max_ns):
+            stepped, seek_more, _committed = self._step_pending_seek(
+                max_items=remaining,
+                start_ns=start_ns,
+                max_ns=max_ns,
+                host_now=now,
+            )
+            return stepped, seek_more
+        return 0, True
 
-        limit = max(1, min(max_items, MAX_ITEMS_PER_STEP))
+    def _consume_replay_items(
+        self,
+        player: ReplayPlayer,
+        plan: AdvancePlan,
+        now: float,
+        budget: _ReplayBudget,
+    ) -> tuple[bool, int, int]:
+        timeline = player.timeline
         consumed_end = plan.first
         consumed = 0
         new_snapshot = False
         for index in range(plan.first, plan.due_end):
-            if consumed >= limit:
+            if consumed >= budget.limit:
                 break
-            if consumed > 0 and self._budget_exhausted(start_ns, max_ns):
+            if consumed > 0 and self._budget_exhausted(budget.start_ns, budget.max_ns):
                 break
             item_now = player.host_time(timeline.times[index], now)
             item = timeline.item(index, item_now)
@@ -403,6 +451,30 @@ class _ControllerReplayMixin:
             consumed_end = index + 1
             if self._deferred_mlg_row is not None:
                 break
+        return new_snapshot, consumed, consumed_end
+
+    def _advance_replay_budgeted(
+        self,
+        now: float,
+        *,
+        max_items: int,
+        start_ns: int,
+        max_ns: int,
+    ) -> tuple[bool, int, bool]:
+        player = self.player
+        if player is None or self._pending_seek is not None:
+            return False, 0, self._pending_seek is not None
+        timeline = player.timeline
+        plan: AdvancePlan = player.plan_advance(now)
+        if not player.playing or (plan.first == plan.due_end and not plan.at_stop):
+            return False, 0, False
+
+        budget = _ReplayBudget(
+            limit=max(1, min(max_items, MAX_ITEMS_PER_STEP)),
+            start_ns=start_ns,
+            max_ns=max_ns,
+        )
+        new_snapshot, consumed, consumed_end = self._consume_replay_items(player, plan, now, budget)
 
         ended = player.commit_advance(plan, consumed_end, now)
         more_work = self._deferred_mlg_row is not None or (
@@ -413,32 +485,15 @@ class _ControllerReplayMixin:
             )
         )
         if ended:
-            if player.loop:
-                loop_start = player.region()[0]
-                remaining = limit - consumed
-                if (
-                    remaining > 0
-                    and not self._budget_exhausted(start_ns, max_ns)
-                    and self._try_instant_loop_wrap(loop_start, now)
-                ):
-                    more_work = False
-                else:
-                    self.start_seek(loop_start, now=now)
-                    if remaining > 0 and not self._budget_exhausted(start_ns, max_ns):
-                        stepped, seek_more, _committed = self._step_pending_seek(
-                            max_items=remaining,
-                            start_ns=start_ns,
-                            max_ns=max_ns,
-                            host_now=now,
-                        )
-                        consumed += stepped
-                        more_work = seek_more
-                    else:
-                        more_work = True
-            else:
-                player.pause()
-                if self._on_replay_controls is not None:
-                    self._on_replay_controls()
+            stepped, loop_more = self._handle_replay_loop_end(
+                player,
+                now,
+                remaining=budget.limit - consumed,
+                start_ns=start_ns,
+                max_ns=max_ns,
+            )
+            consumed += stepped
+            more_work = loop_more or self._deferred_mlg_row is not None
         return new_snapshot, consumed, more_work
 
     def advance_replay(self, now: float) -> bool:
@@ -489,7 +544,8 @@ class _ControllerReplayMixin:
             return False
         if player.loop_in is None:
             player.set_loop_in()
-            self._cache_loop_start(player.loop_in, self.clock.monotonic())
+            if player.loop_in is not None:
+                self._cache_loop_start(player.loop_in, self.clock.monotonic())
         else:
             player.loop_in = None
             self._loop_start_cache = None
@@ -534,7 +590,7 @@ class _ControllerReplayMixin:
         output: Path,
         *,
         force: bool = False,
-        virtuals=None,
+        virtuals: Iterable[dashboard_virtuals.VirtualParam] | None = None,
     ) -> bool:
         """Write the loop region of the replay to a file asynchronously."""
         player = self.player
@@ -548,7 +604,7 @@ class _ControllerReplayMixin:
                 self.settings,
                 preset_registry=self.plugin_host.presets,
             )
-            active_virtuals = workspace.virtuals if workspace is not None else ()
+            active_virtuals: tuple[dashboard_virtuals.VirtualParam, ...] = tuple(workspace.virtuals)
         else:
             active_virtuals = tuple(virtuals)
         self._next_instance_id += 1
@@ -568,5 +624,5 @@ class _ControllerReplayMixin:
         )
         return True
 
-    def reset_acceleration(self, names=None) -> None:
+    def reset_acceleration(self, names: Iterable[str] | None = None) -> None:
         self.model.drive.acceleration.reset_results(names)

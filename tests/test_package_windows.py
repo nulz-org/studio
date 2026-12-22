@@ -1,8 +1,8 @@
 import ast
-from pathlib import Path
 import struct
 import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from nulz import (
@@ -21,7 +21,7 @@ class WindowsPackageTest(unittest.TestCase):
         ast.parse(spec)
         self.assertIn("platforms/qwindows.dll", spec)
         self.assertIn("platforms/qoffscreen.dll", spec)
-        self.assertIn("collect_data_files(\"tzdata\")", spec)
+        self.assertIn('collect_data_files("tzdata")', spec)
         self.assertIn("can.interfaces.pcan", spec)
         self.assertNotIn("can.interfaces.gs_usb", spec)
         self.assertNotIn('"gs_usb"', spec)
@@ -95,7 +95,8 @@ class WindowsPackageTest(unittest.TestCase):
     def test_pe_icon_resource_detection_and_ico_validation(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            # Minimal PE32+ image with a .rsrc section containing RT_ICON (3) and RT_GROUP_ICON (14).
+
+            # Minimal PE32+ image with a .rsrc section for RT_ICON (3) and RT_GROUP_ICON (14).
             def _make_pe(resource_ids: tuple[int, ...]) -> bytes:
                 buf = bytearray(0x400)
                 buf[0:2] = b"MZ"
@@ -202,9 +203,9 @@ class WindowsPackageTest(unittest.TestCase):
                 package_windows.validate_bundle(app_dir)
 
     def test_environment_differences_detect_drift(self):
-        lock_text = (
-            package_windows.ROOT / package_locks.TARGET_BY_NAME["windows"].lock
-        ).read_text(encoding="utf-8")
+        lock_text = (package_windows.ROOT / package_locks.TARGET_BY_NAME["windows"].lock).read_text(
+            encoding="utf-8"
+        )
         locked = {
             name: package_locks.expected_installed_version(entry)
             for name, entry in package_locks.parse_lock(lock_text).items()
@@ -223,11 +224,13 @@ class WindowsPackageTest(unittest.TestCase):
             self.assertEqual(package_windows.find_iscc(fake), fake)
             with self.assertRaises(FileNotFoundError):
                 package_windows.find_iscc(Path(directory) / "missing.exe")
-        with mock.patch.object(package_windows.shutil, "which", return_value=None), \
-                mock.patch.object(package_windows, "DEFAULT_ISCC_PATHS", ()), \
-                mock.patch.dict(package_windows.os.environ, {"ISCC_PATH": ""}):
-            with self.assertRaises(FileNotFoundError):
-                package_windows.find_iscc()
+        with (
+            mock.patch.object(package_windows.shutil, "which", return_value=None),
+            mock.patch.object(package_windows, "DEFAULT_ISCC_PATHS", ()),
+            mock.patch.dict(package_windows.os.environ, {"ISCC_PATH": ""}),
+            self.assertRaises(FileNotFoundError),
+        ):
+            package_windows.find_iscc()
 
     def test_windows_launcher_writes_startup_log_and_shows_dialog_on_failure(self):
         with tempfile.TemporaryDirectory() as directory:

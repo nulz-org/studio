@@ -1,0 +1,586 @@
+"""Workbench modal dialog launchers for settings, diagnostics, presets, and editors."""
+
+from __future__ import annotations
+
+import uuid
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from nulz import settings as dashboard_settings
+from nulz.channels import assign_workspace_colors
+from nulz.qt_ui.dialogs import (
+    ColorPickerDialog,
+    ColorsDialog,
+    DtcManagerDialog,
+    EcuToolsDialog,
+    EventsDialog,
+    ExportLoopDialog,
+    PresetsDialog,
+    ProtocolInfoDialog,
+    SettingsDialog,
+    VirtualsDialog,
+    WidgetEditorDialog,
+)
+from nulz.workspace import SessionPreset, TabSpec, WidgetSpec, Workspace, find_free_rect
+
+if TYPE_CHECKING:
+    from PySide6.QtWidgets import QWidget
+
+    from nulz.qt_ui.dialogs.settings_dialog import SettingsDialogResult
+    from nulz.qt_ui.shell import DashboardMainWindow
+
+
+class _ShellDialogsMixin:
+    """Settings, ECU diagnostics, plugins, presets, widget editor, and color dialogs."""
+
+    def _apply_settings_result(
+        self: DashboardMainWindow,
+        res: SettingsDialogResult,
+        *,
+        prev_demo: bool,
+        prev_conn: tuple[str, str, str, int, bool],
+    ) -> None:
+        self._transport_provider = res.provider_id
+        self._transport_interface = res.interface
+        self._channel = res.channel
+        if res.channel_label:
+            if res.provider_id == "j2534":
+                self._set_channel_display_label(res.provider_id, res.channel, res.channel_label)
+            self._set_channel_display_label(res.interface, res.channel, res.channel_label)
+        self._bitrate = res.bitrate
+        self._ack = res.ack
+        self._demo = res.demo
+
+        if self._active_flash_dialog is not None:
+            try:
+                self._active_flash_dialog.sync_connection_settings(
+                    provider_id=self._transport_provider,
+                    interface=self._transport_interface,
+                    channel=self._channel,
+                    bitrate=self._bitrate,
+                    channel_label=self._cached_channel_display_label(),
+                )
+            except RuntimeError:
+                self._active_flash_dialog = None
+
+        # Persist display/recording preferences and last adapter address (never TX/ACK/demo flags).
+        self.controller.store_settings(
+            theme=res.theme,
+            logs_dir=res.logs_dir,
+            show_fps_overlay=res.show_fps_overlay,
+            record_trc=res.record_trc,
+            ui_rate=res.ui_rate,
+            ui_scale=res.ui_scale,
+            unit_system=res.unit_system,
+            sound_effects=res.sound_effects,
+            sound_scheme=res.sound_scheme,
+            sound_overrides=dict(res.sound_overrides),
+            auto_connect=res.auto_connect,
+            auto_check_updates=res.auto_check_updates,
+            update_channel=res.update_channel,
+            skipped_version=res.skipped_version,
+            toolbar_button_style=res.toolbar_button_style,
+            dock_hover_open=res.dock_hover_open,
+            connection=dashboard_settings.ConnectionSettings(
+                provider_id=res.provider_id,
+                interface=res.interface,
+                channel=res.channel,
+                channel_label=res.channel_label,
+                bitrate=res.bitrate,
+            ),
+        )
+        self._apply_toolbar_button_style(res.toolbar_button_style)
+        self.dock_host.set_hover_open(res.dock_hover_open)
+        self._reconcile_available_update()
+        self.controller.sync_workspace_runtime()
+        self._sync_workspace_ui()
+        self._last_widget_paint_sig = None
+        self.audio.configure(
+            enabled=bool(res.sound_effects),
+            scheme=res.sound_scheme,
+            overrides=res.sound_overrides,
+        )
+        self._apply_ui_rate(res.ui_rate)
+        self.apply_theme_name(res.theme, ui_scale=res.ui_scale)
+        self.fps_overlay.setVisible(res.show_fps_overlay)
+        if res.show_fps_overlay:
+            self.fps_overlay.reposition()
+
+        self._reconnect_after_settings_change(prev_demo=prev_demo, prev_conn=prev_conn)
+        scale_pct = round(res.ui_scale * 100)
+        self.toasts.push(
+            f"Settings updated \u00b7 {res.theme.title()} {scale_pct}% "
+            f"\u00b7 {self._format_channel_display()}"
+        )
+
+    def _reconnect_after_settings_change(
+        self: DashboardMainWindow,
+        *,
+        prev_demo: bool,
+        prev_conn: tuple[str, str, str, int, bool],
+    ) -> None:
+        if self._demo != prev_demo:
+            if self._demo:
+                self._start_demo_checked()
+            else:
+                self.controller.stop_source()
+            return
+        cur_conn = (
+            self._transport_provider,
+            self._transport_interface,
+            self._channel,
+            self._bitrate,
+            self._ack,
+        )
+        if (
+            cur_conn != prev_conn
+            and self.controller.source_is_active()
+            and not self._demo
+            and self.controller.player is None
+        ):
+            ok_live, _err_live, _np, _ni = self.controller.validate_live_can_transport(
+                self._transport_provider,
+                self._transport_interface,
+            )
+            if ok_live:
+                self._start_live_transport()
+            else:
+                self.controller.stop_source()
+
+    def open_settings_dialog(
+        self: DashboardMainWindow,
+        *,
+        section: str | int | None = None,
+        parent: QWidget | None = None,
+    ) -> bool:
+        if self._flashing_active:
+            return False
+        prev_ui_scale = self.controller.settings.ui_scale
+        dlg_ref: list[SettingsDialog] = []
+
+        def _check_updates_from_settings() -> None:
+            cur_prefs = dlg_ref[0].current_update_preferences() if dlg_ref else None
+            prefs_modified, quit_req = self.open_update_dialog(
+                auto_check=True,
+                initial_preferences=cur_prefs,
+                parent=dlg_ref[0] if dlg_ref else self,
+            )
+            if quit_req and dlg_ref:
+                dlg_ref[0]._committed = True  # noqa: SLF001
+                dlg_ref[0].reject()
+                return
+            if prefs_modified and dlg_ref:
+                s = self.controller.settings
+                dlg_ref[0].sync_update_preferences(
+                    auto_check_updates=bool(s.auto_check_updates),
+                    update_channel=s.update_channel,
+                    skipped_version=s.skipped_version,
+                )
+
+        dlg = SettingsDialog(
+            theme=self.controller.settings.theme,
+            logs_dir=self.controller.settings.logs_dir,
+            show_fps_overlay=self.controller.settings.show_fps_overlay,
+            channel=self._channel,
+            channel_label=self._cached_channel_display_label(),
+            ack=self._ack,
+            demo=self._demo,
+            record_trc=self.controller.settings.record_trc,
+            provider_id=self._transport_provider,
+            interface=self._transport_interface,
+            bitrate=self._bitrate,
+            auto_connect=bool(self.controller.settings.auto_connect),
+            transport_registry=self.controller.transport_registry,
+            ui_rate=self.controller.settings.ui_rate,
+            ui_scale=prev_ui_scale,
+            unit_system=self.controller.settings.unit_system,
+            sound_effects=self.controller.settings.sound_effects,
+            sound_scheme=self.controller.settings.sound_scheme,
+            sound_overrides=dict(self.controller.settings.sound_overrides),
+            audio_player=self.audio,
+            auto_check_updates=bool(self.controller.settings.auto_check_updates),
+            update_channel=self.controller.settings.update_channel,
+            skipped_version=self.controller.settings.skipped_version,
+            toolbar_button_style=self.controller.settings.toolbar_button_style,
+            dock_hover_open=bool(self.controller.settings.dock_hover_open),
+            on_check_updates=_check_updates_from_settings,
+            on_preview_appearance=lambda th, sc: self.apply_theme_name(th, ui_scale=sc),
+            plugin_sections=self.settings_section_registry.all(),
+            initial_section=section,
+            parent=parent or self,
+        )
+        prev_demo = self._demo
+        prev_conn = (
+            self._transport_provider,
+            self._transport_interface,
+            self._channel,
+            self._bitrate,
+            self._ack,
+        )
+        dlg_ref.append(dlg)
+        if dlg.exec() != dlg.DialogCode.Accepted or dlg.result_value is None or self.closed:
+            return False
+        self._apply_settings_result(
+            dlg.result_value,
+            prev_demo=prev_demo,
+            prev_conn=prev_conn,
+        )
+        return True
+
+    def open_dtc_manager_dialog(self: DashboardMainWindow) -> None:
+        if self._flashing_active:
+            return
+        rom_session = self.rom_plugin.session if self.rom_plugin is not None else None
+        dlg_ref: list[DtcManagerDialog] = []
+
+        def _open_conn_settings() -> bool:
+            changed = self.open_settings_dialog(
+                section="connection",
+                parent=dlg_ref[0] if dlg_ref else self,
+            )
+            if changed and dlg_ref:
+                dlg_ref[0].sync_connection_settings(
+                    provider_id=self._transport_provider,
+                    interface=self._transport_interface,
+                    channel=self._channel,
+                    bitrate=self._bitrate,
+                    channel_label=self._cached_channel_display_label(),
+                )
+            return changed
+
+        dlg = DtcManagerDialog(
+            self.controller,
+            rom_session=rom_session,
+            transport_registry=self.plugin_host.transports,
+            protocol_registry=self.plugin_host.protocols,
+            diagnostics_registry=self.plugin_host.diagnostics,
+            default_transport_provider=self._transport_provider,
+            default_interface=self._transport_interface,
+            default_channel=self._channel,
+            default_channel_label=self._cached_channel_display_label(),
+            default_bitrate=self._bitrate,
+            default_reset_channel=bool(getattr(self.controller, "reset_channel", False)),
+            live_bus_conflict_provider=self._flash_bus_conflict_reason,
+            on_disconnect_live_bus=self._disconnect_live_bus_for_flashing,
+            on_open_connection_settings=_open_conn_settings,
+            parent=self,
+        )
+        dlg_ref.append(dlg)
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
+
+    def open_ecu_tools_dialog(self: DashboardMainWindow) -> None:
+        if self._flashing_active:
+            return
+        dlg = EcuToolsDialog(self.controller, parent=self)
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
+
+    def open_protocol_info_dialog(self: DashboardMainWindow) -> None:
+        if self._flashing_active:
+            return
+
+        def _open_conn() -> None:
+            self.open_settings_dialog(section="connection")
+
+        dlg = ProtocolInfoDialog(
+            self.controller,
+            channel=self._format_channel_display() or self._channel,
+            ack=self._ack,
+            bitrate=self._bitrate,
+            on_open_settings=_open_conn,
+            plugin_contributors=tuple(self._protocol_info_contributors),
+            parent=self,
+        )
+        dlg.exec()
+
+    def open_plugins_dialog(self: DashboardMainWindow) -> None:
+        if self._flashing_active:
+            return
+        from nulz.qt_ui.dialogs.plugins_dialog import PluginManagerDialog  # noqa: PLC0415
+
+        dlg = PluginManagerDialog(
+            self.plugin_host,
+            plugins_dir=self._plugins_dir,
+            plugin_dirs=self._plugin_dirs,
+            disabled_plugins=self.controller.settings.disabled_plugins,
+            enabled_plugins=getattr(
+                self.controller.settings, "enabled_plugins", self._enabled_plugins_cache
+            ),
+            cli_disabled_plugins=getattr(self.plan, "disabled_plugins", ()),
+            on_disabled_changed=self._store_plugin_toggle_state,
+            on_toggle_state_changed=self._store_plugin_toggle_state,
+            on_reload_plugins=self._reload_plugins_live,
+            safety_check=self._plugin_update_safety_check,
+            include_prereleases=(
+                getattr(self.controller.settings, "update_channel", "stable") == "prerelease"
+            ),
+            get_dir=self.dialog_dir,
+            remember_dir=self.remember_dialog_dir,
+            parent=self,
+        )
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
+
+    def open_events_dialog(self: DashboardMainWindow) -> None:
+        dlg = EventsDialog(
+            self.controller,
+            on_seek=self._on_replay_seek,
+            on_events_changed=self._paint_tick,
+            parent=self,
+        )
+        dlg.exec()
+
+    def open_export_loop_dialog(self: DashboardMainWindow) -> None:
+        if self.controller.player is None:
+            return
+        dlg = ExportLoopDialog(
+            self.controller,
+            default_dir=self.dialog_dir("export_loop"),
+            parent=self,
+        )
+        if dlg.exec() == dlg.DialogCode.Accepted and dlg.exported_path is not None:
+            self.remember_dialog_dir("export_loop", dlg.exported_path)
+            self.toasts.push(f"Exporting loop \u00b7 {dlg.exported_path.name}")
+
+    def open_presets_dialog(self: DashboardMainWindow) -> None:
+        def _load_imported(ws: Workspace, name: str) -> None:
+            self.commit_workspace(ws, notice=f"Loaded session · {name}")
+            self._set_active_session_baseline("", Path(name).stem, ws)
+
+        def _on_renamed(old_id: str, renamed: SessionPreset) -> None:
+            if self._active_preset_id == old_id:
+                self._active_preset_id = renamed.id
+                self._active_preset_name = renamed.name
+                self.controller.store_settings(
+                    active_preset_id=renamed.id,
+                    active_preset_name=renamed.name,
+                )
+                self._refresh_window_title()
+
+        def _on_deleted(deleted: SessionPreset) -> None:
+            if self._active_preset_id == deleted.id:
+                self._active_preset_id = ""
+                self._active_preset_name = ""
+                self.controller.store_settings(
+                    active_preset_id="",
+                    active_preset_name="",
+                )
+                self._refresh_window_title()
+
+        def _store_presets(presets: tuple[SessionPreset, ...]) -> None:
+            self.controller.store_settings(presets=presets)
+
+        dlg = PresetsDialog(
+            current_workspace=self._workspace,
+            user_presets=self.controller.settings.presets,
+            widget_registry=self.widget_registry,
+            on_load_workspace=_load_imported,
+            on_load_preset=self._apply_loaded_session_preset,
+            builtin_presets=self.plugin_host.presets.all_presets(),
+            on_presets_changed=_store_presets,
+            active_preset_id=self._active_preset_id,
+            active_preset_name=self._active_preset_name,
+            is_dirty=self.is_workspace_dirty(),
+            on_confirm_switch=lambda target: self.confirm_unsaved_workspace_changes(
+                f'switch to "{target}"'
+            ),
+            on_preset_saved=lambda preset: self._set_active_session_baseline(
+                preset.id, preset.name, preset.workspace
+            ),
+            on_preset_renamed=_on_renamed,
+            on_preset_deleted=_on_deleted,
+            get_dir=self.dialog_dir,
+            remember_dir=self.remember_dialog_dir,
+            parent=self,
+        )
+        dlg.exec()
+
+    def _collect_rom_table_choices(self: DashboardMainWindow) -> list[tuple[str, str, str]]:
+        rom_tables: list[tuple[str, str, str]] = []
+        rom_session = self.rom_plugin.session if self.rom_plugin is not None else None
+        if rom_session is not None:
+            for tbl in rom_session.definition.tables:
+                if tbl.is_3d:
+                    rom_tables.append((tbl.id, tbl.name, "3D"))
+                elif tbl.is_2d:
+                    rom_tables.append((tbl.id, tbl.name, "2D"))
+        return rom_tables
+
+    def _apply_widget_editor_result(
+        self: DashboardMainWindow,
+        active: TabSpec | None,
+        target: WidgetSpec | None,
+        spec: WidgetSpec,
+    ) -> None:
+        if active is None:
+            tid = f"tab-{uuid.uuid4().hex[:8]}"
+            active = TabSpec(id=tid, name="Tab 1", widgets=())
+            self._workspace = Workspace(
+                version=self._workspace.version,
+                tabs=(active,),
+                active_tab_id=tid,
+                virtuals=self._workspace.virtuals,
+                colors=dict(self._workspace.colors),
+                color_mode=self._workspace.color_mode,
+            )
+        if target is None:
+            rect = find_free_rect(
+                active.widgets, spec.w, spec.h, max_cols=self.workspace_area.canvas.cols
+            )
+            if rect is not None:
+                spec = spec.with_rect(rect)
+            self._replace_active_tab_widgets((*active.widgets, spec))
+        else:
+            updated = tuple(spec if w.id == target.id else w for w in active.widgets)
+            self._replace_active_tab_widgets(updated)
+
+    def open_widget_editor(self: DashboardMainWindow, widget_id: str | None) -> None:
+        active = self._workspace.active_tab
+        target = (
+            next((w for w in active.widgets if w.id == widget_id), None)
+            if active is not None and widget_id is not None
+            else None
+        )
+        if self._widget_editor_opener is not None:
+            self._widget_editor_opener(target)
+            return
+        if self.controller.catalog is None:
+            return
+        colors = assign_workspace_colors(
+            self._workspace.tabs,
+            self.controller.catalog,
+            color_mode=self._workspace.color_mode,
+            overrides=self._workspace.colors,
+        ).effective
+
+        def _pick_inline_color(ch_key: str) -> str | None:
+            self.open_channel_color_picker(ch_key)
+            if self.controller.catalog is None:
+                return None
+            return assign_workspace_colors(
+                self._workspace.tabs,
+                self.controller.catalog,
+                color_mode=self._workspace.color_mode,
+                overrides=self._workspace.colors,
+            ).effective.get(ch_key)
+
+        dlg = WidgetEditorDialog(
+            widget=target,
+            catalog=self.controller.catalog,
+            widget_registry=self.widget_registry,
+            colors=colors,
+            theme=self._theme,
+            rom_tables=self._collect_rom_table_choices(),
+            on_pick_color=_pick_inline_color,
+            parent=self,
+        )
+        if dlg.exec() != dlg.DialogCode.Accepted:
+            return
+        if target is not None and dlg.action_taken == "duplicate":
+            self.duplicate_widget(target.id)
+            return
+        if target is not None and dlg.action_taken == "remove":
+            self.remove_widget(target.id, confirm=True)
+            return
+        if dlg.result_spec is not None:
+            self._apply_widget_editor_result(active, target, dlg.result_spec)
+
+    def open_virtuals_dialog(self: DashboardMainWindow) -> None:
+        if self._virtuals_dialog_opener is not None:
+            self._virtuals_dialog_opener()
+            return
+        base_catalog = self.controller.base_catalog()
+        dlg = VirtualsDialog(
+            controller=self.controller,
+            base_catalog=base_catalog,
+            virtuals=self._workspace.virtuals,
+            parent=self,
+        )
+        if dlg.exec() != dlg.DialogCode.Accepted or dlg.result_virtuals is None:
+            return
+        ws = Workspace(
+            version=self._workspace.version,
+            tabs=self._workspace.tabs,
+            active_tab_id=self._workspace.active_tab_id,
+            virtuals=dlg.result_virtuals,
+            colors=dict(self._workspace.colors),
+            color_mode=self._workspace.color_mode,
+        )
+        self.commit_workspace(ws, notice=f"Updated virtual parameters ({len(dlg.result_virtuals)})")
+
+    def open_colors_dialog(self: DashboardMainWindow) -> None:
+        if self._colors_dialog_opener is not None:
+            self._colors_dialog_opener()
+            return
+        if self.controller.catalog is None:
+            return
+        dlg = ColorsDialog(
+            workspace=self._workspace,
+            catalog=self.controller.catalog,
+            theme=self._theme,
+            parent=self,
+        )
+        if dlg.exec() != dlg.DialogCode.Accepted:
+            return
+        ws = Workspace(
+            version=self._workspace.version,
+            tabs=self._workspace.tabs,
+            active_tab_id=self._workspace.active_tab_id,
+            virtuals=self._workspace.virtuals,
+            colors=dict(dlg.overrides),
+            color_mode=dlg.color_mode,
+        )
+        self.commit_workspace(ws, notice="Updated channel colors")
+
+    def open_channel_color_picker(self: DashboardMainWindow, channel_key: str) -> None:
+        if self.controller.catalog is None:
+            return
+        assignment = assign_workspace_colors(
+            self._workspace.tabs,
+            self.controller.catalog,
+            color_mode=self._workspace.color_mode,
+            overrides=self._workspace.colors,
+        )
+        spec = self.controller.catalog.get(channel_key)
+        raw_val = self.controller.metric_value(channel_key)
+        preview = ""
+        if raw_val is not None:
+            if isinstance(raw_val, (int, float)):
+                digits = spec.digits if spec is not None else 2
+                txt = f"{raw_val:.0f}" if digits <= 0 else f"{raw_val:.{digits}f}"
+            else:
+                txt = str(raw_val)
+            unit = f" {spec.unit}" if (spec is not None and spec.unit) else ""
+            preview = f"{txt}{unit}"
+        dlg = ColorPickerDialog(
+            channel_label=self.controller.catalog.label_for(channel_key),
+            current_override=self._workspace.colors.get(channel_key),
+            auto_spec=assignment.auto.get(channel_key, "neutral"),
+            value_preview=preview,
+            on_open_all_colors=self.open_colors_dialog,
+            theme=self._theme,
+            parent=self,
+        )
+        if dlg.exec() != dlg.DialogCode.Accepted:
+            return
+        updated_colors = dict(self._workspace.colors)
+        if dlg.reset_to_auto:
+            updated_colors.pop(channel_key, None)
+        elif dlg.chosen_override is not None:
+            updated_colors[channel_key] = dlg.chosen_override
+        ws = Workspace(
+            version=self._workspace.version,
+            tabs=self._workspace.tabs,
+            active_tab_id=self._workspace.active_tab_id,
+            virtuals=self._workspace.virtuals,
+            colors=updated_colors,
+            color_mode=self._workspace.color_mode,
+        )
+        self.commit_workspace(ws)

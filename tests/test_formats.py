@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 import tempfile
 import unittest
+from pathlib import Path
 
 from nulz import csv_log
 from nulz.formats import (
@@ -60,17 +60,23 @@ class CorePeakTrcFormatTests(unittest.TestCase):
             path = Path(td) / "capture.trc"
             content = (
                 trc.format_header(1_700_000_000.0, generator="Workbench Test")
-                + trc.format_row(1, 0.001, arbitration_id=0x180, data=b"\x01\x02\x03\x04\x05\x06\x07\x08")
+                + trc.format_row(
+                    1, 0.001, arbitration_id=0x180, data=b"\x01\x02\x03\x04\x05\x06\x07\x08"
+                )
                 + trc.format_row(
                     2,
                     0.005,
                     arbitration_id=0x18DAF110,
-                    data=b"\xAA\xBB",
+                    data=b"\xaa\xbb",
                     is_extended_id=True,
                     direction="Tx",
                 )
-                + trc.format_row(3, 0.010, arbitration_id=0x200, data=b"", dlc=4, is_remote_frame=True)
-                + trc.format_row(4, 0.015, arbitration_id=0x0008, data=b"\x00\x19\x08\x08", is_error_frame=True)
+                + trc.format_row(
+                    3, 0.010, arbitration_id=0x200, data=b"", dlc=4, is_remote_frame=True
+                )
+                + trc.format_row(
+                    4, 0.015, arbitration_id=0x0008, data=b"\x00\x19\x08\x08", is_error_frame=True
+                )
             )
             path.write_text(content, encoding="ascii")
 

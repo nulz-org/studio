@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import math
-from typing import Any
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Literal
 
-from nulz.mcp.bridge import WorkbenchBridge
 from nulz import units as dashboard_units
 from nulz.mcp.errors import McpToolError, ValidationError
 from nulz.mcp.protocol import ToolRegistry, ToolSpec
@@ -16,28 +16,40 @@ from nulz.mcp.read_result import (
 )
 from nulz.rom.tracker import project_axis
 
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterable
+
+    from nulz._events_timeseries import SeriesWindow
+    from nulz.channels import ChannelCatalog
+    from nulz.controller import DashboardController
+    from nulz.mcp.bridge import WorkbenchBridge
+    from nulz.rom.engine import RomSession
+    from nulz.rom.models import TableDef
+    from nulz.rom.scaling import ScalingDef
+
+
+_PREDICATE_OPS: dict[str, Callable[[float, float], bool]] = {
+    ">": lambda v, t: v > t,
+    ">=": lambda v, t: v >= t,
+    "<": lambda v, t: v < t,
+    "<=": lambda v, t: v <= t,
+    "==": lambda v, t: abs(v - t) <= 1e-9,
+    "!=": lambda v, t: abs(v - t) > 1e-9,
+}
+
 
 def _match_predicate(value: float | None, op: str, threshold: float) -> bool:
     if value is None or not math.isfinite(value):
         return False
-    if op == ">":
-        return value > threshold
-    if op == ">=":
-        return value >= threshold
-    if op == "<":
-        return value < threshold
-    if op == "<=":
-        return value <= threshold
-    if op == "==":
-        return abs(value - threshold) <= 1e-9
-    if op == "!=":
-        return abs(value - threshold) > 1e-9
-    raise ValidationError(f"Unsupported where operator: {op!r}")
+    matcher = _PREDICATE_OPS.get(op)
+    if matcher is None:
+        raise ValidationError(f"Unsupported where operator: {op!r}")
+    return matcher(value, threshold)
 
 
-def _require_finite_float(raw: Any, name: str) -> float:
-    if isinstance(raw, bool):
-        raise ValidationError(f"{name} must be a finite number, not bool.")
+def _require_finite_float(raw: object, name: str) -> float:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
+        raise ValidationError(f"{name} must be a finite number.")
     try:
         val = float(raw)
     except (TypeError, ValueError) as exc:
@@ -47,7 +59,7 @@ def _require_finite_float(raw: Any, name: str) -> float:
     return val
 
 
-def _parse_where(raw: Any) -> list[tuple[str, str, float]]:
+def _parse_where(raw: object) -> list[tuple[str, str, float]]:
     if raw is None:
         return []
     items = raw if isinstance(raw, list) else [raw]
@@ -57,12 +69,486 @@ def _parse_where(raw: Any) -> list[tuple[str, str, float]]:
             raise ValidationError("where entries must be objects with {channel, op, value}.")
         ch = str(item.get("channel", "")).strip()
         op = str(item.get("op", "")).strip()
-        if not ch or op not in {">", ">=", "<", "<=", "==", "!="} or "value" not in item:
+        if not ch or op not in _PREDICATE_OPS or "value" not in item:
             raise ValidationError(
                 "Each where predicate requires channel, op in [>,>=,<,<=,==,!=], and numeric value."
             )
         parsed.append((ch, op, _require_finite_float(item["value"], "where.value")))
     return parsed
+
+
+@dataclass(frozen=True)
+class _CorrelateRequest:
+    table_id: str
+    target_channels: list[str]
+    where_preds: list[tuple[str, str, float]]
+    event_kind: str | None
+    event_window_s: float
+    use_loop: bool
+    t_start: float | None
+    t_end: float | None
+    x_channel: str | None
+    y_channel: str | None
+
+
+@dataclass(frozen=True)
+class _CorrelateContext:
+    tbl: TableDef
+    revision: int
+    x_ch: str
+    y_ch: str | None
+    x_scale: float
+    y_scale: float
+    x_src_unit: str
+    x_target_unit: str
+    y_src_unit: str
+    y_target_unit: str
+    x_bp: tuple[float, ...]
+    y_bp: tuple[float, ...]
+    rom_matrix: tuple[tuple[float, ...], ...]
+    window: SeriesWindow
+    source_kind: str
+    lo: float
+    hi: float
+    event_intervals: list[tuple[float, float]]
+    target_series_keys: dict[str, str]
+    resolved_where_preds: list[tuple[str, str, float]]
+
+
+def _parse_correlate_request(filters: dict[str, Any]) -> _CorrelateRequest:
+    table_id = str(filters.get("table_id", "")).strip()
+    if not table_id:
+        raise ValidationError("table_id is required.")
+    raw_targets = filters.get("target_channels")
+    if not isinstance(raw_targets, list) or not raw_targets:
+        raise ValidationError("target_channels must be a non-empty list of channel keys.")
+    target_channels = [str(ch).strip() for ch in raw_targets if str(ch).strip()]
+    if not target_channels:
+        raise ValidationError("target_channels must contain at least one channel key.")
+    raw_x = filters.get("x_channel")
+    raw_y = filters.get("y_channel")
+    return _CorrelateRequest(
+        table_id=table_id,
+        target_channels=target_channels,
+        where_preds=_parse_where(filters.get("where")),
+        event_kind=str(filters.get("event_kind", "")).strip() or None,
+        event_window_s=max(
+            0.05, _require_finite_float(filters.get("event_window_s", 1.5), "event_window_s")
+        ),
+        use_loop=bool(filters.get("use_loop", False)),
+        t_start=(
+            _require_finite_float(filters["t_start"], "t_start")
+            if filters.get("t_start") is not None
+            else None
+        ),
+        t_end=(
+            _require_finite_float(filters["t_end"], "t_end")
+            if filters.get("t_end") is not None
+            else None
+        ),
+        x_channel=str(raw_x).strip() if raw_x is not None and str(raw_x).strip() else None,
+        y_channel=str(raw_y).strip() if raw_y is not None and str(raw_y).strip() else None,
+    )
+
+
+def _read_axis_breakpoints(
+    session: RomSession,
+    table_id: str,
+    axis: Literal["x", "y"],
+    scaling: ScalingDef | None,
+) -> tuple[float, ...]:
+    raw = (
+        session.read_axis_values(table_id, axis, source="current", scaling=scaling)
+        if scaling is not None
+        else session.read_axis_values_cached(table_id, axis, source="current")
+    )
+    label = axis.upper()
+    try:
+        bps = tuple(float(v) for v in raw)
+    except (TypeError, ValueError) as error:
+        raise McpToolError(f"{label} axis breakpoints are non-numeric.") from error
+    if not bps or not all(math.isfinite(v) for v in bps):
+        raise McpToolError(f"{label} axis breakpoints contain non-finite values.")
+    return bps
+
+
+def _resolve_axis_bindings(
+    bridge: WorkbenchBridge,
+    tbl: TableDef,
+    req: _CorrelateRequest,
+) -> tuple[str, str | None, float, float]:
+    tracker = bridge.rom_tracker()
+    binding = tracker.binding_for(req.table_id) if tracker is not None else None
+    x_ch = (
+        req.x_channel
+        if req.x_channel is not None
+        else (
+            (binding.x_channel if binding is not None else None)
+            or ((tbl.x_axis.channel_key or tbl.x_axis.logparam) if tbl.x_axis is not None else None)
+        )
+    )
+    y_ch = (
+        req.y_channel
+        if req.y_channel is not None
+        else (
+            (binding.y_channel if binding is not None else None)
+            or (
+                (tbl.y_axis.channel_key or tbl.y_axis.logparam)
+                if tbl.is_3d and tbl.y_axis is not None
+                else None
+            )
+        )
+    )
+    x_scale = (
+        float(binding.x_scale)
+        if (req.x_channel is None and binding is not None and binding.x_channel == x_ch)
+        else 1.0
+    )
+    y_scale = (
+        float(binding.y_scale)
+        if (req.y_channel is None and binding is not None and binding.y_channel == y_ch)
+        else 1.0
+    )
+    if x_ch is None or not x_ch:
+        raise McpToolError(f"Table {tbl.name!r} has no X-axis channel binding; pass x_channel.")
+    if tbl.is_3d and (y_ch is None or not y_ch):
+        raise McpToolError(f"3D table {tbl.name!r} has no Y-axis channel binding; pass y_channel.")
+    return str(x_ch), (str(y_ch) if y_ch is not None else None), x_scale, y_scale
+
+
+def _resolve_time_bounds(
+    ctrl: DashboardController, req: _CorrelateRequest
+) -> tuple[float, float, str]:
+    player = ctrl.player
+    if player is not None:
+        if req.use_loop and (player.loop_in is not None or player.loop_out is not None):
+            lo = 0.0 if player.loop_in is None else float(player.loop_in)
+            hi = (
+                float(player.timeline.duration)
+                if player.loop_out is None
+                else float(player.loop_out)
+            )
+            if lo > hi:
+                lo, hi = hi, lo
+        else:
+            lo = 0.0 if req.t_start is None else float(req.t_start)
+            hi = float(player.timeline.duration) if req.t_end is None else float(req.t_end)
+        return lo, hi, "replay"
+    latest = ctrl.history.latest_time
+    hi_default = 0.0 if latest is None else float(latest)
+    hi = hi_default if req.t_end is None else float(req.t_end)
+    lo = 0.0 if req.t_start is None else float(req.t_start)
+    return lo, hi, "live_history"
+
+
+def _mapped_logparam(cat: ChannelCatalog | None, ch_name: str) -> str | None:
+    if cat is not None and ch_name and cat.get(ch_name) is None:
+        mapped = cat.resolve_logparam(ch_name)
+        if isinstance(mapped, str) and mapped != ch_name:
+            return str(mapped)
+    return None
+
+
+def _has_finite(vals: Iterable[float | None]) -> bool:
+    return any(v is not None and math.isfinite(v) for v in vals)
+
+
+def _pick_series_key(window: SeriesWindow, orig: str, mapped: str | None) -> str:
+    if mapped is None or not mapped or mapped == orig:
+        return orig
+    if _has_finite(window.series.get(orig, ())):
+        return orig
+    if _has_finite(window.series.get(mapped, ())):
+        return mapped
+    return mapped
+
+
+def _resolve_unit(cat: ChannelCatalog | None, primary: str | None, alt: str | None) -> str:
+    if cat is None:
+        return ""
+    if primary is not None and primary:
+        unit = cat.base_unit_for(primary)
+        if unit:
+            return unit
+    if alt is not None and alt:
+        return cat.base_unit_for(alt)
+    return ""
+
+
+def _gather_correlate_context(bridge: WorkbenchBridge, req: _CorrelateRequest) -> _CorrelateContext:
+    ctrl = bridge.controller()
+    session = bridge.rom_session()
+    if session is None:
+        raise McpToolError("No ROM image is currently loaded.")
+    try:
+        tbl = session.table(req.table_id)
+    except KeyError as error:
+        raise McpToolError(f"Unknown ROM table_id: {req.table_id!r}") from error
+    if not (tbl.is_3d or tbl.is_2d):
+        raise ValidationError(f"Table {tbl.name!r} ({tbl.type}) is not a 2D or 3D map.")
+
+    x_orig, y_orig, x_scale, y_scale = _resolve_axis_bindings(bridge, tbl, req)
+    x_axis_scaling = tbl.x_axis.scaling if tbl.x_axis is not None else None
+    y_axis_scaling = tbl.y_axis.scaling if (tbl.is_3d and tbl.y_axis is not None) else None
+    x_bp = _read_axis_breakpoints(session, req.table_id, "x", x_axis_scaling)
+    y_bp = _read_axis_breakpoints(session, req.table_id, "y", y_axis_scaling) if tbl.is_3d else ()
+    rom_matrix = session.read_table_matrix_cached(req.table_id, source="current")
+    lo, hi, source_kind = _resolve_time_bounds(ctrl, req)
+
+    cat = getattr(ctrl, "catalog", None)
+    x_mapped = _mapped_logparam(cat, x_orig)
+    y_mapped = _mapped_logparam(cat, y_orig) if y_orig is not None else None
+    target_mapped = {ch: _mapped_logparam(cat, ch) for ch in req.target_channels}
+    where_mapped = [
+        (p_ch, _mapped_logparam(cat, p_ch), p_op, p_thr) for p_ch, p_op, p_thr in req.where_preds
+    ]
+
+    needed_candidates = [
+        cand for cand in (x_orig, x_mapped, y_orig, y_mapped) if cand is not None and cand
+    ]
+    for ch, mapped in target_mapped.items():
+        needed_candidates.append(ch)
+        if mapped is not None and mapped:
+            needed_candidates.append(mapped)
+    for p_ch, mapped, _op, _thr in where_mapped:
+        needed_candidates.append(p_ch)
+        if mapped is not None and mapped:
+            needed_candidates.append(mapped)
+    needed_keys = list(dict.fromkeys(needed_candidates))
+    window = ctrl.series_window(
+        needed_keys,
+        t_start=lo,
+        t_end=hi,
+        max_points=None,
+        convert_units=False,
+    )
+
+    x_ch = _pick_series_key(window, x_orig, x_mapped)
+    y_ch = _pick_series_key(window, y_orig, y_mapped) if y_orig is not None else None
+    target_series_keys = {
+        ch: _pick_series_key(window, ch, mapped) for ch, mapped in target_mapped.items()
+    }
+    resolved_where_preds = [
+        (_pick_series_key(window, p_ch, mapped), p_op, p_thr)
+        for p_ch, mapped, p_op, p_thr in where_mapped
+    ]
+
+    event_intervals: list[tuple[float, float]] = []
+    if req.event_kind is not None:
+        needle = req.event_kind.lower()
+        event_intervals.extend(
+            (ev.time - req.event_window_s, ev.time + req.event_window_s)
+            for ev in ctrl.events()
+            if ev.kind.lower() == needle
+        )
+
+    return _CorrelateContext(
+        tbl=tbl,
+        revision=session.revision,
+        x_ch=x_ch,
+        y_ch=y_ch,
+        x_scale=x_scale,
+        y_scale=y_scale,
+        x_src_unit=_resolve_unit(cat, x_ch, x_mapped),
+        x_target_unit=(
+            (x_axis_scaling.units or "") if (x_axis_scaling is not None and x_scale == 1.0) else ""
+        ),
+        y_src_unit=_resolve_unit(cat, y_ch, y_mapped),
+        y_target_unit=(
+            (y_axis_scaling.units or "") if (y_axis_scaling is not None and y_scale == 1.0) else ""
+        ),
+        x_bp=x_bp,
+        y_bp=y_bp,
+        rom_matrix=rom_matrix,
+        window=window,
+        source_kind=source_kind,
+        lo=lo,
+        hi=hi,
+        event_intervals=event_intervals,
+        target_series_keys=target_series_keys,
+        resolved_where_preds=resolved_where_preds,
+    )
+
+
+def _safe_mean(total: float, cnt: int) -> float | None:
+    if cnt <= 0:
+        return None
+    val = total / cnt
+    return round(val, 4) if math.isfinite(val) else None
+
+
+def _project_sample_cell(ctx: _CorrelateContext, x_val: float, y_val: float) -> tuple[int, int]:
+    x_proj = float(x_val)
+    if ctx.x_src_unit and ctx.x_target_unit:
+        x_proj = dashboard_units.convert_value(x_proj, ctx.x_src_unit, ctx.x_target_unit)
+    _fx, c_idx = project_axis(x_proj * ctx.x_scale, ctx.x_bp)
+    c_idx = max(0, min(ctx.tbl.cols - 1, int(c_idx)))
+    if not ctx.tbl.is_3d:
+        return 0, c_idx
+    y_proj = float(y_val)
+    if ctx.y_src_unit and ctx.y_target_unit:
+        y_proj = dashboard_units.convert_value(y_proj, ctx.y_src_unit, ctx.y_target_unit)
+    _fy, r_idx = project_axis(y_proj * ctx.y_scale, ctx.y_bp)
+    return max(0, min(ctx.tbl.rows - 1, int(r_idx))), c_idx
+
+
+def _matches_all_predicates(ctx: _CorrelateContext, idx: int) -> bool:
+    for p_ch, p_op, p_thr in ctx.resolved_where_preds:
+        p_series = ctx.window.series.get(p_ch, ())
+        p_val = p_series[idx] if idx < len(p_series) else None
+        if not _match_predicate(p_val, p_op, p_thr):
+            return False
+    return True
+
+
+@dataclass
+class _CellAccumulators:
+    hits: list[list[int]]
+    ch_sum: dict[str, list[list[float]]]
+    ch_cnt: dict[str, list[list[int]]]
+    ch_min: dict[str, list[list[float | None]]]
+    ch_max: dict[str, list[list[float | None]]]
+
+
+def _record_target_channels(
+    acc: _CellAccumulators,
+    ctx: _CorrelateContext,
+    target_channels: list[str],
+    sample_idx: int,
+    cell: tuple[int, int],
+) -> None:
+    r_idx, c_idx = cell
+    for ch in target_channels:
+        t_series = ctx.window.series.get(ctx.target_series_keys.get(ch, ch), ())
+        val = t_series[sample_idx] if sample_idx < len(t_series) else None
+        if val is None or not math.isfinite(val):
+            continue
+        fval = float(val)
+        acc.ch_sum[ch][r_idx][c_idx] += fval
+        acc.ch_cnt[ch][r_idx][c_idx] += 1
+        cur_min = acc.ch_min[ch][r_idx][c_idx]
+        cur_max = acc.ch_max[ch][r_idx][c_idx]
+        if cur_min is None or fval < cur_min:
+            acc.ch_min[ch][r_idx][c_idx] = fval
+        if cur_max is None or fval > cur_max:
+            acc.ch_max[ch][r_idx][c_idx] = fval
+
+
+def _aggregate_samples(
+    ctx: _CorrelateContext,
+    req: _CorrelateRequest,
+) -> tuple[_CellAccumulators, int, int]:
+    rows, cols = ctx.tbl.rows, ctx.tbl.cols
+    acc = _CellAccumulators(
+        hits=[[0 for _ in range(cols)] for _ in range(rows)],
+        ch_sum={
+            ch: [[0.0 for _ in range(cols)] for _ in range(rows)] for ch in req.target_channels
+        },
+        ch_cnt={ch: [[0 for _ in range(cols)] for _ in range(rows)] for ch in req.target_channels},
+        ch_min={
+            ch: [[None for _ in range(cols)] for _ in range(rows)] for ch in req.target_channels
+        },
+        ch_max={
+            ch: [[None for _ in range(cols)] for _ in range(rows)] for ch in req.target_channels
+        },
+    )
+
+    times = ctx.window.times
+    x_series = ctx.window.series.get(ctx.x_ch, ())
+    y_series = ctx.window.series.get(ctx.y_ch, ()) if ctx.y_ch is not None else ()
+    matched_samples = 0
+
+    for idx, t_val in enumerate(times):
+        if req.event_kind is not None and not any(a <= t_val <= b for a, b in ctx.event_intervals):
+            continue
+        x_val = x_series[idx] if idx < len(x_series) else None
+        if x_val is None or not math.isfinite(x_val):
+            continue
+        if ctx.tbl.is_3d:
+            y_val = y_series[idx] if idx < len(y_series) else None
+            if y_val is None or not math.isfinite(y_val):
+                continue
+        else:
+            y_val = 0.0
+        if not _matches_all_predicates(ctx, idx):
+            continue
+
+        r_idx, c_idx = _project_sample_cell(ctx, float(x_val), float(y_val))
+        acc.hits[r_idx][c_idx] += 1
+        matched_samples += 1
+        _record_target_channels(acc, ctx, req.target_channels, idx, (r_idx, c_idx))
+
+    return acc, len(times), matched_samples
+
+
+def _compute_correlation(bridge: WorkbenchBridge, filters: dict[str, Any]) -> dict[str, Any]:
+    req = _parse_correlate_request(filters)
+    ctx = bridge.invoke(lambda: _gather_correlate_context(bridge, req))
+    acc, total_samples, matched_samples = _aggregate_samples(ctx, req)
+    hits = acc.hits
+    ch_sum = acc.ch_sum
+    ch_cnt = acc.ch_cnt
+    ch_min = acc.ch_min
+    ch_max = acc.ch_max
+    rows, cols = ctx.tbl.rows, ctx.tbl.cols
+    channel_matrices: dict[str, Any] = {
+        ch: {
+            "mean": [
+                [_safe_mean(ch_sum[ch][r][c], ch_cnt[ch][r][c]) for c in range(cols)]
+                for r in range(rows)
+            ],
+            "min": ch_min[ch],
+            "max": ch_max[ch],
+        }
+        for ch in req.target_channels
+    }
+
+    hot_cells: list[dict[str, Any]] = []
+    for r in range(rows):
+        for c in range(cols):
+            if hits[r][c] <= 0:
+                continue
+            entry: dict[str, Any] = {
+                "row": r,
+                "col": c,
+                "x": ctx.x_bp[c] if c < len(ctx.x_bp) else None,
+                "y": ctx.y_bp[r] if (ctx.tbl.is_3d and r < len(ctx.y_bp)) else None,
+                "hits": hits[r][c],
+                "rom_value": (
+                    ctx.rom_matrix[r][c] if math.isfinite(ctx.rom_matrix[r][c]) else None
+                ),
+            }
+            for ch in req.target_channels:
+                cnt = ch_cnt[ch][r][c]
+                entry[ch] = {
+                    "mean": _safe_mean(ch_sum[ch][r][c], cnt),
+                    "min": ch_min[ch][r][c],
+                    "max": ch_max[ch][r][c],
+                }
+            hot_cells.append(entry)
+    hot_cells.sort(key=lambda item: item["hits"], reverse=True)
+
+    return {
+        "table_id": req.table_id,
+        "table_name": ctx.tbl.name,
+        "table_type": ctx.tbl.type,
+        "rom_revision": ctx.revision,
+        "source": ctx.source_kind,
+        "window": {"t_start": round(ctx.lo, 6), "t_end": round(ctx.hi, 6)},
+        "axes": {
+            "x_channel": ctx.x_ch,
+            "y_channel": ctx.y_ch,
+            "x_breakpoints": list(ctx.x_bp),
+            "y_breakpoints": list(ctx.y_bp),
+        },
+        "samples_total": total_samples,
+        "samples_matched": matched_samples,
+        "hit_cells_count": len(hot_cells),
+        "hits": hits,
+        "rom_values": [[v if math.isfinite(v) else None for v in row] for row in ctx.rom_matrix],
+        "channels": channel_matrices,
+        "hot_cells": hot_cells[:64],
+    }
 
 
 def register_correlate_tools(
@@ -71,452 +557,12 @@ def register_correlate_tools(
     read_results: ReadResults,
 ) -> None:
     """Register replay-to-ROM cell correlation MCP tools."""
-
     page_props = read_page_schema_properties()
 
-    def _correlate_replay_with_rom_table(args: dict[str, Any]) -> Any:
+    def _correlate_replay_with_rom_table(args: dict[str, Any]) -> object:
         page, filters = extract_read_page(args)
-
-        def _compute() -> dict[str, Any]:
-            table_id = str(filters.get("table_id", "")).strip()
-            if not table_id:
-                raise ValidationError("table_id is required.")
-            raw_targets = filters.get("target_channels")
-            if not isinstance(raw_targets, list) or not raw_targets:
-                raise ValidationError("target_channels must be a non-empty list of channel keys.")
-            target_channels = [str(ch).strip() for ch in raw_targets if str(ch).strip()]
-            if not target_channels:
-                raise ValidationError("target_channels must contain at least one channel key.")
-            where_preds = _parse_where(filters.get("where"))
-            event_kind = str(filters.get("event_kind", "")).strip() or None
-            event_window_s = max(
-                0.05, _require_finite_float(filters.get("event_window_s", 1.5), "event_window_s")
-            )
-            use_loop = bool(filters.get("use_loop", False))
-            t_start = (
-                _require_finite_float(filters["t_start"], "t_start")
-                if filters.get("t_start") is not None
-                else None
-            )
-            t_end = (
-                _require_finite_float(filters["t_end"], "t_end")
-                if filters.get("t_end") is not None
-                else None
-            )
-
-            def _gather():
-                ctrl = bridge.controller()
-                session = bridge.rom_session()
-                if session is None:
-                    raise McpToolError("No ROM image is currently loaded.")
-                try:
-                    tbl = session.table(table_id)
-                except KeyError as error:
-                    raise McpToolError(f"Unknown ROM table_id: {table_id!r}") from error
-                if not (tbl.is_3d or tbl.is_2d):
-                    raise ValidationError(
-                        f"Table {tbl.name!r} ({tbl.type}) is not a 2D or 3D map."
-                    )
-
-                tracker = bridge.rom_tracker()
-                binding = tracker.binding_for(table_id) if tracker is not None else None
-                explicit_x = bool(filters.get("x_channel"))
-                explicit_y = bool(filters.get("y_channel"))
-                x_ch = (
-                    str(filters["x_channel"]).strip()
-                    if explicit_x
-                    else (
-                        (binding.x_channel if binding is not None else None)
-                        or (
-                            (tbl.x_axis.channel_key or tbl.x_axis.logparam)
-                            if tbl.x_axis is not None
-                            else None
-                        )
-                    )
-                )
-                y_ch = (
-                    str(filters["y_channel"]).strip()
-                    if explicit_y
-                    else (
-                        (binding.y_channel if binding is not None else None)
-                        or (
-                            (tbl.y_axis.channel_key or tbl.y_axis.logparam)
-                            if tbl.is_3d and tbl.y_axis is not None
-                            else None
-                        )
-                    )
-                )
-                x_scale = (
-                    float(binding.x_scale)
-                    if (not explicit_x and binding is not None and binding.x_channel == x_ch)
-                    else 1.0
-                )
-                y_scale = (
-                    float(binding.y_scale)
-                    if (not explicit_y and binding is not None and binding.y_channel == y_ch)
-                    else 1.0
-                )
-                if not x_ch:
-                    raise McpToolError(
-                        f"Table {tbl.name!r} has no X-axis channel binding; pass x_channel."
-                    )
-                if tbl.is_3d and not y_ch:
-                    raise McpToolError(
-                        f"3D table {tbl.name!r} has no Y-axis channel binding; pass y_channel."
-                    )
-
-                x_axis_scaling = tbl.x_axis.scaling if tbl.x_axis is not None else None
-                y_axis_scaling = (
-                    tbl.y_axis.scaling if (tbl.is_3d and tbl.y_axis is not None) else None
-                )
-                x_bp_raw = (
-                    session.read_axis_values(
-                        table_id, "x", source="current", scaling=x_axis_scaling
-                    )
-                    if x_axis_scaling is not None
-                    else session.read_axis_values_cached(table_id, "x", source="current")
-                )
-                try:
-                    x_bp = tuple(float(v) for v in x_bp_raw)
-                except (TypeError, ValueError) as error:
-                    raise McpToolError("X axis breakpoints are non-numeric.") from error
-                if not x_bp or not all(math.isfinite(v) for v in x_bp):
-                    raise McpToolError("X axis breakpoints contain non-finite values.")
-                y_bp: tuple[float, ...] = ()
-                if tbl.is_3d:
-                    y_bp_raw = (
-                        session.read_axis_values(
-                            table_id, "y", source="current", scaling=y_axis_scaling
-                        )
-                        if y_axis_scaling is not None
-                        else session.read_axis_values_cached(table_id, "y", source="current")
-                    )
-                    try:
-                        y_bp = tuple(float(v) for v in y_bp_raw)
-                    except (TypeError, ValueError) as error:
-                        raise McpToolError("Y axis breakpoints are non-numeric.") from error
-                    if not y_bp or not all(math.isfinite(v) for v in y_bp):
-                        raise McpToolError("Y axis breakpoints contain non-finite values.")
-
-                rom_matrix = session.read_table_matrix_cached(table_id, source="current")
-
-                player = ctrl.player
-                if player is not None:
-                    if use_loop and (player.loop_in is not None or player.loop_out is not None):
-                        lo = 0.0 if player.loop_in is None else float(player.loop_in)
-                        hi = (
-                            float(player.timeline.duration)
-                            if player.loop_out is None
-                            else float(player.loop_out)
-                        )
-                        if lo > hi:
-                            lo, hi = hi, lo
-                    else:
-                        lo = 0.0 if t_start is None else float(t_start)
-                        hi = float(player.timeline.duration) if t_end is None else float(t_end)
-                    source_kind = "replay"
-                else:
-                    latest = ctrl.history.latest_time
-                    hi_default = 0.0 if latest is None else float(latest)
-                    hi = hi_default if t_end is None else float(t_end)
-                    lo = 0.0 if t_start is None else float(t_start)
-                    source_kind = "live_history"
-
-                cat = getattr(ctrl, "catalog", None)
-
-                def _mapped_logparam(ch_name: str) -> str | None:
-                    if cat is not None and ch_name and cat.get(ch_name) is None:
-                        mapped = cat.resolve_logparam(ch_name)
-                        if mapped is not None and mapped != ch_name:
-                            return mapped
-                    return None
-
-                x_orig = x_ch
-                y_orig = y_ch
-                x_mapped = _mapped_logparam(x_orig) if x_orig else None
-                y_mapped = _mapped_logparam(y_orig) if y_orig else None
-                target_mapped = {ch: _mapped_logparam(ch) for ch in target_channels}
-                where_mapped = [
-                    (p_ch, _mapped_logparam(p_ch), p_op, p_thr)
-                    for p_ch, p_op, p_thr in where_preds
-                ]
-
-                needed_candidates: list[str] = []
-                for cand in (x_orig, x_mapped, y_orig, y_mapped):
-                    if cand:
-                        needed_candidates.append(cand)
-                for ch, mapped in target_mapped.items():
-                    needed_candidates.append(ch)
-                    if mapped:
-                        needed_candidates.append(mapped)
-                for p_ch, mapped, _op, _thr in where_mapped:
-                    needed_candidates.append(p_ch)
-                    if mapped:
-                        needed_candidates.append(mapped)
-                needed_keys = list(dict.fromkeys(needed_candidates))
-                window = ctrl.series_window(
-                    needed_keys,
-                    t_start=lo,
-                    t_end=hi,
-                    max_points=None,
-                    convert_units=False,
-                )
-
-                def _has_finite(vals: Any) -> bool:
-                    return any(v is not None and math.isfinite(v) for v in vals)
-
-                def _pick_key(orig: str, mapped: str | None) -> str:
-                    if not mapped or mapped == orig:
-                        return orig
-                    if _has_finite(window.series.get(orig, ())):
-                        return orig
-                    if _has_finite(window.series.get(mapped, ())):
-                        return mapped
-                    return mapped
-
-                x_ch = _pick_key(x_orig, x_mapped) if x_orig else x_orig
-                y_ch = _pick_key(y_orig, y_mapped) if y_orig else y_orig
-                target_series_keys = {
-                    ch: _pick_key(ch, mapped) for ch, mapped in target_mapped.items()
-                }
-                resolved_where_preds = [
-                    (_pick_key(p_ch, mapped), p_op, p_thr)
-                    for p_ch, mapped, p_op, p_thr in where_mapped
-                ]
-
-                def _unit_for(primary: str | None, alt: str | None) -> str:
-                    if cat is None:
-                        return ""
-                    if primary:
-                        u = cat.base_unit_for(primary)
-                        if u:
-                            return u
-                    if alt:
-                        return cat.base_unit_for(alt)
-                    return ""
-
-                x_src_unit = _unit_for(x_ch, x_mapped)
-                y_src_unit = _unit_for(y_ch, y_mapped)
-                x_target_unit = (
-                    (x_axis_scaling.units or "")
-                    if (x_axis_scaling is not None and x_scale == 1.0)
-                    else ""
-                )
-                y_target_unit = (
-                    (y_axis_scaling.units or "")
-                    if (y_axis_scaling is not None and y_scale == 1.0)
-                    else ""
-                )
-                event_intervals: list[tuple[float, float]] = []
-                if event_kind is not None:
-                    needle = event_kind.lower()
-                    for ev in ctrl.events():
-                        if ev.kind.lower() == needle:
-                            event_intervals.append(
-                                (ev.time - event_window_s, ev.time + event_window_s)
-                            )
-                return (
-                    tbl,
-                    session.revision,
-                    x_ch,
-                    y_ch,
-                    x_scale,
-                    y_scale,
-                    x_src_unit,
-                    x_target_unit,
-                    y_src_unit,
-                    y_target_unit,
-                    x_bp,
-                    y_bp,
-                    rom_matrix,
-                    window,
-                    source_kind,
-                    lo,
-                    hi,
-                    event_intervals,
-                    target_series_keys,
-                    resolved_where_preds,
-                )
-
-            (
-                tbl,
-                revision,
-                x_ch,
-                y_ch,
-                x_scale,
-                y_scale,
-                x_src_unit,
-                x_target_unit,
-                y_src_unit,
-                y_target_unit,
-                x_bp,
-                y_bp,
-                rom_matrix,
-                window,
-                source_kind,
-                lo,
-                hi,
-                event_intervals,
-                target_series_keys,
-                resolved_where_preds,
-            ) = bridge.invoke(_gather)
-
-            rows, cols = tbl.rows, tbl.cols
-            hits = [[0 for _ in range(cols)] for _ in range(rows)]
-            ch_sum: dict[str, list[list[float]]] = {
-                ch: [[0.0 for _ in range(cols)] for _ in range(rows)]
-                for ch in target_channels
-            }
-            ch_cnt: dict[str, list[list[int]]] = {
-                ch: [[0 for _ in range(cols)] for _ in range(rows)]
-                for ch in target_channels
-            }
-            ch_min: dict[str, list[list[float | None]]] = {
-                ch: [[None for _ in range(cols)] for _ in range(rows)]
-                for ch in target_channels
-            }
-            ch_max: dict[str, list[list[float | None]]] = {
-                ch: [[None for _ in range(cols)] for _ in range(rows)]
-                for ch in target_channels
-            }
-
-            times = window.times
-            x_series = window.series.get(x_ch, ())
-            y_series = window.series.get(y_ch, ()) if y_ch else ()
-            matched_samples = 0
-            total_samples = len(times)
-
-            for idx, t_val in enumerate(times):
-                if event_kind is not None:
-                    if not any(a <= t_val <= b for a, b in event_intervals):
-                        continue
-                x_val = x_series[idx] if idx < len(x_series) else None
-                if x_val is None or not math.isfinite(x_val):
-                    continue
-                if tbl.is_3d:
-                    y_val = y_series[idx] if idx < len(y_series) else None
-                    if y_val is None or not math.isfinite(y_val):
-                        continue
-                else:
-                    y_val = 0.0
-
-                pred_ok = True
-                for p_ch, p_op, p_thr in resolved_where_preds:
-                    p_series = window.series.get(p_ch, ())
-                    p_val = p_series[idx] if idx < len(p_series) else None
-                    if not _match_predicate(p_val, p_op, p_thr):
-                        pred_ok = False
-                        break
-                if not pred_ok:
-                    continue
-
-                x_proj = float(x_val)
-                if x_src_unit and x_target_unit:
-                    x_proj = dashboard_units.convert_value(x_proj, x_src_unit, x_target_unit)
-                _fx, c_idx = project_axis(x_proj * x_scale, x_bp)
-                c_idx = max(0, min(cols - 1, c_idx))
-                if tbl.is_3d:
-                    y_proj = float(y_val)
-                    if y_src_unit and y_target_unit:
-                        y_proj = dashboard_units.convert_value(y_proj, y_src_unit, y_target_unit)
-                    _fy, r_idx = project_axis(y_proj * y_scale, y_bp)
-                    r_idx = max(0, min(rows - 1, r_idx))
-                else:
-                    r_idx = 0
-
-                hits[r_idx][c_idx] += 1
-                matched_samples += 1
-
-                for ch in target_channels:
-                    t_series = window.series.get(target_series_keys.get(ch, ch), ())
-                    val = t_series[idx] if idx < len(t_series) else None
-                    if val is None or not math.isfinite(val):
-                        continue
-                    fval = float(val)
-                    ch_sum[ch][r_idx][c_idx] += fval
-                    ch_cnt[ch][r_idx][c_idx] += 1
-                    cur_min = ch_min[ch][r_idx][c_idx]
-                    cur_max = ch_max[ch][r_idx][c_idx]
-                    if cur_min is None or fval < cur_min:
-                        ch_min[ch][r_idx][c_idx] = fval
-                    if cur_max is None or fval > cur_max:
-                        ch_max[ch][r_idx][c_idx] = fval
-
-            def _safe_mean(total: float, cnt: int) -> float | None:
-                if cnt <= 0:
-                    return None
-                val = total / cnt
-                return round(val, 4) if math.isfinite(val) else None
-
-            channel_matrices: dict[str, Any] = {}
-            for ch in target_channels:
-                mean_mat: list[list[float | None]] = []
-                for r in range(rows):
-                    row_mean: list[float | None] = []
-                    for c in range(cols):
-                        cnt = ch_cnt[ch][r][c]
-                        row_mean.append(_safe_mean(ch_sum[ch][r][c], cnt))
-                    mean_mat.append(row_mean)
-                channel_matrices[ch] = {
-                    "mean": mean_mat,
-                    "min": ch_min[ch],
-                    "max": ch_max[ch],
-                }
-
-            hot_cells: list[dict[str, Any]] = []
-            for r in range(rows):
-                for c in range(cols):
-                    if hits[r][c] <= 0:
-                        continue
-                    entry: dict[str, Any] = {
-                        "row": r,
-                        "col": c,
-                        "x": x_bp[c] if c < len(x_bp) else None,
-                        "y": (y_bp[r] if (tbl.is_3d and r < len(y_bp)) else None),
-                        "hits": hits[r][c],
-                        "rom_value": (
-                            rom_matrix[r][c]
-                            if math.isfinite(rom_matrix[r][c])
-                            else None
-                        ),
-                    }
-                    for ch in target_channels:
-                        cnt = ch_cnt[ch][r][c]
-                        entry[ch] = {
-                            "mean": _safe_mean(ch_sum[ch][r][c], cnt),
-                            "min": ch_min[ch][r][c],
-                            "max": ch_max[ch][r][c],
-                        }
-                    hot_cells.append(entry)
-            hot_cells.sort(key=lambda item: item["hits"], reverse=True)
-
-            return {
-                "table_id": table_id,
-                "table_name": tbl.name,
-                "table_type": tbl.type,
-                "rom_revision": revision,
-                "source": source_kind,
-                "window": {"t_start": round(lo, 6), "t_end": round(hi, 6)},
-                "axes": {
-                    "x_channel": x_ch,
-                    "y_channel": y_ch,
-                    "x_breakpoints": list(x_bp),
-                    "y_breakpoints": list(y_bp),
-                },
-                "samples_total": total_samples,
-                "samples_matched": matched_samples,
-                "hit_cells_count": len(hot_cells),
-                "hits": hits,
-                "rom_values": [
-                    [v if math.isfinite(v) else None for v in row]
-                    for row in rom_matrix
-                ],
-                "channels": channel_matrices,
-                "hot_cells": hot_cells[:64],
-            }
-
         return read_results.read(
-            _compute,
+            lambda: _compute_correlation(bridge, filters),
             page,
             tool="correlate_replay_with_rom_table",
             args=filters,

@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 import threading
 import time
-from typing import Any, Iterable, Mapping, Sequence
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from nulz.plugins.dbc_can.parser import (
     DbcDatabase,
@@ -22,7 +22,11 @@ from nulz.protocols.base import (
     ProtocolSample,
     ProtocolSession,
 )
-from nulz.transport.base import TransportConnection
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Mapping, Sequence
+
+    from nulz.transport.base import TransportConnection
 
 DBC_CAN_PROTOCOL_ID = "dbc-can"
 
@@ -33,7 +37,8 @@ def _signal_description(msg: DbcMessage, sig: DbcSignal) -> str:
     sign = "signed" if sig.is_signed else "unsigned"
     base = (
         f"DBC {msg.name} ({id_fmt}) · {sig.name} "
-        f"[{sig.start_bit}|{sig.bit_length} {order} {sign}, scale={sig.scale:g}, offset={sig.offset:g}]"
+        f"[{sig.start_bit}|{sig.bit_length} {order} {sign}, "
+        f"scale={sig.scale:g}, offset={sig.offset:g}]"
     )
     if sig.comment:
         base = f"{sig.comment}\n{base}"
@@ -83,7 +88,11 @@ def _filter_selected(
     filtered_vals = {k: v for k, v in values.items() if k in selected}
     if not filtered_vals:
         return {}, {}
-    allowed_lps = {p.logparam for p in params if p.key in filtered_vals and p.logparam}
+    allowed_lps = {
+        p.logparam
+        for p in params
+        if p.key in filtered_vals and p.logparam is not None and p.logparam
+    }
     filtered_lps = {k: v for k, v in logparams.items() if k in allowed_lps}
     return filtered_vals, filtered_lps
 
@@ -128,9 +137,7 @@ class DbcCanSession(ProtocolSession):
         timestamp: float | None = None,
     ) -> ProtocolSample | None:
         """Decode one CAN frame into a ``ProtocolSample`` (or ``None`` if unmatched)."""
-        values, logparams = self._db.decode_frame(
-            can_id, data, is_extended_id=is_extended_id
-        )
+        values, logparams = self._db.decode_frame(can_id, data, is_extended_id=is_extended_id)
         if not values:
             return None
         selected = set(self.selected_parameters())
@@ -152,9 +159,7 @@ class DbcCanSession(ProtocolSession):
         """Decode a sequence of live/replayed ``FrameRecord`` objects into ``ProtocolSample``s."""
         out: list[ProtocolSample] = []
         for frame in frames:
-            if getattr(frame, "is_error_frame", False) or getattr(
-                frame, "is_remote_frame", False
-            ):
+            if getattr(frame, "is_error_frame", False) or getattr(frame, "is_remote_frame", False):
                 continue
             sample = self.decode_frame(
                 int(frame.arbitration_id),
@@ -176,16 +181,12 @@ class DbcCanSession(ProtocolSession):
         params_snapshot = self.available_parameters() if selected else ()
         for idx in range(self._max_frames):
             try:
-                frame = self.connection.recv_frame(
-                    timeout_s=first_timeout if idx == 0 else 0.0
-                )
+                frame = self.connection.recv_frame(timeout_s=first_timeout if idx == 0 else 0.0)
             except Exception as exc:
                 raise ProtocolError(f"failed to read CAN frame for DBC decode: {exc}") from exc
             if frame is None:
                 break
-            if getattr(frame, "is_error_frame", False) or getattr(
-                frame, "is_remote_frame", False
-            ):
+            if getattr(frame, "is_error_frame", False) or getattr(frame, "is_remote_frame", False):
                 continue
             vals, lps = self._db.decode_frame(
                 int(frame.arbitration_id),
@@ -274,7 +275,7 @@ class DbcCanProtocol(ProtocolProvider):
     def create_session(
         self,
         connection: TransportConnection,
-        **options: Any,
+        **options: Any,  # noqa: ANN401
     ) -> DbcCanSession:
         return DbcCanSession(
             connection,
@@ -292,9 +293,7 @@ class DbcCanProtocol(ProtocolProvider):
         timestamp: float | None = None,
     ) -> ProtocolSample | None:
         """Convenience direct frame decode without opening a transport session."""
-        values, logparams = self._db.decode_frame(
-            can_id, data, is_extended_id=is_extended_id
-        )
+        values, logparams = self._db.decode_frame(can_id, data, is_extended_id=is_extended_id)
         if not values:
             return None
         return ProtocolSample(

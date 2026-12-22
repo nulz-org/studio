@@ -5,11 +5,15 @@ from __future__ import annotations
 import hashlib
 import io
 import json
-from pathlib import Path
 import urllib.error
 import zipfile
+from typing import TYPE_CHECKING, Any
 
 import pytest
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+    from pathlib import Path
 
 from nulz.plugins import (
     ALLOWED_API_HOSTS,
@@ -64,7 +68,7 @@ def _build_valid_plugin_zip_bytes(
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr(
             "plugin.toml",
-            f'[plugin]\n'
+            f"[plugin]\n"
             f'id = "{plugin_id}"\n'
             f'name = "{name}"\n'
             f'version = "{version}"\n'
@@ -77,7 +81,9 @@ def _build_valid_plugin_zip_bytes(
                 "demo_mod.py",
                 "from nulz.sdk import PluginManifest\n"
                 "class DemoPlugin:\n"
-                f"    manifest = PluginManifest(plugin_id={plugin_id!r}, name={name!r}, version={version!r})\n"
+                f"    manifest = PluginManifest(\n"
+                f"        plugin_id={plugin_id!r}, name={name!r}, version={version!r}\n"
+                "    )\n"
                 "    register_ui = 'not-callable'\n"
                 "    def register_core(self, ctx):\n"
                 "        pass\n"
@@ -99,7 +105,9 @@ def _build_valid_plugin_zip_bytes(
                 f"    marker = {marker_value!r}\n"
                 "    def register_core(self, ctx):\n"
                 "        ctx.register_axis_binding(\n"
-                f"            AxisBindingRule('{plugin_id}.flow', 'demo_flow', units_all=('demo flow',))\n"
+                f"            AxisBindingRule(\n"
+                f"                '{plugin_id}.flow', 'demo_flow', units_all=('demo flow',)\n"
+                "            )\n"
                 "        )\n"
                 "def create_plugin():\n"
                 "    return DemoPlugin()\n",
@@ -118,11 +126,11 @@ def _make_release_payload(
     checksum_override: str | None = None,
     prerelease: bool = False,
     draft: bool = False,
-) -> tuple[dict, dict[str, bytes]]:
+) -> tuple[dict[str, Any], dict[str, bytes | Exception]]:
     asset_url = f"https://github.com/{repo}/releases/download/{tag}/{asset_name}"
     checksums_url = f"https://github.com/{repo}/releases/download/{tag}/{checksums_name}"
     digest = checksum_override or hashlib.sha256(asset_bytes).hexdigest()
-    checksums_body = f"{digest}  {asset_name}\n".encode("utf-8")
+    checksums_body = f"{digest}  {asset_name}\n".encode()
 
     assets = [
         {
@@ -131,7 +139,7 @@ def _make_release_payload(
             "browser_download_url": asset_url,
         }
     ]
-    url_map: dict[str, bytes] = {asset_url: asset_bytes}
+    url_map: dict[str, bytes | Exception] = {asset_url: asset_bytes}
     if include_checksums:
         assets.append(
             {
@@ -154,7 +162,7 @@ def _make_release_payload(
     return release_obj, url_map
 
 
-def _make_router_urlopen(url_map: dict[str, bytes | Exception]):
+def _make_router_urlopen(url_map: Mapping[str, bytes | Exception]):
     calls: list[str] = []
 
     def _urlopen(req, timeout=None):
@@ -248,13 +256,11 @@ def test_fetch_remote_catalog_merge_offline_fallback_and_host_allowlist() -> Non
     assert by_id["acme.remote_extra"].github_repo == "acme-org/acme-plugin"
 
     # Offline / network error falls back cleanly to bundled catalog.
-    urlopen_offline, _ = _make_router_urlopen(
-        {remote_url: urllib.error.URLError("offline")}
-    )
+    urlopen_offline, _ = _make_router_urlopen({remote_url: urllib.error.URLError("offline")})
     fallback = fetch_remote_catalog(remote_url, urlopen_fn=urlopen_offline)
     assert fallback == bundled
 
-    # Host allowlist rejection (fail-closed): non-HTTPS and untrusted hosts raise PluginCatalogError.
+    # Host allowlist rejection (fail-closed): non-HTTPS and untrusted hosts raise error.
     for bad_url in (
         "http://github.com/nulz-org/studio/releases/download/v1/catalog.json",
         "https://evil.example.com/plugin-catalog.json",
@@ -426,9 +432,9 @@ def test_check_plugin_updates_and_safe_upgrade_with_rollback(tmp_path: Path) -> 
             asset_name=f"{entry.asset_prefix}{ver}.zip",
             asset_bytes=zbytes,
         )
-        umap[f"https://api.github.com/repos/{entry.github_repo}/releases?per_page=30"] = (
-            json.dumps([rel]).encode("utf-8")
-        )
+        umap[f"https://api.github.com/repos/{entry.github_repo}/releases?per_page=30"] = json.dumps(
+            [rel]
+        ).encode("utf-8")
         urlopen_init, _ = _make_router_urlopen(umap)
         install_from_catalog(entry, plugins_root, urlopen_fn=urlopen_init)
 
@@ -490,7 +496,9 @@ def test_check_plugin_updates_and_safe_upgrade_with_rollback(tmp_path: Path) -> 
                 urlopen_fn=urlopen_check,
             )
     # Still at v1.0.0 after blocked update.
-    assert read_install_meta(plugins_root / "acme.alpha").version == "1.0.0"
+    meta_blocked = read_install_meta(plugins_root / "acme.alpha")
+    assert meta_blocked is not None
+    assert meta_blocked.version == "1.0.0"
 
     # 2. If new archive fails contract verification, existing v1.0.0 remains completely intact.
     zip_a_broken = _build_valid_plugin_zip_bytes(
@@ -541,7 +549,9 @@ def test_check_plugin_updates_and_safe_upgrade_with_rollback(tmp_path: Path) -> 
     # Verify upgraded plugin loads cleanly in PluginHost with updated marker.
     host = PluginHost()
     host.load_core(include_entry_points=False, plugin_dirs=(plugins_root,))
-    assert host.get_plugin("acme.alpha").marker == "alpha-v2"
+    upgraded_plugin = host.get_plugin("acme.alpha")
+    assert upgraded_plugin is not None
+    assert upgraded_plugin.marker == "alpha-v2"
 
 
 def test_check_plugin_updates_detects_rolling_release_tag_and_sha256_at_same_semver(
@@ -596,9 +606,9 @@ def test_check_plugin_updates_detects_rolling_release_tag_and_sha256_at_same_sem
         asset_bytes=zip_b2,
     )
     rel_b2["published_at"] = "2026-12-21T14:00:00Z"
-    umap_b2[f"https://api.github.com/repos/{entry.github_repo}/releases?per_page=30"] = (
-        json.dumps([rel_b1, rel_b2]).encode("utf-8")
-    )
+    umap_b2[f"https://api.github.com/repos/{entry.github_repo}/releases?per_page=30"] = json.dumps(
+        [rel_b1, rel_b2]
+    ).encode("utf-8")
     urlopen_b2, _ = _make_router_urlopen(umap_b2)
     updates_tag = check_plugin_updates(plugins_root, (entry,), urlopen_fn=urlopen_b2)
     assert len(updates_tag) == 1
@@ -681,9 +691,9 @@ def test_check_and_update_prerelease_plugins_with_channel_and_auto_opt_in(
 
     # 2. Stable plugin + include_prereleases=True -> sees rc.1 and upgrades to rc.1.
     umap_pre = {**umap_v1, **umap_rc1}
-    umap_pre[f"https://api.github.com/repos/{entry.github_repo}/releases?per_page=30"] = (
-        json.dumps([rel_rc1, rel_v1]).encode("utf-8")
-    )
+    umap_pre[f"https://api.github.com/repos/{entry.github_repo}/releases?per_page=30"] = json.dumps(
+        [rel_rc1, rel_v1]
+    ).encode("utf-8")
     urlopen_pre, _ = _make_router_urlopen(umap_pre)
     upd_pre = check_plugin_updates(
         plugins_root, (entry,), urlopen_fn=urlopen_pre, include_prereleases=True

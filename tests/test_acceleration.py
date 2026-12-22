@@ -2,7 +2,6 @@ import unittest
 
 from nulz.acceleration import AccelerationTimer
 
-
 STEP = 0.02
 
 
@@ -33,6 +32,7 @@ class AccelerationTimerTest(unittest.TestCase):
         timer = AccelerationTimer()
         drive(timer, ramp(1.0, 0.0, 12.5), stop=10.0)
         run = timer.run("0-100")
+        assert run.last is not None
         self.assertAlmostEqual(run.last.seconds, 9.0 - 1.02, places=6)
         self.assertAlmostEqual(run.last.finished_at, 9.0, places=6)
         self.assertEqual(run.best, run.last)
@@ -42,6 +42,7 @@ class AccelerationTimerTest(unittest.TestCase):
         timer = AccelerationTimer()
         drive(timer, ramp(0.0, 90.0, 5.0), stop=25.0)
         run = timer.run("100-200")
+        assert run.last is not None
         self.assertAlmostEqual(run.last.seconds, 20.0, places=6)
         self.assertAlmostEqual(run.last.finished_at, 22.0, places=6)
         self.assertIsNone(timer.run("0-100").last)
@@ -51,7 +52,9 @@ class AccelerationTimerTest(unittest.TestCase):
         drive(timer, ramp(1.0, 0.0, 12.5), stop=5.0)
         run = timer.run("0-100")
         self.assertEqual(run.state, "running")
-        self.assertAlmostEqual(run.elapsed(), 5.0 - 1.02, places=6)
+        elapsed = run.elapsed()
+        assert elapsed is not None
+        self.assertAlmostEqual(elapsed, 5.0 - 1.02, places=6)
         self.assertIsNone(run.last)
 
     def test_best_keeps_the_fastest_run_and_reset_clears_both(self):
@@ -65,6 +68,8 @@ class AccelerationTimerTest(unittest.TestCase):
         time = drive(timer, slow_down, start=time, stop=time + 80.0)
         drive(timer, ramp(time + 1.0, 0.0, 12.5), start=time, stop=time + 10.0)
         run = timer.run("0-100")
+        assert run.last is not None
+        assert run.best is not None
         self.assertAlmostEqual(run.last.seconds, 8.0 - STEP, places=6)
         self.assertAlmostEqual(run.best.seconds, 8.0 - STEP, places=6)
         timer.reset_results()
@@ -117,6 +122,7 @@ class AccelerationTimerTest(unittest.TestCase):
 
         drive(timer, creep, stop=12.0)
         run = timer.run("0-100")
+        assert run.last is not None
         self.assertAlmostEqual(run.last.seconds, 11.0 - 3.02, places=6)
 
 

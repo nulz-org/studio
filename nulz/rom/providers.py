@@ -8,22 +8,25 @@ either or both formats.
 
 from __future__ import annotations
 
+import zipfile
 from pathlib import Path
 from typing import Protocol, runtime_checkable
-import zipfile
 
-from nulz.rom.defs import (
+from nulz.rom.def_sharded import (
+    is_sharded_index_file,
+    is_sharded_index_zip_member,
+    load_json_definition_pack,
+)
+from nulz.rom.models import (
     DEFAULT_INDEX_NAME,
     DEFAULT_PACK_NAME,
     SCHEMA_VERSION,
     RomDefinition,
     RomDefinitionPack,
     RomSupersession,
-    is_sharded_index_file,
-    is_sharded_index_zip_member,
-    load_json_definition_pack,
     merge_supersessions,
 )
+from nulz.rom.romraider_xml import RomRaiderXmlProvider
 
 
 @runtime_checkable
@@ -43,6 +46,35 @@ class RomFormatProvider(Protocol):
         ...
 
 
+def _is_ignored_zip_path(norm: str) -> bool:
+    return (
+        norm.endswith("/")
+        or norm.startswith("__MACOSX/")
+        or "/__MACOSX/" in norm
+        or Path(norm).name.startswith("._")
+    )
+
+
+def _zip_contains_json_pack(path: Path) -> bool:
+    try:
+        with zipfile.ZipFile(path, "r") as archive:
+            for name in archive.namelist():
+                norm = name.replace("\\", "/")
+                if _is_ignored_zip_path(norm):
+                    continue
+                if norm == DEFAULT_PACK_NAME or norm.endswith(
+                    (f"/{DEFAULT_PACK_NAME}", ".romdef.json")
+                ):
+                    return True
+                if (
+                    norm == DEFAULT_INDEX_NAME or norm.endswith(f"/{DEFAULT_INDEX_NAME}")
+                ) and is_sharded_index_zip_member(archive, name):
+                    return True
+    except (OSError, zipfile.BadZipFile):
+        return False
+    return False
+
+
 class NativeJsonProvider:
     """Loads nulz JSON definition packs (``.json``, ``.zip``, directory)."""
 
@@ -54,42 +86,17 @@ class NativeJsonProvider:
         if not path.exists():
             return False
         if path.is_dir():
-            if (path / DEFAULT_PACK_NAME).is_file():
-                return True
-            if is_sharded_index_file(path / DEFAULT_INDEX_NAME):
-                return True
-            return any(p.is_file() for p in path.glob("*.romdef.json"))
+            return (
+                (path / DEFAULT_PACK_NAME).is_file()
+                or is_sharded_index_file(path / DEFAULT_INDEX_NAME)
+                or any(p.is_file() for p in path.glob("*.romdef.json"))
+            )
         if not path.is_file():
             return False
         suffix = path.suffix.lower()
         if suffix == ".json":
             return True
-        if suffix == ".zip":
-            try:
-                with zipfile.ZipFile(path, "r") as archive:
-                    for name in archive.namelist():
-                        norm = name.replace("\\", "/")
-                        if (
-                            norm.endswith("/")
-                            or norm.startswith("__MACOSX/")
-                            or "/__MACOSX/" in norm
-                            or Path(norm).name.startswith("._")
-                        ):
-                            continue
-                        if (
-                            norm == DEFAULT_PACK_NAME
-                            or norm.endswith(f"/{DEFAULT_PACK_NAME}")
-                            or norm.endswith(".romdef.json")
-                        ):
-                            return True
-                        if (
-                            norm == DEFAULT_INDEX_NAME
-                            or norm.endswith(f"/{DEFAULT_INDEX_NAME}")
-                        ) and is_sharded_index_zip_member(archive, name):
-                            return True
-            except (OSError, zipfile.BadZipFile):
-                return False
-        return False
+        return suffix == ".zip" and _zip_contains_json_pack(path)
 
     def load(self, path: Path) -> RomDefinitionPack:
         return load_json_definition_pack(path)
@@ -101,9 +108,7 @@ class RomFormatRegistry:
     def __init__(self, providers: tuple[RomFormatProvider, ...] = ()) -> None:
         self._providers: list[RomFormatProvider] = list(providers)
 
-    def register(
-        self, provider: RomFormatProvider, *, replace: bool = True
-    ) -> None:
+    def register(self, provider: RomFormatProvider, *, replace: bool = True) -> None:
         for idx, existing in enumerate(self._providers):
             if existing.format_id == provider.format_id:
                 if not replace:
@@ -142,9 +147,7 @@ class RomFormatRegistry:
             raise FileNotFoundError(f"definition pack not found: {source}")
         provider = self.provider_for(source)
         if provider is None:
-            raise ValueError(
-                f"no registered ROM definition provider can load {source.name!r}"
-            )
+            raise ValueError(f"no registered ROM definition provider can load {source.name!r}")
         return provider.load(source)
 
     def load_mixed(self, path: Path | str) -> RomDefinitionPack:
@@ -177,9 +180,7 @@ class RomFormatRegistry:
                         seen_ids.add(key)
                         merged.append(rom)
         if not matched_any:
-            raise ValueError(
-                f"no registered ROM definition provider can load {source.name!r}"
-            )
+            raise ValueError(f"no registered ROM definition provider can load {source.name!r}")
         return RomDefinitionPack(
             schema_version=SCHEMA_VERSION,
             source_path=source,
@@ -188,16 +189,9 @@ class RomFormatRegistry:
         )
 
 
-_DEFAULT_REGISTRY: RomFormatRegistry | None = None
+_DEFAULT_REGISTRY = RomFormatRegistry((NativeJsonProvider(), RomRaiderXmlProvider()))
 
 
 def default_format_registry() -> RomFormatRegistry:
     """Return the singleton registry with native JSON and RomRaider XML providers."""
-    global _DEFAULT_REGISTRY
-    if _DEFAULT_REGISTRY is None:
-        from nulz.rom.romraider_xml import RomRaiderXmlProvider
-
-        _DEFAULT_REGISTRY = RomFormatRegistry(
-            (NativeJsonProvider(), RomRaiderXmlProvider())
-        )
     return _DEFAULT_REGISTRY

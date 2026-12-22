@@ -1,0 +1,300 @@
+"""Searchable channel catalog dock with drag-to-canvas channel rows."""
+
+from __future__ import annotations
+
+import math
+from typing import TYPE_CHECKING
+
+from PySide6.QtCore import QMimeData, QPoint, Qt, Signal
+from PySide6.QtGui import QColor, QDrag, QKeyEvent, QMouseEvent
+from PySide6.QtWidgets import (
+    QFrame,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QMenu,
+    QPushButton,
+    QTreeWidget,
+    QTreeWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from nulz.qt_ui.icons import render_icon
+from nulz.qt_ui.theme import DARK_THEME, ThemeTokens, scaled_px
+
+if TYPE_CHECKING:
+    from nulz.channels import ChannelCatalog, ChannelSpec
+    from nulz.controller import DashboardController
+
+CHANNEL_MIME_TYPE = "application/x-nulz-channel-key"
+
+
+def _format_catalog_value(val: object, spec: ChannelSpec) -> str:
+    if val is None:
+        return "--"
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        if not math.isfinite(val):
+            txt = "--"
+        elif spec.hexadecimal:
+            txt = f"0x{int(val):02X}"
+        elif spec.digits <= 0:
+            txt = f"{val:.0f}"
+        else:
+            txt = f"{val:.{spec.digits}f}"
+        if spec.unit:
+            txt = f"{txt} {spec.unit}"
+    else:
+        txt = str(val)
+    if len(txt) > 10:
+        return txt[:9] + "\u2026"
+    return txt
+
+
+class _DraggableChannelTree(QTreeWidget):
+    """QTreeWidget that starts a QDrag carrying ``CHANNEL_MIME_TYPE`` for channel rows."""
+
+    channel_activated = Signal(str)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setColumnCount(2)
+        self.setHeaderHidden(True)
+        self.setIndentation(14)
+        self.setDragEnabled(True)
+        self.setSelectionMode(QTreeWidget.SelectionMode.SingleSelection)
+        hdr = self.header()
+        hdr.setStretchLastSection(False)
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
+        self.setColumnWidth(1, 68)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._press_pos: QPoint | None = None
+        self.itemDoubleClicked.connect(self._on_double_click)
+
+    def _on_double_click(self, item: QTreeWidgetItem, _col: int) -> None:
+        key = item.data(0, Qt.ItemDataRole.UserRole)
+        if isinstance(key, str) and key:
+            self.channel_activated.emit(key)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            item = self.currentItem()
+            if item is not None:
+                key = item.data(0, Qt.ItemDataRole.UserRole)
+                if isinstance(key, str) and key:
+                    self.channel_activated.emit(key)
+                elif item.childCount() > 0:
+                    item.setExpanded(not item.isExpanded())
+                event.accept()
+                return
+        super().keyPressEvent(event)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._press_pos = event.position().toPoint()
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if (
+            self._press_pos is not None
+            and (event.buttons() & Qt.MouseButton.LeftButton)
+            and (event.position().toPoint() - self._press_pos).manhattanLength() >= 6
+        ):
+            item = self.currentItem()
+            if item is not None:
+                key = item.data(0, Qt.ItemDataRole.UserRole)
+                if isinstance(key, str) and key:
+                    drag = QDrag(self)
+                    mime = QMimeData()
+                    mime.setData(CHANNEL_MIME_TYPE, key.encode("utf-8"))
+                    mime.setText(key)
+                    drag.setMimeData(mime)
+                    drag.exec(Qt.DropAction.CopyAction)
+                    self._press_pos = None
+                    return
+        super().mouseMoveEvent(event)
+
+
+class ChannelCatalogDock(QFrame):
+    """Searchable channel catalog dock grouped by Virtual (fx), Dynamic pages, and ECU groups."""
+
+    channel_add_requested = Signal(str)
+    virtuals_requested = Signal()
+    close_requested = Signal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("ChannelCatalogDock")
+        self._theme: ThemeTokens = DARK_THEME
+        self._catalog: ChannelCatalog | None = None
+        self._channel_items: dict[str, tuple[QTreeWidgetItem, ChannelSpec]] = {}
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+
+        self._head_bar = QWidget(self)
+        self._head_bar.setObjectName("WidgetHead")
+        self._head_bar.setFixedHeight(scaled_px(24))
+        header = QHBoxLayout(self._head_bar)
+        header.setContentsMargins(9, 0, 4, 0)
+        header.setSpacing(6)
+        self._title_lbl = QLabel("Channels")
+        self._title_lbl.setStyleSheet(f"font-weight: 600; font-size: {scaled_px(12)}px;")
+        header.addWidget(self._title_lbl)
+        header.addStretch(1)
+
+        self.close_btn = QPushButton()
+        self.close_btn.setObjectName("DockCloseBtn")
+        self.close_btn.setFixedSize(scaled_px(20), scaled_px(18))
+        self.close_btn.setToolTip("Hide Channel Catalog (Ctrl+K)")
+        self.close_btn.clicked.connect(self.close_requested.emit)
+        header.addWidget(self.close_btn)
+        # Hidden when hosted inside DockHost (which provides the side panel header).
+        self._head_bar.hide()
+        layout.addWidget(self._head_bar)
+
+        inner = QVBoxLayout()
+        inner.setContentsMargins(6, 6, 6, 6)
+        inner.setSpacing(6)
+
+        self.search_input = QLineEdit()
+        self.search_input.setPlaceholderText("Search channels or aliases...")
+        self.search_input.setClearButtonEnabled(True)
+        self.search_input.textChanged.connect(self._rebuild_tree)
+        inner.addWidget(self.search_input)
+
+        self.tree = _DraggableChannelTree(self)
+        self.tree.channel_activated.connect(self.channel_add_requested.emit)
+        self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.tree.customContextMenuRequested.connect(self._open_channel_context_menu)
+        inner.addWidget(self.tree, 1)
+
+        actions = QVBoxLayout()
+        actions.setSpacing(4)
+        self.virtuals_btn = QPushButton("fx Virtual Parameters...")
+        self.virtuals_btn.setToolTip("Create and edit virtual (fx) parameters (Alt+V)")
+        self.virtuals_btn.clicked.connect(self.virtuals_requested.emit)
+        actions.addWidget(self.virtuals_btn)
+        inner.addLayout(actions)
+        layout.addLayout(inner, 1)
+
+        self.set_theme(DARK_THEME)
+
+    def _open_channel_context_menu(self, pos: QPoint) -> None:
+        item = self.tree.itemAt(pos)
+        if item is None:
+            return
+        key = item.data(0, Qt.ItemDataRole.UserRole)
+        if not isinstance(key, str) or not key:
+            return
+
+        menu = QMenu(self)
+        menu.addAction("Add to Active Tab", lambda k=key: self.channel_add_requested.emit(k))
+        win = self.window()
+        agent_plugin = getattr(win, "agent_plugin", None)
+        if agent_plugin is not None:
+
+            def _attach_ch(k: str = key) -> None:
+                from nulz.qt_ui.agent.element_picker import (  # noqa: PLC0415
+                    build_channel_attachment,
+                )
+
+                agent_plugin.attach_to_chat(build_channel_attachment(win, k))
+
+            menu.addSeparator()
+            menu.addAction("Attach to AI Chat", _attach_ch)
+        menu.exec(self.tree.viewport().mapToGlobal(pos))
+
+    def set_theme(self, theme: ThemeTokens) -> None:
+        self._theme = theme
+        self._head_bar.setFixedHeight(scaled_px(24))
+        self._title_lbl.setStyleSheet(f"font-weight: 600; font-size: {scaled_px(12)}px;")
+        self.close_btn.setFixedSize(scaled_px(20), scaled_px(18))
+        self.tree.setColumnWidth(1, scaled_px(70))
+        self.close_btn.setIcon(render_icon("close", theme.soft, scaled_px(13)))
+        self._rebuild_tree()
+
+    def set_catalog(self, catalog: ChannelCatalog | None) -> None:
+        self._catalog = catalog
+        self._rebuild_tree()
+
+    def _matches(self, spec: ChannelSpec, needle: str) -> bool:
+        if not needle:
+            return True
+        return (
+            needle in spec.label.lower()
+            or needle in spec.key.lower()
+            or needle in spec.alias.lower()
+            or needle in spec.group.lower()
+        )
+
+    def _rebuild_tree(self) -> None:
+        self.tree.clear()
+        self._channel_items.clear()
+        if self._catalog is None:
+            return
+        t = self._theme
+        needle = self.search_input.text().strip().lower()
+        groups: dict[str, list[ChannelSpec]] = {}
+        virtual_specs: list[ChannelSpec] = []
+
+        for spec in self._catalog:
+            if not self._matches(spec, needle):
+                continue
+            if spec.is_virtual:
+                virtual_specs.append(spec)
+                continue
+            groups.setdefault(spec.group, []).append(spec)
+
+        def _add_group(
+            title: str,
+            specs: list[ChannelSpec],
+            *,
+            expanded: bool = False,
+        ) -> None:
+            if not specs:
+                return
+            parent = QTreeWidgetItem([f"{title} ({len(specs)})", ""])
+            parent.setFlags(Qt.ItemFlag.ItemIsEnabled)
+            for spec in specs:
+                child = QTreeWidgetItem([spec.label, ""])
+                child.setData(0, Qt.ItemDataRole.UserRole, spec.key)
+                child.setTextAlignment(
+                    1, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+                )
+                if spec.is_virtual:
+                    child.setIcon(0, render_icon("fx", t.cyan, 13))
+                    child.setForeground(0, QColor(t.cyan))
+                child.setForeground(1, QColor(t.muted))
+                child.setToolTip(
+                    0,
+                    f"{spec.label}\nKey: {spec.key} | Alias: {spec.alias}"
+                    + (f" | Unit: {spec.unit}" if spec.unit else "")
+                    + (f"\n{spec.description}" if spec.description else ""),
+                )
+                parent.addChild(child)
+                self._channel_items[spec.key] = (child, spec)
+            self.tree.addTopLevelItem(parent)
+            parent.setExpanded(expanded or bool(needle))
+
+        _add_group("Virtual (fx)", virtual_specs, expanded=True)
+        for group_name, specs in groups.items():
+            _add_group(
+                group_name,
+                specs,
+                expanded=(group_name in {"Engine", "Fuel", "Airflow"}),
+            )
+
+    def refresh_values(self, controller: DashboardController) -> None:
+        """Update live value column for visible catalog rows without rebuilding the tree."""
+        if controller.catalog is not self._catalog:
+            self.set_catalog(controller.catalog)
+        if not self._channel_items:
+            return
+        for key, (item, spec) in self._channel_items.items():
+            txt = _format_catalog_value(controller.metric_value(key), spec)
+            if item.text(1) != txt:
+                item.setText(1, txt)

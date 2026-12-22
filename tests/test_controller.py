@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-import struct
 import subprocess
 import sys
 import tempfile
@@ -11,12 +9,16 @@ import threading
 import time
 import types
 import unittest
+from pathlib import Path
+from typing import Any, cast
 from unittest import mock
 
 from nulz import controller as dashboard_controller
-from nulz import model, replay, settings as dashboard_settings, sources
+from nulz import model, replay, sources
+from nulz import settings as dashboard_settings
 from nulz.inbox import Inbox, Origin
-from nulz.model import DemoGenerator, SnapshotRecord
+from nulz.model import DemoGenerator
+from nulz.runtime import AsyncMlgWriter
 from nulz.sources import SourceStatus
 
 
@@ -56,7 +58,8 @@ class FakeClock:
     def wall_time(self) -> float:
         return self._wall_time
 
-    def strftime(self, _fmt: str) -> str:
+    def strftime(self, fmt: str) -> str:
+        del fmt
         return self._stamp
 
 
@@ -144,8 +147,12 @@ class ControllerTransportAndMailboxTest(unittest.TestCase):
 
     def test_control_mailbox_counts_worker_held_paced_frame_and_cancels_on_failure(self):
         mailbox = sources.ControlMailbox(capacity=2)
-        req_a = sources.ControlRequest("ctrl-a", 0x7E0, b"\x01" * 8, spacing=0.02, request_id=7, frame_index=0)
-        req_b = sources.ControlRequest("ctrl-b", 0x7E0, b"\x02" * 8, spacing=0.02, request_id=7, frame_index=1, final=True)
+        req_a = sources.ControlRequest(
+            "ctrl-a", 0x7E0, b"\x01" * 8, spacing=0.02, request_id=7, frame_index=0
+        )
+        req_b = sources.ControlRequest(
+            "ctrl-b", 0x7E0, b"\x02" * 8, spacing=0.02, request_id=7, frame_index=1, final=True
+        )
         self.assertEqual(mailbox.try_submit_batch((req_a, req_b)), "accepted")
 
         # Pop req_a as held; 1 queued + 1 held = 2, so capacity is still full.
@@ -183,12 +190,25 @@ class ControllerTransportAndMailboxTest(unittest.TestCase):
     def test_worker_gate_revokes_expired_or_stale_lease_before_send(self):
         mailbox = sources.ControlMailbox(capacity=4)
         req0 = sources.ControlRequest(
-            "ctrl-a", 0x7E0, b"\x01" * 8, spacing=0.02,
-            identity_run=1, request_id=9, frame_index=0, lease_id=3,
+            "ctrl-a",
+            0x7E0,
+            b"\x01" * 8,
+            spacing=0.02,
+            identity_run=1,
+            request_id=9,
+            frame_index=0,
+            lease_id=3,
         )
         req1 = sources.ControlRequest(
-            "ctrl-b", 0x7E0, b"\x02" * 8, spacing=0.02,
-            identity_run=1, request_id=9, frame_index=1, lease_id=3, final=True,
+            "ctrl-b",
+            0x7E0,
+            b"\x02" * 8,
+            spacing=0.02,
+            identity_run=1,
+            request_id=9,
+            frame_index=1,
+            lease_id=3,
+            final=True,
         )
         self.assertEqual(mailbox.try_submit_batch((req0, req1)), "accepted")
 
@@ -196,8 +216,11 @@ class ControllerTransportAndMailboxTest(unittest.TestCase):
         pacing = sources.ControlPacing(clock=lambda: now[0])
         gate = sources.GateHolder(
             sources.SourceGate(
-                generation=1, producer_run=1, lease_id=3,
-                lease_expires_at=20.01, page_tx_id=9,
+                generation=1,
+                producer_run=1,
+                lease_id=3,
+                lease_expires_at=20.01,
+                page_tx_id=9,
             )
         )
         bus = mock.Mock()
@@ -206,8 +229,13 @@ class ControllerTransportAndMailboxTest(unittest.TestCase):
 
         # First frame sends while lease is fresh; second waits for spacing.
         sources._send_control_requests(
-            bus, can_mod, sources.PcanConfiguration(), mailbox,
-            emitted.append, pacing, gate_holder=gate,
+            bus,
+            can_mod,
+            sources.PcanConfiguration(),
+            mailbox,
+            emitted.append,
+            pacing,
+            gate_holder=gate,
         )
         self.assertEqual(len(emitted), 1)
         self.assertEqual(emitted[0].state, "sent")
@@ -216,8 +244,13 @@ class ControllerTransportAndMailboxTest(unittest.TestCase):
         # Advance past spacing AND lease expiry -> second frame is cancelled, not sent.
         now[0] = 20.05
         sources._send_control_requests(
-            bus, can_mod, sources.PcanConfiguration(), mailbox,
-            emitted.append, pacing, gate_holder=gate,
+            bus,
+            can_mod,
+            sources.PcanConfiguration(),
+            mailbox,
+            emitted.append,
+            pacing,
+            gate_holder=gate,
         )
         self.assertEqual(bus.send.call_count, 1)
         self.assertEqual([e.state for e in emitted], ["sent", "cancelled"])
@@ -231,9 +264,7 @@ class ControllerSessionsAndSnapshotTest(unittest.TestCase):
         for number, kmh in enumerate(speeds, start=1):
             raw = round(kmh * 100)
             payload = f"00 00 00 00 {raw >> 8:02X} {raw & 0xFF:02X} 00 00"
-            lines.append(
-                f"{number:6d}) {number * 100.0:11.1f}  Rx         0280  8  {payload}"
-            )
+            lines.append(f"{number:6d}) {number * 100.0:11.1f}  Rx         0280  8  {payload}")
         path.write_text("\n".join(lines) + "\n", encoding="ascii")
         return path
 
@@ -356,6 +387,7 @@ assert controller.DashboardController().source_state == "stopped"
             [sys.executable, "-c", code],
             capture_output=True,
             text=True,
+            check=False,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
 
@@ -396,7 +428,7 @@ class AsyncRuntimeAndTeardownTest(unittest.TestCase):
 
             ctrl2 = dashboard_controller.DashboardController(
                 clock=clock,
-                recorder_factory=FailingRecorder,
+                recorder_factory=cast("Any", FailingRecorder),
             )
             self.assertTrue(ctrl2.start_recording(root / "failed.mlg"))
             port2 = ctrl2.inbox.producer(Origin("source", 1, generation=ctrl2.generation))
@@ -450,10 +482,11 @@ class AsyncRuntimeAndTeardownTest(unittest.TestCase):
 
             ctrl = dashboard_controller.DashboardController(
                 clock=clock,
-                recorder_factory=BlockingRecorder,
+                recorder_factory=cast("Any", BlockingRecorder),
             )
             self.assertTrue(ctrl.start_recording(root / "busy.mlg"))
             writer = ctrl.recorder
+            assert isinstance(writer, AsyncMlgWriter)
             # Simulate contention on the writer lock: first try_put returns "busy"
             # and defers the row instead of blocking the UI thread.
             self.assertTrue(writer._lock.acquire(blocking=False))
@@ -515,7 +548,7 @@ class AsyncRuntimeAndTeardownTest(unittest.TestCase):
 
             ctrl = dashboard_controller.DashboardController(
                 clock=clock,
-                recorder_factory=TwoStageRecorder,
+                recorder_factory=cast("Any", TwoStageRecorder),
             )
             self.assertTrue(ctrl.start_recording(root / "first.mlg"))
             ctrl.stop_recording()
@@ -604,7 +637,7 @@ class BudgetedReplayAndSeekTokenTest(unittest.TestCase):
 
     @staticmethod
     def _speed_frame(kmh: float) -> bytes:
-        raw = int(round(kmh * 100.0))
+        raw = round(kmh * 100.0)
         return bytes([0, 0, 0, 0, (raw >> 8) & 0xFF, raw & 0xFF, 0, 0])
 
     @staticmethod
@@ -632,6 +665,7 @@ class BudgetedReplayAndSeekTokenTest(unittest.TestCase):
             self._register_speed_decoder(ctrl)
             timeline = replay.load_timeline(trace)
             ctrl.open_replay(timeline)
+            assert ctrl.player is not None
             # open_replay consumed t=0.0 (index 0..1); 5 items remain (indices 1..6).
             self.assertEqual(ctrl.player.index, 1)
 
@@ -687,16 +721,14 @@ class BudgetedReplayAndSeekTokenTest(unittest.TestCase):
             root = Path(directory)
             # 5.0 seconds of frames every 0.1 s (51 frames) so seek to 4.5s has both
             # checkpoint-observer catch-up (1.0s..1.5s) and 3.0s warmup (1.5s..4.5s).
-            entries = [
-                (i * 0.1, 0x280, self._speed_frame(float(i)))
-                for i in range(51)
-            ]
+            entries = [(i * 0.1, 0x280, self._speed_frame(float(i))) for i in range(51)]
             trace = self._write_trace(root / "long.trc", entries)
 
             ctrl = dashboard_controller.DashboardController(clock=clock)
             self._register_speed_decoder(ctrl)
             timeline = replay.load_timeline(trace)
             ctrl.open_replay(timeline)
+            assert ctrl.player is not None
             ctrl.toggle_play()  # Pause at 0.0
             ctrl.hero_history[next(iter(ctrl.hero_history))].append(12.3)
 
@@ -748,15 +780,13 @@ class BudgetedReplayAndSeekTokenTest(unittest.TestCase):
         clock = FakeClock(monotonic=300.0)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            entries = [
-                (i * 0.1, 0x280, self._speed_frame(float(i * 2)))
-                for i in range(41)
-            ]
+            entries = [(i * 0.1, 0x280, self._speed_frame(float(i * 2))) for i in range(41)]
             trace = self._write_trace(root / "supersede.trc", entries)
             ctrl = dashboard_controller.DashboardController(clock=clock)
             self._register_speed_decoder(ctrl)
             timeline = replay.load_timeline(trace)
             ctrl.open_replay(timeline)
+            assert ctrl.player is not None
             self.assertTrue(ctrl.player.playing)
 
             t1 = ctrl.start_seek(3.5)
@@ -810,6 +840,7 @@ class BudgetedReplayAndSeekTokenTest(unittest.TestCase):
             self._register_speed_decoder(ctrl)
             timeline = replay.load_timeline(trace)
             ctrl.open_replay(timeline)
+            assert ctrl.player is not None
             clock.advance(1.0)
             # Budget of 2 consumes indices 1 and 2 (reaching EOF); remaining budget
             # is 0 so the loop wrap schedules a pending seek for the next turn.

@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
 import math
-from typing import Callable
+from contextlib import contextmanager
+from typing import TYPE_CHECKING, cast
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSignalBlocker, Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QApplication,
@@ -31,8 +31,12 @@ from nulz.diagnostics import (
     LearningTableSnapshot,
     SsmLtvProfile,
 )
-from nulz.protocols.base import ProtocolSession
 from nulz.qt_ui.theme import configure_form_layout
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Generator
+
+    from nulz.protocols.base import ProtocolSession
 
 
 class EcuToolsDialog(QDialog):
@@ -40,7 +44,7 @@ class EcuToolsDialog(QDialog):
 
     def __init__(
         self,
-        controller,
+        controller: object,
         *,
         session: ProtocolSession | None = None,
         ssm_profile: SsmLtvProfile | None = None,
@@ -59,8 +63,23 @@ class EcuToolsDialog(QDialog):
 
         root = QVBoxLayout(self)
         root.setSpacing(8)
+        root.addLayout(self._build_session_bar())
+        root.addWidget(self._build_identity_box())
+        root.addWidget(self._build_trims_box(), 1)
+        root.addWidget(self._build_grid_box(), 1)
+        root.addWidget(self._build_reset_box())
 
-        # Session picker
+        self.status_label = QLabel("Ready.", self)
+        root.addWidget(self.status_label)
+
+        close_box = QDialogButtonBox(QDialogButtonBox.StandardButton.Close, self)
+        close_box.rejected.connect(self.reject)
+        root.addWidget(close_box)
+
+        self.session_combo.currentIndexChanged.connect(self._on_session_changed)
+        self._sync_controls()
+
+    def _build_session_bar(self) -> QHBoxLayout:
         top = QHBoxLayout()
         top.addWidget(QLabel("Protocol Session:"))
         self.session_combo = QComboBox(self)
@@ -74,9 +93,9 @@ class EcuToolsDialog(QDialog):
         self.ltv_btn = QPushButton("Refresh LTV", self)
         self.ltv_btn.clicked.connect(self.refresh_ltv)
         top.addWidget(self.ltv_btn)
-        root.addLayout(top)
+        return top
 
-        # ECU Identity summary
+    def _build_identity_box(self) -> QGroupBox:
         id_box = QGroupBox("ECU Identification", self)
         id_form = configure_form_layout(QFormLayout(id_box), spacing=6)
         self.vin_label = QLabel("--", self)
@@ -87,9 +106,9 @@ class EcuToolsDialog(QDialog):
         id_form.addRow("Calibration ID / CVN:", self.cal_label)
         id_form.addRow("ECU ID:", self.ecu_id_label)
         id_form.addRow("Part Number:", self.part_label)
-        root.addWidget(id_box)
+        return id_box
 
-        # LTV Trims / A/F Bands
+    def _build_trims_box(self) -> QGroupBox:
         ltv_box = QGroupBox("Learning Table Values (A/F Learning & Trims)", self)
         ltv_lay = QVBoxLayout(ltv_box)
         self.trims_table = QTableWidget(0, 3, self)
@@ -100,17 +119,17 @@ class EcuToolsDialog(QDialog):
         th.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         th.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         ltv_lay.addWidget(self.trims_table)
-        root.addWidget(ltv_box, 1)
+        return ltv_box
 
-        # 2D Knock Learning / FLKC Grid
+    def _build_grid_box(self) -> QGroupBox:
         grid_box = QGroupBox("Fine Learning Knock Correction Grid", self)
         grid_lay = QVBoxLayout(grid_box)
         self.grid_table = QTableWidget(0, 0, self)
         self.grid_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         grid_lay.addWidget(self.grid_table)
-        root.addWidget(grid_box, 1)
+        return grid_box
 
-        # ECU Reset / Clear Learned Values
+    def _build_reset_box(self) -> QGroupBox:
         reset_box = QGroupBox("ECU Reset / Learned Value Reset", self)
         reset_lay = QHBoxLayout(reset_box)
         self.reset_mode_combo = QComboBox(self)
@@ -122,17 +141,7 @@ class EcuToolsDialog(QDialog):
         self.reset_btn = QPushButton("Execute Reset...", self)
         self.reset_btn.clicked.connect(self.execute_reset)
         reset_lay.addWidget(self.reset_btn)
-        root.addWidget(reset_box)
-
-        self.status_label = QLabel("Ready.", self)
-        root.addWidget(self.status_label)
-
-        close_box = QDialogButtonBox(QDialogButtonBox.StandardButton.Close, self)
-        close_box.rejected.connect(self.reject)
-        root.addWidget(close_box)
-
-        self.session_combo.currentIndexChanged.connect(self._on_session_changed)
-        self._sync_controls()
+        return reset_box
 
     def _populate_sessions(self) -> None:
         self.session_combo.clear()
@@ -151,13 +160,13 @@ class EcuToolsDialog(QDialog):
             self.session_combo.addItem("Live / Replay Telemetry Model (read-only LTV)", None)
 
     def current_session(self) -> ProtocolSession | None:
-        return self.session_combo.currentData()
+        return cast("ProtocolSession | None", self.session_combo.currentData())
 
     def _provider(self) -> EcuToolsProvider:
         return EcuToolsProvider(self.current_session())
 
     @contextmanager
-    def _busy(self):
+    def _busy(self) -> Generator[None, None, None]:
         self.info_btn.setEnabled(False)
         self.ltv_btn.setEnabled(False)
         self.reset_btn.setEnabled(False)
@@ -189,7 +198,11 @@ class EcuToolsDialog(QDialog):
         conn = getattr(sess, "connection", None) if has_sess else None
         cfg = getattr(conn, "config", None) if conn is not None else None
         listen_only = bool(getattr(cfg, "listen_only", True)) if has_sess else True
-        is_open = bool(getattr(sess, "is_open", False) and getattr(conn, "is_open", False)) if has_sess else False
+        is_open = (
+            bool(getattr(sess, "is_open", False) and getattr(conn, "is_open", False))
+            if has_sess
+            else False
+        )
         has_model = getattr(self.controller, "model", None) is not None
         can_tx = has_sess and is_open and not listen_only
         supports_uds_reset = bool(
@@ -211,15 +224,12 @@ class EcuToolsDialog(QDialog):
             for i in range(self.reset_mode_combo.count())
         ]
         if existing_modes != desired_modes:
-            self.reset_mode_combo.blockSignals(True)
-            try:
+            with QSignalBlocker(self.reset_mode_combo):
                 self.reset_mode_combo.clear()
                 for lbl, key in desired_modes:
                     self.reset_mode_combo.addItem(lbl, key)
                 idx = self.reset_mode_combo.findData(prev_mode)
-                self.reset_mode_combo.setCurrentIndex(idx if idx >= 0 else 0)
-            finally:
-                self.reset_mode_combo.blockSignals(False)
+                self.reset_mode_combo.setCurrentIndex(max(idx, 0))
         self.info_btn.setEnabled(can_tx)
         self.reset_btn.setEnabled(can_tx)
         self.reset_mode_combo.setEnabled(can_tx)
@@ -227,12 +237,16 @@ class EcuToolsDialog(QDialog):
         if has_sess and not is_open:
             if has_model:
                 self.status_label.setText(
-                    "Selected diagnostic session is closed; active ECU Info / Reset disabled (LTV reads live model)."
+                    "Selected diagnostic session is closed; "
+                    "active ECU Info / Reset disabled (LTV reads live model)."
                 )
             else:
                 self.status_label.setText("Selected diagnostic session is closed.")
         elif has_sess and listen_only:
-            self.status_label.setText("Session is in listen-only mode; active ECU Info / Reset disabled (LTV reads live model).")
+            self.status_label.setText(
+                "Session is in listen-only mode; "
+                "active ECU Info / Reset disabled (LTV reads live model)."
+            )
         elif has_sess:
             self.status_label.setText(f"Ready ({sess.protocol_id}).")
         else:
@@ -255,7 +269,7 @@ class EcuToolsDialog(QDialog):
         try:
             with self._busy():
                 info = prov.read_ecu_info()
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             self.status_label.setText(f"Read ECU Info failed: {exc}")
             return
         self.vin_label.setText(info.vin or "--")
@@ -275,14 +289,24 @@ class EcuToolsDialog(QDialog):
                     ssm_profile=self._ssm_profile,
                     model=getattr(self.controller, "model", None),
                 )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             self.status_label.setText(f"Refresh LTV failed: {exc}")
             return None
         self._last_ltv = snap
+        self._populate_trims_table(snap)
+        self._populate_knock_grid(snap)
+        self.status_label.setText(snap.note or f"LTV updated ({snap.protocol_id}).")
+        return snap
 
-        rows: list[tuple[str, str, str]] = []
-        for band in snap.af_bands:
-            rows.append((band.band_label, band.range_label, f"{band.value:+.2f} {band.unit}".strip()))
+    def _populate_trims_table(self, snap: LearningTableSnapshot) -> None:
+        rows: list[tuple[str, str, str]] = [
+            (
+                band.band_label,
+                band.range_label,
+                f"{band.value:+.2f} {band.unit}".strip(),
+            )
+            for band in snap.af_bands
+        ]
         for fld in snap.summary_fields:
             fmt = f"{fld.value:.{max(0, fld.digits)}f}"
             rows.append((fld.label, snap.protocol_id, f"{fmt} {fld.unit}".strip()))
@@ -293,34 +317,32 @@ class EcuToolsDialog(QDialog):
             self.trims_table.setItem(idx, 1, QTableWidgetItem(col1))
             self.trims_table.setItem(idx, 2, QTableWidgetItem(col2))
 
+    def _populate_knock_grid(self, snap: LearningTableSnapshot) -> None:
         grid = snap.knock_grid
-        if grid is not None and grid.values:
-            n_rows = len(grid.values)
-            n_cols = len(grid.values[0])
-            self.grid_table.setRowCount(n_rows)
-            self.grid_table.setColumnCount(n_cols)
-            self.grid_table.setHorizontalHeaderLabels([f"{x:g}" for x in grid.x_breakpoints])
-            self.grid_table.setVerticalHeaderLabels([f"{y:g}" for y in grid.y_breakpoints])
-            for r in range(n_rows):
-                for c in range(n_cols):
-                    v = grid.values[r][c]
-                    if not math.isfinite(v):
-                        item = QTableWidgetItem("--")
-                        item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                    else:
-                        item = QTableWidgetItem(f"{v:+.2f}")
-                        item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                        if v < -0.5:
-                            item.setBackground(QColor(180, 40, 40, 120))
-                        elif v > 0.5:
-                            item.setBackground(QColor(34, 150, 70, 110))
-                    self.grid_table.setItem(r, c, item)
-        else:
+        if grid is None or not grid.values:
             self.grid_table.setRowCount(0)
             self.grid_table.setColumnCount(0)
-
-        self.status_label.setText(snap.note or f"LTV updated ({snap.protocol_id}).")
-        return snap
+            return
+        n_rows = len(grid.values)
+        n_cols = len(grid.values[0])
+        self.grid_table.setRowCount(n_rows)
+        self.grid_table.setColumnCount(n_cols)
+        self.grid_table.setHorizontalHeaderLabels([f"{x:g}" for x in grid.x_breakpoints])
+        self.grid_table.setVerticalHeaderLabels([f"{y:g}" for y in grid.y_breakpoints])
+        for r in range(n_rows):
+            for c in range(n_cols):
+                v = grid.values[r][c]
+                if not math.isfinite(v):
+                    item = QTableWidgetItem("--")
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                else:
+                    item = QTableWidgetItem(f"{v:+.2f}")
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                    if v < -0.5:
+                        item.setBackground(QColor(180, 40, 40, 120))
+                    elif v > 0.5:
+                        item.setBackground(QColor(34, 150, 70, 110))
+                self.grid_table.setItem(r, c, item)
 
     def execute_reset(self) -> bool:
         prov = self._provider()
@@ -341,7 +363,7 @@ class EcuToolsDialog(QDialog):
         try:
             with self._busy():
                 detail = prov.reset_ecu(mode=mode, confirmed=True)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             self.status_label.setText(f"ECU Reset failed: {exc}")
             return False
         self.status_label.setText(detail)

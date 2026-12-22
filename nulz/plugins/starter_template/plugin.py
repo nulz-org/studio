@@ -33,7 +33,11 @@ class _HighRpmEventRule(EventRule):
     def reset(self) -> None:
         self._active = False
 
-    def observe(self, time_s: float, model: Any) -> tuple[EventRecord, ...]:
+    def observe(
+        self,
+        time_s: float,
+        model: Any,  # noqa: ANN401
+    ) -> tuple[EventRecord, ...]:
         rpm = model.value("rpm")
         if not isinstance(rpm, (int, float)) or isinstance(rpm, bool) or not math.isfinite(rpm):
             return ()
@@ -101,7 +105,7 @@ class StarterPlugin:
         ctx.register_preset(StarterPresetProvider())
 
     def register_ui(self, ctx: UiPluginContext) -> None:
-        from PySide6.QtWidgets import QLabel
+        from PySide6.QtWidgets import QLabel  # noqa: PLC0415
 
         pill_ref: dict[str, Any] = {"widget": None}
 
@@ -110,7 +114,7 @@ class StarterPlugin:
 
         ctx.add_cleanup(_cleanup)
 
-        def _make_pill(parent: Any) -> QLabel:
+        def _make_pill(parent: Any) -> QLabel:  # noqa: ANN401
             lbl = QLabel("STARTER", parent)
             lbl.setToolTip("Contributed by example.starter plugin")
             pill_ref["widget"] = lbl

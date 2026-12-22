@@ -9,12 +9,24 @@ Strictly toolkit-free with zero third-party dependencies.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import math
-from pathlib import Path
 import re
 import threading
-from typing import Literal, Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, Literal
+
+from nulz.telemetry.codecs import ChannelDef, LinearCodec, extract_bits
+from nulz.telemetry.schema import (
+    FrameDef,
+    MuxSelectorDef,
+    SignalDef,
+    SignalPlacement,
+    TelemetryDef,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 DBC_EXTENDED_ID_FLAG = 0x80000000
 MAX_DBC_BYTES = 16 * 1024 * 1024
@@ -34,12 +46,12 @@ _SG_RE = re.compile(
     r'"(?P<unit>(?:[^"\\]|\\.)*)"\s*(?P<receivers>.*)$'
 )
 _CM_SG_RE = re.compile(
-    r'CM_\s+SG_\s+(?P<can_id>\d+)\s+(?P<sig>[A-Za-z_][A-Za-z0-9_]*)\s+'
+    r"CM_\s+SG_\s+(?P<can_id>\d+)\s+(?P<sig>[A-Za-z_][A-Za-z0-9_]*)\s+"
     r'"(?P<text>(?:[^"\\]|\\.)*)"\s*;',
     re.DOTALL,
 )
 _VAL_RE = re.compile(
-    r'VAL_\s+(?P<can_id>\d+)\s+(?P<sig>[A-Za-z_][A-Za-z0-9_]*)\s+'
+    r"VAL_\s+(?P<can_id>\d+)\s+(?P<sig>[A-Za-z_][A-Za-z0-9_]*)\s+"
     r'(?P<body>(?:-?\d+\s+"(?:[^"\\]|\\.)*"\s*)+);',
     re.DOTALL,
 )
@@ -58,7 +70,7 @@ def _unescape_dbc_str(raw: str) -> str:
 
 def _infer_digits(scale: float) -> int:
     val = abs(float(scale))
-    if val == 0.0 or val >= 1.0 and abs(val - round(val)) < 1e-9:
+    if val == 0.0 or (val >= 1.0 and abs(val - round(val)) < 1e-9):
         return 0
     if val >= 0.1:
         return 1
@@ -166,8 +178,6 @@ def extract_dbc_signal_raw(
     Delegates to ``nulz.telemetry.codecs.extract_bits`` so DBC and declarative
     ``TelemetryDef`` v1 share one verified bit-extraction implementation.
     """
-    from nulz.telemetry.codecs import extract_bits
-
     if byte_order == "intel":
         return extract_bits(
             data,
@@ -234,23 +244,12 @@ class DbcDatabase:
         with self._lock:
             return tuple(self._messages[k] for k in self._order)
 
-    def get_message(
-        self, can_id: int, *, is_extended_id: bool = False
-    ) -> DbcMessage | None:
+    def get_message(self, can_id: int, *, is_extended_id: bool = False) -> DbcMessage | None:
         with self._lock:
             return self._messages.get((int(can_id), bool(is_extended_id)))
 
-    def to_telemetry_def(self, *, def_id: str | None = None):
+    def to_telemetry_def(self, *, def_id: str | None = None) -> TelemetryDef:
         """Compile this DBC database into a canonical ``TelemetryDef`` v1."""
-        from nulz.telemetry.codecs import ChannelDef, LinearCodec
-        from nulz.telemetry.schema import (
-            FrameDef,
-            MuxSelectorDef,
-            SignalDef,
-            SignalPlacement,
-            TelemetryDef,
-        )
-
         frames: list[FrameDef] = []
         for msg in self.messages():
             sig_keys = self.signal_keys_for(msg)
@@ -313,7 +312,9 @@ class DbcDatabase:
                     signals=tuple(compiled_sigs),
                 )
             )
-        resolved_id = def_id or (f"dbc.{_slug(self.source_name)}" if self.source_name else "dbc.custom")
+        resolved_id = def_id or (
+            f"dbc.{_slug(self.source_name)}" if self.source_name else "dbc.custom"
+        )
         return TelemetryDef(
             def_id=resolved_id,
             display_name=self.source_name or "DBC CAN Database",
@@ -406,22 +407,76 @@ class DbcDatabase:
         return by_key, by_lp
 
 
-def parse_dbc_text(text: str, *, source_name: str = "") -> DbcDatabase:
-    """Parse standard CANdb++ ``.dbc`` text into a ``DbcDatabase``."""
+def _parse_dbc_metadata(
+    text: str,
+) -> tuple[dict[tuple[int, str], str], dict[tuple[int, str], dict[int, str]]]:
     comments: dict[tuple[int, str], str] = {}
     for m in _CM_SG_RE.finditer(text):
         raw_id = int(m.group("can_id"))
-        comments[(raw_id, m.group("sig"))] = _unescape_dbc_str(m.group("text")).strip()
+        comments[(raw_id, str(m.group("sig")))] = _unescape_dbc_str(str(m.group("text"))).strip()
 
     val_tables: dict[tuple[int, str], dict[int, str]] = {}
     for m in _VAL_RE.finditer(text):
         raw_id = int(m.group("can_id"))
-        sig_name = m.group("sig")
+        sig_name = str(m.group("sig"))
         entries: dict[int, str] = {}
-        for em in _VAL_ENTRY_RE.finditer(m.group("body")):
-            entries[int(em.group(1))] = _unescape_dbc_str(em.group(2))
+        for em in _VAL_ENTRY_RE.finditer(str(m.group("body"))):
+            entries[int(em.group(1))] = _unescape_dbc_str(str(em.group(2)))
         if entries:
             val_tables[(raw_id, sig_name)] = entries
+    return comments, val_tables
+
+
+def _parse_dbc_signal(
+    sg: re.Match[str],
+    raw_id: int,
+    msg_name: str,
+    comments: Mapping[tuple[int, str], str],
+    val_tables: Mapping[tuple[int, str], dict[int, str]],
+) -> DbcSignal:
+    sig_name = str(sg.group("name"))
+    raw_mux = sg.group("mux")
+    mux_spec = raw_mux.strip() if isinstance(raw_mux, str) else ""
+    is_mux = mux_spec == "M" or mux_spec.endswith("M")
+    mux_id: int | None = None
+    if mux_spec.startswith("m"):
+        digits_part = mux_spec[1:].rstrip("M")
+        if digits_part.isdigit():
+            mux_id = int(digits_part)
+    start_bit = int(sg.group("start"))
+    bit_length = int(sg.group("length"))
+    if bit_length <= 0 or bit_length > 64:
+        raise ValueError(f"DBC signal {msg_name}.{sig_name}: invalid bit length {bit_length}")
+    byte_order: ByteOrder = "intel" if sg.group("order") == "1" else "motorola"
+    is_signed = sg.group("sign") == "-"
+    scale = float(sg.group("scale"))
+    offset = float(sg.group("offset"))
+    minimum = float(sg.group("min"))
+    maximum = float(sg.group("max"))
+    if not (math.isfinite(scale) and math.isfinite(offset)):
+        raise ValueError(f"DBC signal {msg_name}.{sig_name}: non-finite scale/offset")
+    unit = _unescape_dbc_str(str(sg.group("unit")))
+    return DbcSignal(
+        name=sig_name,
+        start_bit=start_bit,
+        bit_length=bit_length,
+        byte_order=byte_order,
+        is_signed=is_signed,
+        scale=scale,
+        offset=offset,
+        minimum=minimum,
+        maximum=maximum,
+        unit=unit,
+        is_multiplexer=is_mux,
+        multiplexer_id=mux_id,
+        comment=comments.get((raw_id, sig_name), ""),
+        choices=val_tables.get((raw_id, sig_name), {}),
+    )
+
+
+def parse_dbc_text(text: str, *, source_name: str = "") -> DbcDatabase:
+    """Parse standard CANdb++ ``.dbc`` text into a ``DbcDatabase``."""
+    comments, val_tables = _parse_dbc_metadata(text)
 
     messages: list[DbcMessage] = []
     cur_header: tuple[int, int, str, int, bool, str] | None = None
@@ -451,65 +506,25 @@ def parse_dbc_text(text: str, *, source_name: str = "") -> DbcDatabase:
             raw_id = int(bo.group("can_id"))
             is_ext = bool(raw_id & DBC_EXTENDED_ID_FLAG)
             can_id = raw_id & 0x1FFFFFFF if is_ext else raw_id
+            msg_name = str(bo.group("name"))
             # Vector pseudo-message VECTOR__INDEPENDENT_SIG_MSG uses 0xC0000000
-            if bo.group("name") == "VECTOR__INDEPENDENT_SIG_MSG":
+            if msg_name == "VECTOR__INDEPENDENT_SIG_MSG":
                 continue
             cur_header = (
                 raw_id,
                 can_id,
-                bo.group("name"),
+                msg_name,
                 int(bo.group("dlc")),
                 is_ext,
-                bo.group("tx"),
+                str(bo.group("tx")),
             )
             continue
 
         if cur_header is not None:
             sg = _SG_RE.match(line)
             if sg is not None:
-                raw_id = cur_header[0]
-                sig_name = sg.group("name")
-                mux_token = (sg.group("mux") or "").strip()
-                is_mux = mux_token == "M" or mux_token.endswith("M")
-                mux_id: int | None = None
-                if mux_token.startswith("m"):
-                    digits_part = mux_token[1:].rstrip("M")
-                    if digits_part.isdigit():
-                        mux_id = int(digits_part)
-                start_bit = int(sg.group("start"))
-                bit_length = int(sg.group("length"))
-                if bit_length <= 0 or bit_length > 64:
-                    raise ValueError(
-                        f"DBC signal {cur_header[2]}.{sig_name}: invalid bit length {bit_length}"
-                    )
-                byte_order: ByteOrder = "intel" if sg.group("order") == "1" else "motorola"
-                is_signed = sg.group("sign") == "-"
-                scale = float(sg.group("scale"))
-                offset = float(sg.group("offset"))
-                minimum = float(sg.group("min"))
-                maximum = float(sg.group("max"))
-                if not (math.isfinite(scale) and math.isfinite(offset)):
-                    raise ValueError(
-                        f"DBC signal {cur_header[2]}.{sig_name}: non-finite scale/offset"
-                    )
-                unit = _unescape_dbc_str(sg.group("unit"))
                 cur_signals.append(
-                    DbcSignal(
-                        name=sig_name,
-                        start_bit=start_bit,
-                        bit_length=bit_length,
-                        byte_order=byte_order,
-                        is_signed=is_signed,
-                        scale=scale,
-                        offset=offset,
-                        minimum=minimum,
-                        maximum=maximum,
-                        unit=unit,
-                        is_multiplexer=is_mux,
-                        multiplexer_id=mux_id,
-                        comment=comments.get((raw_id, sig_name), ""),
-                        choices=val_tables.get((raw_id, sig_name), {}),
-                    )
+                    _parse_dbc_signal(sg, cur_header[0], cur_header[2], comments, val_tables)
                 )
             elif line.strip() and not line.startswith((" ", "\t")):
                 _flush()
@@ -534,7 +549,8 @@ def load_dbc_file(path: Path | str) -> DbcDatabase:
             break
         except UnicodeDecodeError:
             continue
-    assert text is not None
+    if text is None:
+        text = raw.decode("latin-1", errors="replace")
     return parse_dbc_text(text, source_name=target.name)
 
 

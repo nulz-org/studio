@@ -1,0 +1,368 @@
+"""Target discovery, transport connection, and module scan helpers for DtcManagerDialog."""
+
+from __future__ import annotations
+
+import contextlib
+from typing import TYPE_CHECKING, TypeVar
+
+from nulz.diagnostics import (
+    BUILTIN_OBD2_TARGET,
+    DiagnosticsProvider,
+    DiagnosticTargetSpec,
+    DtcDescriptionCatalog,
+)
+from nulz.protocols.base import DtcEntry, ProtocolError, ProtocolSession
+from nulz.qt_ui.dialogs._dtc_dialog_ui import (
+    _AdapterSnapshot,
+    _opt_int,
+    _transport_kind_for,
+)
+from nulz.transport.base import TransportConfig, TransportConnection, TransportError
+from nulz.transport.isotp import IsoTpError
+
+if TYPE_CHECKING:
+    import threading
+    from collections.abc import Callable
+
+    from nulz.qt_ui.dialogs.dtc_manager_dialog import DtcManagerDialog
+
+_T = TypeVar("_T")
+
+
+def available_targets(dlg: DtcManagerDialog) -> list[DiagnosticTargetSpec]:
+    if dlg._protocol_registry is None:  # noqa: SLF001
+        return []
+    registered = {
+        p.protocol_id.strip().lower()
+        for p in dlg._protocol_registry.providers()  # noqa: SLF001
+    }
+    targets: list[DiagnosticTargetSpec] = []
+    seen: set[str] = set()
+    if BUILTIN_OBD2_TARGET.protocol_id in registered:
+        targets.append(BUILTIN_OBD2_TARGET)
+        seen.add(BUILTIN_OBD2_TARGET.target_id.lower())
+    if dlg._diagnostics_registry is not None:  # noqa: SLF001
+        for tgt in dlg._diagnostics_registry.diagnostic_targets():  # noqa: SLF001
+            tid = tgt.target_id.strip().lower()
+            if tid in seen or tgt.protocol_id.strip().lower() not in registered:
+                continue
+            seen.add(tid)
+            targets.append(tgt)
+    targets.sort(key=lambda t: (int(t.order), t.name.lower(), t.target_id.lower()))
+    return targets
+
+
+def target_bus_mismatch_tag(dlg: DtcManagerDialog, target: DiagnosticTargetSpec) -> str:
+    """Return 'CAN' / 'K-Line' when the selected provider cannot speak target's bus, else ''."""
+    if dlg._connection_factory is not None or dlg._transport_registry is None:  # noqa: SLF001
+        return ""
+    if not dlg._transport_provider:  # noqa: SLF001
+        return ""
+    try:
+        prov = dlg._transport_registry.get(dlg._transport_provider)  # noqa: SLF001
+    except KeyError:
+        return ""
+    hint = (target.transport_hint or "").strip().lower()
+    caps = getattr(prov, "capabilities", None)
+    if hint == "can" and caps is not None and not (caps.can_frames or caps.isotp_native):
+        return "CAN"
+    if hint == "kline" and caps is not None and not caps.kline_bytes:
+        return "K-Line"
+    return ""
+
+
+def target_compatibility_reason(dlg: DtcManagerDialog, target: DiagnosticTargetSpec) -> str:
+    """Return empty string if current adapter can open ``target``, else human-readable reason."""
+    reason = ""
+    if dlg._connection_factory is not None:  # noqa: SLF001
+        return reason
+    if dlg._transport_registry is None:  # noqa: SLF001
+        reason = "No transport registry configured."
+    elif not dlg._transport_provider:  # noqa: SLF001
+        reason = "No adapter provider configured (open Connection...)."
+    else:
+        try:
+            dlg._transport_registry.get(dlg._transport_provider)  # noqa: SLF001
+        except KeyError:
+            return f"Transport provider {dlg._transport_provider!r} is not available."  # noqa: SLF001
+        mismatch = target_bus_mismatch_tag(dlg, target)
+        if mismatch:
+            reason = f"Requires {mismatch} adapter (current: {dlg._transport_provider})."  # noqa: SLF001
+        elif not dlg._channel:  # noqa: SLF001
+            reason = "No adapter channel configured (open Connection...)."
+    return reason
+
+
+def compatible_targets_for_scan(dlg: DtcManagerDialog) -> list[DiagnosticTargetSpec]:
+    prov = dlg._transport_provider  # noqa: SLF001
+    iface = dlg._transport_interface  # noqa: SLF001
+    cur_kind = _transport_kind_for(prov, iface)
+    out: list[DiagnosticTargetSpec] = []
+    for tgt in available_targets(dlg):
+        if target_compatibility_reason(dlg, tgt):
+            continue
+        hint = (tgt.transport_hint or "").strip().lower()
+        if dlg._connection_factory is None and cur_kind and hint and hint != cur_kind:  # noqa: SLF001
+            continue
+        out.append(tgt)
+    # Avoid scanning the same physical 0x7E0/0x7E8 ECM twice when a platform plugin
+    # already supplies a native ECM target (OBD-II remains directly selectable in the dropdown).
+    has_native_ecm = any(
+        t.target_id != BUILTIN_OBD2_TARGET.target_id
+        and (t.transport_hint or "").strip().lower() == "can"
+        and _opt_int(t.protocol_options, "tx_id") == 0x7E0
+        and _opt_int(t.protocol_options, "rx_id") == 0x7E8
+        for t in out
+    )
+    if has_native_ecm:
+        out = [t for t in out if t.target_id != BUILTIN_OBD2_TARGET.target_id]
+    return out
+
+
+def _build_target_transport_config(
+    target: DiagnosticTargetSpec,
+    snap: _AdapterSnapshot,
+) -> TransportConfig:
+    hint = (target.transport_hint or "").strip().lower()
+    iface = snap.interface
+    bitrate = snap.bitrate
+    options: dict[str, object] = {}
+    if hint == "kline":
+        if snap.provider_id == "j2534" and iface not in {"iso14230", "iso9141"}:
+            iface = "iso14230"
+        elif snap.provider_id == "serial-kline" and not iface:
+            iface = "kline"
+        if bitrate >= 50_000 or bitrate <= 0:
+            bitrate = 10_400
+        protocol = iface if iface in {"iso14230", "iso9141"} else "kline"
+    elif hint == "can":
+        if snap.provider_id == "j2534" and iface in {"iso14230", "iso9141"}:
+            iface = "can"
+        if bitrate < 50_000:
+            bitrate = 500_000
+        protocol = "iso15765" if (snap.provider_id == "j2534" and iface == "iso15765") else "can"
+        if protocol == "iso15765":
+            tx_id = _opt_int(target.protocol_options, "tx_id")
+            rx_id = _opt_int(target.protocol_options, "rx_id")
+            if tx_id >= 0 and rx_id >= 0:
+                options["isotp_tx_id"] = tx_id
+                options["isotp_rx_id"] = rx_id
+    else:
+        protocol = iface or "can"
+    return TransportConfig(
+        provider_id=snap.provider_id,
+        interface=iface,
+        channel=snap.channel,
+        bitrate=bitrate,
+        listen_only=False,
+        reset_channel=snap.reset_channel,
+        protocol=protocol,
+        options=options,
+    )
+
+
+def open_target_connection(
+    dlg: DtcManagerDialog,
+    target: DiagnosticTargetSpec,
+    adapter: _AdapterSnapshot | None = None,
+) -> tuple[TransportConnection, bool]:
+    if dlg._connection_factory is not None:  # noqa: SLF001
+        conn = dlg._connection_factory(target)  # noqa: SLF001
+        opened_here = False
+        if not getattr(conn, "is_open", False):
+            conn.open()
+            opened_here = True
+        return conn, opened_here
+    if dlg._transport_registry is None:  # noqa: SLF001
+        raise ProtocolError("No transport registry configured.")
+    snap = adapter if adapter is not None else dlg._adapter_snapshot()  # noqa: SLF001
+    prov = dlg._transport_registry.get(snap.provider_id)  # noqa: SLF001
+    cfg = _build_target_transport_config(target, snap)
+    return prov.open(cfg), True
+
+
+def can_share_scan_connection(
+    dlg: DtcManagerDialog,
+    targets: list[DiagnosticTargetSpec],
+    adapter: _AdapterSnapshot | None = None,
+) -> bool:
+    """Share one open connection across raw-CAN targets only (never J2534 ISO15765 or K-Line)."""
+    if dlg._connection_factory is not None or not targets:  # noqa: SLF001
+        return False
+    hints = {(t.transport_hint or "").strip().lower() for t in targets}
+    if hints != {"can"}:
+        return False
+    snap = adapter if adapter is not None else dlg._adapter_snapshot()  # noqa: SLF001
+    # J2534 hardware ISO15765 accumulates per-(tx,rx) FLOW_CONTROL_FILTER slots on the channel
+    # without releasing them; opening per target avoids ERR_EXCEEDED_LIMIT on PassThru DLLs.
+    return not (snap.provider_id == "j2534" and snap.interface == "iso15765")
+
+
+def create_target_session(
+    dlg: DtcManagerDialog,
+    target: DiagnosticTargetSpec,
+    conn: TransportConnection,
+) -> ProtocolSession:
+    if dlg._protocol_registry is None:  # noqa: SLF001
+        raise ProtocolError("No protocol registry configured.")
+    proto_prov = dlg._protocol_registry.get(target.protocol_id)  # noqa: SLF001
+    return proto_prov.create_session(conn, **dict(target.protocol_options or {}))
+
+
+def run_on_target(
+    dlg: DtcManagerDialog,
+    tgt: DiagnosticTargetSpec,
+    adapter: _AdapterSnapshot,
+    catalog: DtcDescriptionCatalog,
+    fn: Callable[[DiagnosticsProvider], _T],
+) -> _T:
+    conn, owns = open_target_connection(dlg, tgt, adapter)
+    try:
+        sess = create_target_session(dlg, tgt, conn)
+        with sess:
+            dprov = DiagnosticsProvider(sess, catalog=catalog)
+            return fn(dprov)
+    finally:
+        if owns:
+            with contextlib.suppress(Exception):
+                conn.close()
+
+
+def run_read_single_target(  # noqa: PLR0913
+    dlg: DtcManagerDialog,
+    tgt: DiagnosticTargetSpec,
+    adapter: _AdapterSnapshot,
+    catalog: DtcDescriptionCatalog,
+    *,
+    include_pending: bool,
+    include_permanent: bool,
+) -> tuple[list[tuple[str, str, DtcEntry]], str]:
+    entries = run_on_target(
+        dlg,
+        tgt,
+        adapter,
+        catalog,
+        lambda dprov: dprov.read_dtcs(
+            include_pending=include_pending,
+            include_permanent=include_permanent,
+        ),
+    )
+    rows = [(tgt.name, tgt.protocol_id, e) for e in entries]
+    msg = (
+        f"Read {len(entries)} DTC(s) from {tgt.name}."
+        if entries
+        else f"No DTCs stored in {tgt.name}."
+    )
+    return rows, msg
+
+
+def _format_scan_summary(
+    *,
+    rows: list[tuple[str, str, DtcEntry]],
+    responded: int,
+    total_targets: int,
+    no_response_count: int,
+    cancelled: bool,
+) -> str:
+    nr_note = f" ({no_response_count} no response)" if no_response_count else ""
+    prefix = "Scan cancelled · " if cancelled else ""
+    if rows:
+        return (
+            f"{prefix}Scanned {responded}/{total_targets} module(s){nr_note} · "
+            f"found {len(rows)} DTC(s)."
+        )
+    if responded > 0:
+        return f"{prefix}Scanned {responded}/{total_targets} module(s){nr_note} · no DTCs stored."
+    if cancelled:
+        return f"Scan cancelled ({responded}/{total_targets} module(s) checked)."
+    return f"No modules responded ({total_targets} scanned). Check ignition and adapter connection."
+
+
+def _query_one_scan_target(  # noqa: PLR0913
+    dlg: DtcManagerDialog,
+    tgt: DiagnosticTargetSpec,
+    adapter: _AdapterSnapshot,
+    catalog: DtcDescriptionCatalog,
+    shared_conn: TransportConnection | None,
+    *,
+    include_pending: bool,
+    include_permanent: bool,
+) -> tuple[list[tuple[str, str, DtcEntry]] | None, bool]:
+    conn = shared_conn
+    owns = False
+    # Adapter/driver open errors abort immediately rather than repeating per module.
+    if conn is None:
+        conn, owns = open_target_connection(dlg, tgt, adapter)
+    try:
+        sess = create_target_session(dlg, tgt, conn)
+        with sess:
+            dprov = DiagnosticsProvider(sess, catalog=catalog)
+            entries = dprov.read_dtcs(
+                include_pending=include_pending,
+                include_permanent=include_permanent,
+                timeout_s=0.8,
+            )
+        return [(tgt.name, tgt.protocol_id, entry) for entry in entries], True
+    except (ProtocolError, TransportError, IsoTpError, TimeoutError, OSError):
+        if shared_conn is not None and not getattr(shared_conn, "is_open", True):
+            raise
+        return None, False
+    finally:
+        if owns:
+            with contextlib.suppress(Exception):
+                conn.close()
+
+
+def run_scan_all_targets(  # noqa: PLR0913
+    dlg: DtcManagerDialog,
+    targets: list[DiagnosticTargetSpec],
+    adapter: _AdapterSnapshot,
+    catalog: DtcDescriptionCatalog,
+    *,
+    include_pending: bool,
+    include_permanent: bool,
+    cancel_event: threading.Event | None = None,
+    on_progress: Callable[[str], None] | None = None,
+) -> tuple[list[tuple[str, str, DtcEntry]], str]:
+    rows: list[tuple[str, str, DtcEntry]] = []
+    responded = 0
+    no_response_count = 0
+    cancelled = False
+    shared_conn: TransportConnection | None = None
+    shared_owns = False
+    try:
+        if can_share_scan_connection(dlg, targets, adapter):
+            shared_conn, shared_owns = open_target_connection(dlg, targets[0], adapter)
+        for idx, tgt in enumerate(targets, start=1):
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+                break
+            if on_progress is not None:
+                on_progress(f"Scanning {idx}/{len(targets)}: {tgt.name}...")
+            tgt_rows, ok = _query_one_scan_target(
+                dlg,
+                tgt,
+                adapter,
+                catalog,
+                shared_conn,
+                include_pending=include_pending,
+                include_permanent=include_permanent,
+            )
+            if ok and tgt_rows is not None:
+                responded += 1
+                rows.extend(tgt_rows)
+            else:
+                no_response_count += 1
+    finally:
+        if shared_owns and shared_conn is not None:
+            with contextlib.suppress(Exception):
+                shared_conn.close()
+
+    msg = _format_scan_summary(
+        rows=rows,
+        responded=responded,
+        total_targets=len(targets),
+        no_response_count=no_response_count,
+        cancelled=cancelled,
+    )
+    return rows, msg

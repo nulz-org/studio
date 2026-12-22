@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import contextlib
 import io
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from nulz import __version__, cli
@@ -32,6 +32,7 @@ sys.meta_path.insert(0, _BlockTk())
         [sys.executable, "-c", guard + "\n" + code],
         capture_output=True,
         text=True,
+        check=False,
     )
 
 
@@ -43,9 +44,12 @@ class StandardCanIdParserTest(unittest.TestCase):
 
     def test_rejects_invalid_and_out_of_range_ids(self):
         for value in ("", "invalid", "0", "0x800", "-1"):
-            with self.subTest(value=value), self.assertRaisesRegex(
-                ValueError,
-                "0x001..0x7FF",
+            with (
+                self.subTest(value=value),
+                self.assertRaisesRegex(
+                    ValueError,
+                    "0x001..0x7FF",
+                ),
             ):
                 cli.parse_standard_can_id(value)
 
@@ -61,11 +65,15 @@ class CliParseAndDispatchTest(unittest.TestCase):
         self.assertIsInstance(macos, cli.LaunchDashboard)
         self.assertIsInstance(linux, cli.LaunchDashboard)
         self.assertIsInstance(override, cli.LaunchDashboard)
+        assert isinstance(macos, cli.LaunchDashboard)
+        assert isinstance(linux, cli.LaunchDashboard)
+        assert isinstance(override, cli.LaunchDashboard)
         self.assertTrue(macos.reset_channel)
         self.assertFalse(linux.reset_channel)
         self.assertFalse(override.reset_channel)
 
     def test_plugin_and_transport_flags_parse_cleanly(self):
+        plugin_dir = Path(tempfile.gettempdir()) / "custom-plugins"
         plan = cli.parse_cli(
             [
                 "--transport",
@@ -73,7 +81,7 @@ class CliParseAndDispatchTest(unittest.TestCase):
                 "--protocol",
                 "OBD2",
                 "--plugin-dir",
-                "/tmp/custom-plugins",
+                str(plugin_dir),
                 "--enable-plugin",
                 "subaru",
                 "--disable-plugin",
@@ -83,9 +91,10 @@ class CliParseAndDispatchTest(unittest.TestCase):
             platform="linux",
         )
         self.assertIsInstance(plan, cli.LaunchDashboard)
+        assert isinstance(plan, cli.LaunchDashboard)
         self.assertEqual(plan.transport, "j2534")
         self.assertEqual(plan.protocol, "obd2")
-        self.assertEqual(plan.plugin_dirs, (Path("/tmp/custom-plugins"),))
+        self.assertEqual(plan.plugin_dirs, (plugin_dir,))
         self.assertEqual(plan.enabled_plugins, ("subaru",))
         self.assertEqual(plan.disabled_plugins, ("dbc_can",))
 
@@ -98,15 +107,19 @@ class CliParseAndDispatchTest(unittest.TestCase):
             (["--replay-speed", "inf"], "replay speed must be positive"),
         )
         for argv, pattern in cases:
-            with self.subTest(argv=argv), self.assertRaisesRegex(
-                SystemExit,
-                pattern,
+            with (
+                self.subTest(argv=argv),
+                self.assertRaisesRegex(
+                    SystemExit,
+                    pattern,
+                ),
             ):
                 cli.parse_cli(argv, platform="linux")
 
     def test_smoke_plan_disables_settings_log_and_autoconnect(self):
         plan = cli.parse_cli(["--smoke-test"], platform="linux")
         self.assertIsInstance(plan, cli.LaunchDashboard)
+        assert isinstance(plan, cli.LaunchDashboard)
         self.assertTrue(plan.smoke_test)
         self.assertTrue(plan.demo)
         self.assertTrue(plan.no_auto_connect)

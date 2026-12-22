@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import contextlib
 import math
 import os
-from pathlib import Path
 import time
-from typing import Any, Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import SupportsFloat
 
 from nulz.formats import mlvlg
-
 
 MAX_GAP_SECONDS = 0.3
 SYNC_RECORD_INTERVAL = 500
@@ -101,74 +102,32 @@ def _unique_field_name(candidate: str, used: set[str]) -> str:
         suffix_idx += 1
 
 
-def _coerce_binding(
-    item: Any,
+def _clone_spec(spec: mlvlg.FieldSpec, used_names: set[str]) -> mlvlg.FieldSpec:
+    return mlvlg.FieldSpec(
+        name=_unique_field_name(spec.name, used_names),
+        units=_sanitize_ascii(spec.units, _MAX_UNITS_LEN),
+        category=_sanitize_ascii(spec.category, _MAX_CATEGORY_LEN),
+        field_type=spec.field_type,
+        display_style=spec.display_style,
+        scale=spec.scale,
+        transform=spec.transform,
+        digits=max(-128, min(127, int(spec.digits))),
+    )
+
+
+def _binding_from_object(
+    item: object,
     *,
     source_kind: str,
     used_keys: set[str],
     used_names: set[str],
 ) -> FieldBinding | None:
-    if isinstance(item, FieldBinding):
-        key = str(item.key).strip()
-        if not key or key in used_keys:
-            return None
-        used_keys.add(key)
-        name = _unique_field_name(item.spec.name, used_names)
-        spec = mlvlg.FieldSpec(
-            name=name,
-            units=_sanitize_ascii(item.spec.units, _MAX_UNITS_LEN),
-            category=_sanitize_ascii(item.spec.category, _MAX_CATEGORY_LEN),
-            field_type=item.spec.field_type,
-            display_style=item.spec.display_style,
-            scale=item.spec.scale,
-            transform=item.spec.transform,
-            digits=max(-128, min(127, int(item.spec.digits))),
-        )
-        return FieldBinding(key=key, spec=spec, source_kind=item.source_kind or source_kind)
-
-    if isinstance(item, mlvlg.FieldSpec):
-        key = str(item.name).strip()
-        if not key or key in used_keys:
-            return None
-        used_keys.add(key)
-        name = _unique_field_name(item.name, used_names)
-        spec = mlvlg.FieldSpec(
-            name=name,
-            units=_sanitize_ascii(item.units, _MAX_UNITS_LEN),
-            category=_sanitize_ascii(item.category, _MAX_CATEGORY_LEN),
-            field_type=item.field_type,
-            display_style=item.display_style,
-            scale=item.scale,
-            transform=item.transform,
-            digits=max(-128, min(127, int(item.digits))),
-        )
-        return FieldBinding(key=key, spec=spec, source_kind=source_kind)
-
-    if isinstance(item, str):
-        key = item.strip()
-        if not key or key in used_keys:
-            return None
-        used_keys.add(key)
-        name = _unique_field_name(current_channel_name(key), used_names)
-        spec = mlvlg.FieldSpec(
-            name=name,
-            units="",
-            category="Telemetry",
-            field_type=mlvlg.MLG_F32,
-            display_style=mlvlg.MLG_FLOAT,
-            scale=1.0,
-            transform=0.0,
-            digits=3,
-        )
-        return FieldBinding(key=key, spec=spec, source_kind=source_kind)
-
     key = str(getattr(item, "key", "") or "").strip()
     if not key or key in used_keys:
         return None
     if hasattr(item, "numeric") and not bool(getattr(item, "numeric", True)):
         return None
     used_keys.add(key)
-    label = str(getattr(item, "label", "") or key)
     unit = _sanitize_ascii(str(getattr(item, "unit", "") or ""), _MAX_UNITS_LEN)
     category = _sanitize_ascii(
         str(getattr(item, "group", "") or getattr(item, "category", "") or "Telemetry"),
@@ -192,11 +151,59 @@ def _coerce_binding(
     return FieldBinding(key=key, spec=spec, source_kind=source_kind)
 
 
-def build_bindings(
-    channels: Iterable[Any] = (),
+def _coerce_binding(
+    item: object,
     *,
-    external_channels: Iterable[Any] = (),
-    protocol_channels: Iterable[Any] = (),
+    source_kind: str,
+    used_keys: set[str],
+    used_names: set[str],
+) -> FieldBinding | None:
+    binding: FieldBinding | None = None
+    if isinstance(item, FieldBinding):
+        key = str(item.key).strip()
+        if key and key not in used_keys:
+            used_keys.add(key)
+            spec = _clone_spec(item.spec, used_names)
+            binding = FieldBinding(key=key, spec=spec, source_kind=item.source_kind or source_kind)
+    elif isinstance(item, mlvlg.FieldSpec):
+        key = str(item.name).strip()
+        if key and key not in used_keys:
+            used_keys.add(key)
+            binding = FieldBinding(
+                key=key,
+                spec=_clone_spec(item, used_names),
+                source_kind=source_kind,
+            )
+    elif isinstance(item, str):
+        key = item.strip()
+        if key and key not in used_keys:
+            used_keys.add(key)
+            spec = mlvlg.FieldSpec(
+                name=_unique_field_name(current_channel_name(key), used_names),
+                units="",
+                category="Telemetry",
+                field_type=mlvlg.MLG_F32,
+                display_style=mlvlg.MLG_FLOAT,
+                scale=1.0,
+                transform=0.0,
+                digits=3,
+            )
+            binding = FieldBinding(key=key, spec=spec, source_kind=source_kind)
+    else:
+        binding = _binding_from_object(
+            item,
+            source_kind=source_kind,
+            used_keys=used_keys,
+            used_names=used_names,
+        )
+    return binding
+
+
+def build_bindings(
+    channels: Iterable[object] = (),
+    *,
+    external_channels: Iterable[object] = (),
+    protocol_channels: Iterable[object] = (),
 ) -> tuple[FieldBinding, ...]:
     """Build ordered MLVLG v2 field bindings starting with ``Date`` and ``Elapsed``."""
     used_keys: set[str] = {"__date__", "__elapsed__", "date", "elapsed"}
@@ -256,20 +263,26 @@ def build_bindings(
     return tuple(bindings)
 
 
-def _lookup_numeric(model: Any, key: str) -> float:
+def _lookup_numeric(model: object, key: str) -> float:
     if isinstance(model, Mapping):
-        raw = model.get(key)
+        raw: object = model.get(key)
     else:
         val_fn = getattr(model, "value", None)
         if callable(val_fn):
             raw = val_fn(key)
         else:
-            raw = getattr(model, "values", {}).get(key)
+            raw_values = getattr(model, "values", None)
+            raw = raw_values.get(key) if isinstance(raw_values, Mapping) else None
     if raw is None or isinstance(raw, bool):
         return math.nan
-    try:
+    if isinstance(raw, (int, float)):
         numeric = float(raw)
-    except (TypeError, ValueError):
+    elif isinstance(raw, (str, SupportsFloat)):
+        try:
+            numeric = float(raw)
+        except (TypeError, ValueError):
+            return math.nan
+    else:
         return math.nan
     return numeric if math.isfinite(numeric) else math.nan
 
@@ -277,7 +290,7 @@ def _lookup_numeric(model: Any, key: str) -> float:
 def capture_row_values(
     bindings: Sequence[FieldBinding],
     start_epoch: float,
-    model: Any,
+    model: object,
     elapsed: float,
 ) -> tuple[int | float, ...]:
     """Capture one MLVLG data row from ``model`` according to ``bindings``."""
@@ -293,22 +306,22 @@ def capture_row_values(
             row.append(_lookup_numeric(model, binding.key))
         else:
             val = _lookup_numeric(model, binding.key)
-            row.append(int(round(val)) if math.isfinite(val) else 0)
+            row.append(round(val) if math.isfinite(val) else 0)
     return tuple(row)
 
 
 class TelemetryMlgRecorder:
     """Atomic, gap-bridged MLVLG v2 recorder backed by ``nulz.formats.mlvlg``."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         output: Path | str,
         start_epoch: float | None = None,
         *,
         force: bool = False,
-        channels: Iterable[Any] = (),
-        external_channels: Iterable[Any] = (),
-        protocol_channels: Iterable[Any] = (),
+        channels: Iterable[object] = (),
+        external_channels: Iterable[object] = (),
+        protocol_channels: Iterable[object] = (),
         bindings: Sequence[FieldBinding] | None = None,
         sync_interval: int = SYNC_RECORD_INTERVAL,
     ) -> None:
@@ -338,9 +351,7 @@ class TelemetryMlgRecorder:
         if self.output.exists() and not self.force:
             raise FileExistsError(f"recording output already exists: {self.output}")
         self.output.parent.mkdir(parents=True, exist_ok=True)
-        self.temp_path = self.output.with_name(
-            f".{self.output.name}.{os.getpid()}.{id(self)}.part"
-        )
+        self.temp_path = self.output.with_name(f".{self.output.name}.{os.getpid()}.{id(self)}.part")
         self._stream = self.temp_path.open("wb")
         try:
             start_ts = max(0, min(0xFFFFFFFF, int(self.start_epoch)))
@@ -353,17 +364,13 @@ class TelemetryMlgRecorder:
 
     @staticmethod
     def _unlink_quiet(path: Path) -> None:
-        try:
+        with contextlib.suppress(OSError):
             path.unlink(missing_ok=True)
-        except OSError:
-            pass
 
     def _sync_stream(self) -> None:
         self._writer.flush()
-        try:
+        with contextlib.suppress(OSError):
             os.fsync(self._stream.fileno())
-        except OSError:
-            pass
         self._since_sync = 0
 
     def _maybe_bridge_gap(self, elapsed: float) -> None:
@@ -377,9 +384,7 @@ class TelemetryMlgRecorder:
             bridged = list(self._last_values)
             for idx, binding in enumerate(self.bindings):
                 if binding.source_kind == "date":
-                    bridged[idx] = max(
-                        0, min(0xFFFFFFFF, int(self.start_epoch + cursor))
-                    )
+                    bridged[idx] = max(0, min(0xFFFFFFFF, int(self.start_epoch + cursor)))
                 elif binding.source_kind == "elapsed":
                     bridged[idx] = cursor
             self._writer.write(bridged, cursor)
@@ -410,7 +415,7 @@ class TelemetryMlgRecorder:
         if self._since_sync >= self.sync_interval:
             self._sync_stream()
 
-    def append(self, model: Any, elapsed: float) -> None:
+    def append(self, model: object, elapsed: float) -> None:
         """Capture a row from ``model`` and append it at ``elapsed`` seconds."""
         row = capture_row_values(self.bindings, self.start_epoch, model, elapsed)
         self.append_values(row, elapsed)
@@ -459,7 +464,7 @@ class TelemetryMlgRecorder:
         existed = self.output.exists()
         if existed and not self.force:
             raise FileExistsError(f"recording output already exists: {self.output}")
-        os.replace(self.temp_path, self.output)
+        self.temp_path.replace(self.output)
         return RecordingSummary(
             output=self.output,
             event_records=self.event_records,
@@ -474,11 +479,11 @@ class TelemetryMlgRecorder:
             self._closed = True
             try:
                 self._writer.flush()
-            except Exception as error:
+            except Exception as error:  # noqa: BLE001
                 self.close_error = error
             try:
                 self._stream.close()
-            except Exception as error:
+            except Exception as error:  # noqa: BLE001
                 if self.close_error is None:
                     self.close_error = error
         if self.event_records > 0 and self.temp_path.exists():
@@ -519,17 +524,13 @@ def recover_recording(
                 dst_fh.write(chunk)
                 remaining -= len(chunk)
             dst_fh.flush()
-            try:
+            with contextlib.suppress(OSError):
                 os.fsync(dst_fh.fileno())
-            except OSError:
-                pass
         validated = mlvlg.validate_mlg(tmp_path, require_data=True)
-        os.replace(tmp_path, dst_path)
+        tmp_path.replace(dst_path)
     except Exception:
-        try:
+        with contextlib.suppress(OSError):
             tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
         raise
 
     return RecoverySummary(
@@ -544,11 +545,11 @@ def recover_recording(
 
 
 __all__ = [
-    "FieldBinding",
     "MAX_GAP_SECONDS",
+    "SYNC_RECORD_INTERVAL",
+    "FieldBinding",
     "RecordingSummary",
     "RecoverySummary",
-    "SYNC_RECORD_INTERVAL",
     "TelemetryMlgRecorder",
     "build_bindings",
     "capture_row_values",

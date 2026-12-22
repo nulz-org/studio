@@ -1,14 +1,23 @@
 import contextlib
 import io
 import logging
-from pathlib import Path
 import sys
 import tempfile
 import threading
 import unittest
+from pathlib import Path
+from typing import Any
 from unittest import mock
 
 from nulz import logfile
+
+
+def _raise_exc(exc: BaseException) -> None:
+    raise exc
+
+
+class _FakeRoot:
+    report_callback_exception: Any = None
 
 
 def files(log):
@@ -31,10 +40,7 @@ class DefaultPathTest(unittest.TestCase):
         )
         self.assertEqual(
             path,
-            Path(
-                "/Users/operator/Library/Application Support/"
-                "nulz/nulz.log"
-            ),
+            Path("/Users/operator/Library/Application Support/nulz/nulz.log"),
         )
 
     def test_windows_keeps_the_log_beside_the_settings_file(self):
@@ -111,9 +117,9 @@ class LogFileTest(unittest.TestCase):
         log = logfile.configure(self.path)
         logfile.install_hooks(log)
         try:
-            raise ValueError("torn frame")
-        except ValueError:
-            sys.excepthook(*sys.exc_info())
+            _raise_exc(ValueError("torn frame"))
+        except ValueError as exc:
+            sys.excepthook(type(exc), exc, exc.__traceback__)
         text = self.path.read_text(encoding="utf-8")
         self.assertIn("unhandled exception", text)
         self.assertIn("ValueError: torn frame", text)
@@ -134,16 +140,12 @@ class LogFileTest(unittest.TestCase):
 
     def test_a_tk_callback_exception_reaches_the_file(self):
         log = logfile.configure(self.path)
-
-        class Root:
-            pass
-
-        root = Root()
+        root = _FakeRoot()
         logfile.install_hooks(log, root)
         try:
-            raise KeyError("panel")
-        except KeyError:
-            root.report_callback_exception(*sys.exc_info())
+            _raise_exc(KeyError("panel"))
+        except KeyError as exc:
+            root.report_callback_exception(type(exc), exc, exc.__traceback__)
         self.assertIn("KeyError: 'panel'", self.path.read_text(encoding="utf-8"))
 
     def test_unhandled_process_error_reaches_stderr_without_a_log(self):
@@ -151,9 +153,9 @@ class LogFileTest(unittest.TestCase):
         logfile.install_hooks(logfile.logger())
         with contextlib.redirect_stderr(stderr):
             try:
-                raise ValueError("visible process error")
-            except ValueError:
-                sys.excepthook(*sys.exc_info())
+                _raise_exc(ValueError("visible process error"))
+            except ValueError as exc:
+                sys.excepthook(type(exc), exc, exc.__traceback__)
         self.assertIn("ValueError: visible process error", stderr.getvalue())
 
     def test_unhandled_thread_error_reaches_stderr_without_a_log(self):
@@ -173,14 +175,14 @@ class LogFileTest(unittest.TestCase):
         blocked = Path(self.directory.name) / "blocked"
         blocked.write_text("not a directory\n")
         log = logfile.configure(blocked / logfile.FILE_NAME)
-        root = type("Root", (), {})()
+        root = _FakeRoot()
         logfile.install_hooks(log, root)
         stderr = io.StringIO()
         with contextlib.redirect_stderr(stderr):
             try:
-                raise RuntimeError("visible callback error")
-            except RuntimeError:
-                root.report_callback_exception(*sys.exc_info())
+                _raise_exc(RuntimeError("visible callback error"))
+            except RuntimeError as exc:
+                root.report_callback_exception(type(exc), exc, exc.__traceback__)
         self.assertIn("RuntimeError: visible callback error", stderr.getvalue())
 
     def test_a_process_without_stderr_still_records_the_exception(self):
@@ -188,9 +190,9 @@ class LogFileTest(unittest.TestCase):
         errors = logfile.install_hooks(log)
         with mock.patch.object(sys, "stderr", None):
             try:
-                raise ValueError("no console")
-            except ValueError:
-                sys.excepthook(*sys.exc_info())
+                _raise_exc(ValueError("no console"))
+            except ValueError as exc:
+                sys.excepthook(type(exc), exc, exc.__traceback__)
         self.assertTrue(errors.failed)
         self.assertIn("ValueError: no console", self.path.read_text())
 

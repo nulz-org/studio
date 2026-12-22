@@ -4,19 +4,26 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
-from typing import Callable
+from typing import TYPE_CHECKING
 
 from nulz import csv_log as dashboard_csv
 from nulz import events as dashboard_events
-from nulz.controller_types import RecordingPreflight
-from nulz.events import ChannelStats, EventRecord, SeriesWindow
+from nulz import units as dashboard_units
+from nulz._controller_host import _ControllerHost
+from nulz.events import ChannelStats, EventRecord, SeriesWindow, SparklineData
 from nulz.inbox import Origin, WriterFailed, WriterSaved
 from nulz.model import FrameClock, FrameRecord, SnapshotRecord
-from nulz.recording import build_bindings, capture_row_values
+from nulz.recording import TelemetryMlgRecorder, build_bindings, capture_row_values
 from nulz.runtime import AsyncMlgWriter, MlgMarker, MlgRow
 
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
 
-class _ControllerRecordingMixin:
+    from nulz.controller_types import RecordingPreflight
+    from nulz.raw_log import RawLogWriter
+
+
+class _ControllerRecordingMixin(_ControllerHost):
     """Recording lifecycle, manual markers, and history query methods for DashboardController."""
 
     def preflight_recording(
@@ -30,9 +37,7 @@ class _ControllerRecordingMixin:
         record_trc = self.settings.record_trc
         raw_output = target.with_suffix(".trc")
         if record_trc and (raw_output == target or raw_output.exists()):
-            self._set_record_status(
-                f"Recording error: raw destination unavailable: {raw_output}"
-            )
+            self._set_record_status(f"Recording error: raw destination unavailable: {raw_output}")
             return "error"
         if target.exists():
             if not interactive:
@@ -40,6 +45,14 @@ class _ControllerRecordingMixin:
                 return "error"
             return "confirm_overwrite"
         return "ready"
+
+    def _reset_recording_markers(self, mlg_path: Path, trc_path: Path | None) -> None:
+        self._live_mlg_path = mlg_path
+        self._live_trc_path = trc_path
+        self._live_event_detector.reset()
+        self.live_events = []
+        self._live_manual_markers = []
+        self._live_marker_renames = {}
 
     def start_csv_recording(
         self,
@@ -54,9 +67,7 @@ class _ControllerRecordingMixin:
         if self.recorder is not None:
             return False
         target = Path(output)
-        eff_units = (
-            self.settings.unit_system if unit_system is None else str(unit_system)
-        )
+        eff_units = self.settings.unit_system if unit_system is None else str(unit_system)
         try:
             recorder = dashboard_csv.CsvLogRecorder(
                 target,
@@ -78,18 +89,54 @@ class _ControllerRecordingMixin:
         self._active_recording_start_epoch = self.clock.wall_time()
         self._last_recording_elapsed = 0.0
         self._deferred_mlg_row = None
-        self._live_mlg_path = target
-        self._live_trc_path = None
-        self._live_event_detector.reset()
-        self.live_events = []
-        self._live_manual_markers = []
-        self._live_marker_renames = {}
+        self._reset_recording_markers(target, None)
         self.recording_clock = FrameClock(started_mono)
         self._set_raw_record_status("TRC: off")
         self._notify_record_state()
         self._set_record_status(f"CSV: recording {target.name}")
         self.log.info("recording CSV to %s", target)
         return True
+
+    def _start_trc_capture(
+        self,
+        recording_id: int,
+        raw_output: Path,
+        start_epoch: float,
+        started_mono: float,
+    ) -> None:
+        trc_origin = Origin("trc", recording_id, self.generation)
+        trc_port = self.inbox.producer(trc_origin)
+        self._pending_resources.add(trc_origin)
+
+        def _on_trc_complete(writer: RawLogWriter) -> None:
+            if writer.error is not None:
+                trc_port.post(
+                    WriterFailed(
+                        stage="append",
+                        detail=str(writer.error),
+                        output=writer.output,
+                        retained=writer.output,
+                        terminal=True,
+                    ),
+                    recording_id=recording_id,
+                )
+            else:
+                trc_port.post(
+                    WriterSaved(
+                        output=writer.output,
+                        records=writer.frames,
+                        empty=writer.frames == 0,
+                    ),
+                    recording_id=recording_id,
+                )
+
+        self.recording_clock = self.bus_recording.start(
+            raw_output,
+            start_epoch,
+            started_mono,
+            on_complete=_on_trc_complete,
+        )
+        self._set_raw_record_status(self.bus_recording.status())
 
     def start_recording(self, output: Path, *, force: bool = False) -> bool:
         if self.recorder is not None:
@@ -101,20 +148,17 @@ class _ControllerRecordingMixin:
         record_trc = self.settings.record_trc
         raw_output = target.with_suffix(".trc")
         if record_trc and (raw_output == target or raw_output.exists()):
-            self._set_record_status(
-                f"Recording error: raw destination unavailable: {raw_output}"
-            )
+            self._set_record_status(f"Recording error: raw destination unavailable: {raw_output}")
             return False
         self._next_recording_id += 1
         recording_id = self._next_recording_id
         start_epoch = self.clock.wall_time()
         started_mono = self.clock.monotonic()
-        ext_channels = tuple(getattr(self, "_external_channel_defs", {}).values())
-        proto_channels = tuple(getattr(self, "_protocol_channel_defs", {}).values())
+        ext_channels = tuple(self._external_channel_defs.values())
+        proto_channels = tuple(self._protocol_channel_defs.values())
         base_cat = self.base_catalog()
-        base_channels = tuple(base_cat) if base_cat is not None else ()
         bindings = build_bindings(
-            base_channels,
+            tuple(base_cat),
             external_channels=ext_channels,
             protocol_channels=proto_channels,
         )
@@ -138,47 +182,10 @@ class _ControllerRecordingMixin:
         self._active_recording_start_epoch = start_epoch
         self._last_recording_elapsed = 0.0
         self._deferred_mlg_row = None
-        self._live_mlg_path = target
-        self._live_trc_path = raw_output if record_trc else None
-        self._live_event_detector.reset()
-        self.live_events = []
-        self._live_manual_markers = []
-        self._live_marker_renames = {}
+        self._reset_recording_markers(target, raw_output if record_trc else None)
 
         if record_trc:
-            trc_origin = Origin("trc", recording_id, self.generation)
-            trc_port = self.inbox.producer(trc_origin)
-            self._pending_resources.add(trc_origin)
-
-            def _on_trc_complete(writer):
-                if writer.error is not None:
-                    trc_port.post(
-                        WriterFailed(
-                            stage="append",
-                            detail=str(writer.error),
-                            output=writer.output,
-                            retained=writer.output,
-                            terminal=True,
-                        ),
-                        recording_id=recording_id,
-                    )
-                else:
-                    trc_port.post(
-                        WriterSaved(
-                            output=writer.output,
-                            records=writer.frames,
-                            empty=writer.frames == 0,
-                        ),
-                        recording_id=recording_id,
-                    )
-
-            self.recording_clock = self.bus_recording.start(
-                raw_output,
-                start_epoch,
-                started_mono,
-                on_complete=_on_trc_complete,
-            )
-            self._set_raw_record_status(self.bus_recording.status())
+            self._start_trc_capture(recording_id, raw_output, start_epoch, started_mono)
         else:
             self.recording_clock = FrameClock(started_mono)
             self._set_raw_record_status("TRC: off")
@@ -206,49 +213,41 @@ class _ControllerRecordingMixin:
             self.recording_failed(recorder, error)
             return
         if isinstance(summary, dashboard_csv.CsvRecordingSummary):
-            if summary.records:
-                if self._live_manual_markers and self._live_mlg_path is not None:
-                    try:
-                        dashboard_events.save_sidecar(
-                            self._live_mlg_path,
-                            self._live_manual_markers,
-                            self._live_marker_renames,
-                        )
-                    except OSError:
-                        self.log.exception("failed to save CSV event sidecar")
-                self._set_record_status(
-                    f"CSV: saved {summary.output.name}, {summary.records} rows"
-                )
-                self.log.info(
-                    "CSV recording saved: %s, %d rows",
-                    summary.output,
-                    summary.records,
-                )
-            else:
-                self._set_record_status(
-                    f"CSV: no rows captured, {summary.output.name} not written"
-                )
-                self.log.info("CSV recording discarded (0 rows): %s", summary.output)
+            self._finalize_csv_summary(summary)
             return
         if summary.event_records:
             self._set_record_status(
-                f"MLG: saved {summary.output.name}, "
-                f"{summary.event_records} snapshots"
+                f"MLG: saved {summary.output.name}, {summary.event_records} snapshots"
             )
             self.log.info(
-                "recording saved: %s, %d snapshots",
-                summary.output,
-                summary.event_records,
+                "recording saved: %s, %d snapshots", summary.output, summary.event_records
             )
         else:
-            detail = (
-                "existing file unchanged"
-                if summary.output_existed
-                else "file not created"
-            )
+            detail = "existing file unchanged" if summary.output_existed else "file not created"
             self._set_record_status(f"MLG: no complete snapshots, {detail}")
 
-    def recording_failed(self, recorder, error: Exception) -> None:
+    def _finalize_csv_summary(self, summary: dashboard_csv.CsvRecordingSummary) -> None:
+        if summary.records:
+            if self._live_manual_markers and self._live_mlg_path is not None:
+                try:
+                    dashboard_events.save_sidecar(
+                        self._live_mlg_path,
+                        self._live_manual_markers,
+                        self._live_marker_renames,
+                    )
+                except OSError:
+                    self.log.exception("failed to save CSV event sidecar")
+            self._set_record_status(f"CSV: saved {summary.output.name}, {summary.records} rows")
+            self.log.info("CSV recording saved: %s, %d rows", summary.output, summary.records)
+        else:
+            self._set_record_status(f"CSV: no rows captured, {summary.output.name} not written")
+            self.log.info("CSV recording discarded (0 rows): %s", summary.output)
+
+    def recording_failed(
+        self,
+        recorder: TelemetryMlgRecorder | dashboard_csv.CsvLogRecorder,
+        error: Exception,
+    ) -> None:
         retained = recorder.abort()
         if retained is None:
             self._set_record_status(f"MLG error: {error}")
@@ -281,30 +280,46 @@ class _ControllerRecordingMixin:
         self._notify_record_state()
         return True
 
-    def record_snapshot(self, item, now: float) -> None:
+    @staticmethod
+    def _resolve_snapshot_elapsed(clock: object, now: float) -> float | None:
+        if isinstance(clock, FrameClock):
+            if not math.isfinite(now) or now < clock.started:
+                return None
+            return float(now) - float(clock.started)
+        elapsed_fn = getattr(clock, "elapsed", None)
+        if callable(elapsed_fn):
+            res = elapsed_fn(None, now)
+            return float(res) if isinstance(res, (int, float)) else None
+        started = getattr(clock, "started", None)
+        if isinstance(started, (int, float)):
+            if not math.isfinite(now) or now < started:
+                return None
+            return float(now) - float(started)
+        return None
+
+    def _resolve_recording_elapsed(
+        self,
+        item: FrameRecord | SnapshotRecord | None,
+        now: float,
+    ) -> float | None:
+        clock = self.recording_clock
+        if clock is None:
+            return None
+        if item is None or isinstance(item, SnapshotRecord):
+            return self._resolve_snapshot_elapsed(clock, now)
+        started = getattr(clock, "started", None)
+        if isinstance(started, (int, float)) and item.recording_started == started:
+            return item.recording_elapsed
+        return clock.elapsed(item, now)
+
+    def record_snapshot(
+        self,
+        item: FrameRecord | SnapshotRecord | None,
+        now: float,
+    ) -> None:
         if self.recorder is None or self.recording_clock is None:
             return
-        if item is None or isinstance(item, SnapshotRecord):
-            if isinstance(self.recording_clock, FrameClock):
-                if not math.isfinite(now) or now < self.recording_clock.started:
-                    return
-                elapsed = float(now) - self.recording_clock.started
-            else:
-                elapsed_fn = getattr(self.recording_clock, "elapsed", None)
-                if callable(elapsed_fn):
-                    elapsed = elapsed_fn(None, now)
-                else:
-                    started = getattr(self.recording_clock, "started", None)
-                    if started is None or not math.isfinite(now) or now < float(started):
-                        return
-                    elapsed = float(now) - float(started)
-        elif (
-            isinstance(item, FrameRecord)
-            and item.recording_started == self.recording_clock.started
-        ):
-            elapsed = item.recording_elapsed
-        else:
-            elapsed = self.recording_clock.elapsed(item, now)
+        elapsed = self._resolve_recording_elapsed(item, now)
         if elapsed is None:
             return
         elapsed = max(self._last_recording_elapsed, float(elapsed))
@@ -321,11 +336,7 @@ class _ControllerRecordingMixin:
                 self.model,
                 elapsed,
             )
-            row = MlgRow(
-                recording_id=self.recorder.recording_id,
-                elapsed=elapsed,
-                values=values,
-            )
+            row = MlgRow(recording_id=self.recorder.recording_id, elapsed=elapsed, values=values)
             self._submit_mlg_row(row)
             return
         try:
@@ -338,18 +349,35 @@ class _ControllerRecordingMixin:
             self._notify_record_state()
             self.recording_failed(recorder, error)
 
+    def _write_sync_marker(
+        self,
+        recorder: TelemetryMlgRecorder | dashboard_csv.CsvLogRecorder,
+        text: str,
+        elapsed: float,
+    ) -> bool:
+        try:
+            recorder.append_marker(text, elapsed)
+        except (OSError, ValueError, dashboard_csv.LogFormatError) as error:
+            self.recorder = None
+            self.recording_clock = None
+            self.bus_recording.stop()
+            self._notify_record_state()
+            self.recording_failed(recorder, error)
+            return False
+        return True
+
     def mark_now(
-        self, label: str | None = None, *, now: float | None = None
+        self,
+        label: str | None = None,
+        *,
+        now: float | None = None,
     ) -> EventRecord | None:
         """Insert a manual recording marker into the active MLG stream."""
         if self.recorder is None or self.player is not None:
             return None
         current = self.clock.monotonic() if now is None else now
         if self.recording_clock is not None:
-            elapsed = max(
-                self._last_recording_elapsed,
-                max(0.0, current - self.recording_clock.started),
-            )
+            elapsed = max(self._last_recording_elapsed, 0.0, current - self.recording_clock.started)
         else:
             elapsed = self._last_recording_elapsed
         self._last_recording_elapsed = elapsed
@@ -370,32 +398,12 @@ class _ControllerRecordingMixin:
                 message=text,
             )
             self._submit_mlg_row(marker)
-        elif is_csv_rec:
-            try:
-                self.recorder.append_marker(text, elapsed)
-            except (OSError, ValueError, dashboard_csv.LogFormatError) as error:
-                recorder = self.recorder
-                self.recorder = None
-                self.recording_clock = None
-                self.bus_recording.stop()
-                self._notify_record_state()
-                self.recording_failed(recorder, error)
-                return None
-        else:
-            try:
-                self.recorder.append_marker(text, elapsed)
-            except (OSError, ValueError) as error:
-                recorder = self.recorder
-                self.recorder = None
-                self.recording_clock = None
-                self.bus_recording.stop()
-                self._notify_record_state()
-                self.recording_failed(recorder, error)
-                return None
+        elif not self._write_sync_marker(self.recorder, text, elapsed):
+            return None
         self._live_manual_markers.append(record)
         self.live_events.append(record)
         if (
-            is_csv_rec
+            isinstance(self.recorder, dashboard_csv.CsvLogRecorder)
             and self._live_mlg_path is not None
             and self.recorder.records > 0
         ):
@@ -452,6 +460,24 @@ class _ControllerRecordingMixin:
             self._on_replay_controls()
         return count
 
+    def _persist_live_marker_rename(self) -> None:
+        target_path = self._live_mlg_path or self._live_trc_path
+        if target_path is None or not target_path.parent.exists():
+            return
+        is_empty_active_csv = (
+            isinstance(self.recorder, dashboard_csv.CsvLogRecorder) and self.recorder.records == 0
+        )
+        sidecar_markers = tuple(m for m in self._live_manual_markers if m.source == "sidecar")
+        if not is_empty_active_csv and (self.recorder is not None or target_path.exists()):
+            try:
+                dashboard_events.save_sidecar(
+                    target_path,
+                    sidecar_markers,
+                    self._live_marker_renames,
+                )
+            except OSError as error:
+                self.log.warning("failed to persist renamed marker sidecar: %s", error)
+
     def rename_marker(self, event: EventRecord, new_label: str) -> EventRecord | None:
         """Rename a manual marker and persist via sidecar JSON without mutating raw logs."""
         cleaned = str(new_label).strip()
@@ -486,37 +512,20 @@ class _ControllerRecordingMixin:
             self._live_marker_renames.pop(event.rename_key, None)
         else:
             self._live_marker_renames[event.rename_key] = cleaned
-        target_path = self._live_mlg_path or self._live_trc_path
-        if target_path is not None and target_path.parent.exists():
-            is_empty_active_csv = (
-                isinstance(self.recorder, dashboard_csv.CsvLogRecorder)
-                and self.recorder.records == 0
-            )
-            sidecar_markers = tuple(
-                m for m in self._live_manual_markers if m.source == "sidecar"
-            )
-            if not is_empty_active_csv and (
-                self.recorder is not None or target_path.exists()
-            ):
-                try:
-                    dashboard_events.save_sidecar(
-                        target_path,
-                        sidecar_markers,
-                        self._live_marker_renames,
-                    )
-                except OSError as error:
-                    self.log.warning("failed to persist renamed marker sidecar: %s", error)
+        self._persist_live_marker_rename()
         return updated
 
     def add_snapshot_listener(
-        self, listener: Callable[[dict[str, float], float, bool], None]
+        self,
+        listener: Callable[[dict[str, float], float, bool], None],
     ) -> None:
         """Register a toolkit-free listener invoked on live snapshots, replay steps, and seeks."""
         if listener not in self._snapshot_listeners:
             self._snapshot_listeners.append(listener)
 
     def remove_snapshot_listener(
-        self, listener: Callable[[dict[str, float], float, bool], None]
+        self,
+        listener: Callable[[dict[str, float], float, bool], None],
     ) -> None:
         if listener in self._snapshot_listeners:
             self._snapshot_listeners.remove(listener)
@@ -526,7 +535,7 @@ class _ControllerRecordingMixin:
             return {}
         base = self.model.numeric_values()
         if self.virtual_engine is not None and self.virtual_engine.keys:
-            cached = getattr(self, "_eval_numeric_cache", None)
+            cached = self._eval_numeric_cache
             if (
                 cached is not None
                 and cached[0] is self.model
@@ -534,36 +543,35 @@ class _ControllerRecordingMixin:
                 and cached[2] is self.virtual_engine
             ):
                 return cached[3]
-            numeric = dict(base)
-            evaluated = self.virtual_engine.evaluate_all(
-                base.get,
-            )
-            for vkey, val in evaluated.items():
-                if val is not None and math.isfinite(val):
-                    numeric[vkey] = val
+            evaluated = self.virtual_engine.evaluate_all(base.get)
+            numeric = base | {
+                vkey: val
+                for vkey, val in evaluated.items()
+                if val is not None and math.isfinite(val)
+            }
             self._eval_numeric_cache = (self.model, base, self.virtual_engine, numeric)
             return numeric
         return base
 
     def _notify_snapshot_listeners(
-        self, values: dict[str, float], timestamp: float, *, is_seek: bool = False
+        self,
+        values: dict[str, float],
+        timestamp: float,
+        *,
+        is_seek: bool = False,
     ) -> None:
         for listener in tuple(self._snapshot_listeners):
             listener(values, timestamp, is_seek)
 
     def _record_live_sample(self, now: float) -> None:
-        if self.player is not None:
-            return
-        if not hasattr(self.model, "numeric_values"):
+        if self.player is not None or not hasattr(self.model, "numeric_values"):
             return
         if self._live_time_origin is None:
             self._live_time_origin = now
         sample_time = max(0.0, now - self._live_time_origin)
         last_hist = self.history.latest_time
         need_history = (
-            last_hist is None
-            or sample_time < last_hist
-            or (sample_time - last_hist) >= 0.030
+            last_hist is None or sample_time < last_hist or (sample_time - last_hist) >= 0.030
         )
         if not need_history and not self._snapshot_listeners:
             return
@@ -573,10 +581,8 @@ class _ControllerRecordingMixin:
         if self._snapshot_listeners:
             self._notify_snapshot_listeners(numeric, sample_time, is_seek=False)
 
-    def _display_unit_conversion(self, key: str):
-        from nulz import units as dashboard_units
-
-        cat = getattr(self, "catalog", None)
+    def _display_unit_conversion(self, key: str) -> dashboard_units.UnitConversion | None:
+        cat = self.catalog
         if cat is None:
             return None
         spec = cat.get(key)
@@ -596,15 +602,14 @@ class _ControllerRecordingMixin:
         }
         if not convs:
             return win
-        converted_series = {}
-        for key, vals in win.series.items():
-            conv = convs.get(key)
-            if conv is None:
-                converted_series[key] = vals
-            else:
-                converted_series[key] = tuple(
-                    None if v is None else conv.apply(v) for v in vals
-                )
+        converted_series = {
+            key: (
+                tuple(vals)
+                if (conv := convs.get(key)) is None
+                else tuple(None if v is None else conv.apply(v) for v in vals)
+            )
+            for key, vals in win.series.items()
+        }
         return SeriesWindow(
             times=win.times,
             series=converted_series,
@@ -613,9 +618,30 @@ class _ControllerRecordingMixin:
             t_end=win.t_end,
         )
 
-    def series_window(
+    def _resolve_window_bounds(
         self,
-        channel_keys,
+        t_start: float | None,
+        t_end: float | None,
+        window_seconds: float,
+        *,
+        clamp_lo: bool = True,
+    ) -> tuple[float, float]:
+        if self.player is not None:
+            hi = self.player.position if t_end is None else float(t_end)
+        else:
+            latest = self.history.latest_time
+            hi = (0.0 if latest is None else latest) if t_end is None else float(t_end)
+        if t_start is not None:
+            lo = float(t_start)
+        elif clamp_lo:
+            lo = max(0.0, hi - window_seconds)
+        else:
+            lo = hi - window_seconds
+        return lo, hi
+
+    def series_window(  # noqa: PLR0913
+        self,
+        channel_keys: Sequence[str],
         t_start: float | None = None,
         t_end: float | None = None,
         *,
@@ -625,14 +651,13 @@ class _ControllerRecordingMixin:
     ) -> SeriesWindow:
         """Query a time-aligned window of channels from replay or live history."""
         keys = tuple(channel_keys)
+        lo, hi = self._resolve_window_bounds(t_start, t_end, window_seconds)
         if self.player is not None:
             series = self.player.timeline.series
-            hi = self.player.position if t_end is None else float(t_end)
-            lo = max(0.0, hi - window_seconds) if t_start is None else float(t_start)
             if series is None:
                 return SeriesWindow(
                     times=(),
-                    series={key: () for key in keys},
+                    series=dict.fromkeys(keys, ()),
                     gaps=(),
                     t_start=lo,
                     t_end=hi,
@@ -645,15 +670,12 @@ class _ControllerRecordingMixin:
                 max_points=max_points,
             )
             return self._convert_series_window(win) if convert_units else win
-        latest = self.history.latest_time
-        hi = (0.0 if latest is None else latest) if t_end is None else float(t_end)
-        lo = max(0.0, hi - window_seconds) if t_start is None else float(t_start)
         win = self.history.query(keys, lo, hi, max_points=max_points)
         return self._convert_series_window(win) if convert_units else win
 
     def sparkline_series(
         self,
-        channel_keys,
+        channel_keys: Sequence[str],
         t_start: float | None = None,
         t_end: float | None = None,
         *,
@@ -662,12 +684,11 @@ class _ControllerRecordingMixin:
     ) -> dict[str, tuple[float | None, ...]]:
         """Return peak-preserving decimated sparkline tuples for ``channel_keys``."""
         keys = tuple(channel_keys)
+        lo, hi = self._resolve_window_bounds(t_start, t_end, window_seconds)
         if self.player is not None:
             series = self.player.timeline.series
-            hi = self.player.position if t_end is None else float(t_end)
-            lo = max(0.0, hi - window_seconds) if t_start is None else float(t_start)
             if series is None:
-                return {key: () for key in keys}
+                return dict.fromkeys(keys, ())
             raw = series.sparklines(
                 keys,
                 lo,
@@ -676,39 +697,31 @@ class _ControllerRecordingMixin:
                 max_points=max_points,
             )
         else:
-            latest = self.history.latest_time
-            hi = (0.0 if latest is None else latest) if t_end is None else float(t_end)
-            lo = max(0.0, hi - window_seconds) if t_start is None else float(t_start)
             raw = self.history.sparklines(keys, lo, hi, max_points=max_points)
         out: dict[str, tuple[float | None, ...]] = {}
         for key, vals in raw.items():
             conv = self._display_unit_conversion(key)
-            if conv is None:
-                out[key] = vals
-            else:
-                out[key] = tuple(None if v is None else conv.apply(v) for v in vals)
+            out[key] = (
+                vals if conv is None else tuple(None if v is None else conv.apply(v) for v in vals)
+            )
         return out
 
     def sparkline_windows(
         self,
-        channel_keys,
+        channel_keys: Sequence[str],
         t_start: float | None = None,
         t_end: float | None = None,
         *,
         window_seconds: float = 30.0,
         max_points: int = 64,
-    ):
+    ) -> dict[str, SparklineData]:
         """Return world-time-anchored ``SparklineData`` windows for ``channel_keys``."""
-        from nulz.events import SparklineData
-
         keys = tuple(channel_keys)
+        lo, hi = self._resolve_window_bounds(t_start, t_end, window_seconds, clamp_lo=False)
         if self.player is not None:
             series = self.player.timeline.series
-            hi = self.player.position if t_end is None else float(t_end)
-            lo = (hi - window_seconds) if t_start is None else float(t_start)
             if series is None:
-                empty = SparklineData((), (), lo, hi)
-                return {key: empty for key in keys}
+                return dict.fromkeys(keys, SparklineData((), (), lo, hi))
             raw = series.sparkline_windows(
                 keys,
                 lo,
@@ -717,11 +730,8 @@ class _ControllerRecordingMixin:
                 max_points=max_points,
             )
         else:
-            latest = self.history.latest_time
-            hi = (0.0 if latest is None else latest) if t_end is None else float(t_end)
-            lo = (hi - window_seconds) if t_start is None else float(t_start)
             raw = self.history.sparkline_windows(keys, lo, hi, max_points=max_points)
-        out = {}
+        out: dict[str, SparklineData] = {}
         for key, data in raw.items():
             conv = self._display_unit_conversion(key)
             if conv is None or not data.values:
@@ -737,7 +747,7 @@ class _ControllerRecordingMixin:
 
     def range_stats(
         self,
-        channel_keys,
+        channel_keys: Sequence[str],
         t_start: float | None = None,
         t_end: float | None = None,
         *,
@@ -745,17 +755,13 @@ class _ControllerRecordingMixin:
     ) -> dict[str, ChannelStats]:
         """Compute Min/Max/Mean statistics for channels over the active window."""
         keys = tuple(channel_keys)
+        lo, hi = self._resolve_window_bounds(t_start, t_end, window_seconds)
         if self.player is not None:
             series = self.player.timeline.series
-            hi = self.player.position if t_end is None else float(t_end)
-            lo = max(0.0, hi - window_seconds) if t_start is None else float(t_start)
             if series is None:
-                return {key: ChannelStats(None, None, None, 0) for key in keys}
+                return dict.fromkeys(keys, ChannelStats(None, None, None, 0))
             raw = series.stats(keys, lo, hi, virtual_engine=self.virtual_engine)
         else:
-            latest = self.history.latest_time
-            hi = (0.0 if latest is None else latest) if t_end is None else float(t_end)
-            lo = max(0.0, hi - window_seconds) if t_start is None else float(t_start)
             raw = self.history.stats(keys, lo, hi)
         out: dict[str, ChannelStats] = {}
         for key, st in raw.items():

@@ -6,10 +6,10 @@ adapters converting ``ChannelDef`` / ``TelemetryDef`` into ``ChannelSpec``.
 
 from __future__ import annotations
 
-from nulz.channels import ChannelSpec
 from nulz_telemetry.codecs import (
-    BitNumbering,
+    STANDARD_SEMANTICS,
     BitmaskCodec,
+    BitNumbering,
     ByteOrder,
     ChannelDef,
     ChannelKind,
@@ -19,7 +19,6 @@ from nulz_telemetry.codecs import (
     LinearCodec,
     Lut1DCodec,
     PackedCodec,
-    STANDARD_SEMANTICS,
     ValueCodec,
     channel_def_from_dict,
     codec_from_dict,
@@ -44,6 +43,7 @@ from nulz_telemetry.dynamic import (
     pack_dynamic_groups,
 )
 from nulz_telemetry.schema import (
+    TELEMETRY_DEF_SCHEMA,
     ControlSpec,
     DerivedChannelDef,
     FrameDef,
@@ -51,7 +51,6 @@ from nulz_telemetry.schema import (
     PollSignalDef,
     SignalDef,
     SignalPlacement,
-    TELEMETRY_DEF_SCHEMA,
     TelemetryDef,
     TelemetryDefError,
     TelemetryFrameDecoder,
@@ -62,6 +61,8 @@ from nulz_telemetry.schema import (
     load_telemetry_def,
     resolve_variant,
 )
+
+from nulz.channels import ChannelSpec
 
 
 def channel_def_to_spec(
@@ -105,6 +106,8 @@ def telemetry_def_channel_specs(
 
 
 __all__ = [
+    "STANDARD_SEMANTICS",
+    "TELEMETRY_DEF_SCHEMA",
     "BitNumbering",
     "BitmaskCodec",
     "ByteOrder",
@@ -132,10 +135,8 @@ __all__ = [
     "PackedCodec",
     "PollSignalDef",
     "ReadSafety",
-    "STANDARD_SEMANTICS",
     "SignalDef",
     "SignalPlacement",
-    "TELEMETRY_DEF_SCHEMA",
     "TelemetryDef",
     "TelemetryDefError",
     "TelemetryFrameDecoder",

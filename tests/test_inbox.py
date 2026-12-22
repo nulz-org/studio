@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 import threading
 import unittest
+from pathlib import Path
 
 from nulz.inbox import (
-    Envelope,
     Inbox,
     Origin,
     Pull,
@@ -71,6 +70,7 @@ class SequencedInboxTest(unittest.TestCase):
             pulled = inbox.try_pop()
             if pulled.kind != "item":
                 break
+            assert pulled.envelope is not None
             envelopes.append(pulled.envelope)
 
         self.assertEqual(
@@ -107,6 +107,7 @@ class SequencedInboxTest(unittest.TestCase):
             self.assertEqual(port.post(event), "accepted")
 
         stats = inbox.try_stats(source)
+        assert stats is not None
         self.assertEqual(stats.pending_frames, 2)
         self.assertEqual(stats.pending_reliable, len(reliable_events))
         self.assertEqual(stats.frame_limit_drops, 1)
@@ -117,6 +118,7 @@ class SequencedInboxTest(unittest.TestCase):
             pulled = inbox.try_pop()
             if pulled.kind != "item":
                 break
+            assert pulled.envelope is not None
             popped.append(pulled.envelope.event)
 
         self.assertEqual(popped[:2], [f1, f2])
@@ -138,6 +140,7 @@ class SequencedInboxTest(unittest.TestCase):
 
         pulled = inbox.try_pop()
         self.assertEqual(pulled.kind, "item")
+        assert pulled.envelope is not None
         self.assertEqual(pulled.envelope.event, frame)
 
     def test_seal_frames_blocks_only_frames_and_new_generation_progresses(self):
@@ -158,11 +161,14 @@ class SequencedInboxTest(unittest.TestCase):
         self.assertEqual(new_port.post(new_frame), "accepted")
 
         stats = inbox.try_stats(old_port)
+        assert stats is not None
         self.assertEqual(stats.sealed_frame_drops, 1)
         self.assertEqual(stats.pending_frames, 2)
         self.assertEqual(stats.pending_reliable, 1)
 
-        events = [inbox.try_pop().envelope for _ in range(3)]
+        raw_events = [inbox.try_pop().envelope for _ in range(3)]
+        events = [e for e in raw_events if e is not None]
+        self.assertEqual(len(events), 3)
         self.assertEqual([e.event for e in events], [old_frame, exited, new_frame])
         self.assertEqual([e.origin.generation for e in events], [1, 1, 2])
 
@@ -174,16 +180,19 @@ class SequencedInboxTest(unittest.TestCase):
         port.post(FrameRecord(0x6F0, bytes(8)))
         first = inbox.try_pop()
         self.assertEqual(first.kind, "item")
+        assert first.envelope is not None
         self.assertEqual(first.envelope.accepted_at, 100.0)
 
         clock.value = 101.5
         empty = inbox.try_pop()
         self.assertEqual(empty, Pull("empty", None, 101.5))
+        assert empty.observed_at is not None
         self.assertGreaterEqual(empty.observed_at, first.envelope.accepted_at)
 
         clock.value = 102.0
         port.post(SourceStatus("stopped", "done"))
         later = inbox.try_pop()
+        assert later.envelope is not None
         self.assertGreaterEqual(later.envelope.accepted_at, empty.observed_at)
 
     def test_quota_recovery_and_failure_isolation(self):
@@ -199,14 +208,17 @@ class SequencedInboxTest(unittest.TestCase):
         self.assertEqual(port.post(f2), "frame_limit")
 
         first = inbox.try_pop()
+        assert first.envelope is not None
         self.assertEqual(first.envelope.event, f1)
         # Popping the frame freed the frame quota even though status is still pending.
         self.assertEqual(port.post(f2), "accepted")
 
         # Simulated handler exception after popping status still leaves f2 intact.
         second = inbox.try_pop()
+        assert second.envelope is not None
         self.assertEqual(second.envelope.event, status)
         third = inbox.try_pop()
+        assert third.envelope is not None
         self.assertEqual(third.envelope.event, f2)
         self.assertEqual(inbox.try_pop().kind, "empty")
 
@@ -214,19 +226,20 @@ class SequencedInboxTest(unittest.TestCase):
         clock = SteppingClock(5.0)
         inbox = Inbox(clock, frame_limit=2)
         port = inbox.producer(Origin("source", 1, generation=1))
-        frames = [
-            FrameRecord(0x6F0, bytes([i]) * 8) for i in range(4)
-        ]
+        frames = [FrameRecord(0x6F0, bytes([i]) * 8) for i in range(4)]
 
         accepted = port.post_frames(frames)
         self.assertEqual(accepted, 2)
         stats = inbox.try_stats(port)
+        assert stats is not None
         self.assertEqual(stats.pending_frames, 2)
         self.assertEqual(stats.frame_limit_drops, 2)
         self.assertEqual(stats.port_frame_limit_drops, 2)
 
         first = inbox.try_pop()
         second = inbox.try_pop()
+        assert first.envelope is not None
+        assert second.envelope is not None
         self.assertEqual(first.envelope.event, frames[0])
         self.assertEqual(second.envelope.event, frames[1])
         self.assertEqual(first.envelope.sequence + 1, second.envelope.sequence)
@@ -234,6 +247,7 @@ class SequencedInboxTest(unittest.TestCase):
         port.seal_frames()
         self.assertEqual(port.post_frames(frames[:2]), 0)
         stats_after = inbox.try_stats(port)
+        assert stats_after is not None
         self.assertEqual(stats_after.sealed_frame_drops, 2)
 
 
