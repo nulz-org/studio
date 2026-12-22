@@ -21,13 +21,16 @@ from nulz_telemetry.codecs import (
 from nulz import descriptions
 from nulz import units as dashboard_units
 from nulz._channels_coloring import (
+    ALERT_MODES,
     ALERT_OPS,
     AUTO_TRACE_PALETTE,
     COLOR_MODES,
     COLOR_PRESETS,
     COLOR_TOKEN_SET,
+    DEFAULT_ALERT_MODE,
     HEX_COLOR_RE,
     NUMERIC_ALERT_OPS,
+    RANGE_ALERT_OPS,
     SIGNIFICANT_UNITS,
     AlertRule,
     ColorAssignment,
@@ -35,10 +38,13 @@ from nulz._channels_coloring import (
     assign_workspace_colors,
     bank_part,
     eval_alert_rule,
+    evaluate_alert_rules,
+    format_alert_rule,
     is_channel_alerted,
     is_valid_color_spec,
     normalize_color_spec,
     numeric_alert_thresholds,
+    sanitize_alert_mode,
     sanitize_alerts,
 )
 
@@ -565,14 +571,17 @@ class ChannelCatalog:
 
 
 __all__ = [
+    "ALERT_MODES",
     "ALERT_OPS",
     "AUTO_TRACE_PALETTE",
     "COLOR_MODES",
     "COLOR_PRESETS",
     "COLOR_TOKEN_SET",
+    "DEFAULT_ALERT_MODE",
     "EXPLICIT_ALIASES",
     "HEX_COLOR_RE",
     "NUMERIC_ALERT_OPS",
+    "RANGE_ALERT_OPS",
     "RESERVED_FORMULA_IDENTIFIERS",
     "SIGNIFICANT_UNITS",
     "AlertRule",
@@ -583,11 +592,14 @@ __all__ = [
     "assign_workspace_colors",
     "bank_part",
     "eval_alert_rule",
+    "evaluate_alert_rules",
+    "format_alert_rule",
     "is_channel_alerted",
     "is_valid_color_spec",
     "normalize_color_spec",
     "numeric_alert_thresholds",
     "parse_numeric",
+    "sanitize_alert_mode",
     "sanitize_alerts",
     "sanitize_alias",
     "universal_channels",

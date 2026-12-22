@@ -8,9 +8,12 @@ from nulz.channels import (
     assign_workspace_colors,
     bank_part,
     eval_alert_rule,
+    evaluate_alert_rules,
+    format_alert_rule,
     is_channel_alerted,
     is_valid_color_spec,
     numeric_alert_thresholds,
+    sanitize_alert_mode,
     sanitize_alerts,
     sanitize_alias,
 )
@@ -146,6 +149,211 @@ class AlertRuleTest(unittest.TestCase):
         thresholds = numeric_alert_thresholds(rules, "battery_v")
         self.assertEqual(len(thresholds), 1)
         self.assertEqual(thresholds[0][1], 20.0)
+
+    def test_range_operators_between_and_outside(self):
+        lean_band = AlertRule("measured_afr_b1", "between", "15.5", "30")
+        self.assertFalse(eval_alert_rule(lean_band, 14.7))
+        self.assertTrue(eval_alert_rule(lean_band, 15.5))
+        self.assertTrue(eval_alert_rule(lean_band, 16.4))
+        self.assertTrue(eval_alert_rule(lean_band, 30.0))
+        self.assertFalse(eval_alert_rule(lean_band, 30.01))
+        self.assertFalse(eval_alert_rule(lean_band, 99.9))
+        self.assertFalse(eval_alert_rule(lean_band, None))
+        self.assertFalse(eval_alert_rule(lean_band, "N/A"))
+        self.assertFalse(eval_alert_rule(lean_band, True))
+
+        # Compact "min..max" string syntax works directly and serializes canonically.
+        compact_band = AlertRule("measured_afr_b1", "between", "15.5..30")
+        self.assertTrue(eval_alert_rule(compact_band, 18.0))
+        self.assertFalse(eval_alert_rule(compact_band, 35.0))
+        self.assertEqual(
+            compact_band.to_dict(),
+            {"channel": "measured_afr_b1", "op": "between", "value": "15.5", "value_max": "30"},
+        )
+
+        volt_outside = AlertRule("battery_v", "outside", "12.0", "14.8")
+        self.assertTrue(eval_alert_rule(volt_outside, 11.9))
+        self.assertFalse(eval_alert_rule(volt_outside, 12.0))
+        self.assertFalse(eval_alert_rule(volt_outside, 13.8))
+        self.assertFalse(eval_alert_rule(volt_outside, 14.8))
+        self.assertTrue(eval_alert_rule(volt_outside, 14.9))
+
+        # Negative bounds and degenerate equal bounds.
+        neg_band = AlertRule("stft_pct", "between", "-10", "-2")
+        self.assertTrue(eval_alert_rule(neg_band, -5.0))
+        self.assertFalse(eval_alert_rule(neg_band, 0.0))
+
+        eq_between = AlertRule("coolant_temp_c", "between", "90", "90")
+        self.assertTrue(eval_alert_rule(eq_between, 90.0))
+        self.assertFalse(eval_alert_rule(eq_between, 90.1))
+
+        eq_outside = AlertRule("coolant_temp_c", "outside", "90", "90")
+        self.assertFalse(eval_alert_rule(eq_outside, 90.0))
+        self.assertTrue(eval_alert_rule(eq_outside, 89.9))
+
+        # Invalid ranges fail closed.
+        self.assertFalse(eval_alert_rule(AlertRule("afr", "between", "30", "15.5"), 20.0))
+        self.assertFalse(eval_alert_rule(AlertRule("afr", "between", "15.5", ""), 20.0))
+        self.assertFalse(eval_alert_rule(AlertRule("afr", "outside", "bad", "30"), 5.0))
+
+    def test_range_sanitization_serialization_and_thresholds(self):
+        rules = sanitize_alerts(
+            [
+                {"channel": "measured_afr_b1", "op": "between", "value": "15.5", "value_max": "30"},
+                {"channel": "battery_v", "op": "outside", "min": "12.0", "max": "14.8"},
+                {"channel": "stft_pct", "op": "between", "value": "-10..-2"},
+                {"channel": "coolant_temp_c", "op": "between", "value": "90", "value_max": "90"},
+                {"channel": "bad_order", "op": "between", "value": "30", "value_max": "15.5"},
+                {"channel": "missing_max", "op": "between", "value": "15.5"},
+                {"channel": "bad_num", "op": "outside", "value": "12", "value_max": "nan"},
+                {"channel": "engine_rpm", "op": ">", "value": "6500"},
+            ]
+        )
+        self.assertEqual(len(rules), 5)
+        self.assertEqual(
+            rules[0].to_dict(),
+            {"channel": "measured_afr_b1", "op": "between", "value": "15.5", "value_max": "30"},
+        )
+        self.assertEqual(
+            rules[1].to_dict(),
+            {"channel": "battery_v", "op": "outside", "value": "12.0", "value_max": "14.8"},
+        )
+        self.assertEqual(
+            rules[2].to_dict(),
+            {"channel": "stft_pct", "op": "between", "value": "-10", "value_max": "-2"},
+        )
+        self.assertEqual(
+            rules[4].to_dict(),
+            {"channel": "engine_rpm", "op": ">", "value": "6500"},
+        )
+        # Roundtrip through to_dict -> sanitize_alerts.
+        self.assertEqual(sanitize_alerts([r.to_dict() for r in rules]), rules)
+
+        self.assertEqual(format_alert_rule(rules[0], "AFR B1"), "AFR B1 between 15.5..30")
+        self.assertEqual(format_alert_rule(rules[4]), "> 6500")
+
+        afr_thresholds = numeric_alert_thresholds(rules, "measured_afr_b1")
+        self.assertEqual([th for _r, th in afr_thresholds], [15.5, 30.0])
+
+        volt_thresholds = numeric_alert_thresholds(rules, "battery_v")
+        self.assertEqual([th for _r, th in volt_thresholds], [12.0, 14.8])
+
+        # Equal bounds emit only one threshold line.
+        eq_thresholds = numeric_alert_thresholds(rules, "coolant_temp_c")
+        self.assertEqual([th for _r, th in eq_thresholds], [90.0])
+
+    def test_any_and_all_alert_match_modes(self):
+        self.assertEqual(sanitize_alert_mode(None), "any")
+        self.assertEqual(sanitize_alert_mode("invalid"), "any")
+        self.assertEqual(sanitize_alert_mode("ALL"), "all")
+        self.assertEqual(sanitize_alert_mode(" any "), "any")
+
+        # Empty rules never trigger in either mode.
+        self.assertFalse(evaluate_alert_rules((), {"afr": 20.0}, mode="any"))
+        self.assertFalse(evaluate_alert_rules((), {"afr": 20.0}, mode="all"))
+        self.assertFalse(is_channel_alerted((), "afr", 20.0, mode="all"))
+
+        # Single-channel multi-rule AND: AFR > 15.5 AND AFR < 30 ignores out-of-scope DFCO.
+        bounded_rules = (
+            AlertRule("measured_afr_b1", ">", "15.5"),
+            AlertRule("measured_afr_b1", "<", "30"),
+        )
+        self.assertFalse(is_channel_alerted(bounded_rules, "measured_afr_b1", 14.7, mode="all"))
+        self.assertTrue(is_channel_alerted(bounded_rules, "measured_afr_b1", 16.5, mode="all"))
+        self.assertFalse(is_channel_alerted(bounded_rules, "measured_afr_b1", 35.0, mode="all"))
+        # Under ANY (OR), either rule triggers.
+        self.assertTrue(is_channel_alerted(bounded_rules, "measured_afr_b1", 14.7, mode="any"))
+        self.assertTrue(is_channel_alerted(bounded_rules, "measured_afr_b1", 35.0, mode="any"))
+
+        # Multi-channel AND: RPM > 3000 AND measured_afr_b1 between 15.5..30.
+        multi_rules = (
+            AlertRule("engine_rpm", ">", "3000"),
+            AlertRule("measured_afr_b1", "between", "15.5", "30"),
+        )
+        self.assertFalse(
+            evaluate_alert_rules(
+                multi_rules,
+                {"engine_rpm": 2200.0, "measured_afr_b1": 16.2},
+                widget_channels=("engine_rpm", "measured_afr_b1"),
+                mode="all",
+            )
+        )
+        self.assertFalse(
+            evaluate_alert_rules(
+                multi_rules,
+                {"engine_rpm": 4500.0, "measured_afr_b1": 35.0},
+                widget_channels=("engine_rpm", "measured_afr_b1"),
+                mode="all",
+            )
+        )
+        self.assertTrue(
+            evaluate_alert_rules(
+                multi_rules,
+                {"engine_rpm": 4500.0, "measured_afr_b1": 16.2},
+                widget_channels=("engine_rpm", "measured_afr_b1"),
+                mode="all",
+            )
+        )
+        self.assertTrue(
+            evaluate_alert_rules(
+                multi_rules,
+                {"engine_rpm": 2200.0, "measured_afr_b1": 16.2},
+                widget_channels=("engine_rpm", "measured_afr_b1"),
+                mode="any",
+            )
+        )
+
+        # Wildcard '*' rules with widget_channels.
+        wildcard_rules = (
+            AlertRule("*", "between", "15.5", "30"),
+            AlertRule("engine_rpm", ">", "3000"),
+        )
+        self.assertFalse(
+            evaluate_alert_rules(
+                wildcard_rules,
+                {"engine_rpm": 4500.0, "afr_b1": 14.7, "afr_b2": 35.0},
+                widget_channels=("afr_b1", "afr_b2"),
+                mode="all",
+            )
+        )
+        self.assertTrue(
+            evaluate_alert_rules(
+                wildcard_rules,
+                {"engine_rpm": 4500.0, "afr_b1": 14.7, "afr_b2": 16.8},
+                widget_channels=("afr_b1", "afr_b2"),
+                mode="all",
+            )
+        )
+        self.assertFalse(
+            evaluate_alert_rules(
+                wildcard_rules,
+                {"engine_rpm": 4500.0},
+                widget_channels=(),
+                mode="all",
+            )
+        )
+
+        # Multiple wildcard rules under ALL must match simultaneously on the same channel.
+        multi_wildcard_rules = (
+            AlertRule("*", ">", "15.5"),
+            AlertRule("*", "<", "30"),
+        )
+        self.assertFalse(
+            evaluate_alert_rules(
+                multi_wildcard_rules,
+                {"afr_b1": 35.0, "afr_b2": 14.7},
+                widget_channels=("afr_b1", "afr_b2"),
+                mode="all",
+            )
+        )
+        self.assertTrue(
+            evaluate_alert_rules(
+                multi_wildcard_rules,
+                {"afr_b1": 16.5, "afr_b2": 14.7},
+                widget_channels=("afr_b1", "afr_b2"),
+                mode="all",
+            )
+        )
 
 
 class ColorAssignmentTest(unittest.TestCase):

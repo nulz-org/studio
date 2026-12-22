@@ -13,7 +13,12 @@ from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QPainter, QPaintEvent, QPen
 from PySide6.QtWidgets import QMenu, QVBoxLayout, QWidget
 
-from nulz.channels import eval_alert_rule, parse_numeric
+from nulz.channels import (
+    RANGE_ALERT_OPS,
+    is_channel_alerted,
+    numeric_alert_thresholds,
+    parse_numeric,
+)
 from nulz.qt_ui.card_base import (
     base_metric_value,
     display_threshold_value,
@@ -532,13 +537,19 @@ class CombinedBarsWidgetCard(WidgetCardBase):
         r0 = alerts[0]
         ref_key = self.spec.ids[0] if (r0.channel == "*" and self.spec.ids) else r0.channel
         ref_spec = ctx.catalog.get(ref_key) if (ctx.catalog is not None and ref_key) else None
-        r0_num = parse_numeric(r0.value)
-        if r0_num is not None and ref_key:
-            disp_thr = display_threshold_value(ctrl, ref_key, r0_num)
-            ref_digits = max(1, ref_spec.digits if ref_spec is not None else 1)
-            thr_txt = f"{disp_thr:.{ref_digits}f}".rstrip("0").rstrip(".")
+        ref_digits = max(1, ref_spec.digits if ref_spec is not None else 1)
+
+        def _fmt_bound(raw_text: str) -> str:
+            num = parse_numeric(raw_text)
+            if num is not None and ref_key:
+                disp = display_threshold_value(ctrl, ref_key, num)
+                return f"{disp:.{ref_digits}f}".rstrip("0").rstrip(".")
+            return raw_text
+
+        if r0.op in RANGE_ALERT_OPS and r0.value_max:
+            thr_txt = f"{_fmt_bound(r0.value)}..{_fmt_bound(r0.value_max)}"
         else:
-            thr_txt = str(r0.value)
+            thr_txt = _fmt_bound(r0.value)
         ref_unit = ref_spec.unit if ref_spec is not None else first_unit
         u_sfx = f" {ref_unit}" if ref_unit else ""
         return f"{r0.op} {thr_txt}{u_sfx}"
@@ -556,11 +567,15 @@ class CombinedBarsWidgetCard(WidgetCardBase):
             if (ctx.replay_active and player is not None and not replay_playing)
             else None
         )
+        alerts = self.spec.alerts
+        alert_mode = self.spec.alert_mode
         cfg_sig = (
             self.spec.ids,
             ctx.theme.name,
             round(current_ui_scale(), 2),
             alert,
+            alerts,
+            alert_mode,
             data_epoch,
             ctx.replay_active,
             replay_pos,
@@ -575,9 +590,7 @@ class CombinedBarsWidgetCard(WidgetCardBase):
             return
         self._last_cfg_sig = cfg_sig
         self._last_refresh_bucket = bucket
-        alerts = self.spec.alerts
         items: list[_BarItem] = []
-        any_alerted = False
         first_unit = ""
         for key in self.spec.ids:
             spec = ctx.catalog.get(key) if ctx.catalog is not None else None
@@ -594,14 +607,12 @@ class CombinedBarsWidgetCard(WidgetCardBase):
                 else None
             )
             thresholds = tuple(
-                display_threshold_value(ctrl, key, num)
-                for rule in alerts
-                if rule.channel in ("*", key) and (num := parse_numeric(rule.value)) is not None
+                dict.fromkeys(
+                    display_threshold_value(ctrl, key, num)
+                    for _rule, num in numeric_alert_thresholds(alerts, key)
+                )
             )
-            item_alerted = any(
-                rule.channel in ("*", key) and eval_alert_rule(rule, val_base) for rule in alerts
-            )
-            any_alerted = any_alerted or item_alerted
+            item_alerted = alert and is_channel_alerted(alerts, key, val_base, mode=alert_mode)
             items.append(
                 _BarItem(
                     key=key,
@@ -632,6 +643,6 @@ class CombinedBarsWidgetCard(WidgetCardBase):
                 fixed_min=fixed_min,
                 fixed_max=fixed_max,
                 threshold_badge=badge,
-                any_alerted=any_alerted,
+                any_alerted=alert,
             )
         )

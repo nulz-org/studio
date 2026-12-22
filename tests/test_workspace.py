@@ -1,6 +1,6 @@
 import unittest
 
-from nulz.channels import ChannelCatalog
+from nulz.channels import AlertRule, ChannelCatalog
 from nulz.extensions import (
     DockSpec,
     MenuContribution,
@@ -379,6 +379,68 @@ class GridSolverTest(unittest.TestCase):
             panes,
             [["coolant_temp_c", "intake_air_temp_c"], ["engine_rpm"], ["battery_v"]],
         )
+
+    def test_alert_range_rules_and_alert_mode_workspace_round_trip(self):
+        legacy_widget = _w(
+            "w-legacy",
+            "instrument",
+            0,
+            0,
+            4,
+            3,
+            ("afr",),
+            {
+                "face": "history",
+                "alerts": [{"channel": "afr", "op": ">", "value": "15.5"}],
+            },
+        )
+        self.assertEqual(legacy_widget.alert_mode, "any")
+
+        range_widget = _w(
+            "w-range",
+            "plot",
+            4,
+            0,
+            12,
+            8,
+            ("afr", "engine_rpm"),
+            {
+                "alerts": [
+                    {"channel": "afr", "op": "between", "value": "15.5", "value_max": "30"},
+                    {"channel": "engine_rpm", "op": "outside", "value": "600", "value_max": "6500"},
+                ],
+                "alert_mode": "all",
+            },
+        )
+        ws = Workspace(
+            active_tab_id="t1",
+            tabs=(TabSpec(id="t1", name="Alerts", widgets=(legacy_widget, range_widget)),),
+        )
+        reloaded = Workspace.from_json(ws.to_json())
+        self.assertEqual(reloaded, ws)
+
+        reloaded_legacy = reloaded.tabs[0].widgets[0]
+        reloaded_range = reloaded.tabs[0].widgets[1]
+        self.assertEqual(reloaded_legacy.alert_mode, "any")
+        self.assertEqual(reloaded_range.alert_mode, "all")
+        self.assertEqual(
+            reloaded_range.alerts,
+            (
+                AlertRule("afr", "between", "15.5", "30"),
+                AlertRule("engine_rpm", "outside", "600", "6500"),
+            ),
+        )
+
+        # Invalid alert_mode and inverted ranges sanitize cleanly on load.
+        raw_doc = ws.to_dict()
+        raw_doc["tabs"][0]["widgets"][1]["options"]["alert_mode"] = "bogus"
+        raw_doc["tabs"][0]["widgets"][1]["options"]["alerts"].append(
+            {"channel": "afr", "op": "between", "value": "30", "value_max": "15.5"}
+        )
+        sanitized = Workspace.from_dict(raw_doc)
+        w_san = sanitized.tabs[0].widgets[1]
+        self.assertEqual(w_san.alert_mode, "any")
+        self.assertEqual(len(w_san.alerts), 2)
 
 
 if __name__ == "__main__":

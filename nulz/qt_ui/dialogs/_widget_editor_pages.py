@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from nulz.channels import DEFAULT_ALERT_MODE
 from nulz.qt_ui.widgets.road_dyno import (
     _DYNO_PROFILE_KEYS,
     classify_dyno_options,
@@ -411,13 +412,13 @@ def _collect_type_options(dlg: WidgetEditorDialog, wtype: str) -> dict[str, obje
 
 
 def collect_widget_options(dlg: WidgetEditorDialog, wtype: str) -> dict[str, object]:
-    if wtype in {"romparams", "note", "road_dyno"}:
-        return _collect_type_options(dlg, wtype)
+    w_spec = dlg._registry.get(wtype)  # noqa: SLF001
+    supports_alerts = w_spec.supports_alerts if w_spec is not None else True
     options: dict[str, object] = {}
-    if dlg._alerts:  # noqa: SLF001
-        options["alerts"] = [
-            {"channel": r.channel, "op": r.op, "value": r.value}
-            for r in dlg._alerts  # noqa: SLF001
-        ]
+    if supports_alerts and dlg._alerts:  # noqa: SLF001
+        options["alerts"] = [r.to_dict() for r in dlg._alerts]  # noqa: SLF001
+        alert_mode = str(dlg.alert_mode_combo.currentData() or DEFAULT_ALERT_MODE)
+        if alert_mode != DEFAULT_ALERT_MODE:
+            options["alert_mode"] = alert_mode
     options.update(_collect_type_options(dlg, wtype))
     return options

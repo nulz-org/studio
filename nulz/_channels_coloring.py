@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -34,8 +34,16 @@ COLOR_TOKEN_SET: frozenset[str] = frozenset({"neutral", "white", *AUTO_TRACE_PAL
 COLOR_MODES: tuple[str, ...] = ("significant", "plots", "all")
 HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 
-ALERT_OPS: tuple[str, ...] = ("<", "<=", ">", ">=", "==", "!=")
-NUMERIC_ALERT_OPS: frozenset[str] = frozenset({"<", "<=", ">", ">="})
+_SINGLE_NUMERIC_ALERT_OPS: frozenset[str] = frozenset({"<", "<=", ">", ">="})
+RANGE_ALERT_OPS: frozenset[str] = frozenset({"between", "outside"})
+ALERT_OPS: tuple[str, ...] = ("<", "<=", ">", ">=", "between", "outside", "==", "!=")
+NUMERIC_ALERT_OPS: frozenset[str] = _SINGLE_NUMERIC_ALERT_OPS | RANGE_ALERT_OPS
+ALERT_MODES: tuple[str, ...] = ("any", "all")
+DEFAULT_ALERT_MODE: str = "any"
+_RANGE_TEXT_RE = re.compile(
+    r"^\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*\.\.\s*"
+    r"([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*$"
+)
 
 SIGNIFICANT_UNITS: frozenset[str] = frozenset(
     {
@@ -84,13 +92,18 @@ class _ColorCatalog(Protocol):
 
 @dataclass(frozen=True)
 class AlertRule:
-    """Threshold or text-match alert attached to a widget."""
+    """Threshold, numeric range, or text-match alert attached to a widget."""
 
     channel: str
     op: str
     value: str
+    value_max: str = ""
 
     def to_dict(self) -> dict[str, str]:
+        if self.op in RANGE_ALERT_OPS:
+            pair = _extract_range_strings(self.value, self.value_max)
+            lo_str, hi_str = pair if pair is not None else (self.value, self.value_max)
+            return {"channel": self.channel, "op": self.op, "value": lo_str, "value_max": hi_str}
         return {"channel": self.channel, "op": self.op, "value": self.value}
 
 
@@ -129,29 +142,85 @@ def normalize_color_spec(spec: object) -> str | None:
     return None
 
 
+def sanitize_alert_mode(raw: object) -> str:
+    """Normalize a widget alert match mode to 'any' (OR) or 'all' (AND)."""
+    if isinstance(raw, str):
+        norm = raw.strip().lower()
+        if norm in ALERT_MODES:
+            return norm
+    return DEFAULT_ALERT_MODE
+
+
+def _extract_range_strings(raw_val: object, raw_max: object) -> tuple[str, str] | None:
+    if raw_val is None:
+        return None
+    val_str = str(raw_val).strip()
+    max_str = "" if raw_max is None else str(raw_max).strip()
+    if not max_str:
+        match = _RANGE_TEXT_RE.fullmatch(val_str)
+        if match is None:
+            return None
+        return str(match.group(1)), str(match.group(2))
+    if not val_str:
+        return None
+    return val_str, max_str
+
+
+def _parse_range_bounds(rule: AlertRule) -> tuple[float, float] | None:
+    pair = _extract_range_strings(rule.value, rule.value_max)
+    if pair is None:
+        return None
+    lo = parse_numeric(pair[0])
+    hi = parse_numeric(pair[1])
+    if lo is None or hi is None or lo > hi:
+        return None
+    return lo, hi
+
+
+def _extract_raw_alert_fields(item: object) -> tuple[str, str, object, object] | None:
+    if isinstance(item, AlertRule):
+        return item.channel.strip(), item.op, item.value, item.value_max
+    if not isinstance(item, Mapping):
+        return None
+    raw_channel: object = item.get("channel")
+    op: object = item.get("op")
+    if not isinstance(raw_channel, str) or not isinstance(op, str):
+        return None
+    raw_value: object = item.get("value")
+    if raw_value is None and op in RANGE_ALERT_OPS:
+        raw_value = item.get("min")
+    raw_max: object = item.get("value_max")
+    if raw_max is None:
+        raw_max = item.get("max")
+    return raw_channel.strip(), op, raw_value, raw_max
+
+
 def sanitize_alerts(raw_list: object) -> tuple[AlertRule, ...]:
     """Keep structurally valid alert rules from a decoded JSON list."""
     if not isinstance(raw_list, (list, tuple)):
         return ()
     result: list[AlertRule] = []
     for item in raw_list:
-        if isinstance(item, AlertRule):
-            channel = item.channel.strip()
-            op = item.op
-            value = item.value.strip()
-        elif isinstance(item, Mapping):
-            raw_channel = item.get("channel")
-            op = item.get("op")
-            raw_value = item.get("value")
-            if not isinstance(raw_channel, str) or raw_value is None:
+        fields = _extract_raw_alert_fields(item)
+        if fields is None:
+            continue
+        channel, op, raw_value, raw_max = fields
+        if not channel or op not in ALERT_OPS or raw_value is None:
+            continue
+        if op in RANGE_ALERT_OPS:
+            pair = _extract_range_strings(raw_value, raw_max)
+            if pair is None:
                 continue
-            channel = raw_channel.strip()
-            value = str(raw_value).strip()
-        else:
+            lo = parse_numeric(pair[0])
+            hi = parse_numeric(pair[1])
+            if lo is None or hi is None or lo > hi:
+                continue
+            result.append(AlertRule(channel=channel, op=op, value=pair[0], value_max=pair[1]))
             continue
-        if not channel or not isinstance(op, str) or op not in ALERT_OPS or not value:
+        value = str(raw_value).strip()
+        if not value:
             continue
-        if op in NUMERIC_ALERT_OPS and parse_numeric(value) is None:
+        if op in _SINGLE_NUMERIC_ALERT_OPS and parse_numeric(value) is None:
             continue
         result.append(AlertRule(channel=channel, op=op, value=value))
     return tuple(result)
@@ -167,13 +236,23 @@ def _compare_numeric_alert(op: str, num: float, target: float) -> bool:
     return num >= target
 
 
+def _eval_range_alert(rule: AlertRule, num: float | None) -> bool:
+    bounds = _parse_range_bounds(rule)
+    if num is None or bounds is None:
+        return False
+    lo, hi = bounds
+    return (lo <= num <= hi) if rule.op == "between" else (num < lo or num > hi)
+
+
 def eval_alert_rule(rule: AlertRule, raw: object) -> bool:
     """Evaluate one alert rule against a live or replayed channel value."""
     if raw is None or raw == "":
         return False
     num = parse_numeric(raw)
+    if rule.op in RANGE_ALERT_OPS:
+        return _eval_range_alert(rule, num)
     target = parse_numeric(rule.value)
-    if rule.op in NUMERIC_ALERT_OPS:
+    if rule.op in _SINGLE_NUMERIC_ALERT_OPS:
         return (
             num is not None and target is not None and _compare_numeric_alert(rule.op, num, target)
         )
@@ -190,23 +269,91 @@ def alert_rules_for(rules: Iterable[AlertRule], channel_key: str) -> tuple[Alert
     return tuple(rule for rule in rules if rule.channel in ("*", channel_key))
 
 
-def is_channel_alerted(rules: Iterable[AlertRule], channel_key: str, raw: object) -> bool:
-    """Return True if any applicable alert rule triggers for raw."""
-    return any(eval_alert_rule(rule, raw) for rule in alert_rules_for(rules, channel_key))
+def is_channel_alerted(
+    rules: Iterable[AlertRule],
+    channel_key: str,
+    raw: object,
+    *,
+    mode: str = DEFAULT_ALERT_MODE,
+) -> bool:
+    """Return True if applicable alert rules trigger for raw under ANY (OR) or ALL (AND)."""
+    applicable = alert_rules_for(rules, channel_key)
+    if not applicable:
+        return False
+    if sanitize_alert_mode(mode) == "all":
+        return all(eval_alert_rule(rule, raw) for rule in applicable)
+    return any(eval_alert_rule(rule, raw) for rule in applicable)
+
+
+def _lookup_metric(source: Mapping[str, object] | Callable[[str], object], key: str) -> object:
+    if callable(source):
+        return source(key)
+    return source.get(key)
+
+
+def evaluate_alert_rules(
+    rules: Iterable[AlertRule],
+    values: Mapping[str, object] | Callable[[str], object],
+    *,
+    widget_channels: Sequence[str] = (),
+    mode: str = DEFAULT_ALERT_MODE,
+) -> bool:
+    """Evaluate a widget's alert rule set under ANY (OR) or ALL (AND) match mode."""
+    rule_list = tuple(rules)
+    if not rule_list:
+        return False
+
+    if sanitize_alert_mode(mode) == "all":
+        explicit = [rule for rule in rule_list if rule.channel != "*"]
+        wildcards = [rule for rule in rule_list if rule.channel == "*"]
+        if any(
+            not eval_alert_rule(rule, _lookup_metric(values, rule.channel)) for rule in explicit
+        ):
+            return False
+        if not wildcards:
+            return True
+        return any(
+            all(eval_alert_rule(rule, _lookup_metric(values, key)) for rule in wildcards)
+            for key in widget_channels
+        )
+
+    for rule in rule_list:
+        targets = widget_channels if rule.channel == "*" else (rule.channel,)
+        if any(eval_alert_rule(rule, _lookup_metric(values, key)) for key in targets):
+            return True
+    return False
 
 
 def numeric_alert_thresholds(
     rules: Iterable[AlertRule], channel_key: str
 ) -> tuple[tuple[AlertRule, float], ...]:
-    """Return (rule, threshold) pairs for numeric comparison rules."""
+    """Return (rule, threshold) pairs for numeric comparison and range rules."""
     thresholds: list[tuple[AlertRule, float]] = []
     for rule in alert_rules_for(rules, channel_key):
-        if rule.op not in NUMERIC_ALERT_OPS:
+        if rule.op in RANGE_ALERT_OPS:
+            bounds = _parse_range_bounds(rule)
+            if bounds is not None:
+                lo, hi = bounds
+                thresholds.append((rule, lo))
+                if hi != lo:
+                    thresholds.append((rule, hi))
+            continue
+        if rule.op not in _SINGLE_NUMERIC_ALERT_OPS:
             continue
         num = parse_numeric(rule.value)
         if num is not None:
             thresholds.append((rule, num))
     return tuple(thresholds)
+
+
+def format_alert_rule(rule: AlertRule, channel_label: str | None = None) -> str:
+    """Format an AlertRule for display (e.g. 'AFR between 15.5..30' or '> 100')."""
+    if rule.op in RANGE_ALERT_OPS:
+        pair = _extract_range_strings(rule.value, rule.value_max)
+        cond = f"{rule.op} {pair[0]}..{pair[1]}" if pair is not None else f"{rule.op} {rule.value}"
+    else:
+        cond = f"{rule.op} {rule.value}"
+    return f"{channel_label} {cond}" if channel_label is not None else cond
 
 
 def bank_part(key: str, label: str | None = None) -> tuple[str, int] | None:

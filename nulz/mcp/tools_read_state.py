@@ -38,25 +38,31 @@ _WIDGET_CATALOG: list[dict[str, Any]] = [
         "type": "instrument",
         "default": [4, 3],
         "channels": "1",
-        "options": "face ('history'|'plain'), min, max, alerts",
+        "options": "face ('history'|'plain'), min, max, alerts, alert_mode ('any'|'all')",
     },
     {
         "type": "scale",
         "default": [4, 3],
         "channels": "1",
-        "options": "face ('scale'), min, max, alerts",
+        "options": "face ('scale'), min, max, alerts, alert_mode ('any'|'all')",
     },
     {
         "type": "plot",
         "default": [14, 9],
         "channels": "many",
-        "options": "yMode ('auto'|'shared'|'normalized'), panes (list[list[key]]), alerts",
+        "options": (
+            "yMode ('auto'|'shared'|'normalized'), panes (list[list[key]]), "
+            "alerts, alert_mode ('any'|'all')"
+        ),
     },
     {
         "type": "table",
         "default": [7, 9],
         "channels": "many",
-        "options": "paired (bool), extrema (bool), mean (bool), history (bool), alerts",
+        "options": (
+            "paired (bool), extrema (bool), mean (bool), history (bool), "
+            "alerts, alert_mode ('any'|'all')"
+        ),
     },
     {
         "type": "bars",
@@ -64,7 +70,7 @@ _WIDGET_CATALOG: list[dict[str, Any]] = [
         "channels": "many",
         "options": (
             "orientation ('vertical'|'horizontal'), "
-            "scaleMode ('auto'|'fixed'|'per-channel'), min, max, alerts"
+            "scaleMode ('auto'|'fixed'|'per-channel'), min, max, alerts, alert_mode ('any'|'all')"
         ),
     },
     {

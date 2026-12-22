@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from nulz.channels import bank_part, eval_alert_rule
+from nulz.channels import bank_part, is_channel_alerted
 from nulz.events import ChannelStats, SparklineData
 from nulz.qt_ui.card_base import base_metric_value
 from nulz.qt_ui.grid import WidgetCardBase, WidgetRenderContext
@@ -254,10 +254,14 @@ class ChannelTableWidgetCard(WidgetCardBase):
         menu.exec(self.table.viewport().mapToGlobal(pos))
 
     def _row_alert(self, key: str, value: object) -> bool:
-        for rule in self.spec.alerts:
-            if rule.channel in ("*", key) and eval_alert_rule(rule, value):
-                return True
-        return False
+        if not self._alert_active:
+            return False
+        return is_channel_alerted(
+            self.spec.alerts,
+            key,
+            value,
+            mode=self.spec.alert_mode,
+        )
 
     def _build_rows_plan(self, ctx: WidgetRenderContext) -> list[tuple[str, str, str | None]]:
         """Return list of ``(display_label, key1, key2_or_None)`` honoring Pair B1/B2."""
@@ -650,6 +654,9 @@ class ChannelTableWidgetCard(WidgetCardBase):
             flags,
             ctx.theme.name,
             round(current_ui_scale(), 2),
+            alert,
+            self.spec.alerts,
+            self.spec.alert_mode,
             data_epoch,
             unit_system,
             cat_id,

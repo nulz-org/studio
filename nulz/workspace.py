@@ -33,6 +33,7 @@ from nulz.channels import (
     is_valid_color_spec,
     normalize_color_spec,
     parse_numeric,
+    sanitize_alert_mode,
     sanitize_alerts,
 )
 from nulz.extensions import (
@@ -217,6 +218,8 @@ def sanitize_widget_options(
 
     if "alerts" in opts:
         opts["alerts"] = [rule.to_dict() for rule in sanitize_alerts(opts["alerts"])]
+    if "alert_mode" in opts:
+        opts["alert_mode"] = sanitize_alert_mode(opts["alert_mode"])
 
     _sanitize_typed_widget_options(widget_type, opts)
     return opts
@@ -243,6 +246,10 @@ class WidgetSpec:
     @property
     def alerts(self) -> tuple[AlertRule, ...]:
         return sanitize_alerts(self.options.get("alerts"))
+
+    @property
+    def alert_mode(self) -> str:
+        return sanitize_alert_mode(self.options.get("alert_mode"))
 
     def with_rect(self, rect: GridRect) -> WidgetSpec:
         return WidgetSpec(
