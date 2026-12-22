@@ -22,9 +22,9 @@ Product: **`nulz studio`** (universal multi-ECU telemetry, ROM calibration, fail
    - Desktop UI uses `PySide6-Essentials`, `PySide6-QtAds`, and `shiboken6` only.
    - `numpy`, `pyqtgraph`, `PySide6` (meta-package), and `PySide6-Addons` are forbidden in all requirement and lock files (enforced by `nulz/package_locks.py --check`).
 
-4. **Single-Source Identity and Version Ownership**:
+4. **Single-Source Identity and Tag-Driven Version Ownership**:
    - Brand constants (`PRODUCT_NAME`, `PRODUCT_SLUG`, `GITHUB_REPO`, `BUNDLE_IDENTIFIER`, `PLUGIN_ENTRYPOINT_GROUP`, `MCP_DASHBOARD_SERVER_NAME`) live exclusively in `nulz/brand.py` and are re-exported by `nulz/__init__.py`.
-   - Version lives in `nulz/__init__.py` (`__version__`) and `pyproject.toml` (`[project].version`); both must match at all times.
+   - Release versions are owned solely by SemVer Git tags (`vX.Y.Z` / `vX.Y.Z-rc.N`) or `workflow_dispatch` inputs in `.github/workflows/release.yml`, so no files need to be edited to cut a release. `pyproject.toml` keeps static placeholder `version = "0.0.0"`, and `nulz/__init__.py` resolves `__version__` dynamically via `nulz/version.py` (baked `_version.txt` only in packaged apps; `NULZ_VERSION` env -> `_version.txt` -> `git describe` -> `"0.0.0"` in source checkouts).
 
 5. **Fail-Closed Safety Invariants**:
    - Never persist CAN/bus/transport/TX parameters in `settings.json` (`FORBIDDEN_PERSISTED_KEYS`).

@@ -1,7 +1,8 @@
 """Standalone repository hygiene and boundary verification for nulz.
 
 Verifies:
-1. Version parity between ``nulz/__init__.py`` and ``pyproject.toml`` (strict SemVer).
+1. Tag-driven version ownership: static ``0.0.0`` placeholder in ``pyproject.toml``
+   and valid SemVer ``nulz.__version__``.
 2. Single-source brand ownership in ``nulz/brand.py`` and re-export in ``nulz/__init__.py``.
 3. Hash-locked packaging requirements via ``nulz/package_locks.py --check``.
 4. Zero legacy/vendor-specific tails across core code, tests, scripts, CI, and build config
@@ -25,16 +26,13 @@ if str(ROOT) not in sys.path:
 
 import nulz  # noqa: E402
 from nulz import brand, package_locks  # noqa: E402
+from nulz import version as nulz_version  # noqa: E402
 from scripts import check_file_limits as file_limits_checker  # noqa: E402
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
-SEMVER_RE = re.compile(
-    r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
-    r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
-    r"(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$"
-)
+SEMVER_RE = nulz_version.SEMVER_RE
 
 REQUIRED_BRAND_CONSTANTS = (
     "PRODUCT_NAME",
@@ -138,21 +136,18 @@ def check_version_parity() -> list[str]:
     pyproject_version = str(data.get("project", {}).get("version", "")).strip()
     package_version = str(getattr(nulz, "__version__", "")).strip()
 
-    if not pyproject_version:
-        problems.append("pyproject.toml is missing [project].version")
-    elif SEMVER_RE.fullmatch(pyproject_version) is None:
-        problems.append(f"pyproject.toml version is not valid SemVer: {pyproject_version!r}")
+    expected_placeholder = nulz_version.DEFAULT_DEV_VERSION
+    if pyproject_version != expected_placeholder:
+        problems.append(
+            f"pyproject.toml [project].version must be static placeholder "
+            f"{expected_placeholder!r} for tag-driven releases, found {pyproject_version!r}"
+        )
 
     if not package_version:
         problems.append("nulz/__init__.py is missing __version__")
-    elif SEMVER_RE.fullmatch(package_version) is None:
+    elif nulz_version.normalize_semver(package_version) != package_version:
         problems.append(f"nulz/__init__.py __version__ is not valid SemVer: {package_version!r}")
 
-    if pyproject_version and package_version and pyproject_version != package_version:
-        problems.append(
-            f"version mismatch: nulz/__init__.py has {package_version!r}, "
-            f"pyproject.toml has {pyproject_version!r}"
-        )
     return problems
 
 

@@ -119,8 +119,8 @@ make package-windows   # Build, validate Qt allowlist, smoke-test & compile Wind
   1. `checks`: `scripts/check_hygiene.py` (version parity, brand ownership, lock checks, zero vendor tails, toolkit-free AST boundary).
   2. `tests-unit`: Toolkit-free unit suite (`pytest -n auto tests`) on Python 3.11.
   3. `tests-qt`: Isolated hash-locked Qt venv on `ubuntu-24.04`, running `QT_QPA_PLATFORM=offscreen pytest -q qt_tests` and `python -m nulz --smoke-test --expect-qpa offscreen`.
-- **`.github/workflows/release.yml`**: Triggered on SemVer tags `v*.*.*` (or manual `workflow_dispatch`):
-  1. `preflight`: Verifies hygiene gate and exact tag == `v<nulz.__version__>` match.
+- **`.github/workflows/release.yml`**: Triggered on SemVer tags `v*.*.*` or manual `workflow_dispatch` (with `bump` auto-increment `rc`/`patch`/`minor`/`major` or explicit `tag` override):
+  1. `preflight`: Resolves and validates the release SemVer tag fail-fast via `scripts/release_version.py`, then runs hygiene, unit, and offscreen Qt gates.
   2. `package-windows` (`windows-2025`): Builds `nulz-v<ver>-windows-x64-setup.exe`, runs full E2E silent install -> native `windows` and `offscreen` smoke tests -> silent uninstall verification.
   3. `package-macos` (`macos-26`): Installs SHA-256 verified MacCAN `PCBUSB v0.13`, builds `nulz-v<ver>-macos-arm64.zip`, and verifies `arm64` architecture, Qt plugin allowlist, Mach-O `LC_RPATH` closure, ad-hoc codesign, `--pcan-driver-check`, and `offscreen` smoke test.
   4. `publish-release`: Generates structured Markdown release notes and `SHA256SUMS.txt` via `scripts/release_notes.py` and publishes the GitHub Release idempotently.

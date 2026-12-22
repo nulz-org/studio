@@ -118,6 +118,7 @@ def render_spec(
     *,
     icon_path: Path | None = None,
     j2534_bridge_path: Path | None = None,
+    version_file_path: Path | None = None,
 ) -> str:
     """Generate the PyInstaller onedir spec with an explicit Qt plugin allowlist."""
     datas = [(str(source), destination) for source, destination in DATA_FILES]
@@ -125,6 +126,8 @@ def render_spec(
         # Bundle the 32-bit helper executable as verbatim data so PyInstaller's
         # x64 binary dependency analyzer never scans or rejects the x86 PE image.
         datas.append((str(j2534_bridge_path), "nulz/transport"))
+    if version_file_path is not None:
+        datas.append((str(version_file_path), "nulz"))
     allowed = sorted(ALLOWED_QT_PLUGINS)
     excludes = list(EXCLUDED_MODULES)
     icon_literal = repr(str(icon_path)) if icon_path is not None else "None"
@@ -432,11 +435,16 @@ def _require_build_environment() -> None:
 
 def validate_bundle(app_dir: Path) -> Path:
     """Validate executable, bundled data schemas, icon resources, and Qt plugin allowlist."""
-    return validate_bundle_contents(app_dir, app_exe_name=APP_EXE_NAME, data_files=DATA_FILES)
+    return validate_bundle_contents(
+        app_dir,
+        app_exe_name=APP_EXE_NAME,
+        data_files=DATA_FILES,
+        expected_version=__version__,
+    )
 
 
 def smoke_test_executable(executable: Path) -> None:
-    """Run offscreen, native Windows QPA, and 32-bit J2534 bridge smoke tests."""
+    """Run offscreen, native Windows QPA, version, and 32-bit J2534 bridge smoke tests."""
     executable = Path(executable).resolve()
     bundled_bridge = executable.parent / "_internal/nulz/transport" / J2534_BRIDGE_EXE_NAME
     _run(
@@ -444,6 +452,19 @@ def smoke_test_executable(executable: Path) -> None:
         cwd=executable.parent,
         timeout=15,
     )
+    clean_ver_env = {k: v for k, v in os.environ.items() if k != "NULZ_VERSION"}
+    reported_ver = subprocess.check_output(  # noqa: S603
+        (str(executable), "--version"),
+        cwd=executable.parent,
+        env=clean_ver_env,
+        text=True,
+        timeout=15,
+    ).strip()
+    reported_tokens = reported_ver.rsplit(maxsplit=1)
+    if not reported_tokens or reported_tokens[-1] != __version__:
+        raise RuntimeError(
+            f"bundled app --version mismatch: expected {__version__!r}, got {reported_ver!r}"
+        )
     offscreen_env = {**os.environ, "QT_QPA_PLATFORM": "offscreen"}
     _run(
         (str(executable), "--smoke-test", "--expect-qpa", "offscreen"),
@@ -536,9 +557,15 @@ def build_installer(
         validate_ico_file(ico_path)
         effective_ico = ico_path
         bridge_exe = build_bridge_x86(staging / "j2534_bridge" / J2534_BRIDGE_EXE_NAME)
+        version_file = staging / "_version.txt"
+        version_file.write_text(f"{__version__}\n", encoding="utf-8")
         spec_file = staging / f"{PRODUCT_SLUG}.spec"
         spec_file.write_text(
-            render_spec(icon_path=effective_ico, j2534_bridge_path=bridge_exe),
+            render_spec(
+                icon_path=effective_ico,
+                j2534_bridge_path=bridge_exe,
+                version_file_path=version_file,
+            ),
             encoding="utf-8",
         )
         dist_dir = staging / "dist"

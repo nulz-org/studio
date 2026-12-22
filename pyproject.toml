@@ -1,6 +1,6 @@
 [project]
 name = "nulz"
-version = "1.0.0-rc.5"
+version = "0.0.0"
 description = "Universal multi-ECU telemetry, ROM calibration, flashing, log analysis, and AI/MCP workbench"
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -43,6 +43,7 @@ default-groups = ["dev"]
 include = ["nulz*"]
 
 [tool.setuptools.package-data]
+"nulz" = ["_version.txt"]
 "nulz.plugins" = ["plugin-catalog.json", "SDK.md", "starter_template/**/*"]
 
 [tool.pytest.ini_options]

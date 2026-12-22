@@ -1,4 +1,5 @@
 import ast
+import os
 import plistlib
 import stat
 import tempfile
@@ -59,12 +60,13 @@ class MacosPackageTest(unittest.TestCase):
         return app
 
     def test_generated_spec_enforces_qt_plugin_allowlist_and_exclusions(self):
-        spec = package_macos.render_spec()
+        spec = package_macos.render_spec(version_file_path=Path("build/_version.txt"))
         ast.parse(spec)
         self.assertIn("pyside6_library_info.collect_plugins", spec)
         self.assertIn("platforms/libqcocoa.dylib", spec)
         self.assertIn("platforms/libqoffscreen.dylib", spec)
         self.assertIn("iconengines/libqsvgicon.dylib", spec)
+        self.assertIn("_version.txt", spec)
         self.assertIn("imageformats/libqsvg.dylib", spec)
         self.assertIn("tkinter", spec)
         self.assertIn("PySide6.QtQml", spec)
@@ -302,13 +304,22 @@ class MacosPackageTest(unittest.TestCase):
             app = self.create_app(Path(directory))
             relative = Path(app.name)
             expected_executable = (app / "Contents/MacOS" / package_macos.APP_NAME).resolve()
+
+            def _fake_check_output(cmd, **_kwargs):
+                if cmd[0] == "lipo":
+                    return "arm64"
+                if "--version" in cmd:
+                    return f"nulz {__version__}\n"
+                raise AssertionError(f"unexpected check_output call: {cmd!r}")
+
             with (
                 chdir(directory),
+                mock.patch.dict(os.environ, {"NULZ_VERSION": "9.9.9"}, clear=False),
                 mock.patch.object(
                     package_macos.subprocess,
                     "check_output",
-                    return_value="arm64",
-                ),
+                    side_effect=_fake_check_output,
+                ) as check_output,
                 mock.patch.object(package_macos, "_run") as run,
             ):
                 package_macos._validate_app(
@@ -316,6 +327,10 @@ class MacosPackageTest(unittest.TestCase):
                     run_smoke_test=True,
                     run_native_smoke=True,
                 )
+
+        version_calls = [c for c in check_output.call_args_list if "--version" in c.args[0]]
+        self.assertEqual(len(version_calls), 1)
+        self.assertNotIn("NULZ_VERSION", version_calls[0].kwargs["env"])
 
         calls = run.call_args_list
         self.assertEqual(calls[0].args[0][0], "codesign")
@@ -336,6 +351,24 @@ class MacosPackageTest(unittest.TestCase):
             ("--smoke-test", "--expect-qpa", "cocoa"),
         )
         self.assertNotIn("QT_QPA_PLATFORM", native_call.kwargs["env"])
+
+        # Substring matches such as "1.0.0-rc.5" must not pass when expecting "1.0.0".
+        with tempfile.TemporaryDirectory() as directory:
+            app = self.create_app(Path(directory))
+            with (
+                mock.patch.object(package_macos, "__version__", "1.0.0"),
+                mock.patch.object(
+                    package_macos.subprocess,
+                    "check_output",
+                    side_effect=lambda cmd, **_kw: (
+                        "arm64" if cmd[0] == "lipo" else "nulz studio 1.0.0-rc.5\n"
+                    ),
+                ),
+                mock.patch.object(package_macos, "_run"),
+            ):
+                package_macos._set_bundle_metadata(app)
+                with self.assertRaisesRegex(RuntimeError, "bundled app --version mismatch"):
+                    package_macos._validate_app(app, run_smoke_test=False)
 
     def test_replace_app_preserves_symlink(self):
         with tempfile.TemporaryDirectory() as directory:

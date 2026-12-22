@@ -6,8 +6,18 @@ on:
       - "v*.*.*"
   workflow_dispatch:
     inputs:
+      bump:
+        description: "Auto-increment from latest v* SemVer tag (ignored when tag is provided)"
+        required: false
+        type: choice
+        default: "rc"
+        options:
+          - rc
+          - patch
+          - minor
+          - major
       tag:
-        description: "Optional SemVer tag to publish (defaults to v<nulz.__version__>)"
+        description: "Optional explicit SemVer tag (e.g. v1.0.0-rc.6 or 1.0.0); overrides bump"
         required: false
         default: ""
       macos_runner:
@@ -46,12 +56,34 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: astral-sh/setup-uv@v10.3.2
         with:
           version: "0.12.19"
           python-version: "3.11"
           enable-cache: true
+      - name: Resolve and validate release metadata
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_BUMP: ${{ inputs.bump }}
+        run: |
+          uv run --no-project python scripts/release_version.py resolve \
+            --ref-type "${GITHUB_REF_TYPE}" \
+            --ref-name "${GITHUB_REF_NAME}" \
+            --input-tag "${INPUT_TAG}" \
+            --bump "${INPUT_BUMP}" \
+            --head-sha "${GITHUB_SHA}" \
+            --github-output "${GITHUB_OUTPUT}"
+          slug=$(uv run --no-project python -c 'from nulz import PRODUCT_SLUG; print(PRODUCT_SLUG)')
+          product_name=$(uv run --no-project python -c 'from nulz import PRODUCT_NAME; print(PRODUCT_NAME)')
+
+          {
+            echo "sha=${GITHUB_SHA}"
+            echo "slug=${slug}"
+            echo "product_name=${product_name}"
+          } >> "${GITHUB_OUTPUT}"
       - name: Sync locked environment
         run: uv sync --frozen
       - name: Run hygiene, file limits, and static analysis suite
@@ -82,45 +114,6 @@ jobs:
         run: |
           tmp/qt-test-env/bin/python -m pytest -q qt_tests
           tmp/qt-test-env/bin/python -m nulz --smoke-test --expect-qpa offscreen
-      - name: Resolve and validate release metadata
-        id: meta
-        env:
-          INPUT_TAG: ${{ inputs.tag }}
-        run: |
-          version=$(uv run --no-project python -c 'from nulz import __version__; print(__version__)')
-          slug=$(uv run --no-project python -c 'from nulz import PRODUCT_SLUG; print(PRODUCT_SLUG)')
-          product_name=$(uv run --no-project python -c 'from nulz import PRODUCT_NAME; print(PRODUCT_NAME)')
-          expected_tag="v${version}"
-
-          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
-            tag="${GITHUB_REF_NAME}"
-            if [[ "${tag}" != "${expected_tag}" ]]; then
-              echo "::error::Tag ${tag} does not match nulz.__version__ (${expected_tag})"
-              exit 1
-            fi
-          elif [[ -n "${INPUT_TAG}" ]]; then
-            tag="${INPUT_TAG}"
-            if [[ "${tag}" != "${expected_tag}" ]]; then
-              echo "::error::Input tag ${tag} does not match nulz.__version__ (${expected_tag})"
-              exit 1
-            fi
-          else
-            tag="${expected_tag}"
-          fi
-
-          prerelease="false"
-          if [[ "${version}" == *-* ]]; then
-            prerelease="true"
-          fi
-
-          {
-            echo "sha=${GITHUB_SHA}"
-            echo "version=${version}"
-            echo "slug=${slug}"
-            echo "product_name=${product_name}"
-            echo "tag=${tag}"
-            echo "prerelease=${prerelease}"
-          } >> "${GITHUB_OUTPUT}"
 
   package-windows:
     name: Package Windows x64 installer
@@ -140,6 +133,8 @@ jobs:
           python-version: "3.11"
           enable-cache: false
       - name: Build and verify Windows x64 installer
+        env:
+          NULZ_VERSION: ${{ needs.preflight.outputs.version }}
         run: |
           uv run --no-project python nulz/package_windows.py \
             --prepare-environment tmp/windows-build
@@ -147,6 +142,8 @@ jobs:
           tmp/windows-build/Scripts/python.exe nulz/package_windows.py \
             --force --output "tmp/${installer}"
       - name: Install, smoke-test installed executable, and uninstall
+        env:
+          RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
         run: |
           installer="tmp/${{ needs.preflight.outputs.slug }}-v${{ needs.preflight.outputs.version }}-windows-x64-setup.exe"
           app_exe="${{ needs.preflight.outputs.product_name }}.exe"
@@ -156,6 +153,9 @@ jobs:
           test -f "${install_dir}/${app_exe}"
           test -f "${install_dir}/_internal/nulz/transport/nulz-j2534-x86.exe"
           "${install_dir}/_internal/nulz/transport/nulz-j2534-x86.exe" --ping
+          installed_ver=$(env -u NULZ_VERSION "${install_dir}/${app_exe}" --version | tr -d '\r')
+          echo "Installed Windows app version: ${installed_ver}"
+          [[ "${installed_ver##* }" == "${RELEASE_VERSION}" ]]
           "${install_dir}/${app_exe}" --smoke-test --expect-qpa windows
           QT_QPA_PLATFORM=offscreen "${install_dir}/${app_exe}" --smoke-test --expect-qpa offscreen
           MSYS_NO_PATHCONV=1 "${install_dir}/unins000.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
@@ -200,6 +200,7 @@ jobs:
       - name: Build and verify native macOS arm64 bundle
         env:
           UV_MANAGED_PYTHON: "1"
+          NULZ_VERSION: ${{ needs.preflight.outputs.version }}
         run: |
           uv run --no-project python nulz/package_macos.py \
             --prepare-environment tmp/macos-build
