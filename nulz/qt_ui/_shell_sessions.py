@@ -280,15 +280,29 @@ class _ShellSessionsMixin:
             return Path(raw).expanduser()
         return dashboard_settings.default_logs_dir(PRODUCT_NAME)
 
-    def _start_live_transport(self: DashboardMainWindow) -> None:
-        self.controller.start_pcan(
+    def _effective_live_interface(self: DashboardMainWindow) -> str:
+        pid = (self._transport_provider or "").strip().lower()
+        iface = (self._transport_interface or "").strip().lower()
+        # Hardware ISO-TP (ISO 15765) shares the same physical CAN bus as raw CAN on SM2/J2534;
+        # live telemetry automatically opens raw CAN without forcing a manual Settings toggle.
+        if pid in {"sm2", "j2534"} and iface == "iso15765":
+            return "can"
+        return self._transport_interface
+
+    def _start_live_transport(self: DashboardMainWindow) -> bool:
+        ok = self.controller.start_pcan(
             self._channel,
             listen_only=not self._ack,
             provider_id=self._transport_provider,
-            interface=self._transport_interface,
+            interface=self._effective_live_interface(),
             bitrate=self._bitrate,
             transport_options=dict(self._transport_options),
         )
+        if not ok:
+            detail = self.controller.source_detail or "Unable to start live CAN connection"
+            self.toasts.push(f"Connection failed: {detail}")
+            self.play_cue("error")
+        return ok
 
     def toggle_connect(self: DashboardMainWindow) -> None:
         if self._flashing_active or self.controller.player is not None:

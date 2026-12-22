@@ -193,6 +193,7 @@ def _probe_live_vbat(
                         v, _ = _parse_finite_voltage(fn())
                         if v is not None:
                             return v
+                return None
             break
     raw_v = getattr(provider, "last_battery_voltage", None)
     if raw_v is not None:

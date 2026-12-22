@@ -611,9 +611,10 @@ def test_vbatt_vprog_error_translation_and_fail_closed_cleanup() -> None:
     assert v == pytest.approx(12.64)
     assert err == ""
     live_ts: list[float] = []
-    assert _probe_live_vbat(types.SimpleNamespace(), conn, last_hw_probe=live_ts) == pytest.approx(
-        12.64
-    )
+    stale_prov = types.SimpleNamespace(last_battery_voltage=11.11)
+    assert _probe_live_vbat(stale_prov, conn, last_hw_probe=live_ts) == pytest.approx(12.64)
+    # Within the hardware-probe throttle window, do not fall back to stale provider cache.
+    assert _probe_live_vbat(stale_prov, conn, last_hw_probe=live_ts) is None
 
     # Vprog control and automatic fail-closed disable on close().
     conn.set_programming_voltage(12, 16_000)

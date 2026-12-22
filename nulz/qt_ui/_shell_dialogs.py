@@ -131,9 +131,10 @@ class _ShellDialogsMixin:
             else:
                 self.controller.stop_source()
             return
+        live_iface = self._effective_live_interface()
         cur_conn = (
             self._transport_provider,
-            self._transport_interface,
+            live_iface,
             self._channel,
             self._bitrate,
             self._ack,
@@ -147,7 +148,7 @@ class _ShellDialogsMixin:
         ):
             ok_live, _err_live, _np, _ni = self.controller.validate_live_can_transport(
                 self._transport_provider,
-                self._transport_interface,
+                live_iface,
             )
             if ok_live:
                 self._start_live_transport()
@@ -220,7 +221,7 @@ class _ShellDialogsMixin:
         prev_demo = self._demo
         prev_conn = (
             self._transport_provider,
-            self._transport_interface,
+            self._effective_live_interface(),
             self._channel,
             self._bitrate,
             self._ack,

@@ -355,6 +355,12 @@ def test_settings_dialog_preserves_kline_baud_switching_j2534_to_sm2() -> None:
         assert 10_400 in kline_rates
         assert 500_000 not in kline_rates
 
+        # Switching from 57600 baud K-Line to CAN resets to 500 kbit/s (does not carry 57600 over).
+        idx_57k = dlg.bitrate_combo.findData(57_600)
+        assert idx_57k >= 0
+        dlg.bitrate_combo.setCurrentIndex(idx_57k)
+        assert dlg._parse_bitrate() == 57_600
+
         # Switching to CAN shows uppercase protocol label with description and CAN bitrates only.
         idx_can = dlg.interface_combo.findData("can")
         assert idx_can >= 0
@@ -367,6 +373,23 @@ def test_settings_dialog_preserves_kline_baud_switching_j2534_to_sm2() -> None:
         assert 4_800 not in can_rates
     finally:
         dlg.close()
+
+    # Opening Settings with a custom non-default rate preserves it instead of overwriting it.
+    dlg_custom_br = SettingsDialog(
+        theme="dark",
+        channel="0",
+        ack=False,
+        demo=False,
+        record_trc=False,
+        provider_id="sm2",
+        interface="iso14230",
+        bitrate=115_200,
+        transport_registry=reg,
+    )
+    try:
+        assert dlg_custom_br._parse_bitrate() == 115_200
+    finally:
+        dlg_custom_br.close()
 
     # Opening Settings directly with a raw USB bus:addr channel renders a human-readable SM2 label.
     dlg_raw = SettingsDialog(
@@ -412,6 +435,7 @@ def test_flash_dialog_transfer_rate_live_vbat_and_notifications(tmp_path: object
     from nulz.qt_ui.dialogs._flash_dialog_ops import handle_op_finished
     from nulz.qt_ui.dialogs._flash_dialog_ui import handle_progress
     from nulz.qt_ui.dialogs.flash_dialog import FlashDialog
+    from nulz.transport import default_transport_registry
 
     assert "flash_done" in audio.CUE_SPECS
     assert any(k == "flash_done" for k, _ in audio.CUE_LABELS)
@@ -430,13 +454,14 @@ def test_flash_dialog_transfer_rate_live_vbat_and_notifications(tmp_path: object
                 b"\xaa" * 64,
                 provider_id="fake_sm2_flash",
                 display_name="Fake SM2 Flash",
-                ecu_id="1ME3B",
-                rom_id="1ME3B",
-                mcu="SH7059",
+                ecu_id="TEST_ECU",
+                rom_id="TEST_ROM",
+                mcu="TEST_MCU",
                 block_size=32,
                 chunk_size=32,
                 battery_voltage=11.58,
             )
+            self.last_battery_voltage = 11.11
 
         def capabilities(self) -> FlashCapabilities:
             return FlashCapabilities(
@@ -465,7 +490,7 @@ def test_flash_dialog_transfer_rate_live_vbat_and_notifications(tmp_path: object
     )
     try:
         # 1. Phase-based transfer rate ignores preceding erase duration.
-        fake_now = [100.0]
+        fake_now = [85.0]
 
         def _fake_monotonic() -> float:
             return fake_now[0]
@@ -473,7 +498,6 @@ def test_flash_dialog_transfer_rate_live_vbat_and_notifications(tmp_path: object
         with mock.patch(
             "nulz.qt_ui.dialogs._flash_dialog_ui.time.monotonic", side_effect=_fake_monotonic
         ):
-            dlg._op_started_at = 85.0  # 15s spent in preflight/erasing
             handle_progress(
                 dlg,
                 FlashProgress(state="erasing", bytes_done=0, bytes_total=102_400),
@@ -547,7 +571,8 @@ def test_flash_dialog_transfer_rate_live_vbat_and_notifications(tmp_path: object
         assert "EEPROM Read complete" in events[2][0]
         assert "EEPROM Write failed" in events[3][0]
 
-        # 3. End-to-end live VBAT polling during EEPROM read updates badge via _probe_live_vbat.
+        # 3. End-to-end live VBAT polling during EEPROM read updates badge via _probe_live_vbat
+        #    and does not regress to stale provider.last_battery_voltage (11.11 V) during throttle.
         events.clear()
         eep_out = Path(str(tmp_path)) / "readback.eep"
         data = dlg.run_read_eeprom(eep_out)
@@ -558,3 +583,109 @@ def test_flash_dialog_transfer_rate_live_vbat_and_notifications(tmp_path: object
     finally:
         dlg.cleanup_signals()
         dlg.close()
+
+    # 4. FlashDialog connection summary formats raw SM2 channels cleanly and avoids "(Auto) (0)".
+    class _Sm2SummaryProv(_FakeEepProvider):
+        def capabilities(self) -> FlashCapabilities:
+            return FlashCapabilities(
+                supports_read=True,
+                supported_transports=("sm2",),
+            )
+
+    sm2_reg = FlashRegistry()
+    sm2_reg.register(_Sm2SummaryProv())
+    dlg_sm2 = FlashDialog(
+        sm2_reg,
+        transport_registry=default_transport_registry(),
+        default_transport_provider="sm2",
+        default_channel="128:1",
+    )
+    try:
+        assert "Scanmatik 2 / 2 Pro (USB 128:1)" in dlg_sm2.connection_summary_label.text()
+        assert "(128:1)" not in dlg_sm2.connection_summary_label.text()
+        dlg_sm2.sync_connection_settings(
+            provider_id="sm2",
+            interface="iso15765",
+            channel="0",
+            channel_label="Scanmatik 2 / 2 Pro (Auto)",
+        )
+        assert "Scanmatik 2 / 2 Pro (Auto)" in dlg_sm2.connection_summary_label.text()
+        assert "(0)" not in dlg_sm2.connection_summary_label.text()
+    finally:
+        dlg_sm2.cleanup_signals()
+        dlg_sm2.close()
+
+
+def test_live_connect_auto_uses_can_for_sm2_iso15765_and_surfaces_errors() -> None:
+    """Live connect maps SM2/J2534 iso15765 -> raw CAN and surfaces start errors via toast/cue."""
+    import types
+    from unittest import mock
+
+    from nulz.qt_ui._shell_sessions import _ShellSessionsMixin
+
+    started_calls: list[dict[str, object]] = []
+    toasts: list[str] = []
+    cues: list[str] = []
+
+    class _FakeCtrl:
+        def __init__(self, *, ok: bool, detail: str = "") -> None:
+            self._ok = ok
+            self.source_detail = detail
+
+        def start_pcan(self, channel: str, **kwargs: object) -> bool:
+            started_calls.append({"channel": channel, **kwargs})
+            return self._ok
+
+    class _FakeWin(_ShellSessionsMixin):
+        def __init__(self, provider: str, interface: str, *, ok: bool, detail: str = "") -> None:
+            self._transport_provider = provider
+            self._transport_interface = interface
+            self._channel = "128:1"
+            self._bitrate = 500_000
+            self._ack = True
+            self._transport_options: dict[str, object] = {"can_pins": "6/14"}
+            self.controller = _FakeCtrl(ok=ok, detail=detail)
+            self.toasts = types.SimpleNamespace(push=toasts.append)
+
+        def play_cue(self, cue: str) -> None:
+            cues.append(cue)
+
+    # 1. SM2 with iso15765 selected automatically opens raw CAN for live telemetry.
+    win_sm2: Any = _FakeWin("sm2", "iso15765", ok=True)
+    assert win_sm2._start_live_transport() is True
+    assert started_calls[-1]["interface"] == "can"
+    assert started_calls[-1]["provider_id"] == "sm2"
+    assert toasts == []
+    assert cues == []
+
+    # 2. Failed live connect (e.g. K-Line selected) surfaces a toast and error cue.
+    win_kline: Any = _FakeWin(
+        "sm2",
+        "iso14230",
+        ok=False,
+        detail="Interface 'iso14230' on provider 'sm2' does not support live CAN streaming",
+    )
+    assert win_kline._start_live_transport() is False
+    assert started_calls[-1]["interface"] == "iso14230"
+    assert len(toasts) == 1
+    assert "Connection failed:" in toasts[0]
+    assert "iso14230" in toasts[0]
+    assert cues == ["error"]
+
+    # 3. Async SourceStatus("error", ...) in controller pump emits an error notice.
+    from nulz.controller import DashboardController
+    from nulz.sources import SourceStatus
+
+    ctrl = DashboardController()
+    try:
+        with mock.patch.object(ctrl, "stop_recording"):
+            ctrl._pump_source_status(
+                SourceStatus("error", "SM2 USB disconnected"), 1.0, lambda: None
+            )
+        notices = ctrl.drain_notices()
+        assert any(
+            n.kind == "source" and n.severity == "error" and "SM2 USB disconnected" in n.detail
+            for n in notices
+        )
+    finally:
+        ctrl.close(timeout=1.0)
