@@ -6,7 +6,7 @@ import contextlib
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QEvent, QObject, QRect, QRectF, QSize, Qt
-from PySide6.QtGui import QColor, QHelpEvent, QIcon, QPainter, QPalette, QPen
+from PySide6.QtGui import QColor, QHelpEvent, QIcon, QPainter, QPainterPath, QPalette, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QStyleOptionComplex,
     QStyleOptionFrame,
     QStyleOptionSpinBox,
+    QStyleOptionTab,
     QStyleOptionToolButton,
     QToolButton,
     QToolTip,
@@ -275,6 +276,49 @@ class WorkbenchFusionStyle(QProxyStyle):
             QPalette.ColorRole.ButtonText,
         )
 
+    def _draw_workspace_tab_shape(self, opt: QStyleOptionTab, painter: QPainter) -> None:
+        is_dark = self._is_dark_palette(opt)
+        selected = bool(opt.state & QStyle.StateFlag.State_Selected)
+        hovered = bool(opt.state & QStyle.StateFlag.State_MouseOver)
+        rect = QRectF(opt.rect)
+        left = rect.left() + 0.5
+        right = rect.right() - 1.5
+        if selected:
+            fill = QColor("#000000" if is_dark else "#ffffff")
+            border = QColor("#444444" if is_dark else "#b8b8b8")
+            top = rect.top() + 0.5
+            bottom = rect.bottom()
+        else:
+            if is_dark:
+                fill = QColor("#141414" if hovered else "#000000")
+                border = QColor("#383838" if hovered else "#282828")
+            else:
+                fill = QColor("#f2f2f2" if hovered else "#ffffff")
+                border = QColor("#c0c0c0" if hovered else "#d0d0d0")
+            top = rect.top() + 2.5
+            bottom = rect.bottom() - 1.0
+        if right <= left or bottom <= top:
+            return
+        radius = min(3.0, (right - left) * 0.5, (bottom - top) * 0.5)
+        outline = QPainterPath()
+        outline.moveTo(left, bottom)
+        outline.lineTo(left, top + radius)
+        outline.quadTo(left, top, left + radius, top)
+        outline.lineTo(right - radius, top)
+        outline.quadTo(right, top, right, top + radius)
+        outline.lineTo(right, bottom)
+
+        fill_path = QPainterPath(outline)
+        fill_path.lineTo(left, bottom)
+        fill_path.closeSubpath()
+
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, on=True)
+        painter.fillPath(fill_path, fill)
+        painter.setPen(QPen(border, 1.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.FlatCap))
+        painter.drawPath(outline)
+        painter.restore()
+
     def drawControl(
         self,
         element: QStyle.ControlElement,
@@ -283,6 +327,14 @@ class WorkbenchFusionStyle(QProxyStyle):
         /,
         widget: QWidget | None = None,
     ) -> None:
+        if (
+            element == QStyle.ControlElement.CE_TabBarTabShape
+            and isinstance(option, QStyleOptionTab)
+            and widget is not None
+            and widget.objectName() == "WorkspaceQTabBar"
+        ):
+            self._draw_workspace_tab_shape(option, painter)
+            return
         if (
             element == QStyle.ControlElement.CE_ToolButtonLabel
             and isinstance(option, QStyleOptionToolButton)

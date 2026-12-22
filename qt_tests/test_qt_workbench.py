@@ -880,6 +880,33 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 self.assertLessEqual(abs(new_tab_left - last_tab_right), 24)
                 self.assertLess(new_tab_left + 100, bar_right)
 
+                # Active tab seamlessly merges into the canvas background while inactive tabs sit
+                # above the tab bar bottom hairline in both Dark and Day themes.
+                for theme_name, expected_active, expected_hairline in (
+                    ("dark", "#000000", "#282828"),
+                    ("day", "#ffffff", "#d0d0d0"),
+                ):
+                    win.apply_theme_name(theme_name, ui_scale=1.0, force=True)
+                    self.app.processEvents()
+                    t1_span = win.tab_bar.tab_rect_in_bar("t1")
+                    t2_span = win.tab_bar.tab_rect_in_bar("t2")
+                    assert t1_span is not None
+                    assert t2_span is not None
+                    tab_img = win.tab_bar.grab().toImage()
+                    dpr = tab_img.devicePixelRatio()
+                    y_bottom = tab_img.height() - 1
+                    y_mid = tab_img.height() // 2
+                    x_active = round(((t1_span[0] + t1_span[1]) / 2.0) * dpr)
+                    x_inactive = round(((t2_span[0] + t2_span[1]) / 2.0) * dpr)
+                    x_strip = round((win.tab_bar.new_tab_btn.geometry().right() + 12) * dpr)
+                    self.assertEqual(tab_img.pixelColor(x_strip, y_mid).name(), expected_active)
+                    self.assertEqual(tab_img.pixelColor(x_active, y_bottom).name(), expected_active)
+                    self.assertEqual(
+                        tab_img.pixelColor(x_inactive, y_bottom).name(), expected_hairline
+                    )
+                win.apply_theme_name("dark", ui_scale=1.0, force=True)
+                self.app.processEvents()
+
                 # Overflow case: many tabs keep '+' visible inside the tab bar.
                 many_tabs = tuple(
                     TabSpec(id=f"mt-{i}", name=f"Analysis Tab {i}") for i in range(18)
