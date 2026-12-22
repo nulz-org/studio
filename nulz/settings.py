@@ -1,9 +1,8 @@
-"""Persistent presentation and workbench settings of the telemetry dashboard.
+"""Persistent presentation, workbench, and adapter preference settings.
 
-The file holds operator presentation choices: the color theme, UI refresh rate,
-dock widths, recording flags, active workbench layout, and saved session
-presets. It never holds CAN connection parameters or anything that changes bus
-transport or transmit behavior.
+The file holds operator choices: color theme, UI refresh rate, dock widths,
+recording flags, active workbench layout, saved session presets, and structured
+adapter preferences under ``connection`` (excluding Vprog and demo flags).
 """
 
 from __future__ import annotations
@@ -323,7 +322,7 @@ def load(  # noqa: PLR0913
 
 
 def to_document(settings: Settings) -> dict[str, Any]:
-    """Serialize Settings to a v2 JSON dictionary without any CAN parameters."""
+    """Serialize Settings to a v2 JSON dictionary (never writing Vprog or demo flags)."""
     return {
         "version": SETTINGS_VERSION,
         "theme": normalize_theme(settings.theme),

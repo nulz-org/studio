@@ -209,17 +209,29 @@ def test_settings_dialog_sm2_discovery_and_session_only_options(tmp_path: Path) 
         )
         assert win._transport_provider == "sm2"
         assert win._transport_options == res.transport_options
-        # Controller is still on python-can until live SM2 starts: never pollute it with SM2 opts.
-        assert win.controller.transport_provider == "python-can"
-        assert win.controller.transport_options == {}
-        # When controller is already on sm2, option edits sync immediately.
-        win.controller.transport_provider = "sm2"
-        win._apply_settings_result(
-            res,
-            prev_demo=True,
-            prev_conn=("sm2", "can", "20:5", 500_000, False, ()),
-        )
+        # When live CAN is idle/demo, controller adapter config syncs immediately for MCP/diag.
+        assert win.controller.transport_provider == "sm2"
+        assert win.controller.pcan_channel == "20:5"
         assert win.controller.transport_options == res.transport_options
+        # Passive CAN menu item mirrors Settings polarity, persists via toggle_ack, hides on K-Line.
+        ack_act = win.menu_actions["conn.ack"]
+        assert "Passive CAN" in ack_act.text()
+        assert ack_act.isVisible() is True
+        assert ack_act.isChecked() is True
+        win.toggle_ack()
+        assert win._ack is True
+        assert ack_act.isChecked() is False
+        assert win.controller.settings.connection.listen_only is False
+        win.toggle_ack()
+        assert win._ack is False
+        assert ack_act.isChecked() is True
+        assert win.controller.settings.connection.listen_only is True
+        win._transport_interface = "iso14230"
+        win._sync_menu_states(force=True)
+        assert ack_act.isVisible() is False
+        win._transport_interface = "can"
+        win._sync_menu_states(force=True)
+        assert ack_act.isVisible() is True
         qt_bridge = QtWorkbenchBridge(win)
         qt_bridge.sync_source_mode(
             provider_id="python-can",
@@ -260,6 +272,9 @@ def test_settings_dialog_sm2_discovery_and_session_only_options(tmp_path: Path) 
             "termination_120_ohm": True,
             "kline_pins": "7",
         }
+        assert win2.controller.transport_provider == "sm2"
+        assert win2.controller.pcan_channel == "20:5"
+        assert win2.controller.transport_options == win2._transport_options
     finally:
         win2.close()
 
@@ -660,23 +675,35 @@ def test_live_connect_auto_uses_can_for_sm2_iso15765_and_surfaces_errors() -> No
     cues: list[str] = []
 
     class _FakeCtrl:
-        def __init__(self, *, ok: bool, detail: str = "") -> None:
+        def __init__(self, *, ok: bool, detail: str = "", active: bool = False) -> None:
             self._ok = ok
+            self._active = active
             self.source_detail = detail
+
+        def source_is_active(self) -> bool:
+            return self._active
 
         def start_pcan(self, channel: str, **kwargs: object) -> bool:
             started_calls.append({"channel": channel, **kwargs})
             return self._ok
 
     class _FakeWin(_ShellSessionsMixin):
-        def __init__(self, provider: str, interface: str, *, ok: bool, detail: str = "") -> None:
+        def __init__(
+            self,
+            provider: str,
+            interface: str,
+            *,
+            ok: bool,
+            detail: str = "",
+            active: bool = False,
+        ) -> None:
             self._transport_provider = provider
             self._transport_interface = interface
             self._channel = "128:1"
             self._bitrate = 500_000
             self._ack = True
             self._transport_options: dict[str, object] = {"can_pins": "6/14"}
-            self.controller = _FakeCtrl(ok=ok, detail=detail)
+            self.controller = _FakeCtrl(ok=ok, detail=detail, active=active)
             self.toasts = types.SimpleNamespace(
                 push=lambda msg, **kw: toasts.append((msg, kw)),
                 dismiss=dismissed.append,
@@ -719,8 +746,20 @@ def test_live_connect_auto_uses_can_for_sm2_iso15765_and_surfaces_errors() -> No
     assert opened_sections == ["connection"]
     assert cues == ["error"]
 
-    # 3. Async SourceStatus("error", ...) in controller pump emits an error notice.
+    # 2b. When a live source is already active, rejected start_pcan emits an error notice for
+    #     _pump_tick instead of showing a duplicate sync toast with stale source_detail.
+    win_active_reject: Any = _FakeWin(
+        "sm2", "iso14230", ok=False, detail="connected to old bus", active=True
+    )
+    assert win_active_reject._start_live_transport() is False
+    assert len(toasts) == 1
+    assert cues == ["error"]
+
+    # 3. Async SourceStatus("error", ...) emits an error notice; retired source errors are ignored
+    #    by the UI toast pump so stopping/switching adapters never leaves a stale error toast.
     from nulz.controller import DashboardController
+    from nulz.inbox import Notice
+    from nulz.qt_ui._shell_runtime import _ShellRuntimeMixin
     from nulz.sources import SourceStatus
 
     ctrl = DashboardController()
@@ -736,3 +775,112 @@ def test_live_connect_auto_uses_can_for_sm2_iso15765_and_surfaces_errors() -> No
         )
     finally:
         ctrl.close(timeout=1.0)
+
+    pump_toasts: list[str] = []
+    pump_cues: list[str] = []
+
+    class _FakePumpWin(_ShellRuntimeMixin):
+        def __init__(self, batch: tuple[Notice, ...]) -> None:
+            self.closed = False
+            self.controller = types.SimpleNamespace(
+                pump_step=lambda _budget: types.SimpleNamespace(notices=batch, more_work=False)
+            )
+            self.toasts = types.SimpleNamespace(push=lambda msg, **_kw: pump_toasts.append(msg))
+
+        def _show_connection_error_toast(self, detail: str, *, play_cue: bool = True) -> None:
+            pump_toasts.append(f"conn:{detail}:{play_cue}")
+            if play_cue:
+                pump_cues.append("error")
+
+        def play_cue(self, cue: str) -> None:
+            pump_cues.append(cue)
+
+    retired_notice = Notice(
+        id=1,
+        origin_sequence=1,
+        origin=None,
+        retired=True,
+        kind="source",
+        severity="error",
+        detail="old worker stopped",
+    )
+    active_notice = Notice(
+        id=2,
+        origin_sequence=2,
+        origin=None,
+        retired=False,
+        kind="source",
+        severity="error",
+        detail="adapter unplugged",
+    )
+    win_pump: Any = _FakePumpWin((retired_notice, active_notice))
+    win_pump._pump_tick()
+    assert pump_toasts == ["conn:adapter unplugged:False"]
+    assert pump_cues == ["error"]
+
+    # 4. _sync_source_badge only dismisses the connection error toast on a genuine transition
+    #    to source_state == "connected" (never while a dying worker is in "error" or steady-state
+    #    connected after a rejected transport switch).
+    badge_dismissals: list[str] = []
+
+    class _FakeBadgeLabel:
+        def __init__(self) -> None:
+            self._text = ""
+            self._tip = ""
+
+        def setText(self, text: str) -> None:
+            self._text = text
+
+        def toolTip(self) -> str:
+            return self._tip
+
+        def setToolTip(self, tip: str) -> None:
+            self._tip = tip
+
+    class _FakeBadgeWin(_ShellRuntimeMixin):
+        def __init__(self) -> None:
+            self._theme = types.SimpleNamespace(
+                amber="#f59e0b", green="#22c55e", red="#ef4444", text="#e5e7eb"
+            )
+            self._demo = False
+            self._ack = True
+            self._last_src_badge_html = ""
+            self._last_source_connected_ok = False
+            self.source_badge = _FakeBadgeLabel()
+            self.controller = types.SimpleNamespace(source_state="error", source_detail="unplugged")
+
+        def _dismiss_connection_error_toast(self) -> None:
+            badge_dismissals.append("dismiss")
+
+    bwin: Any = _FakeBadgeWin()
+    # Dying worker still alive (connected=True) but source_state=="error": keep error toast.
+    bwin._sync_source_badge(connected=True, in_replay=False, loading_replay=None)
+    assert badge_dismissals == []
+    # Transition to genuinely connected: dismiss stale error toast once.
+    bwin.controller.source_state = "connected"
+    bwin._sync_source_badge(connected=True, in_replay=False, loading_replay=None)
+    assert badge_dismissals == ["dismiss"]
+    # Steady-state connected (e.g. after rejected switch): do not dismiss on subsequent ticks.
+    bwin._sync_source_badge(connected=True, in_replay=False, loading_replay=None)
+    assert badge_dismissals == ["dismiss"]
+
+    # 5. DtcManagerDialog formats SM2 USB channels cleanly even without a cached channel_label.
+    from nulz.qt_ui.dialogs.dtc_manager_dialog import DtcManagerDialog
+
+    dtc_ctrl = DashboardController()
+    try:
+        dtc_dlg = DtcManagerDialog(
+            dtc_ctrl,
+            transport_registry=dtc_ctrl.transport_registry,
+            protocol_registry=dtc_ctrl.protocol_registry,
+            default_transport_provider="sm2",
+            default_interface="can",
+            default_channel="128:1",
+            default_bitrate=500_000,
+        )
+        try:
+            assert "Scanmatik 2 / 2 Pro (USB 128:1)" in dtc_dlg.adapter_label.text()
+        finally:
+            dtc_dlg.close()
+    finally:
+        dtc_ctrl.close(timeout=1.0)

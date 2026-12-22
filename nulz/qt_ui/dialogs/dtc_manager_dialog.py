@@ -54,6 +54,7 @@ from nulz.qt_ui.dialogs._dtc_dialog_ui import (
     render_freeze_frame,
     sync_dtc_controls,
 )
+from nulz.transport.sm2_defs import format_sm2_channel_label
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Mapping
@@ -238,7 +239,15 @@ class DtcManagerDialog(QDialog):
         if self._transport_registry is None:
             self.adapter_label.setText("")
             return
-        ch_disp = self._channel_label or self._channel or "(not selected)"
+        ch_disp = (
+            self._channel_label
+            or (
+                format_sm2_channel_label(self._channel)
+                if (self._transport_provider == "sm2" and self._channel)
+                else self._channel
+            )
+            or "(not selected)"
+        )
         proto = (
             f"{self._transport_provider}/{self._transport_interface}"
             if self._transport_interface

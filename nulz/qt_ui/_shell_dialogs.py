@@ -43,10 +43,6 @@ class _ShellDialogsMixin:
         self._transport_provider = res.provider_id
         self._transport_interface = res.interface
         self._transport_options = dict(res.transport_options)
-        if (
-            self.controller.transport_provider or ""
-        ).strip().lower() == res.provider_id.strip().lower():
-            self.controller.transport_options = dict(self._transport_options)
         self._channel = res.channel
         if res.channel_label:
             if res.provider_id in {"j2534", "sm2"}:
@@ -115,6 +111,8 @@ class _ShellDialogsMixin:
             self.fps_overlay.reposition()
 
         self._reconnect_after_settings_change(prev_demo=prev_demo, prev_conn=prev_conn)
+        self._sync_controller_adapter_config()
+        self._sync_menu_states(force=True)
         scale_pct = round(res.ui_scale * 100)
         self.toasts.push(
             f"Settings updated \u00b7 {res.theme.title()} {scale_pct}% "
