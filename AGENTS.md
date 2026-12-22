@@ -60,6 +60,7 @@ When updating any `nulz/requirements-*.txt` file, regenerate all four lock files
 ## Code Style & Git Conventions
 
 - All repository code, docstrings, comments, documentation, and commit messages are written in clean, neutral, professional English.
+- Never commit or push directly to `master` (`master` is branch-protected). Always create a dedicated branch (for example, `feat/...`, `fix/...`, `chore/...`) and merge changes via a pull request.
 - Use Conventional Commits: `type(scope): concise present-tense description` (for example, `feat(plugins): add catalog SHA-256 verification`, `fix(rom): preserve mirror parity on undo`, `docs(architecture): document flash preflight states`).
 - Do not include AI, model, or tool attribution trailers or footers in commits, code, or documentation.
 - Keep pull requests and commits focused on a single coherent subsystem, with targeted tests covering new behavior and edge cases.
