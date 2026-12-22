@@ -33,6 +33,7 @@ from nulz.transport.sm2_defs import (
     SM2_USB_VID,
     _load_sm2,
     _resolve_sm2_protocol,
+    format_sm2_channel_label,
     parse_sm2_can_pins,
     parse_sm2_channel,
     parse_sm2_kline_pins,
@@ -148,10 +149,9 @@ class Sm2Transport(TransportProvider):
             addr_val = getattr(dev, "address", None)
             if bus_val is not None and addr_val is not None:
                 channel = f"{int(bus_val)}:{int(addr_val)}"
-                label = f"sm2: Scanmatik 2 Pro ({channel})"
             else:
                 channel = str(idx)
-                label = f"sm2: Scanmatik 2 Pro #{idx}"
+            label = f"sm2: {format_sm2_channel_label(channel)}"
             vid = int(getattr(dev, "idVendor", SM2_USB_VID) or SM2_USB_VID)
             pid = int(getattr(dev, "idProduct", SM2_USB_PID) or SM2_USB_PID)
             found.append(
@@ -207,6 +207,7 @@ __all__ = [
     "SM2_USB_VID",
     "Sm2Connection",
     "Sm2Transport",
+    "format_sm2_channel_label",
     "parse_sm2_can_pins",
     "parse_sm2_channel",
     "parse_sm2_kline_pins",

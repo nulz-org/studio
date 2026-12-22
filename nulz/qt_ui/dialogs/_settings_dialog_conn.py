@@ -1,0 +1,289 @@
+"""Connection-tab helpers for SettingsDialog: protocols, bitrates, labels, and provider options."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
+from PySide6.QtCore import QSignalBlocker
+from PySide6.QtWidgets import QCheckBox, QComboBox, QFormLayout, QLineEdit, QWidget
+
+from nulz.model import DEFAULT_BITRATE
+from nulz.transport import DiscoveredDevice, format_sm2_channel_label
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+    from nulz.qt_ui.dialogs.settings_dialog import SettingsDialog
+
+CAN_BITRATE_OPTIONS: tuple[tuple[str, int], ...] = (
+    ("500 kbit/s (Standard CAN)", 500_000),
+    ("250 kbit/s (CAN)", 250_000),
+    ("125 kbit/s (CAN)", 125_000),
+    ("1000 kbit/s (CAN)", 1_000_000),
+)
+
+KLINE_BAUDRATE_OPTIONS: tuple[tuple[str, int], ...] = (
+    ("10400 baud (ISO 9141 / KWP2000)", 10_400),
+    ("9600 baud (K-Line)", 9_600),
+    ("4800 baud (SSM K-Line)", 4_800),
+    ("38400 baud (K-Line High)", 38_400),
+    ("57600 baud (K-Line High)", 57_600),
+)
+
+BITRATE_OPTIONS: tuple[tuple[str, int], ...] = (
+    *CAN_BITRATE_OPTIONS,
+    *KLINE_BAUDRATE_OPTIONS,
+)
+
+PROTOCOL_DISPLAY_LABELS: dict[str, str] = {
+    "can": "CAN (Raw CAN / Live)",
+    "iso15765": "ISO 15765 (CAN ISO-TP)",
+    "iso9141": "ISO 9141 (K-Line 5-baud)",
+    "iso14230": "ISO 14230 (KWP2000 K-Line)",
+    "kline": "K-LINE (Serial K-Line)",
+}
+
+_KLINE_INTERFACES: frozenset[str] = frozenset({"iso9141", "iso14230", "kline"})
+_CORE_CONN_OPTION_KEYS: frozenset[str] = frozenset({"interface", "channel", "bitrate"})
+
+
+def format_interface_label(provider_id: str, iface: str) -> str:
+    """Return user-facing combo label for a transport interface/protocol."""
+    pid = (provider_id or "").strip().lower()
+    norm = (iface or "").strip().lower()
+    if pid == "python-can":
+        return iface
+    return PROTOCOL_DISPLAY_LABELS.get(norm, norm.upper() if norm else iface)
+
+
+def is_kline_mode(provider_id: str, iface: str) -> bool:
+    """Return True when ``(provider_id, iface)`` selects a K-Line protocol."""
+    return (provider_id or "").strip().lower() == "serial-kline" or (
+        iface or ""
+    ).strip().lower() in _KLINE_INTERFACES
+
+
+def _display_label_for_device(dev: DiscoveredDevice) -> str:
+    """Return the user-facing combo label for a discovered adapter."""
+    iface = (dev.interface or "").strip().lower()
+    pid = (dev.provider_id or "").strip().lower()
+    if iface == "gs_usb":
+        raw = str(dev.label or "").strip()
+        prefix = f"{dev.interface}: "
+        if raw.lower().startswith(prefix.lower()):
+            raw = raw[len(prefix) :].strip()
+        if raw:
+            return raw
+    if pid == "j2534":
+        raw = str(dev.label or "").strip()
+        if raw.lower().startswith("j2534: "):
+            raw = raw[7:].strip()
+        if raw:
+            return raw
+    if pid == "sm2":
+        raw = str(dev.label or "").strip()
+        if raw.lower().startswith("sm2: "):
+            raw = raw[5:].strip()
+        if raw:
+            return raw
+        return format_sm2_channel_label(dev.channel)
+    return dev.channel
+
+
+def make_sm2_channel_device(
+    channel: str,
+    *,
+    interface: str = "can",
+    channel_label: str = "",
+) -> tuple[str, DiscoveredDevice]:
+    """Create a human-readable ``(label, DiscoveredDevice)`` pair for an SM2 channel."""
+    ch = str(channel or "0").strip() or "0"
+    friendly = channel_label.strip() or format_sm2_channel_label(ch)
+    iface = (interface or "can").strip().lower() or "can"
+    dev = DiscoveredDevice(
+        provider_id="sm2",
+        interface=iface,
+        channel=ch,
+        label=f"sm2: {friendly}",
+        protocol_hint=iface,
+    )
+    return friendly, dev
+
+
+def init_channel_combo(
+    dlg: SettingsDialog,
+    *,
+    init_prov: str,
+    init_iface: str,
+    channel: str,
+    channel_label: str,
+) -> None:
+    """Populate initial channel text or discovered-device item in ``channel_combo``."""
+    if init_prov == "sm2" and channel:
+        friendly_ch, init_dev = make_sm2_channel_device(
+            channel,
+            interface=init_iface or "can",
+            channel_label=channel_label,
+        )
+        dlg.channel_combo.addItem(friendly_ch, init_dev)
+        idx_init = dlg.channel_combo.count() - 1
+        dlg.channel_combo.setItemData(idx_init, channel, role=3)
+        dlg.channel_combo.setCurrentIndex(idx_init)
+        return
+    friendly_ch = channel_label.strip() if (init_iface == "gs_usb" or init_prov == "j2534") else ""
+    if channel and friendly_ch and friendly_ch != channel:
+        lbl_prefix = "J2534" if init_prov == "j2534" else "gs_usb"
+        init_dev = DiscoveredDevice(
+            provider_id=init_prov,
+            interface=init_iface or "can",
+            channel=channel,
+            label=f"{lbl_prefix}: {friendly_ch}",
+            protocol_hint=init_iface or "can",
+        )
+        dlg.channel_combo.addItem(friendly_ch, init_dev)
+        idx_init = dlg.channel_combo.count() - 1
+        dlg.channel_combo.setItemData(idx_init, channel, role=3)
+        dlg.channel_combo.setCurrentIndex(idx_init)
+        return
+    if channel and dlg.channel_combo.findText(channel) < 0:
+        dlg.channel_combo.addItem(channel)
+    dlg.channel_combo.setCurrentText(channel)
+
+
+def sync_bitrate_options_ui(
+    dlg: SettingsDialog,
+    *,
+    preferred_bitrate: int | None = None,
+) -> None:
+    """Populate ``bitrate_combo`` with CAN or K-Line rates matching the active protocol."""
+    pid = dlg._selected_provider_id()  # noqa: SLF001
+    iface = dlg._selected_interface_id()  # noqa: SLF001
+    kline = is_kline_mode(pid, iface)
+    options = KLINE_BAUDRATE_OPTIONS if kline else CAN_BITRATE_OPTIONS
+    default_rate = 10_400 if kline else DEFAULT_BITRATE
+
+    cur_rate: int | None = preferred_bitrate
+    if cur_rate is None:
+        try:
+            cur_rate = dlg._parse_bitrate()  # noqa: SLF001
+        except ValueError:
+            cur_rate = None
+
+    if cur_rate is not None:
+        rate_matches_mode = (cur_rate < 100_000) if kline else (cur_rate >= 50_000)
+        target_rate = cur_rate if rate_matches_mode else default_rate
+    else:
+        target_rate = default_rate
+
+    with QSignalBlocker(dlg.bitrate_combo):
+        dlg.bitrate_combo.clear()
+        matched_idx = -1
+        for idx, (blbl, bval) in enumerate(options):
+            dlg.bitrate_combo.addItem(blbl, bval)
+            if bval == target_rate:
+                matched_idx = idx
+        if matched_idx >= 0:
+            dlg.bitrate_combo.setCurrentIndex(matched_idx)
+        else:
+            dlg.bitrate_combo.setCurrentText(str(target_rate))
+
+
+def _sync_sm2_termination_state(dlg: SettingsDialog) -> None:
+    pins_w = dlg._provider_option_widgets.get("can_pins")  # noqa: SLF001
+    term_w = dlg._provider_option_widgets.get("termination_120_ohm")  # noqa: SLF001
+    if not isinstance(pins_w, QComboBox) or not isinstance(term_w, QCheckBox):
+        return
+    is_6_14 = str(pins_w.currentData() or pins_w.currentText()).strip() == "6/14"
+    if not is_6_14:
+        term_w.setChecked(False)
+    term_w.setEnabled(is_6_14)
+
+
+def _insert_provider_option_row(
+    dlg: SettingsDialog,
+    form: QFormLayout,
+    row_idx: int,
+    spec: Any,  # noqa: ANN401
+    val: Any,  # noqa: ANN401
+) -> None:
+    parent = dlg._conn_tab  # noqa: SLF001
+    if spec.option_type == "choice":
+        cb = QComboBox(parent)
+        matched = 0
+        for idx, (clbl, cval) in enumerate(spec.choices):
+            cb.addItem(clbl, cval)
+            if cval == val or str(cval) == str(val):
+                matched = idx
+        cb.setCurrentIndex(matched)
+        widget: QWidget = cb
+        row_label = f"{spec.label}:"
+    elif spec.option_type == "bool":
+        chk = QCheckBox(spec.label, parent)
+        chk.setChecked(bool(val))
+        widget = chk
+        row_label = ""
+    else:
+        le = QLineEdit(str(val if val is not None else ""), parent)
+        if spec.placeholder:
+            le.setPlaceholderText(spec.placeholder)
+        widget = le
+        row_label = f"{spec.label}:"
+    if spec.description:
+        widget.setToolTip(spec.description)
+    dlg._provider_option_widgets[spec.key] = widget  # noqa: SLF001
+    dlg._provider_option_rows.append(widget)  # noqa: SLF001
+    form.insertRow(row_idx, row_label, widget)
+
+
+def sync_provider_options_ui(
+    dlg: SettingsDialog,
+    *,
+    initial_options: Mapping[str, Any] | None = None,
+) -> None:
+    """Populate session-only provider-specific option rows inline in the Connection form."""
+    form = dlg._conn_form  # noqa: SLF001
+    for prev_w in dlg._provider_option_rows:  # noqa: SLF001
+        form.removeRow(prev_w)
+    dlg._provider_option_rows.clear()  # noqa: SLF001
+    dlg._provider_option_widgets.clear()  # noqa: SLF001
+
+    pid = dlg._selected_provider_id()  # noqa: SLF001
+    try:
+        prov = dlg._transport_registry.get(pid)  # noqa: SLF001
+        specs = tuple(s for s in prov.option_specs() if s.key not in _CORE_CONN_OPTION_KEYS)
+    except KeyError:
+        specs = ()
+
+    if not specs or pid == "serial-kline":
+        return
+
+    pos = form.getWidgetPosition(dlg.conn_capability_label)
+    anchor_row = int(pos[0]) if isinstance(pos, tuple) and pos else -1
+    insert_at = anchor_row + 1 if anchor_row >= 0 else form.rowCount()
+    opts = dict(initial_options or {})
+    for offset, spec in enumerate(specs):
+        _insert_provider_option_row(
+            dlg, form, insert_at + offset, spec, opts.get(spec.key, spec.default)
+        )
+
+    if pid == "sm2":
+        pins_w = dlg._provider_option_widgets.get("can_pins")  # noqa: SLF001
+        if isinstance(pins_w, QComboBox):
+            pins_w.currentIndexChanged.connect(lambda _idx=0: _sync_sm2_termination_state(dlg))
+        _sync_sm2_termination_state(dlg)
+
+
+def collect_provider_options(dlg: SettingsDialog) -> dict[str, Any]:
+    """Read current session-only provider-specific option values (never persisted)."""
+    out: dict[str, Any] = {}
+    for key, widget in dlg._provider_option_widgets.items():  # noqa: SLF001
+        if isinstance(widget, QComboBox):
+            data = widget.currentData()
+            out[key] = data if data is not None else widget.currentText().strip()
+        elif isinstance(widget, QCheckBox):
+            out[key] = bool(widget.isChecked())
+        elif isinstance(widget, QLineEdit):
+            text = widget.text().strip()
+            if text:
+                out[key] = text
+    return out

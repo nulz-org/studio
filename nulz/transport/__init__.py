@@ -115,6 +115,7 @@ from nulz.transport.sm2 import (
     SM2_USB_VID,
     Sm2Connection,
     Sm2Transport,
+    format_sm2_channel_label,
 )
 
 
@@ -224,6 +225,7 @@ __all__ = [
     "encode_flow_control",
     "encode_single_frame",
     "find_j2534_bridge_x86",
+    "format_sm2_channel_label",
     "is_transient_pcan_error",
     "parse_flow_control",
     "parse_st_min",

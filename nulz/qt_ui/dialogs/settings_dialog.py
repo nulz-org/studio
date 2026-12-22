@@ -39,6 +39,9 @@ from nulz.qt_ui.dialogs._settings_dialog_pages import (
     build_recording_page,
     build_updates_page,
     collect_provider_options,
+    format_interface_label,
+    make_sm2_channel_device,
+    sync_bitrate_options_ui,
     sync_provider_options_ui,
 )
 from nulz.settings import (
@@ -58,6 +61,7 @@ from nulz.transport import (
     DiscoveredDevice,
     TransportRegistry,
     default_transport_registry,
+    format_sm2_channel_label,
 )
 from nulz.transport.python_can import _INTERFACE_DEFAULT_CHANNELS
 
@@ -388,6 +392,18 @@ class SettingsDialog(QDialog):
         val = self.provider_combo.currentData()
         return str(val).strip().lower() if val else "python-can"
 
+    def _selected_interface_id(self) -> str:
+        idx = self.interface_combo.currentIndex()
+        if not self.interface_combo.isEditable():
+            data = self.interface_combo.itemData(idx) if idx >= 0 else None
+            if data:
+                return str(data).strip().lower()
+        elif idx >= 0 and self.interface_combo.itemText(idx) == self.interface_combo.currentText():
+            data = self.interface_combo.itemData(idx)
+            if data:
+                return str(data).strip().lower()
+        return self.interface_combo.currentText().strip().lower()
+
     def _current_channel_item_data(self) -> object:
         cur_idx = self.channel_combo.currentIndex()
         if (
@@ -418,7 +434,7 @@ class SettingsDialog(QDialog):
 
     def _sync_connection_mode_ui(self) -> None:
         pid = self._selected_provider_id()
-        iface = self.interface_combo.currentText().strip().lower()
+        iface = self._selected_interface_id()
         self.browse_dll_btn.setVisible(pid == "j2534")
         le = self.channel_combo.lineEdit()
         if le is not None:
@@ -452,7 +468,7 @@ class SettingsDialog(QDialog):
     def _populate_interfaces_for_provider(self, *, preferred_interface: str = "") -> None:
         pid = self._selected_provider_id()
         pref = preferred_interface.strip().lower()
-        prev_text = (pref or self.interface_combo.currentText()).strip().lower()
+        prev_id = pref or self._selected_interface_id()
         with QSignalBlocker(self.interface_combo):
             self.interface_combo.setEditable(pid == "python-can")
             self.interface_combo.clear()
@@ -462,9 +478,10 @@ class SettingsDialog(QDialog):
             except KeyError:
                 ifaces = ("pcan",)
             for name in ifaces:
-                self.interface_combo.addItem(name, name)
-            if prev_text and prev_text in ifaces:
-                self.interface_combo.setCurrentText(prev_text)
+                self.interface_combo.addItem(format_interface_label(pid, name), name)
+            matched_idx = self.interface_combo.findData(prev_id) if prev_id else -1
+            if matched_idx >= 0:
+                self.interface_combo.setCurrentIndex(matched_idx)
             elif pref and pid == "python-can":
                 # Preserve custom python-can backend names (e.g. ixxat, canalystii) across reopen,
                 # without carrying another provider's interface across provider switches.
@@ -473,27 +490,11 @@ class SettingsDialog(QDialog):
             elif ifaces:
                 self.interface_combo.setCurrentIndex(0)
 
-    def _sync_j2534_default_bitrate(self, iface: str) -> None:
-        try:
-            cur_br = self._parse_bitrate()
-        except ValueError:
-            cur_br = DEFAULT_BITRATE
-        if iface in {"iso9141", "iso14230"} and cur_br >= 50_000:
-            idx_10400 = self.bitrate_combo.findData(10_400)
-            if idx_10400 >= 0:
-                self.bitrate_combo.setCurrentIndex(idx_10400)
-        elif iface in {"can", "iso15765"} and cur_br < 50_000:
-            idx_500k = self.bitrate_combo.findData(DEFAULT_BITRATE)
-            if idx_500k >= 0:
-                self.bitrate_combo.setCurrentIndex(idx_500k)
-
-    def _on_interface_changed(self, text: str) -> None:
+    def _on_interface_changed(self, _text: str = "") -> None:
         self._sync_connection_mode_ui()
+        sync_bitrate_options_ui(self)
         pid = self._selected_provider_id()
-        iface = text.strip().lower()
-        if pid in {"j2534", "sm2"}:
-            self._sync_j2534_default_bitrate(iface)
-            return
+        iface = self._selected_interface_id()
         if pid != "python-can":
             return
         default_ch = _INTERFACE_DEFAULT_CHANNELS.get(iface)
@@ -524,25 +525,16 @@ class SettingsDialog(QDialog):
         self._populate_interfaces_for_provider()
         with QSignalBlocker(self.channel_combo):
             self.channel_combo.clear()
-            self.channel_combo.setCurrentText("")
-        if pid == "serial-kline":
-            idx_10400 = self.bitrate_combo.findData(10_400)
-            if idx_10400 >= 0:
-                self.bitrate_combo.setCurrentIndex(idx_10400)
-        elif pid in {"j2534", "sm2"}:
-            self._sync_j2534_default_bitrate(self.interface_combo.currentText().strip().lower())
             if pid == "sm2":
-                with QSignalBlocker(self.channel_combo):
-                    self.channel_combo.setCurrentText("0")
-        elif pid == "python-can":
-            try:
-                cur_br = self._parse_bitrate()
-            except ValueError:
-                cur_br = DEFAULT_BITRATE
-            if cur_br < 50_000:
-                idx_500k = self.bitrate_combo.findData(DEFAULT_BITRATE)
-                if idx_500k >= 0:
-                    self.bitrate_combo.setCurrentIndex(idx_500k)
+                friendly, sm2_dev = make_sm2_channel_device(
+                    "0", interface=self._selected_interface_id()
+                )
+                self.channel_combo.addItem(friendly, sm2_dev)
+                self.channel_combo.setItemData(0, "0", role=3)
+                self.channel_combo.setCurrentIndex(0)
+            else:
+                self.channel_combo.setCurrentText("")
+        sync_bitrate_options_ui(self)
         self.scan_status_label.hide()
         self._sync_connection_mode_ui()
         sync_provider_options_ui(self)
@@ -619,7 +611,7 @@ class SettingsDialog(QDialog):
         pid = self._selected_provider_id()
         if dev.provider_id != pid:
             return
-        if pid in {"j2534", "sm2"} and self.interface_combo.currentText().strip().lower():
+        if pid in {"j2534", "sm2"} and self._selected_interface_id():
             self._sync_connection_mode_ui()
             return
         try:
@@ -629,8 +621,13 @@ class SettingsDialog(QDialog):
             supported = ()
         if not supported or dev.interface in supported or pid == "python-can":
             with QSignalBlocker(self.interface_combo):
-                self.interface_combo.setCurrentText(dev.interface)
+                idx_iface = self.interface_combo.findData(dev.interface)
+                if idx_iface >= 0:
+                    self.interface_combo.setCurrentIndex(idx_iface)
+                else:
+                    self.interface_combo.setCurrentText(dev.interface)
             self._sync_connection_mode_ui()
+            sync_bitrate_options_ui(self)
 
     def _parse_bitrate(self) -> int:
         idx = self.bitrate_combo.currentIndex()
@@ -677,7 +674,7 @@ class SettingsDialog(QDialog):
             self._show_section_error(self._conn_tab_index, str(error), self.bitrate_combo)
             return None
         provider_id = self._selected_provider_id()
-        interface = self.interface_combo.currentText().strip().lower() or (
+        interface = self._selected_interface_id() or (
             "pcan"
             if provider_id == "python-can"
             else ("kline" if provider_id == "serial-kline" else "can")
@@ -702,12 +699,13 @@ class SettingsDialog(QDialog):
             channel_label = _display_label_for_device(cur_ch_data)
         else:
             channel = self.channel_combo.currentText().strip()
-            channel_label = ""
+            channel_label = format_sm2_channel_label(channel) if provider_id == "sm2" else ""
         if not channel:
             if provider_id == "python-can":
                 channel = _INTERFACE_DEFAULT_CHANNELS.get(interface, "")
             elif provider_id == "sm2":
                 channel = "0"
+                channel_label = format_sm2_channel_label(channel)
             if not channel and not self.demo_check.isChecked():
                 self._show_section_error(
                     self._conn_tab_index,
