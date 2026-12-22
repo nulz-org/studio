@@ -542,6 +542,7 @@ def normalize_hero(
 
 _FORBIDDEN_CONNECTION_OPTION_SUBSTRINGS: tuple[str, ...] = (
     "vprog",
+    "prog_voltage",
     "programming_voltage",
 )
 
@@ -568,6 +569,7 @@ def normalize_connection_options(raw: object) -> dict[str, Any]:
         if (
             not key
             or "\x00" in key
+            or low == "demo"
             or any(tok in low for tok in _FORBIDDEN_CONNECTION_OPTION_SUBSTRINGS)
         ):
             continue

@@ -789,7 +789,7 @@ def test_sm2_29bit_isotp_shared_device_cleanup_and_mcp_connect_sync() -> None:
         failed_shared.open()
     assert shared_dev.disable_can_calls == [0]
 
-    # MCP _execute_can_connect preserves options on same-provider reconnect,
+    # MCP _execute_can_connect preserves options on same-provider connect and reconnect,
     # drops them when switching providers, and syncs transport_options to the bridge.
     start_calls: list[dict[str, Any]] = []
     sync_calls: list[dict[str, Any]] = []
@@ -826,6 +826,28 @@ def test_sm2_29bit_isotp_shared_device_cleanup_and_mcp_connect_sync() -> None:
             return True
 
     bridge = _FakeBridge(_FakeCtrl())
+    connect_same_params = _ValidatedConnectParams(
+        action="connect",
+        is_reconnect=False,
+        provider_id="sm2",
+        interface="can",
+        channel="20:5",
+        listen_only=True,
+        hw_listen_only=True,
+        can_id=None,
+        eff_bitrate=500_000,
+        bitrate_val=500_000,
+    )
+    _execute_can_connect(cast("Any", bridge), connect_same_params, [])
+    assert start_calls[-1]["transport_options"] == {
+        "can_pins": "3/11",
+        "termination_120_ohm": False,
+    }
+    assert sync_calls[-1]["transport_options"] == {
+        "can_pins": "3/11",
+        "termination_120_ohm": False,
+    }
+
     same_params = _ValidatedConnectParams(
         action="reconnect",
         is_reconnect=True,
@@ -849,8 +871,8 @@ def test_sm2_29bit_isotp_shared_device_cleanup_and_mcp_connect_sync() -> None:
     }
 
     switch_params = _ValidatedConnectParams(
-        action="reconnect",
-        is_reconnect=True,
+        action="connect",
+        is_reconnect=False,
         provider_id="python-can",
         interface="pcan",
         channel="PCAN_USBBUS1",

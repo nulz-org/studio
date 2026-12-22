@@ -188,6 +188,21 @@ class DashboardMainWindow(
         if not plan.listen_only:
             self._ack = not bool(saved_conn.listen_only)
 
+    def _sync_controller_adapter_config(self) -> None:
+        """Keep controller adapter metadata aligned with UI settings when live CAN is idle."""
+        live_can_active = bool(
+            self.controller.source_is_active()
+            and not self.controller.demo_source
+            and self.controller.player is None
+        )
+        if live_can_active:
+            return
+        self.controller.transport_provider = self._transport_provider
+        self.controller.transport_interface = self._transport_interface
+        self.controller.pcan_channel = self._channel
+        self.controller.bitrate = int(self._bitrate)
+        self.controller.transport_options = dict(self._transport_options)
+
     def _init_connection_and_controller(
         self,
         plan: LaunchDashboard,
@@ -267,6 +282,7 @@ class DashboardMainWindow(
             self._get_plugin_settings,
             self._set_plugin_settings,
         )
+        self._sync_controller_adapter_config()
 
     def _init_registries(  # noqa: PLR0913
         self,
@@ -352,6 +368,7 @@ class DashboardMainWindow(
         self._cached_colors_key: tuple[object, ...] | None = None
         self._last_icon_sig: tuple[object, ...] | None = None
         self._last_src_badge_html: str = ""
+        self._last_source_connected_ok: bool = False
         self._last_clock_text: tuple[str, str] = ("", "")
         self._last_dock_refresh_mono: float = 0.0
         self.audio = AudioCuePlayer(

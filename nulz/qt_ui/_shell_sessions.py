@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import shutil
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -291,7 +292,9 @@ class _ShellSessionsMixin:
         if callable(dismiss_fn):
             dismiss_fn(_CONN_ERROR_TOAST_KEY)
 
-    def _show_connection_error_toast(self: DashboardMainWindow, detail: str) -> None:
+    def _show_connection_error_toast(
+        self: DashboardMainWindow, detail: str, *, play_cue: bool = True
+    ) -> None:
         msg = (detail or "").strip() or "Unable to start live CAN connection"
         if not msg.lower().startswith("connection failed"):
             msg = f"Connection failed: {msg}"
@@ -303,7 +306,8 @@ class _ShellSessionsMixin:
             on_action=self._open_connection_settings_from_toast,
             dismiss_on_action=True,
         )
-        self.play_cue("error")
+        if play_cue:
+            self.play_cue("error")
 
     def _effective_live_interface(self: DashboardMainWindow) -> str:
         pid = (self._transport_provider or "").strip().lower()
@@ -313,6 +317,15 @@ class _ShellSessionsMixin:
         if pid in {"sm2", "j2534"} and iface == "iso15765":
             return "can"
         return self._transport_interface
+
+    @property
+    def live_can_mode_selected(self: DashboardMainWindow) -> bool:
+        """Return True when the configured adapter/protocol supports live CAN telemetry."""
+        ok, _err, _np, _ni = self.controller.validate_live_can_transport(
+            self._transport_provider,
+            self._effective_live_interface(),
+        )
+        return ok
 
     def _start_live_transport(self: DashboardMainWindow) -> bool:
         self._dismiss_connection_error_toast()
@@ -324,7 +337,7 @@ class _ShellSessionsMixin:
             bitrate=self._bitrate,
             transport_options=dict(self._transport_options),
         )
-        if not ok:
+        if not ok and not self.controller.source_is_active():
             self._show_connection_error_toast(self.controller.source_detail)
         return ok
 
@@ -343,11 +356,18 @@ class _ShellSessionsMixin:
             self._start_live_transport()
 
     def toggle_ack(self: DashboardMainWindow) -> None:
-        if self._flashing_active:
+        if self._flashing_active or not self.live_can_mode_selected:
             return
         self._ack = not self._ack
+        self.controller.store_settings(
+            connection=replace(
+                self.controller.settings.connection,
+                listen_only=not self._ack,
+            )
+        )
         if self.controller.source_is_active() and not self._demo and self.controller.player is None:
             self._start_live_transport()
+        self._sync_menu_states(force=True)
 
     def toggle_demo(self: DashboardMainWindow) -> None:
         if self._flashing_active:

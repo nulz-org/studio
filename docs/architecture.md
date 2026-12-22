@@ -96,7 +96,7 @@ Automotive bus interaction and ECU reprogramming carry physical risk. `nulz` enf
 Structured user adapter preferences (`provider_id`, `interface`, `channel`, `channel_label`, `bitrate`, `listen_only`, and non-Vprog adapter `options` such as pin pairs or 120-ohm termination) are persisted under the nested `connection` object in `settings.json`.
 
 `nulz/settings.py` defines `FORBIDDEN_PERSISTED_KEYS` for top-level document hygiene and MCP safety:
-`channel`, `can_id`, `bitrate`, `ack`, `listen_only`, `demo`, `auto`, `autostart`, `trc`, `replay`, `profile`, `tick_divisor`, `schema`, `watch_catalog`, `configurations`, `transport`, `provider`, `provider_id`, `interface`, `j2534_dll`, `serial_port`, `baudrate`, `external_sensors`, `transport_options`, `can_pins`, `termination_120_ohm`, `kline_pins`, `vprog`.
+`channel`, `can_id`, `bitrate`, `ack`, `listen_only`, `demo`, `auto`, `autostart`, `trc`, `replay`, `profile`, `tick_divisor`, `schema`, `configurations`, `transport`, `provider`, `provider_id`, `interface`, `j2534_dll`, `serial_port`, `baudrate`, `external_sensors`, `transport_options`, `can_pins`, `termination_120_ohm`, `kline_pins`, `vprog`.
 
 These flat keys are stripped from top-level `settings.json` and rejected by presentation-only UI MCP tools (`update_ui_settings` cannot mutate live bus configuration outside `control_can_connection`). Hardware programming voltage (`vprog` / `programming_voltage`) and `demo` flags are never persisted anywhere in `settings.json`, including inside `connection.options`.
 

@@ -276,7 +276,7 @@ def _build_ecu_menu(window: DashboardMainWindow) -> QMenu:
         window,
         adapter_menu,
         "conn.ack",
-        "ACK \u00b7 Active Acknowledgement",
+        "Passive CAN Mode (Listen-Only)",
         window.toggle_ack,
         checkable=True,
     )
@@ -656,9 +656,15 @@ def _apply_menu_action_states(  # noqa: PLR0913
     _set_action_text(actions, "conn.connect", "Disconnect" if connected else "Connect")
     _set_action_enabled(actions, "conn.connect", val=not in_replay and not flashing)
     _set_action_enabled(actions, "conn.settings", val=not flashing)
-    _set_action_checked(actions, "conn.ack", val=window.ack_enabled)
+    live_can = window.live_can_mode_selected
+    ack_act = actions.get("conn.ack")
+    if ack_act is not None and ack_act.isVisible() != live_can:
+        ack_act.setVisible(live_can)
+    _set_action_checked(actions, "conn.ack", val=not window.ack_enabled)
     _set_action_enabled(
-        actions, "conn.ack", val=not in_replay and not flashing and not window.demo_enabled
+        actions,
+        "conn.ack",
+        val=live_can and not in_replay and not flashing and not window.demo_enabled,
     )
     _set_action_checked(actions, "conn.demo", val=window.demo_enabled)
     _set_action_enabled(actions, "conn.demo", val=not flashing)
@@ -750,6 +756,7 @@ def sync_menu_states(window: DashboardMainWindow, *, force: bool = False) -> Non
         last_rec_key,
         window.channel_name,
         window.ack_enabled,
+        window.live_can_mode_selected,
         window.demo_enabled,
         bool(window.controller.settings.record_trc),
         ch_vis,

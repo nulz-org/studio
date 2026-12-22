@@ -98,7 +98,7 @@ class Sm2Transport(TransportProvider):
                 option_type="choice",
                 default="6/14",
                 choices=SM2_CAN_PIN_PAIR_CHOICES,
-                description="OBD-II CAN-H / CAN-L pin multiplexer pair (session-only)",
+                description="OBD-II CAN-H / CAN-L pin multiplexer pair",
             ),
             TransportOptionSpec(
                 key="termination_120_ohm",
@@ -113,7 +113,7 @@ class Sm2Transport(TransportProvider):
                 option_type="choice",
                 default="7/15",
                 choices=SM2_KLINE_PIN_CHOICES,
-                description="OBD-II K-Line / L-Line pins for ISO9141 / ISO14230 (session-only)",
+                description="OBD-II K-Line / L-Line pins for ISO9141 / ISO14230",
             ),
         )
 

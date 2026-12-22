@@ -219,7 +219,7 @@ def _execute_can_connect(
     prev_provider = str(getattr(ctrl, "transport_provider", "") or "").strip().lower()
     preserved_opts = (
         dict(getattr(ctrl, "transport_options", {}) or {})
-        if (params.is_reconnect and params.provider_id == prev_provider)
+        if params.provider_id == prev_provider
         else {}
     )
     if params.is_reconnect:
