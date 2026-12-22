@@ -180,6 +180,31 @@ class _ShellFlashMixin:
             reuse_existing=False,
         )
 
+    def _reveal_active_flash_dialog(self: DashboardMainWindow) -> None:
+        active = self._active_flash_dialog
+        if active is None:
+            return
+        with contextlib.suppress(RuntimeError):
+            active.raise_()
+            active.activateWindow()
+
+    def _notify_flash_dialog(self: DashboardMainWindow, title: str, body: str, cue: str) -> None:
+        active = self._active_flash_dialog
+        dlg_focused = False
+        if active is not None:
+            with contextlib.suppress(RuntimeError):
+                dlg_focused = bool(active.isActiveWindow())
+        if not dlg_focused:
+            self.notify_desktop(
+                title,
+                body,
+                enabled=True,
+                only_when_inactive=True,
+                is_surface_visible=True,
+                on_click=self._reveal_active_flash_dialog,
+            )
+        self.play_cue(cue)
+
     def open_flash_dialog(self: DashboardMainWindow) -> None:
         existing = self._active_flash_dialog
         if existing is not None:
@@ -232,6 +257,7 @@ class _ShellFlashMixin:
             on_open_connection_settings=_open_conn_settings,
             on_flashing_active_changed=self._set_flashing_active,
             on_rom_read=self._open_flash_readback_rom,
+            on_notify=self._notify_flash_dialog,
             get_dir=self.dialog_dir,
             remember_dir=self.remember_dialog_dir,
             parent=self,

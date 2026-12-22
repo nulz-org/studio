@@ -69,6 +69,9 @@ def begin_worker_op(
     dlg._pending_result = None  # noqa: SLF001
     dlg._pending_done = False  # noqa: SLF001
     dlg._op_started_at = time.monotonic()  # noqa: SLF001
+    dlg._transfer_state = None  # noqa: SLF001
+    dlg._transfer_started_at = 0.0  # noqa: SLF001
+    dlg._transfer_start_bytes = 0  # noqa: SLF001
     dlg.progress_bar.setFormat("%p%")
     dlg.progress_bar.setValue(0)
     if dlg._on_flashing_active_changed is not None:  # noqa: SLF001
@@ -479,6 +482,25 @@ def _apply_op_outcome_state(dlg: FlashDialog, outcome: FlashSessionOutcome) -> N
         _apply_write_outcome(dlg, outcome)
 
 
+def _notify_flash_outcome(dlg: FlashDialog, outcome: FlashSessionOutcome) -> None:
+    if outcome.state == "aborted":
+        return
+    op_labels = {
+        "read": "ROM Read",
+        "write": "ROM Write",
+        "verify": "ECU Verify",
+        "compare": "ECU Compare",
+        "recovery": "ECU Recovery",
+    }
+    label = op_labels.get(outcome.operation, outcome.operation.upper())
+    if outcome.ok:
+        body = outcome.detail or f"{label} finished successfully."
+        dlg._notify_result(f"ECU Flasher: {label} complete", body, cue="flash_done")  # noqa: SLF001
+    else:
+        body = outcome.error or f"{label} failed."
+        dlg._notify_result(f"ECU Flasher: {label} failed", body, cue="error")  # noqa: SLF001
+
+
 def handle_op_finished(dlg: FlashDialog, seq: int, outcome: FlashSessionOutcome) -> None:
     if dlg._closed:  # noqa: SLF001
         return
@@ -505,5 +527,6 @@ def handle_op_finished(dlg: FlashDialog, seq: int, outcome: FlashSessionOutcome)
                     "CRITICAL: Flash erase/write was interrupted. "
                     "Do not turn off ignition; run Recover ECU with a full stock ROM image."
                 )
+        _notify_flash_outcome(dlg, outcome)
     finally:
         dlg._finish_worker_common(seq, outcome)  # noqa: SLF001

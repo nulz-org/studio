@@ -19,7 +19,7 @@ from nulz.flashing import (
     provider_capabilities,
     save_atomic_backup,
 )
-from nulz.flashing.engine import _format_size
+from nulz.flashing.engine import _format_size, _probe_live_vbat
 from nulz.plugins.api import FlashResult
 from nulz.qt_ui.dialogs._flash_confirm_dialogs import coerce_flash_state
 
@@ -44,6 +44,9 @@ def _begin_direct_worker_state(
     dlg._pending_result = None  # noqa: SLF001
     dlg._pending_done = False  # noqa: SLF001
     dlg._op_started_at = time.monotonic()  # noqa: SLF001
+    dlg._transfer_state = None  # noqa: SLF001
+    dlg._transfer_started_at = 0.0  # noqa: SLF001
+    dlg._transfer_start_bytes = 0  # noqa: SLF001
     dlg._current_state = state  # noqa: SLF001
     dlg.state_label.setText(state_label)
     dlg.progress_bar.setFormat("%p%")
@@ -83,6 +86,7 @@ def handle_identify_finished(
             dlg._current_state = "error"  # noqa: SLF001
             dlg.state_label.setText("State: ERROR")
             dlg._append_log(f"Identify ECU failed: {err}")  # noqa: SLF001
+            dlg._notify_result("ECU Flasher: Identify failed", err, cue="error")  # noqa: SLF001
         elif ident is not None:
             dlg._refresh_ecu_status_badges(ident, ident.battery_voltage)  # noqa: SLF001
             dlg._run_local_image_audit()  # noqa: SLF001
@@ -128,17 +132,21 @@ def handle_eeprom_finished(
         elif err or data is None:
             dlg._current_state = "error"  # noqa: SLF001
             dlg.state_label.setText("State: ERROR")
-            dlg._append_log(f"Read EEPROM failed: {err or 'no data returned'}")  # noqa: SLF001
+            detail = err or "no data returned"
+            dlg._append_log(f"Read EEPROM failed: {detail}")  # noqa: SLF001
+            dlg._notify_result("ECU Flasher: EEPROM Read failed", detail, cue="error")  # noqa: SLF001
         else:
             dlg.progress_bar.setValue(100)
             dlg._current_state = "complete"  # noqa: SLF001
             dlg.state_label.setText("State: COMPLETE")
             sha = hashlib.sha256(data).hexdigest()
             crc = crc16_ccitt_reflected(data)
-            dlg._append_log(  # noqa: SLF001
+            summary = (
                 f"EEPROM read complete: {_format_size(len(data))} saved to {out_path_str} "
                 f"(SHA-256: {sha[:12]}, CRC-16: 0x{crc:04X})"
             )
+            dlg._append_log(summary)  # noqa: SLF001
+            dlg._notify_result("ECU Flasher: EEPROM Read complete", summary, cue="flash_done")  # noqa: SLF001
     finally:
         dlg._finish_worker_common(seq, data)  # noqa: SLF001
 
@@ -163,12 +171,15 @@ def handle_eeprom_write_finished(
             detail = err or (result.detail if result is not None else "unknown EEPROM write error")
             dlg._append_log(f"Write EEPROM failed: {detail}")  # noqa: SLF001
             dashboard_log.logger().error("flasher write_eeprom failed: %s", detail)
+            dlg._notify_result("ECU Flasher: EEPROM Write failed", detail, cue="error")  # noqa: SLF001
         else:
             dlg.progress_bar.setValue(100)
             dlg._current_state = "complete"  # noqa: SLF001
             dlg.state_label.setText("State: COMPLETE")
-            dlg._append_log(result.detail or "Write EEPROM complete.")  # noqa: SLF001
+            summary = result.detail or "Write EEPROM complete."
+            dlg._append_log(summary)  # noqa: SLF001
             dashboard_log.logger().info("flasher write_eeprom complete")
+            dlg._notify_result("ECU Flasher: EEPROM Write complete", summary, cue="flash_done")  # noqa: SLF001
     finally:
         dlg._finish_worker_common(seq, result)  # noqa: SLF001
 
@@ -188,6 +199,7 @@ def handle_reboot_finished(
             detail = err or (result.detail if result is not None else "unknown reboot error")
             dlg._append_log(f"Reboot ECU failed: {detail}")  # noqa: SLF001
             dashboard_log.logger().error("flasher reboot_ecu failed: %s", detail)
+            dlg._notify_result("ECU Flasher: Reboot failed", detail, cue="error")  # noqa: SLF001
         else:
             dlg.progress_bar.setValue(100)
             dlg._current_state = "complete"  # noqa: SLF001
@@ -240,10 +252,12 @@ def start_identify_op(dlg: FlashDialog) -> bool:
     return True
 
 
-def _run_read_eeprom_call(
+def _run_read_eeprom_call(  # noqa: PLR0913
     dlg: FlashDialog,
+    prov: object,
     read_eeprom_fn: object,
     conn: object,
+    *,
     cancel_evt: threading.Event,
     out_path: Path,
 ) -> bytes:
@@ -253,14 +267,26 @@ def _run_read_eeprom_call(
         params = inspect.signature(read_eeprom_fn).parameters
     except (TypeError, ValueError):
         params = {}
+    vbat_probe_ts: list[float] = []
     kwargs: dict[str, object] = {}
     if "on_status" in params:
         kwargs["on_status"] = lambda d, t, m: dlg._on_progress_threadsafe(  # noqa: SLF001
-            FlashProgress(state="reading", bytes_done=d, bytes_total=t, message=m)
+            FlashProgress(
+                state="reading",
+                bytes_done=d,
+                bytes_total=t,
+                message=m,
+                battery_voltage=_probe_live_vbat(prov, conn, last_hw_probe=vbat_probe_ts),
+            )
         )
     else:
         kwargs["on_progress"] = lambda d, t: dlg._on_progress_threadsafe(  # noqa: SLF001
-            FlashProgress(state="reading", bytes_done=d, bytes_total=t)
+            FlashProgress(
+                state="reading",
+                bytes_done=d,
+                bytes_total=t,
+                battery_voltage=_probe_live_vbat(prov, conn, last_hw_probe=vbat_probe_ts),
+            )
         )
     if "cancel_check" in params:
         kwargs["cancel_check"] = cancel_evt.is_set
@@ -295,7 +321,9 @@ def start_read_eeprom_op(dlg: FlashDialog, output_path: Path | str) -> bool:
         err_msg = ""
         try:
             conn, owns = dlg._open_connection(prov, transport_id=tid, channel=channel)  # noqa: SLF001
-            data = _run_read_eeprom_call(dlg, read_eeprom_fn, conn, cancel_evt, out_path)
+            data = _run_read_eeprom_call(
+                dlg, prov, read_eeprom_fn, conn, cancel_evt=cancel_evt, out_path=out_path
+            )
         except FlashAbortedError as exc:
             err_msg = f"ABORTED: {exc}"
             data = None
@@ -341,6 +369,7 @@ def _validate_write_eeprom_inputs(
 
 def _run_write_eeprom_call(  # noqa: PLR0913
     dlg: FlashDialog,
+    prov: object,
     write_eeprom_fn: object,
     conn: object,
     payload: bytes,
@@ -353,6 +382,7 @@ def _run_write_eeprom_call(  # noqa: PLR0913
     if not callable(write_eeprom_fn):
         raise TypeError("write_eeprom is not callable")
     stage_holder: list[FlashState] = ["preflight"]
+    vbat_probe_ts: list[float] = []
 
     def _on_stage(stage: str) -> None:
         valid: FlashState = (
@@ -365,7 +395,13 @@ def _run_write_eeprom_call(  # noqa: PLR0913
 
     def _on_status(done: int, total: int, msg: str) -> None:
         dlg._on_progress_threadsafe(  # noqa: SLF001
-            FlashProgress(state=stage_holder[0], bytes_done=done, bytes_total=total, message=msg)
+            FlashProgress(
+                state=stage_holder[0],
+                bytes_done=done,
+                bytes_total=total,
+                message=msg,
+                battery_voltage=_probe_live_vbat(prov, conn, last_hw_probe=vbat_probe_ts),
+            )
         )
 
     try:
@@ -435,6 +471,7 @@ def start_write_eeprom_op(  # noqa: PLR0913
             conn, owns = dlg._open_connection(prov, transport_id=tid, channel=channel)  # noqa: SLF001
             result, err_msg = _run_write_eeprom_call(
                 dlg,
+                prov,
                 write_eeprom_fn,
                 conn,
                 payload,
