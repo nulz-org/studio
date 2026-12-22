@@ -218,41 +218,60 @@ class NormalizeTest(unittest.TestCase):
         for forbidden in settings.FORBIDDEN_PERSISTED_KEYS:
             self.assertNotIn(forbidden, doc)
 
-    def test_connection_address_round_trips_without_tx_flags(self):
+    def test_connection_preferences_round_trip_without_vprog_or_demo(self):
         parsed = settings.normalize(
             {
                 "version": 2,
                 "connection": {
-                    "provider_id": "python-can",
-                    "interface": "gs_usb",
+                    "provider_id": "sm2",
+                    "interface": "can",
                     "channel": "128:3",
-                    "channel_label": "canable (128:3)",
+                    "channel_label": "Scanmatik 2 / 2 Pro (USB 128:3)",
                     "bitrate": 500000,
+                    "listen_only": True,
+                    "options": {
+                        "can_pins": "3/11",
+                        "termination_120_ohm": False,
+                        "kline_pins": "7",
+                        "vprog": 16000,
+                        "programming_voltage_mv": 16000,
+                    },
                     "ack": True,
-                    "listen_only": False,
                     "demo": True,
                 },
             }
         )
-        self.assertEqual(parsed.connection.provider_id, "python-can")
-        self.assertEqual(parsed.connection.interface, "gs_usb")
+        self.assertEqual(parsed.connection.provider_id, "sm2")
+        self.assertEqual(parsed.connection.interface, "can")
         self.assertEqual(parsed.connection.channel, "128:3")
-        self.assertEqual(parsed.connection.channel_label, "canable (128:3)")
+        self.assertEqual(parsed.connection.channel_label, "Scanmatik 2 / 2 Pro (USB 128:3)")
         self.assertEqual(parsed.connection.bitrate, 500000)
+        self.assertTrue(parsed.connection.listen_only)
+        self.assertEqual(
+            parsed.connection.options,
+            {"can_pins": "3/11", "termination_120_ohm": False, "kline_pins": "7"},
+        )
         doc = settings.to_document(parsed)
         self.assertEqual(
             doc["connection"],
             {
-                "provider_id": "python-can",
-                "interface": "gs_usb",
+                "provider_id": "sm2",
+                "interface": "can",
                 "channel": "128:3",
-                "channel_label": "canable (128:3)",
+                "channel_label": "Scanmatik 2 / 2 Pro (USB 128:3)",
                 "bitrate": 500000,
+                "listen_only": True,
+                "options": {
+                    "can_pins": "3/11",
+                    "termination_120_ohm": False,
+                    "kline_pins": "7",
+                },
             },
         )
         self.assertNotIn("ack", doc["connection"])
-        self.assertNotIn("listen_only", doc["connection"])
         self.assertNotIn("demo", doc["connection"])
+        self.assertNotIn("vprog", doc["connection"]["options"])
+        self.assertNotIn("programming_voltage_mv", doc["connection"]["options"])
 
     def test_effective_workspace_uses_builtin_preset_only_when_none(self):
         default_ws = settings.effective_workspace(settings.Settings())

@@ -245,7 +245,7 @@ def sync_provider_options_ui(
     *,
     initial_options: Mapping[str, Any] | None = None,
 ) -> None:
-    """Populate session-only provider-specific option rows inline in the Connection form."""
+    """Populate provider-specific option rows inline in the Connection form."""
     form = dlg._conn_form  # noqa: SLF001
     for prev_w in dlg._provider_option_rows:  # noqa: SLF001
         form.removeRow(prev_w)
@@ -278,8 +278,46 @@ def sync_provider_options_ui(
         _sync_sm2_termination_state(dlg)
 
 
+def sync_connection_mode_ui(dlg: SettingsDialog) -> None:
+    """Update connection form controls (placeholder, passive CAN visibility, mode note)."""
+    pid = dlg._selected_provider_id()  # noqa: SLF001
+    iface = dlg._selected_interface_id()  # noqa: SLF001
+    dlg.browse_dll_btn.setVisible(pid == "j2534")
+    le = dlg.channel_combo.lineEdit()
+    if le is not None:
+        if pid == "j2534":
+            le.setPlaceholderText(r"e.g. C:\Program Files (x86)\Scanmatik\smj2534.dll")
+        elif pid == "sm2":
+            le.setPlaceholderText("e.g. 0 or 20:5 (USB bus:addr)")
+        elif pid == "serial-kline":
+            le.setPlaceholderText("e.g. COM4 or /dev/ttyUSB0")
+        else:
+            le.setPlaceholderText("e.g. PCAN_USBBUS1")
+    live_can = False
+    try:
+        prov = dlg._transport_registry.get(pid)  # noqa: SLF001
+        live_ifaces = prov.live_can_interfaces()
+        live_can = bool(prov.capabilities.can_frames) and (
+            pid == "python-can"
+            or (bool(live_ifaces) and iface in live_ifaces)
+            or (pid in {"j2534", "sm2"} and iface == "iso15765")
+        )
+    except KeyError:
+        live_can = pid == "python-can"
+    dlg.passive_can_check.setVisible(live_can)
+    dlg.passive_can_check.setEnabled(live_can)
+    if not live_can:
+        dlg.conn_capability_label.setText(
+            "Note: K-Line mode is used by ECU Flasher and K-Line diagnostics "
+            "(live CAN telemetry requires a CAN interface)."
+        )
+        dlg.conn_capability_label.show()
+    else:
+        dlg.conn_capability_label.hide()
+
+
 def collect_provider_options(dlg: SettingsDialog) -> dict[str, Any]:
-    """Read current session-only provider-specific option values (never persisted)."""
+    """Read current provider-specific option values."""
     out: dict[str, Any] = {}
     for key, widget in dlg._provider_option_widgets.items():  # noqa: SLF001
         if isinstance(widget, QComboBox):

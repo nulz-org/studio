@@ -91,12 +91,14 @@ To eliminate stale-frame races across source switches (for example, switching fr
 
 Automotive bus interaction and ECU reprogramming carry physical risk. `nulz` enforces fail-closed invariants across four critical boundaries:
 
-### 5.1 Forbidden Persisted Bus & TX Settings
+### 5.1 Persisted Adapter Preferences & Forbidden Keys
 
-`nulz/settings.py` defines `FORBIDDEN_PERSISTED_KEYS`:
-`channel`, `can_id`, `bitrate`, `ack`, `listen_only`, `demo`, `auto`, `autostart`, `trc`, `replay`, `profile`, `tick_divisor`, `schema`, `watch_catalog`, `configurations`, `transport`, `provider`, `provider_id`, `interface`, `j2534_dll`, `serial_port`, `baudrate`, `external_sensors`.
+Structured user adapter preferences (`provider_id`, `interface`, `channel`, `channel_label`, `bitrate`, `listen_only`, and non-Vprog adapter `options` such as pin pairs or 120-ohm termination) are persisted under the nested `connection` object in `settings.json`.
 
-These keys are stripped before serialization and rejected on load so a saved presentation profile can never silently re-enable active transmission or connect to the wrong bus on launch.
+`nulz/settings.py` defines `FORBIDDEN_PERSISTED_KEYS` for top-level document hygiene and MCP safety:
+`channel`, `can_id`, `bitrate`, `ack`, `listen_only`, `demo`, `auto`, `autostart`, `trc`, `replay`, `profile`, `tick_divisor`, `schema`, `watch_catalog`, `configurations`, `transport`, `provider`, `provider_id`, `interface`, `j2534_dll`, `serial_port`, `baudrate`, `external_sensors`, `transport_options`, `can_pins`, `termination_120_ohm`, `kline_pins`, `vprog`.
+
+These flat keys are stripped from top-level `settings.json` and rejected by presentation-only UI MCP tools (`update_ui_settings` cannot mutate live bus configuration outside `control_can_connection`). Hardware programming voltage (`vprog` / `programming_voltage`) and `demo` flags are never persisted anywhere in `settings.json`, including inside `connection.options`.
 
 ### 5.2 Confirmed CAN TX Gate (MCP & AI Agent)
 

@@ -38,6 +38,7 @@ from nulz.qt_ui.dialogs._settings_dialog_conn import (
     init_channel_combo,
     make_sm2_channel_device,
     sync_bitrate_options_ui,
+    sync_connection_mode_ui,
     sync_provider_options_ui,
 )
 from nulz.qt_ui.theme import configure_form_layout
@@ -467,8 +468,8 @@ def build_connection_page(  # noqa: PLR0913
     conn_outer.addWidget(make_section_header("Connection & Adapter", conn_tab))
     conn_hint = QLabel(
         "Single adapter configuration shared by live telemetry, diagnostics, and ECU Flasher. "
-        "Transport parameters are session-only and are not persisted to disk; "
-        "auto-connect on startup is saved.",
+        "Adapter preferences are saved to settings.json "
+        "(programming voltage Vprog and DEMO mode are never persisted).",
         conn_tab,
     )
     conn_hint.setProperty("role", "muted")
@@ -511,11 +512,15 @@ def build_connection_page(  # noqa: PLR0913
     sync_bitrate_options_ui(dlg, preferred_bitrate=init_bitrate)
     dlg.interface_combo.currentTextChanged.connect(dlg._on_interface_changed)  # noqa: SLF001
 
-    dlg.ack_check = QCheckBox(
-        "ACK \u00b7 active acknowledgement (required for control frames)", conn_tab
+    dlg.passive_can_check = QCheckBox(
+        "Passive CAN mode (listen-only \u00b7 no ACK / no TX)", conn_tab
     )
-    dlg.ack_check.setChecked(bool(ack))
-    form.addRow("", dlg.ack_check)
+    dlg.passive_can_check.setToolTip(
+        "Open CAN adapter in hardware listen-only mode without sending frames or ACK bits. "
+        "Safe for passive bus sniffing; leave unchecked for bench or active sessions."
+    )
+    dlg.passive_can_check.setChecked(not bool(ack))
+    form.addRow("", dlg.passive_can_check)
 
     dlg.demo_check = QCheckBox("DEMO \u00b7 deterministic software source", conn_tab)
     dlg.demo_check.setChecked(bool(demo))
@@ -636,5 +641,6 @@ __all__ = [
     "format_interface_label",
     "make_sm2_channel_device",
     "sync_bitrate_options_ui",
+    "sync_connection_mode_ui",
     "sync_provider_options_ui",
 ]

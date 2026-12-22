@@ -140,19 +140,11 @@ class DashboardMainWindow(
         self._sync_workspace_ui()
         self._start_timers_and_source()
 
-    def _init_connection_and_controller(
+    def _apply_saved_connection_defaults(
         self,
         plan: LaunchDashboard,
-        *,
-        controller: DashboardController | None,
-        plugin_host: PluginHost | None,
+        saved_conn: dashboard_settings.ConnectionSettings,
     ) -> None:
-        if plan.settings is not None:
-            self._plugins_dir = Path(plan.settings).resolve().parent / PLUGIN_DIR_NAME
-        else:
-            self._plugins_dir = dashboard_settings.default_plugins_dir()
-        preloaded_settings = dashboard_settings.load(plan.settings)
-        saved_conn = preloaded_settings.connection
         transport_explicit = bool(getattr(plan, "transport_explicit", False))
         channel_explicit = bool(getattr(plan, "channel_explicit", False))
         bitrate_explicit = bool(getattr(plan, "bitrate_explicit", False))
@@ -171,24 +163,44 @@ class DashboardMainWindow(
             if (channel_explicit or self._transport_provider == "python-can")
             else ("0" if self._transport_provider == "sm2" else "")
         )
-        same_saved_provider = (
-            not saved_conn.provider_id or saved_conn.provider_id == self._transport_provider
-        )
-        if same_saved_provider:
-            if saved_conn.interface:
-                self._transport_interface = saved_conn.interface
-            if not channel_explicit and saved_conn.channel:
-                self._channel = saved_conn.channel
-                if saved_conn.channel_label:
-                    if self._transport_provider in {"j2534", "sm2"}:
-                        self._set_channel_display_label(
-                            self._transport_provider, self._channel, saved_conn.channel_label
-                        )
+        if saved_conn.provider_id and saved_conn.provider_id != self._transport_provider:
+            return
+        if saved_conn.interface:
+            self._transport_interface = (
+                "can"
+                if (self._transport_provider == "sm2" and saved_conn.interface == "iso15765")
+                else saved_conn.interface
+            )
+        if not channel_explicit and saved_conn.channel:
+            self._channel = saved_conn.channel
+            if saved_conn.channel_label:
+                if self._transport_provider in {"j2534", "sm2"}:
                     self._set_channel_display_label(
-                        self._transport_interface, self._channel, saved_conn.channel_label
+                        self._transport_provider, self._channel, saved_conn.channel_label
                     )
-            if not bitrate_explicit and saved_conn.bitrate > 0:
-                self._bitrate = int(saved_conn.bitrate)
+                self._set_channel_display_label(
+                    self._transport_interface, self._channel, saved_conn.channel_label
+                )
+        if not bitrate_explicit and saved_conn.bitrate > 0:
+            self._bitrate = int(saved_conn.bitrate)
+        if saved_conn.options:
+            self._transport_options = dict(saved_conn.options)
+        if not plan.listen_only:
+            self._ack = not bool(saved_conn.listen_only)
+
+    def _init_connection_and_controller(
+        self,
+        plan: LaunchDashboard,
+        *,
+        controller: DashboardController | None,
+        plugin_host: PluginHost | None,
+    ) -> None:
+        if plan.settings is not None:
+            self._plugins_dir = Path(plan.settings).resolve().parent / PLUGIN_DIR_NAME
+        else:
+            self._plugins_dir = dashboard_settings.default_plugins_dir()
+        preloaded_settings = dashboard_settings.load(plan.settings)
+        self._apply_saved_connection_defaults(plan, preloaded_settings.connection)
         merged_disabled = tuple(
             dict.fromkeys(
                 pid

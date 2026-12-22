@@ -63,7 +63,8 @@ LAST_DIR_KEYS: frozenset[str] = frozenset(
     }
 )
 
-# CAN connection and bus-control keys that must never be persisted to disk.
+# Top-level bus/transport/override keys rejected in flat settings documents and UI-only MCP tools.
+# Structured adapter preferences live under ``connection``; ``vprog`` and ``demo`` are never saved.
 FORBIDDEN_PERSISTED_KEYS: frozenset[str] = frozenset(
     {
         "channel",
@@ -166,13 +167,15 @@ class HeroSelection:
 
 @dataclass(frozen=True)
 class ConnectionSettings:
-    """Last selected adapter/address preferences (never stores TX/ACK/demo flags)."""
+    """Persisted adapter connection preferences (never stores Vprog or demo flags)."""
 
     provider_id: str = ""
     interface: str = ""
     channel: str = ""
     channel_label: str = ""
     bitrate: int = 0
+    listen_only: bool = False
+    options: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -537,8 +540,47 @@ def normalize_hero(
     return tuple(result)
 
 
+_FORBIDDEN_CONNECTION_OPTION_SUBSTRINGS: tuple[str, ...] = (
+    "vprog",
+    "programming_voltage",
+)
+
+
+def _sanitize_connection_option_value(raw_val: object) -> Any:  # noqa: ANN401
+    if isinstance(raw_val, (bool, int)) or (isinstance(raw_val, float) and math.isfinite(raw_val)):
+        return raw_val
+    if isinstance(raw_val, str) and "\x00" not in raw_val:
+        cleaned = raw_val.strip()[:128]
+        return cleaned or None
+    return None
+
+
+def normalize_connection_options(raw: object) -> dict[str, Any]:
+    """Sanitize persisted per-provider adapter options (always stripping Vprog keys)."""
+    if not isinstance(raw, Mapping):
+        return {}
+    out: dict[str, Any] = {}
+    for raw_key, raw_val in raw.items():
+        if not isinstance(raw_key, str):
+            continue
+        key = raw_key.strip()[:64]
+        low = key.lower()
+        if (
+            not key
+            or "\x00" in key
+            or any(tok in low for tok in _FORBIDDEN_CONNECTION_OPTION_SUBSTRINGS)
+        ):
+            continue
+        val = _sanitize_connection_option_value(raw_val)
+        if val is not None:
+            out[key] = val
+        if len(out) >= 16:
+            break
+    return out
+
+
 def normalize_connection(document: object) -> ConnectionSettings:
-    """Build ConnectionSettings from a decoded JSON value (ignoring any TX/ACK/demo flags)."""
+    """Build ConnectionSettings from a decoded JSON value (never persisting Vprog or demo)."""
     if not isinstance(document, Mapping):
         return ConnectionSettings()
     raw_pid = document.get("provider_id")
@@ -558,12 +600,16 @@ def normalize_connection(document: object) -> ConnectionSettings:
     )
     raw_br = document.get("bitrate")
     bitrate = raw_br if type(raw_br) is int and 1_200 <= raw_br <= 8_000_000 else 0
+    listen_only = document.get("listen_only") is True
+    options = normalize_connection_options(document.get("options"))
     return ConnectionSettings(
         provider_id=provider_id,
         interface=interface,
         channel=channel,
         channel_label=channel_label,
         bitrate=bitrate,
+        listen_only=listen_only,
+        options=options,
     )
 
 
