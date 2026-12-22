@@ -153,11 +153,24 @@ def validate_ico_file(path: Path) -> None:
         )
 
 
+def _validate_bundled_version_file(internal: Path, expected_version: str | None) -> None:
+    version_file = internal / "nulz/_version.txt"
+    if not version_file.is_file():
+        raise RuntimeError(f"missing bundled version file: {version_file}")
+    if expected_version is not None:
+        baked = version_file.read_text(encoding="utf-8-sig").strip()
+        if baked != expected_version:
+            raise RuntimeError(
+                f"bundled version file mismatch: expected {expected_version!r}, got {baked!r}"
+            )
+
+
 def validate_bundle_contents(
     app_dir: Path,
     *,
     app_exe_name: str,
     data_files: tuple[tuple[Path, str], ...],
+    expected_version: str | None = None,
 ) -> Path:
     """Validate executable, bundled data schemas, icon resources, and Qt plugin allowlist."""
     app_dir = Path(app_dir).resolve()
@@ -171,6 +184,7 @@ def validate_bundle_contents(
         expected = internal / destination / source.name
         if not expected.is_file():
             raise RuntimeError(f"missing bundled data file: {expected}")
+    _validate_bundled_version_file(internal, expected_version)
     bundled_libusb = internal / "libusb_package/libusb-1.0.dll"
     if not bundled_libusb.is_file():
         raise RuntimeError(f"missing bundled libusb library: {bundled_libusb}")

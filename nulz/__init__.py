@@ -10,8 +10,9 @@ from nulz.brand import (
     PRODUCT_SHORT_NAME,
     PRODUCT_SLUG,
 )
+from nulz.version import resolve_version
 
-__version__ = "1.0.0-rc.5"
+__version__ = resolve_version()
 
 __all__ = [
     "BUNDLE_IDENTIFIER",

@@ -117,9 +117,15 @@ def bundle_info_plist() -> dict[str, object]:
     }
 
 
-def render_spec(*, icon_path: Path | None = None) -> str:
+def render_spec(
+    *,
+    icon_path: Path | None = None,
+    version_file_path: Path | None = None,
+) -> str:
     """Generate the PyInstaller spec with an explicit Qt plugin allowlist."""
     datas = [(str(source), destination) for source, destination in DATA_FILES]
+    if version_file_path is not None:
+        datas.append((str(version_file_path), "nulz"))
     allowed = sorted(ALLOWED_QT_PLUGINS)
     excludes = list(EXCLUDED_MODULES)
     info_plist = bundle_info_plist()
@@ -443,6 +449,19 @@ def _validate_app(
         raise RuntimeError(f"missing bundled libusb library: {bundled_libusb}")
     validate_macho_closure(resolved)
     _run(("codesign", "--verify", "--deep", "--strict", resolved))
+    clean_ver_env = {k: v for k, v in os.environ.items() if k != "NULZ_VERSION"}
+    reported_ver = subprocess.check_output(  # noqa: S603
+        (str(executable), "--version"),
+        cwd=resolved.parent,
+        env=clean_ver_env,
+        text=True,
+        timeout=15,
+    ).strip()
+    reported_tokens = reported_ver.rsplit(maxsplit=1)
+    if not reported_tokens or reported_tokens[-1] != __version__:
+        raise RuntimeError(
+            f"bundled app --version mismatch: expected {__version__!r}, got {reported_ver!r}"
+        )
     _run((executable, "--pcan-driver-check"), cwd=resolved.parent, timeout=10)
     if run_smoke_test:
         offscreen_env = {**os.environ, "QT_QPA_PLATFORM": "offscreen"}
@@ -481,8 +500,13 @@ def _build_app(
     icns_path = icon_dir / f"{PRODUCT_SLUG}.icns"
     if not icns_path.is_file() or icns_path.stat().st_size == 0:
         raise RuntimeError(f"failed to generate macOS application icon: {icns_path}")
+    version_file = spec_path / "_version.txt"
+    version_file.write_text(f"{__version__}\n", encoding="utf-8")
     spec_file = spec_path / f"{PRODUCT_SLUG}.spec"
-    spec_file.write_text(render_spec(icon_path=icns_path), encoding="utf-8")
+    spec_file.write_text(
+        render_spec(icon_path=icns_path, version_file_path=version_file),
+        encoding="utf-8",
+    )
     build_env = {**os.environ, "MACOSX_DEPLOYMENT_TARGET": MACOSX_DEPLOYMENT_TARGET}
     _run(
         (

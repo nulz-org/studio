@@ -1,4 +1,5 @@
 import ast
+import os
 import struct
 import tempfile
 import unittest
@@ -55,11 +56,13 @@ class WindowsPackageTest(unittest.TestCase):
         self.assertIn("SDK.md", spec)
 
         spec_with_bridge = package_windows.render_spec(
-            j2534_bridge_path=Path(r"C:\build\nulz-j2534-x86.exe")
+            j2534_bridge_path=Path(r"C:\build\nulz-j2534-x86.exe"),
+            version_file_path=Path(r"C:\build\_version.txt"),
         )
         ast.parse(spec_with_bridge)
         self.assertIn("nulz-j2534-x86.exe", spec_with_bridge)
         self.assertIn("nulz/transport", spec_with_bridge)
+        self.assertIn("_version.txt", spec_with_bridge)
 
     def test_inno_script_declares_x64_upgrade_identity_and_shortcuts(self):
         script = package_windows.render_inno_script(
@@ -156,6 +159,9 @@ class WindowsPackageTest(unittest.TestCase):
                 target = internal / dest / source.name
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text("{}", encoding="utf-8")
+            version_file = internal / "nulz/_version.txt"
+            version_file.parent.mkdir(parents=True, exist_ok=True)
+            version_file.write_text(f"{__version__}\n", encoding="utf-8")
             plugins = internal / "PySide6/plugins"
             for rel in package_windows.ALLOWED_QT_PLUGINS:
                 plugin = plugins / rel
@@ -175,6 +181,14 @@ class WindowsPackageTest(unittest.TestCase):
 
             exe = package_windows.validate_bundle(app_dir)
             self.assertEqual(exe, (app_dir / package_windows.APP_EXE_NAME).resolve())
+
+            version_file.write_text("9.9.9\n", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "bundled version file mismatch"):
+                package_windows.validate_bundle(app_dir)
+            version_file.unlink()
+            with self.assertRaisesRegex(RuntimeError, "missing bundled version file"):
+                package_windows.validate_bundle(app_dir)
+            version_file.write_text(f"{__version__}\n", encoding="utf-8")
 
             bridge.unlink()
             with self.assertRaisesRegex(RuntimeError, "missing bundled 32-bit J2534 bridge"):
@@ -201,6 +215,37 @@ class WindowsPackageTest(unittest.TestCase):
             (plugins / "platforms/qwindows.dll").unlink()
             with self.assertRaisesRegex(RuntimeError, "missing required Qt plugins"):
                 package_windows.validate_bundle(app_dir)
+
+    def test_smoke_test_executable_verifies_exact_version_without_env_override(self):
+        with tempfile.TemporaryDirectory() as directory:
+            exe = Path(directory) / package_windows.APP_EXE_NAME
+            exe.write_bytes(b"MZ")
+            with (
+                mock.patch.dict(os.environ, {"NULZ_VERSION": "9.9.9"}, clear=False),
+                mock.patch.object(
+                    package_windows.subprocess,
+                    "check_output",
+                    return_value=f"{package_windows.APP_EXE_NAME} {__version__}\r\n",
+                ) as check_output,
+                mock.patch.object(package_windows, "_run") as run,
+            ):
+                package_windows.smoke_test_executable(exe)
+
+            self.assertEqual(check_output.call_count, 1)
+            self.assertNotIn("NULZ_VERSION", check_output.call_args.kwargs["env"])
+            self.assertEqual(run.call_count, 3)
+
+            with (
+                mock.patch.object(package_windows, "__version__", "1.0.0"),
+                mock.patch.object(
+                    package_windows.subprocess,
+                    "check_output",
+                    return_value="nulz studio.exe 1.0.0-rc.5\r\n",
+                ),
+                mock.patch.object(package_windows, "_run"),
+                self.assertRaisesRegex(RuntimeError, "bundled app --version mismatch"),
+            ):
+                package_windows.smoke_test_executable(exe)
 
     def test_environment_differences_detect_drift(self):
         lock_text = (package_windows.ROOT / package_locks.TARGET_BY_NAME["windows"].lock).read_text(
