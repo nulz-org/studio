@@ -1,0 +1,616 @@
+"""Offline ROM audit, checksum recalculation, provider matching, and transport helpers."""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import re
+from typing import TYPE_CHECKING
+
+from nulz.flashing import provider_capabilities
+from nulz.flashing.engine import (
+    _definition_without_stock_prefix,
+    _format_size,
+    _format_supersession_detail,
+    _ids_compatible,
+)
+from nulz.qt_ui.dialogs._flash_dialog_ui import set_badge
+from nulz.rom.checksums import (
+    ChecksumReport,
+    recalculate_rom_definition_checksums,
+    resolve_checksum_provider,
+    verify_rom_definition_checksums,
+)
+from nulz.rom.checksums import (
+    recalculate_checksums as recalc_rom_checksums,
+)
+from nulz.rom.checksums import (
+    verify_checksums as verify_rom_checksums,
+)
+from nulz.rom.defs import RomDefinition, RomSupersession, find_supersession
+from nulz.transport.base import TransportConfig
+
+if TYPE_CHECKING:
+    from nulz.flashing import FlashCapabilities
+    from nulz.plugins.api import FlashProvider
+    from nulz.qt_ui.dialogs.flash_dialog import FlashDialog
+
+
+def _check_transport_registration(dlg: FlashDialog, tid: str) -> str:
+    reg = dlg._transport_registry  # noqa: SLF001
+    if reg is None:
+        return "No transport registry configured."
+    try:
+        tp = reg.get(tid)
+    except KeyError:
+        tp = None
+    if tp is None:
+        return f"Transport plugin {tid!r} is not registered -- open Connection Settings."
+    if not dlg._channel.strip():  # noqa: SLF001
+        return f"No channel or DLL configured for {tid} -- open Connection Settings."
+    return ""
+
+
+def transport_compatibility_error(dlg: FlashDialog, prov: FlashProvider | None = None) -> str:
+    eff_prov = prov if prov is not None else dlg.selected_provider()
+    if eff_prov is None or dlg._connection_factory is not None:  # noqa: SLF001
+        return ""
+    caps = provider_capabilities(eff_prov)
+    if caps.supported_transports == ("simulated",):
+        return ""
+    if dlg._transport_registry is None:  # noqa: SLF001
+        return "No transport registry configured."
+    tid = dlg._transport_provider.strip()  # noqa: SLF001
+    if not tid:
+        return "No adapter configured -- open Connection Settings."
+    allowed = tuple(caps.supported_transports)
+    if allowed and tid not in allowed:
+        req = ", ".join(allowed)
+        return (
+            f"Adapter {tid!r} is not supported by this flasher "
+            f"(requires: {req}) -- open Connection Settings."
+        )
+    return _check_transport_registration(dlg, tid)
+
+
+def _build_transport_config(
+    dlg: FlashDialog,
+    prov: FlashProvider,
+    tid: str,
+    ch: str,
+) -> TransportConfig:
+    can_bitrate = dlg._bitrate if dlg._bitrate >= 50_000 else 500_000  # noqa: SLF001
+    pref_fn = getattr(prov, "preferred_transport_config", None)
+    pref_cfg = pref_fn(tid, ch) if callable(pref_fn) else None
+    if isinstance(pref_cfg, TransportConfig):
+        return pref_cfg
+    if tid == "serial-kline":
+        return TransportConfig(
+            provider_id=tid,
+            channel=ch,
+            interface="kline",
+            protocol="kline",
+            bitrate=10_400,
+            listen_only=False,
+        )
+    if tid == "j2534":
+        j_iface = dlg._transport_interface.strip().lower()  # noqa: SLF001
+        if j_iface not in {"can", "iso15765"}:
+            j_iface = "can"
+        return TransportConfig(
+            provider_id=tid,
+            channel=ch,
+            interface=j_iface,
+            protocol=j_iface,
+            bitrate=can_bitrate,
+            listen_only=False,
+        )
+    iface = dlg._transport_interface if tid == dlg._transport_provider else ""  # noqa: SLF001
+    if tid == "python-can":
+        ch_u = ch.upper()
+        if ch_u.startswith("PCAN_"):
+            iface = "pcan"
+        elif ch.startswith("vcan"):
+            iface = (
+                "virtual"
+                if dlg._transport_interface.lower() == "virtual"  # noqa: SLF001
+                else "socketcan"
+            )
+        elif ch.startswith(("can", "slcan")):
+            iface = "socketcan"
+    return TransportConfig(
+        provider_id=tid,
+        channel=ch,
+        interface=iface,
+        protocol="can",
+        bitrate=can_bitrate,
+        listen_only=False,
+        reset_channel=dlg._reset_channel if tid == "python-can" else False,  # noqa: SLF001
+    )
+
+
+def open_flash_connection(
+    dlg: FlashDialog,
+    prov: FlashProvider,
+    *,
+    transport_id: str | None = None,
+    channel: str | None = None,
+) -> tuple[object, bool]:
+    if dlg._connection_factory is not None:  # noqa: SLF001
+        return dlg._connection_factory(prov), False  # noqa: SLF001
+    caps = provider_capabilities(prov)
+    if caps.supported_transports == ("simulated",):
+        return None, False
+    if dlg._transport_registry is None:  # noqa: SLF001
+        raise RuntimeError(f"No transport registry configured for provider {prov.provider_id!r}.")
+    tid = (
+        dlg._transport_provider.strip()  # noqa: SLF001
+        if transport_id is None
+        else transport_id.strip()
+    )
+    if not tid:
+        raise RuntimeError(
+            f"No adapter configured for provider {prov.provider_id!r} "
+            "(configure in Settings -> Connection)."
+        )
+    if caps.supported_transports and tid not in caps.supported_transports:
+        allowed = ", ".join(caps.supported_transports)
+        raise RuntimeError(
+            f"Adapter {tid!r} is not supported by provider {prov.provider_id!r} "
+            f"(requires: {allowed})."
+        )
+    try:
+        tp = dlg._transport_registry.get(tid)  # noqa: SLF001
+    except KeyError as exc:
+        raise RuntimeError(f"Transport plugin {tid!r} is not registered.") from exc
+    if tp is None:
+        raise RuntimeError(f"Transport plugin {tid!r} is not registered.")
+    ch = dlg._channel.strip() if channel is None else channel.strip()  # noqa: SLF001
+    cfg = _build_transport_config(dlg, prov, tid, ch)
+    return tp.open(cfg), True
+
+
+def close_flash_connection(conn: object, *, owns_conn: bool) -> None:
+    if conn is not None and owns_conn:
+        close_fn = getattr(conn, "close", None)
+        if callable(close_fn):
+            with contextlib.suppress(Exception):
+                close_fn()
+
+
+def can_recalculate_checksums(dlg: FlashDialog) -> bool:
+    if not dlg._target_image:  # noqa: SLF001
+        return False
+    rom_def = dlg._rom_definition  # noqa: SLF001
+    if rom_def is not None and (
+        resolve_checksum_provider(rom_def, registry=dlg._checksum_registry) is not None  # noqa: SLF001
+        or rom_def.checksum_layout is not None
+    ):
+        return True
+    prov = dlg.selected_provider()
+    return prov is not None and callable(getattr(prov, "recalculate_image_checksums", None))
+
+
+def _recalc_bytes(
+    dlg: FlashDialog,
+    eff_def: RomDefinition | None,
+    prov: FlashProvider | None,
+) -> bytes | None:
+    prov_recalc = getattr(prov, "recalculate_image_checksums", None) if prov is not None else None
+    cs_provider = (
+        resolve_checksum_provider(eff_def, registry=dlg._checksum_registry)  # noqa: SLF001
+        if eff_def is not None
+        else None
+    )
+    img = dlg._target_image  # noqa: SLF001
+    if cs_provider is not None and eff_def is not None:
+        updated = recalculate_rom_definition_checksums(
+            img,
+            eff_def,
+            registry=dlg._checksum_registry,  # noqa: SLF001
+        )
+        if callable(prov_recalc):
+            with contextlib.suppress(Exception):
+                raw_up = prov_recalc(updated)
+                if isinstance(raw_up, (bytes, bytearray)):
+                    updated = recalculate_rom_definition_checksums(
+                        bytes(raw_up),
+                        eff_def,
+                        registry=dlg._checksum_registry,  # noqa: SLF001
+                    )
+        return bytes(updated)
+    if eff_def is not None and eff_def.checksum_layout is not None:
+        updated = recalc_rom_checksums(img, eff_def.checksum_layout)
+        if callable(prov_recalc):
+            with contextlib.suppress(Exception):
+                raw_up = prov_recalc(updated)
+                if isinstance(raw_up, (bytes, bytearray)):
+                    updated = recalc_rom_checksums(bytes(raw_up), eff_def.checksum_layout)
+        return bytes(updated)
+    if callable(prov_recalc):
+        raw_up = prov_recalc(img)
+        if isinstance(raw_up, (bytes, bytearray)):
+            return bytes(raw_up)
+    return None
+
+
+def recalculate_target_checksums(dlg: FlashDialog) -> tuple[bool, str, str]:
+    """Recalculate checksums on the in-memory target image and refresh audit state."""
+    if not can_recalculate_checksums(dlg):
+        return False, dlg._last_checksum_text, ""  # noqa: SLF001
+    prov = dlg.selected_provider()
+    active_sup = dlg._active_supersession  # noqa: SLF001
+    sup_splice = (
+        active_sup.splice_offset
+        if (
+            active_sup is not None
+            and dlg.allow_supersession_checkbox.isChecked()
+            and 0 < active_sup.splice_offset <= len(dlg._target_image)  # noqa: SLF001
+        )
+        else 0
+    )
+    orig_prefix = dlg._target_image[:sup_splice] if sup_splice > 0 else b""  # noqa: SLF001
+    rom_def = dlg._rom_definition  # noqa: SLF001
+    eff_def = (
+        _definition_without_stock_prefix(rom_def)
+        if (sup_splice > 0 and rom_def is not None)
+        else rom_def
+    )
+    try:
+        updated = _recalc_bytes(dlg, eff_def, prov)
+    except Exception as exc:  # noqa: BLE001
+        dlg._append_log(f"Checksum recalculation failed: {exc}")  # noqa: SLF001
+        return False, f"Error: {exc}", ""
+    if updated is None:
+        return False, dlg._last_checksum_text, ""  # noqa: SLF001
+    if sup_splice > 0:
+        updated = orig_prefix + updated[sup_splice:]
+    dlg._target_image = bytes(updated)  # noqa: SLF001
+    sha8 = hashlib.sha256(dlg._target_image).hexdigest()[:8].upper()  # noqa: SLF001
+    dlg._refresh_target_display()  # noqa: SLF001
+    dlg._run_local_image_audit()  # noqa: SLF001
+    dlg._append_log(  # noqa: SLF001
+        f"Checksums recalculated in memory (SHA-256: {sha8}; file on disk unchanged)."
+    )
+    return dlg._last_checksum_valid, dlg._last_checksum_text, sha8  # noqa: SLF001
+
+
+def _audit_size(dlg: FlashDialog, img: bytes, caps: FlashCapabilities | None) -> None:
+    ident = dlg._last_identity  # noqa: SLF001
+    size_str = _format_size(len(img))
+    if ident is not None and ident.rom_size > 0 and len(img) != ident.rom_size:
+        dlg._last_size_ok = False  # noqa: SLF001
+        dlg._last_size_blocker = (  # noqa: SLF001
+            f"ROM size mismatch: image is {size_str}, ECU requires {_format_size(ident.rom_size)}."
+        )
+    elif caps is not None and caps.expected_rom_sizes and len(img) not in caps.expected_rom_sizes:
+        expected_str = " / ".join(_format_size(s) for s in caps.expected_rom_sizes)
+        dlg._last_size_ok = False  # noqa: SLF001
+        dlg._last_size_blocker = (  # noqa: SLF001
+            f"ROM size {size_str} is not supported by this flasher ({expected_str})."
+        )
+    if dlg._last_size_ok:  # noqa: SLF001
+        set_badge(dlg.check_size_badge, f"Size: {size_str}", "normal")
+    else:
+        set_badge(
+            dlg.check_size_badge,
+            f"Size mismatch ({size_str})",
+            "bad",
+            dlg._last_size_blocker,  # noqa: SLF001
+        )
+
+
+def _audit_rom_id(
+    dlg: FlashDialog,
+    caps: FlashCapabilities | None,
+    *,
+    allow_sup_checked: bool,
+) -> RomSupersession | None:
+    rom_def = dlg._rom_definition  # noqa: SLF001
+    ident = dlg._last_identity  # noqa: SLF001
+    if rom_def is None or ident is None or ident.in_bootloader:
+        dlg.check_id_badge.setVisible(False)
+        dlg.supersession_detail_label.setVisible(False)
+        return None
+    xmlid = rom_def.rom_id.xmlid
+    ecu_tag = ident.rom_id or ident.ecu_id
+    part_prefixes = caps.ecu_part_prefixes if caps is not None else ()
+    if not (ecu_tag and not _ids_compatible(ecu_tag, xmlid, part_prefixes=part_prefixes)):
+        dlg.check_id_badge.setVisible(False)
+        dlg.supersession_detail_label.setVisible(False)
+        return None
+
+    dlg._last_rom_id_mismatch = True  # noqa: SLF001
+    supersessions = dlg._supersessions  # noqa: SLF001
+    matched_sup = find_supersession(
+        supersessions,
+        ecu_tag,
+        xmlid,
+        part_prefixes=part_prefixes,
+    )
+    if matched_sup is None and rom_def.rom_id.ecu_id:
+        matched_sup = find_supersession(
+            supersessions,
+            ecu_tag,
+            rom_def.rom_id.ecu_id,
+            part_prefixes=part_prefixes,
+        )
+    dlg._detected_supersession = matched_sup  # noqa: SLF001
+    active_sup: RomSupersession | None = None
+    if matched_sup is not None:
+        detail = _format_supersession_detail(matched_sup)
+        dlg._supersession_detail = detail  # noqa: SLF001
+        dlg.supersession_detail_label.setText(detail)
+        dlg.supersession_detail_label.setVisible(True)
+        if allow_sup_checked:
+            active_sup = matched_sup
+            dlg._active_supersession = matched_sup  # noqa: SLF001
+            dlg._last_rom_id_warning = detail  # noqa: SLF001
+        else:
+            dlg._last_rom_id_warning = (  # noqa: SLF001
+                f"ROM ID differs from ECU ({ecu_tag} -> {xmlid}). "
+                f"Declared supersession available ({matched_sup.source} -> {matched_sup.target}); "
+                "enable 'Allow declared ROM supersession' to run full-write supersession gates."
+            )
+    else:
+        dlg.supersession_detail_label.setVisible(False)
+        dlg._last_rom_id_warning = (  # noqa: SLF001
+            f"ROM ID differs from ECU ({ecu_tag} -> {xmlid}). "
+            "Proceed only if the software is compatible with this hardware."
+        )
+    set_badge(
+        dlg.check_id_badge,
+        f"ROM ID: {xmlid} (ECU: {ecu_tag})",
+        "warn",
+        dlg._last_rom_id_warning,  # noqa: SLF001
+    )
+    dlg.check_id_badge.setVisible(True)
+    return active_sup
+
+
+def _verify_provider_fallback(
+    prov: FlashProvider | None,
+    img: bytes,
+) -> tuple[ChecksumReport | None, bool]:
+    verify_prov_fn = getattr(prov, "verify_image_checksums", None) if prov is not None else None
+    if callable(verify_prov_fn):
+        maybe_rep = verify_prov_fn(img)
+        if isinstance(maybe_rep, ChecksumReport):
+            return maybe_rep, True
+    return None, False
+
+
+def _evaluate_checksums(
+    dlg: FlashDialog,
+    img: bytes,
+    cs_def: RomDefinition | None,
+    prov: FlashProvider | None,
+) -> tuple[ChecksumReport | None, bool, bool | None, str]:
+    try:
+        verifier = dlg._checksum_verifier  # noqa: SLF001
+        if verifier is not None:
+            vres = verifier(img)
+            if isinstance(vres, ChecksumReport):
+                return vres, False, None, ""
+            return None, False, bool(vres), ""
+        if cs_def is not None:
+            cs_report = verify_rom_definition_checksums(
+                img,
+                cs_def,
+                registry=dlg._checksum_registry,  # noqa: SLF001
+            )
+            if cs_report is None and cs_def.checksum_layout is not None:
+                cs_report = verify_rom_checksums(img, cs_def.checksum_layout)
+            if cs_report is not None:
+                return cs_report, False, None, ""
+        fb_report, from_fb = _verify_provider_fallback(prov, img)
+    except Exception as exc:  # noqa: BLE001
+        return None, False, None, str(exc)
+    else:
+        return fb_report, from_fb, None, ""
+
+
+def _apply_checksum_report_badges(
+    dlg: FlashDialog,
+    cs_report: ChecksumReport,
+    *,
+    prot_end: int,
+    from_fallback: bool,
+) -> None:
+    writable_bad = [d for d in cs_report.mismatches if d.field >= prot_end]
+    ignored_low = [d for d in cs_report.mismatches if d.field < prot_end]
+    writable_total = sum(1 for d in cs_report.domains if d.field >= prot_end)
+    if writable_total <= 0:
+        dlg._last_checksum_valid = False  # noqa: SLF001
+        dlg._last_checksum_text = "Checksums: 0 writable domains"  # noqa: SLF001
+        set_badge(dlg.check_checksum_badge, dlg._last_checksum_text, "bad")  # noqa: SLF001
+        return
+    if not writable_bad:
+        dlg._last_checksum_valid = True  # noqa: SLF001
+        if from_fallback:
+            dlg._last_checksum_text = (  # noqa: SLF001
+                "Checksums: dual-SUM16 OK (load ROM defs for runtime32)"
+            )
+            tip = (
+                f"{cs_report.layout_key}: {writable_total} bootloader domain(s) valid; "
+                "load a ROM definition pack to verify runtime32 checksums as well."
+            )
+            set_badge(dlg.check_checksum_badge, dlg._last_checksum_text, "warn", tip)  # noqa: SLF001
+        else:
+            dlg._last_checksum_text = (  # noqa: SLF001
+                f"Checksums: OK ({writable_total}/{writable_total})"
+            )
+            tip = f"{cs_report.layout_key}: {writable_total} writable domain(s) valid" + (
+                f"; ignored immutable low-ROM < 0x{prot_end:X}: "
+                + ", ".join(f"{d.key}={d.stored:#x}/{d.calculated:#x}" for d in ignored_low)
+                if ignored_low
+                else ""
+            )
+            set_badge(dlg.check_checksum_badge, dlg._last_checksum_text, "normal", tip)  # noqa: SLF001
+        return
+    dlg._last_checksum_valid = False  # noqa: SLF001
+    bad_keys = ", ".join(d.key for d in writable_bad)
+    dlg._last_checksum_text = f"Checksums: invalid ({bad_keys})"  # noqa: SLF001
+    tip = "Writable checksum mismatch: " + ", ".join(
+        f"{d.key}={d.stored:#x}/{d.calculated:#x}" for d in writable_bad
+    )
+    set_badge(dlg.check_checksum_badge, dlg._last_checksum_text, "bad", tip)  # noqa: SLF001
+
+
+def run_local_image_audit(dlg: FlashDialog) -> None:
+    """Offline check of target ROM: size (hard), checksums (hard), ROM ID (warning only)."""
+    prov = dlg.selected_provider()
+    caps = provider_capabilities(prov) if prov is not None else None
+    img = dlg._target_image  # noqa: SLF001
+
+    dlg._last_size_ok = True  # noqa: SLF001
+    dlg._last_size_blocker = ""  # noqa: SLF001
+    dlg._last_rom_id_warning = ""  # noqa: SLF001
+    dlg._last_rom_id_mismatch = False  # noqa: SLF001
+    dlg._detected_supersession = None  # noqa: SLF001
+    dlg._active_supersession = None  # noqa: SLF001
+    dlg._supersession_detail = ""  # noqa: SLF001
+    dlg._last_checksum_valid = True  # noqa: SLF001
+    dlg._last_checksum_text = "Checksums: --"  # noqa: SLF001
+
+    if not img:
+        set_badge(dlg.check_size_badge, "Size: --", "normal")
+        set_badge(dlg.check_checksum_badge, "Checksums: --", "normal")
+        dlg.check_id_badge.setVisible(False)
+        dlg.supersession_detail_label.setVisible(False)
+        dlg.fix_checksums_btn.setVisible(False)
+        return
+
+    _audit_size(dlg, img, caps)
+    allow_sup_checked = bool(dlg.allow_supersession_checkbox.isChecked())
+    active_sup = _audit_rom_id(dlg, caps, allow_sup_checked=allow_sup_checked)
+
+    prot_end = max(
+        0,
+        int(caps.protected_prefix_bytes) if caps is not None else 0,
+        int(active_sup.splice_offset) if active_sup is not None else 0,
+    )
+    rom_def = dlg._rom_definition  # noqa: SLF001
+    cs_def = (
+        _definition_without_stock_prefix(rom_def)
+        if (active_sup is not None and rom_def is not None)
+        else rom_def
+    )
+    cs_report, cs_from_fallback, cs_bool, cs_err = _evaluate_checksums(dlg, img, cs_def, prov)
+
+    if cs_err:
+        dlg._last_checksum_valid = False  # noqa: SLF001
+        dlg._last_checksum_text = f"Checksums: error ({cs_err})"  # noqa: SLF001
+        set_badge(dlg.check_checksum_badge, "Checksums: error", "bad", cs_err)
+    elif cs_report is not None:
+        _apply_checksum_report_badges(
+            dlg, cs_report, prot_end=prot_end, from_fallback=cs_from_fallback
+        )
+    elif cs_bool is True:
+        dlg._last_checksum_valid = True  # noqa: SLF001
+        dlg._last_checksum_text = "Checksums: OK"  # noqa: SLF001
+        set_badge(dlg.check_checksum_badge, dlg._last_checksum_text, "normal")  # noqa: SLF001
+    elif cs_bool is False:
+        dlg._last_checksum_valid = False  # noqa: SLF001
+        dlg._last_checksum_text = "Checksums: invalid"  # noqa: SLF001
+        set_badge(dlg.check_checksum_badge, dlg._last_checksum_text, "bad")  # noqa: SLF001
+    else:
+        dlg._last_checksum_valid = False  # noqa: SLF001
+        dlg._last_checksum_text = "Checksums: no definition"  # noqa: SLF001
+        set_badge(
+            dlg.check_checksum_badge,
+            dlg._last_checksum_text,  # noqa: SLF001
+            "bad",
+            "No checksum definition matched this ROM image.",
+        )
+
+    dlg.fix_checksums_btn.setVisible(
+        (not dlg._last_checksum_valid) and can_recalculate_checksums(dlg)  # noqa: SLF001
+    )
+
+
+def _has_whole_token(haystack: str, tok_str: str) -> bool:
+    t_low = tok_str.strip().lower()
+    return len(t_low) >= 3 and (
+        re.search(rf"(?<![a-z0-9]){re.escape(t_low)}(?![a-z0-9])", haystack) is not None
+    )
+
+
+def _score_provider_for_def(
+    rom_def: RomDefinition,
+    haystack: str,
+    caps: FlashCapabilities,
+    img_len: int,
+) -> int:
+    score = 0
+    rid = rom_def.rom_id
+    id_candidates = [
+        s.strip().upper() for s in (rid.ecu_id, rid.xmlid, rid.case_id) if s and s.strip()
+    ]
+    if caps.ecu_part_prefixes and any(
+        cand.startswith(pref.strip().upper())
+        for cand in id_candidates
+        for pref in caps.ecu_part_prefixes
+        if pref and pref.strip()
+    ):
+        score += 40
+    for tok in (rid.memmodel, rid.flash_method, rid.checksum_module):
+        if _has_whole_token(haystack, tok):
+            score += 30
+    for tok in (rid.make, rid.model):
+        if _has_whole_token(haystack, tok):
+            score += 20
+    for tok in (rid.ecu_id, rid.xmlid):
+        if _has_whole_token(haystack, tok):
+            score += 10
+    eff_size = img_len if img_len > 0 else rid.file_size
+    if eff_size > 0 and caps.expected_rom_sizes and eff_size in caps.expected_rom_sizes:
+        score += 15
+    return score
+
+
+def _score_provider(
+    prov: FlashProvider,
+    rom_def: RomDefinition | None,
+    img_len: int,
+) -> int:
+    caps = provider_capabilities(prov)
+    pid_low = prov.provider_id.strip().lower()
+    haystack = " ".join(
+        (
+            pid_low,
+            prov.display_name.lower(),
+            *(str(e).lower() for e in (prov.supported_ecus or ())),
+        )
+    )
+    if rom_def is not None:
+        score = _score_provider_for_def(rom_def, haystack, caps, img_len)
+    elif img_len > 0 and caps.expected_rom_sizes and img_len in caps.expected_rom_sizes:
+        score = 15
+    else:
+        score = 0
+
+    if score > 0:
+        if caps.write_hardware_qualified:
+            score += 5
+        if pid_low != "j2534.uds":
+            score += 2
+    return score
+
+
+def best_matching_provider_id(dlg: FlashDialog) -> str:
+    """Return the highest-scoring registered FlashProvider for the active ROM, if any."""
+    providers = dlg._registry.providers()  # noqa: SLF001
+    if len(providers) <= 1:
+        return providers[0].provider_id if providers else ""
+    rom_def = dlg._rom_definition  # noqa: SLF001
+    img_len = len(dlg._target_image)  # noqa: SLF001
+    if rom_def is None and img_len <= 0:
+        return ""
+    scored = [
+        (_score_provider(prov, rom_def, img_len), idx, prov.provider_id)
+        for idx, prov in enumerate(providers)
+    ]
+    first_score = scored[0][0]
+    best_score, _best_idx, best_pid = max(scored, key=lambda item: (item[0], -item[1]))
+    return best_pid if best_score > first_score else ""

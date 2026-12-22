@@ -1,7 +1,7 @@
 import io
 import unittest
-from unittest import mock
 import wave
+from unittest import mock
 
 from nulz import audio
 

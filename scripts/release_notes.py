@@ -1,21 +1,21 @@
-#!/usr/bin/env python3
 """Generate GitHub Release notes and SHA256SUMS.txt for packaged nulz artifacts."""
 
 from __future__ import annotations
 
 import argparse
 import hashlib
-from html import escape
-from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
+from html import escape
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from nulz import PRODUCT_NAME, PRODUCT_SLUG, __version__
+from nulz import PRODUCT_NAME, PRODUCT_SLUG, __version__  # noqa: E402
 
 HEADINGS = (
     "Features",
@@ -32,9 +32,16 @@ COMMIT_TYPES = {
 CONVENTIONAL_SUBJECT = re.compile(r"^([a-z]+)(?:\(([^()]+)\))?: (.+)$")
 
 
+def _git_binary() -> str:
+    git_bin = shutil.which("git")
+    if git_bin is None:
+        raise FileNotFoundError("git executable not found on PATH")
+    return git_bin
+
+
 def _git(root: Path, *arguments: str) -> str:
     return subprocess.check_output(
-        ["git", *arguments],
+        [_git_binary(), *arguments],
         cwd=root,
         encoding="utf-8",
     ).strip()
@@ -46,7 +53,7 @@ def previous_release_tag(root: Path, commit: str) -> str | None:
     exclusions = [f"--exclude={tag}" for tag in current_tags if tag]
     result = subprocess.run(
         [
-            "git",
+            _git_binary(),
             "describe",
             "--tags",
             "--first-parent",
@@ -58,6 +65,7 @@ def previous_release_tag(root: Path, commit: str) -> str | None:
         cwd=root,
         capture_output=True,
         encoding="utf-8",
+        check=False,
     )
     return result.stdout.strip() if result.returncode == 0 else None
 
@@ -112,7 +120,7 @@ def write_release_notes(
         f"Build from commit `{commit}`.",
         "",
     ]
-    if previous:
+    if previous is not None and previous:
         lines.extend([f"Changes since `{previous}`.", ""])
         history = [f"{previous}..{commit}"]
     else:
@@ -143,15 +151,17 @@ def write_release_notes(
         if entries:
             lines.extend([f"## {heading}", "", *entries, ""])
 
-    lines.extend([
-        "## Artifacts",
-        "",
-        "| Artifact | File | SHA-256 |",
-        "| --- | --- | --- |",
-        *artifact_rows,
-        "",
-        "The checksums are also available in `SHA256SUMS.txt`.",
-    ])
+    lines.extend(
+        [
+            "## Artifacts",
+            "",
+            "| Artifact | File | SHA-256 |",
+            "| --- | --- | --- |",
+            *artifact_rows,
+            "",
+            "The checksums are also available in `SHA256SUMS.txt`.",
+        ]
+    )
 
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text("\n".join(lines) + "\n", encoding="utf-8")

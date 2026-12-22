@@ -4,11 +4,7 @@ from nulz import descriptions, presentation
 
 
 def panel_rows(layout):
-    return {
-        title: metrics
-        for _tab, panels in layout.tabs
-        for title, metrics in panels
-    }
+    return {title: metrics for _tab, panels in layout.tabs for title, metrics in panels}
 
 
 class PresentationTest(unittest.TestCase):
@@ -40,11 +36,7 @@ class PresentationTest(unittest.TestCase):
 
     def test_metrics_expose_expected_units_and_digits(self):
         rows = panel_rows(presentation.build())
-        metrics = {
-            metric.key: metric
-            for panel in rows.values()
-            for metric in panel
-        }
+        metrics = {metric.key: metric for panel in rows.values() for metric in panel}
         self.assertEqual(metrics["engine_rpm"].unit, "RPM")
         self.assertEqual(metrics["engine_rpm"].digits, 0)
         self.assertEqual(metrics["coolant_temp_c"].unit, "degC")
@@ -74,9 +66,7 @@ class PresentationTest(unittest.TestCase):
                 "coolant_temp_c",
             ),
         )
-        self.assertEqual(
-            presentation.default().default_hero, layout.default_hero
-        )
+        self.assertEqual(presentation.default().default_hero, layout.default_hero)
         for optional_key in presentation.OPTIONAL_HERO_KEYS:
             self.assertNotIn(optional_key, layout.default_hero)
 

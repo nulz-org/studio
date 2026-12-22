@@ -2,7 +2,6 @@ import unittest
 
 from nulz.settings import HeroChoice, HeroSelection
 
-
 CHOICES = (
     HeroChoice("rpm", "Engine speed", "Primary"),
     HeroChoice("speed", "Vehicle speed", "Primary"),

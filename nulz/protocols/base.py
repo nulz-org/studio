@@ -8,12 +8,13 @@ plugin-provided OEM protocols) implement ``ProtocolProvider`` and
 
 from __future__ import annotations
 
-from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
+import contextlib
 import math
 import threading
 import time
-from typing import Any, Callable, Mapping, Sequence
+from abc import ABC, abstractmethod
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, Self
 
 from nulz.transport.base import TransportConnection, TransportError
 from nulz.transport.isotp import (
@@ -22,6 +23,9 @@ from nulz.transport.isotp import (
     IsoTpError,
     IsoTpTimeoutError,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
 
 
 NRC_RESPONSE_PENDING = 0x78
@@ -63,10 +67,7 @@ class NegativeResponseError(ProtocolError):
         self.sid = int(sid) & 0xFF
         self.nrc = int(nrc) & 0xFF
         self.nrc_name = UDS_NRC_NAMES.get(self.nrc, f"NRC_0x{self.nrc:02X}")
-        msg = (
-            f"Negative response for SID 0x{self.sid:02X}: "
-            f"NRC 0x{self.nrc:02X} ({self.nrc_name})"
-        )
+        msg = f"Negative response for SID 0x{self.sid:02X}: NRC 0x{self.nrc:02X} ({self.nrc_name})"
         if detail:
             msg = f"{msg} - {detail}"
         super().__init__(msg)
@@ -140,9 +141,7 @@ class DtcEntry:
             "code": self.code,
             "raw_code": f"0x{self.raw_code:04X}",
             "status": self.status,
-            "status_byte": (
-                f"0x{self.status_byte:02X}" if self.status_byte is not None else None
-            ),
+            "status_byte": (f"0x{self.status_byte:02X}" if self.status_byte is not None else None),
             "description": self.description,
         }
 
@@ -200,31 +199,28 @@ def encode_j2012_dtc(code: str) -> tuple[int, bool] | None:
     Returns ``(raw_int, is_16bit)`` or ``None`` if ``code`` is malformed.
     """
     text = str(code or "").strip().upper()
-    if not text:
-        return None
     base, sep, ftb_str = text.partition("-")
     if len(base) != 5 or base[0] not in ("P", "C", "B", "U") or base[1] not in "0123":
         return None
     try:
         prefix_bits = ("P", "C", "B", "U").index(base[0])
-        d1 = int(base[1], 16)
-        d2 = int(base[2], 16)
-        d3 = int(base[3], 16)
-        d4 = int(base[4], 16)
-    except ValueError:
-        return None
-    raw16 = (prefix_bits << 14) | (d1 << 12) | (d2 << 8) | (d3 << 4) | d4
-    if raw16 == 0:
-        return None
-    if sep:
+        nibbles = [int(ch, 16) for ch in base[1:]]
+        raw16 = (
+            (prefix_bits << 14)
+            | (nibbles[0] << 12)
+            | (nibbles[1] << 8)
+            | (nibbles[2] << 4)
+            | nibbles[3]
+        )
+        if raw16 == 0:
+            return None
+        if not sep:
+            return raw16, True
         if len(ftb_str) != 2:
             return None
-        try:
-            ftb = int(ftb_str, 16)
-        except ValueError:
-            return None
-        return ((raw16 << 8) | ftb), False
-    return raw16, True
+        return ((raw16 << 8) | int(ftb_str, 16)), False
+    except ValueError:
+        return None
 
 
 def decode_uds_dtc(b0: int, b1: int, b2: int) -> tuple[str, int]:
@@ -240,7 +236,7 @@ def decode_uds_dtc(b0: int, b1: int, b2: int) -> tuple[str, int]:
 class IsoTpRequestClient:
     """Request/response ISO-TP helper over ``TransportConnection`` with NRC 0x78 support."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         connection: TransportConnection,
         *,
@@ -286,7 +282,7 @@ class IsoTpRequestClient:
             sleep=sleep,
         )
 
-    def _send_can_frame(self, can_id: int, data: bytes, is_ext: bool) -> None:
+    def _send_can_frame(self, can_id: int, data: bytes, is_ext: bool) -> None:  # noqa: FBT001
         self.connection.send_frame(can_id, data, is_extended_id=is_ext)
 
     def _recv_can_frame(self, timeout_s: float) -> tuple[int, bytes, bool] | None:
@@ -342,27 +338,33 @@ class IsoTpRequestClient:
                         payload,
                         is_extended_id=self.is_extended_id,
                     )
+                elif eff_tx != self._channel.config.tx_id:
+                    ch = IsoTpChannel(
+                        IsoTpConfig(
+                            tx_id=eff_tx,
+                            rx_id=self.rx_id,
+                            is_extended_id=self.is_extended_id,
+                            pad_byte=self._channel.config.pad_byte,
+                            n_bs_timeout=self._channel.config.n_bs_timeout,
+                            n_cr_timeout=self._channel.config.n_cr_timeout,
+                        ),
+                        send_frame=self._send_can_frame,
+                        recv_frame=self._recv_can_frame,
+                        clock=self._clock,
+                        sleep=self._sleep,
+                    )
+                    ch.send(payload)
                 else:
-                    if eff_tx != self._channel.config.tx_id:
-                        ch = IsoTpChannel(
-                            IsoTpConfig(
-                                tx_id=eff_tx,
-                                rx_id=self.rx_id,
-                                is_extended_id=self.is_extended_id,
-                                pad_byte=self._channel.config.pad_byte,
-                                n_bs_timeout=self._channel.config.n_bs_timeout,
-                                n_cr_timeout=self._channel.config.n_cr_timeout,
-                            ),
-                            send_frame=self._send_can_frame,
-                            recv_frame=self._recv_can_frame,
-                            clock=self._clock,
-                            sleep=self._sleep,
-                        )
-                        ch.send(payload)
-                    else:
-                        self._channel.send(payload)
+                    self._channel.send(payload)
             except (TransportError, IsoTpError) as exc:
                 raise ProtocolError(str(exc)) from exc
+
+    def _raise_nrc78_limit(self, req_sid: int) -> None:
+        raise NegativeResponseError(
+            req_sid,
+            NRC_RESPONSE_PENDING,
+            f"exceeded max NRC 0x78 pending limit ({self.max_pending})",
+        )
 
     def request(
         self,
@@ -399,11 +401,7 @@ class IsoTpRequestClient:
                     ):
                         pending_count += 1
                         if pending_count > self.max_pending:
-                            raise NegativeResponseError(
-                                req_sid,
-                                NRC_RESPONSE_PENDING,
-                                f"exceeded max NRC 0x78 pending limit ({self.max_pending})",
-                            )
+                            self._raise_nrc78_limit(req_sid)
                         cur_timeout = max(cur_timeout, float(pending_timeout_s))
                         continue
                     return resp
@@ -441,12 +439,10 @@ class ProtocolSession(ABC):
             self._open = False
             if self._owns_connection:
                 self._owns_connection = False
-                try:
+                with contextlib.suppress(Exception):
                     self.connection.close()
-                except Exception:
-                    pass
 
-    def __enter__(self) -> ProtocolSession:
+    def __enter__(self) -> Self:
         self.open()
         return self
 
@@ -466,7 +462,7 @@ class ProtocolSession(ABC):
         with self._lock:
             avail = self.available_parameters()
             known = {p.key for p in avail}
-            logparams = {p.logparam: p.key for p in avail if p.logparam}
+            logparams = {p.logparam: p.key for p in avail if p.logparam is not None and p.logparam}
             chosen: list[str] = []
             seen: set[str] = set()
             for raw in keys:
@@ -488,12 +484,15 @@ class ProtocolSession(ABC):
         """Execute one live polling cycle over the selected parameters."""
 
     def read_ecu_info(self, *, timeout_s: float = 1.0) -> EcuInfo:
+        _ = timeout_s
         return EcuInfo(protocol_id=self.protocol_id)
 
     def read_dtcs(self, *, timeout_s: float = 1.0) -> list[DtcEntry]:
+        _ = timeout_s
         return []
 
     def clear_dtcs(self, *, timeout_s: float = 1.0) -> bool:
+        _ = timeout_s
         raise ProtocolError(f"{self.protocol_id} does not support clearing DTCs")
 
     def channel_defs(self) -> tuple[ProtocolParameter, ...]:
@@ -512,7 +511,7 @@ class ProtocolProvider(ABC):
     def create_session(
         self,
         connection: TransportConnection,
-        **options: Any,
+        **options: Any,  # noqa: ANN401
     ) -> ProtocolSession:
         """Create an unopened ``ProtocolSession`` bound to ``connection``."""
 
@@ -545,7 +544,7 @@ class ProtocolRegistry:
         self,
         protocol_id: str,
         connection: TransportConnection,
-        **options: Any,
+        **options: Any,  # noqa: ANN401
     ) -> ProtocolSession:
         return self.get(protocol_id).create_session(connection, **options)
 

@@ -1,11 +1,10 @@
-from contextlib import redirect_stderr
 import io
 import unittest
+from contextlib import redirect_stderr
 from unittest.mock import patch
 
 from nulz import package_locks as locks
 from nulz.package_locks import python_version
-
 
 TARGET = locks.LockTarget(
     "example",
@@ -62,8 +61,10 @@ class LockTest(unittest.TestCase):
         self.assertEqual(
             problems,
             [
-                "requirements-example.lock locks python-can 4.6.0, "
-                "requirements-example.txt declares 4.6.1"
+                (
+                    "requirements-example.lock locks python-can 4.6.0, "
+                    "requirements-example.txt declares 4.6.1"
+                )
             ],
         )
 
@@ -79,9 +80,7 @@ class LockTest(unittest.TestCase):
     def test_a_source_build_must_be_locked(self):
         text = lock_text().split("uptime==")[0]
         problems = locks.check_lock(TARGET, REQUIREMENTS, text, "3.11")
-        self.assertEqual(
-            problems, ["requirements-example.lock does not lock source build uptime"]
-        )
+        self.assertEqual(problems, ["requirements-example.lock does not lock source build uptime"])
 
     def test_unhashed_and_inexact_entries_are_refused(self):
         with self.assertRaisesRegex(ValueError, "lacks sha256 hashes"):
@@ -91,7 +90,9 @@ class LockTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "not an exact pin"):
             locks.declared_pins("wrapt>=1.17\n")
         with self.assertRaisesRegex(ValueError, "not an exact pin"):
-            locks.declared_pins("nulz-gsusb @ http://example.com/nulz_gsusb-0.1.0-py3-none-any.whl\n")
+            locks.declared_pins(
+                "nulz-gsusb @ http://example.com/nulz_gsusb-0.1.0-py3-none-any.whl\n"
+            )
         with self.assertRaisesRegex(ValueError, "not an exact pin"):
             locks.declared_pins("nulz-gsusb @ https://example.com/nulz_gsusb-0.1.0.tar.gz\n")
 
@@ -123,7 +124,10 @@ class LockTest(unittest.TestCase):
             locks.bootstrap_text(TARGET, lock_text()),
             f"setuptools==84.2.1 \\\n    --hash={HASH_C}\n",
         )
-        self.assertEqual(locks.parse_lock(locks.bootstrap_text(TARGET, lock_text()))["setuptools"].hashes, (HASH_C,))
+        self.assertEqual(
+            locks.parse_lock(locks.bootstrap_text(TARGET, lock_text()))["setuptools"].hashes,
+            (HASH_C,),
+        )
 
     def test_the_resolution_targets_one_platform_and_the_project_python(self):
         command = locks.compile_command(locks.TARGET_BY_NAME["windows"], "3.11")
@@ -131,9 +135,7 @@ class LockTest(unittest.TestCase):
         self.assertIn("--generate-hashes", command)
         self.assertIn("--no-config", command)
         self.assertEqual(command[command.index("--python-version") + 1], "3.11")
-        self.assertEqual(
-            command[command.index("--python-platform") + 1], "x86_64-pc-windows-msvc"
-        )
+        self.assertEqual(command[command.index("--python-platform") + 1], "x86_64-pc-windows-msvc")
         self.assertEqual(command[-1], "nulz/requirements-windows.txt")
 
     def test_the_tracked_locks_follow_their_requirements(self):
@@ -150,9 +152,10 @@ class LockTest(unittest.TestCase):
     def test_the_check_mode_reports_every_lock_problem(self):
         self.assertEqual(locks.main(["--check"]), 0)
         original = locks._read
-        changed = lambda relative: original(relative) + (
-            "\nextra==1.0\n" if relative.endswith(".txt") else ""
-        )
+
+        def changed(relative: str) -> str:
+            return original(relative) + ("\nextra==1.0\n" if relative.endswith(".txt") else "")
+
         with patch.object(locks, "_read", changed):
             self.assertEqual(len(locks.check_locks(python_version())), len(locks.TARGETS))
             with redirect_stderr(io.StringIO()) as stderr:
@@ -166,6 +169,25 @@ class LockTest(unittest.TestCase):
                 lock = lock_text(reqs) + f"{locks.normalize(forbidden)}==1.0.0 --hash={HASH_A}\n"
                 problems = locks.check_lock(TARGET, reqs, lock, "3.11")
                 self.assertTrue(any("forbidden package" in p for p in problems))
+
+    def test_check_lock_rejects_mismatched_direct_wheel_filename(self):
+        bad_url = "https://example.com/numpy-2.0.0-py3-none-any.whl"
+        reqs = REQUIREMENTS + f"safe-pkg @ {bad_url}\n"
+        lock = lock_text(reqs) + f"safe-pkg @ {bad_url} \\\n    --hash={HASH_A}\n"
+        problems = locks.check_lock(TARGET, reqs, lock, "3.11")
+        self.assertTrue(any("does not match package" in p for p in problems))
+
+    def test_project_forbidden_packages_checked_in_pyproject_and_uv_lock(self):
+        pyproject = (
+            '[project]\nname = "demo"\ndependencies = ["numpy>=2.0"]\n'
+            '[dependency-groups]\ndev = ["pyqtgraph==0.13"]\n'
+        )
+        uv_lock = '[[package]]\nname = "pyside6-addons"\nversion = "6.11.2"\n'
+        problems = locks.check_project_forbidden_packages(pyproject, uv_lock)
+        self.assertEqual(len(problems), 3)
+        self.assertTrue(any("numpy" in p for p in problems))
+        self.assertTrue(any("pyqtgraph" in p for p in problems))
+        self.assertTrue(any("pyside6-addons" in p for p in problems))
 
     def test_qt_pin_parity_rejects_mismatched_target_version(self):
         qt_reqs = "PySide6-Essentials==6.12.0\nPySide6-QtAds==5.1.1.1\nshiboken6==6.12.0\n"
@@ -188,9 +210,7 @@ class LockTest(unittest.TestCase):
 
     def test_darwin_compile_env_sets_deployment_target(self):
         mac_env = locks.compile_env(locks.TARGET_BY_NAME["macos-build"], {})
-        self.assertEqual(
-            mac_env.get("MACOSX_DEPLOYMENT_TARGET"), locks.MACOSX_DEPLOYMENT_TARGET
-        )
+        self.assertEqual(mac_env.get("MACOSX_DEPLOYMENT_TARGET"), locks.MACOSX_DEPLOYMENT_TARGET)
         win_env = locks.compile_env(locks.TARGET_BY_NAME["windows"], {})
         self.assertNotIn("MACOSX_DEPLOYMENT_TARGET", win_env)
 
@@ -202,12 +222,8 @@ class LockTest(unittest.TestCase):
         qt_pins = locks.declared_pins(locks._read(locks.QT_REQUIREMENTS))
         for target in locks.TARGETS:
             entries = locks.parse_lock(locks._read(target.lock))
-            self.assertEqual(
-                entries["pyside6-essentials"].version, qt_pins["pyside6-essentials"]
-            )
-            self.assertEqual(
-                entries["pyside6-qtads"].version, qt_pins["pyside6-qtads"]
-            )
+            self.assertEqual(entries["pyside6-essentials"].version, qt_pins["pyside6-essentials"])
+            self.assertEqual(entries["pyside6-qtads"].version, qt_pins["pyside6-qtads"])
             self.assertEqual(entries["shiboken6"].version, qt_pins["shiboken6"])
             for forbidden in locks.FORBIDDEN_PACKAGES:
                 self.assertNotIn(forbidden, entries)

@@ -3,15 +3,15 @@
 from __future__ import annotations
 
 import math
-from pathlib import Path
 import struct
 import tempfile
 import unittest
+from pathlib import Path
 
 from nulz import replay
 from nulz.channels import ChannelCatalog, ChannelSpec
 from nulz.formats import mlvlg
-from nulz.model import FrameRecord, TelemetryModel
+from nulz.model import FrameRecord, SnapshotRecord, TelemetryModel
 from nulz.recording import TelemetryMlgRecorder
 
 
@@ -42,9 +42,7 @@ def _read_f32_records(path: Path):
             for field_type, name in fields:
                 fmt = mlvlg.FIELD_STRUCTS[field_type]
                 size = struct.calcsize(fmt)
-                values[name] = struct.unpack(
-                    fmt, payload[value_offset : value_offset + size]
-                )[0]
+                values[name] = struct.unpack(fmt, payload[value_offset : value_offset + size])[0]
                 value_offset += size
             records.append(values)
             offset += 4 + record_length + 1
@@ -116,7 +114,9 @@ class GenericCanMlgRecordingTest(unittest.TestCase):
 
             timeline = replay.load_timeline(path)
             restored = TelemetryModel()
-            restored.ingest_snapshot(timeline.item(0, 1.0), now=1.0)
+            item = timeline.item(0, 1.0)
+            assert isinstance(item, SnapshotRecord)
+            restored.ingest_snapshot(item, now=1.0)
             self.assertAlmostEqual(restored.value("engine_rpm"), 3500.0, places=3)
             self.assertAlmostEqual(restored.value("vehicle_speed_kmh"), 123.45, places=2)
             self.assertAlmostEqual(restored.value("coolant_temp_c"), 90.0, places=2)

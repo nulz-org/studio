@@ -1,15 +1,16 @@
-"""Combined bars QPainter widget matching the prototype's scale header, Y-axis, threshold pill, and alert outlines."""
+"""Combined bars QPainter widget with scale header, Y-axis, threshold pill, and alert outlines."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from functools import lru_cache
 import math
 import re
 import time
+from dataclasses import dataclass
+from functools import lru_cache
+from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QFont, QPainter, QPen
+from PySide6.QtGui import QColor, QFont, QPainter, QPaintEvent, QPen
 from PySide6.QtWidgets import QMenu, QVBoxLayout, QWidget
 
 from nulz.channels import eval_alert_rule, parse_numeric
@@ -26,7 +27,10 @@ from nulz.qt_ui.theme import (
     format_axis_value,
     scaled_px,
 )
-from nulz.workspace import WidgetSpec
+from nulz.qt_ui.widgets._common import as_controller
+
+if TYPE_CHECKING:
+    from nulz.workspace import WidgetSpec
 
 _CH_NUM_RE = re.compile(r"\bch\s*(\d+)\b", re.IGNORECASE)
 
@@ -60,10 +64,30 @@ class _BarItem:
     alerted: bool
 
 
+@dataclass(frozen=True)
+class _BarsState:
+    items: tuple[_BarItem, ...]
+    orientation: str
+    scale_mode: str
+    fixed_min: float
+    fixed_max: float
+    threshold_badge: str = ""
+    any_alerted: bool = False
+
+
+@dataclass(frozen=True)
+class _VerticalBarLayout:
+    track: QRectF
+    top_offset: float
+    val_row_h: float
+    lbl_row_h: float
+    gap: float
+
+
 class _BarsCanvas(QWidget):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, on=True)
         self._theme: ThemeTokens = DARK_THEME
         self._items: tuple[_BarItem, ...] = ()
         self._orientation: str = "vertical"
@@ -74,56 +98,50 @@ class _BarsCanvas(QWidget):
         self._any_alerted: bool = False
         self._seen: dict[str, tuple[float, float]] = {}
         self._seen_units: dict[str, str] = {}
-        self._last_sig: tuple | None = None
+        self._last_sig: tuple[object, ...] | None = None
 
     def set_theme(self, theme: ThemeTokens) -> None:
         self._theme = theme
         self._last_sig = None
         self.update()
 
-    def set_state(
-        self,
-        *,
-        items: tuple[_BarItem, ...],
-        orientation: str,
-        scale_mode: str,
-        fixed_min: float,
-        fixed_max: float,
-        threshold_badge: str = "",
-        any_alerted: bool = False,
-    ) -> None:
-        norm_orient = orientation if orientation in ("vertical", "horizontal") else "vertical"
-        norm_mode = "per-channel" if scale_mode in ("per-channel", "per_channel") else (
-            scale_mode if scale_mode in ("auto", "fixed") else "auto"
+    def set_state(self, state: _BarsState) -> None:
+        norm_orient = (
+            state.orientation if state.orientation in ("vertical", "horizontal") else "vertical"
         )
-        for item in items:
+        norm_mode = (
+            "per-channel"
+            if state.scale_mode in ("per-channel", "per_channel")
+            else (state.scale_mode if state.scale_mode in ("auto", "fixed") else "auto")
+        )
+        for item in state.items:
             if self._seen_units.get(item.key) != item.unit:
                 self._seen_units[item.key] = item.unit
                 self._seen.pop(item.key, None)
             if item.value is not None and math.isfinite(item.value):
                 lo, hi = self._seen.get(item.key, (item.value, item.value))
                 self._seen[item.key] = (min(lo, item.value), max(hi, item.value))
-        sig = (
-            items,
+        sig: tuple[object, ...] = (
+            state.items,
             norm_orient,
             norm_mode,
-            fixed_min,
-            fixed_max,
-            threshold_badge,
-            any_alerted,
+            state.fixed_min,
+            state.fixed_max,
+            state.threshold_badge,
+            state.any_alerted,
             self._theme.name,
             round(current_ui_scale(), 2),
         )
         if sig == self._last_sig:
             return
         self._last_sig = sig
-        self._items = items
+        self._items = state.items
         self._orientation = norm_orient
         self._scale_mode = norm_mode
-        self._fixed_min = fixed_min
-        self._fixed_max = fixed_max
-        self._threshold_badge = threshold_badge
-        self._any_alerted = any_alerted
+        self._fixed_min = state.fixed_min
+        self._fixed_max = state.fixed_max
+        self._threshold_badge = state.threshold_badge
+        self._any_alerted = state.any_alerted
         self.update()
 
     def _bounds_for(self, item: _BarItem, shared: tuple[float, float]) -> tuple[float, float]:
@@ -139,7 +157,7 @@ class _BarsCanvas(QWidget):
             hi = lo + 1.0
         return lo, hi
 
-    def paintEvent(self, _event) -> None:
+    def paintEvent(self, _event: QPaintEvent) -> None:
         painter = QPainter(self)
         t = self._theme
         w, h = self.width(), self.height()
@@ -214,6 +232,101 @@ class _BarsCanvas(QWidget):
             painter.setPen(col)
             painter.drawText(pill, Qt.AlignmentFlag.AlignCenter, self._threshold_badge)
 
+    def _compute_vertical_axis(
+        self,
+        painter: QPainter,
+        shared: tuple[float, float],
+        plot_top: float,
+        plot_h: float,
+    ) -> tuple[float, list[tuple[str, float]]]:
+        lo, hi = (self._fixed_min, self._fixed_max) if self._scale_mode == "fixed" else shared
+        span = abs(hi - lo)
+        mid = (lo + hi) * 0.5
+        painter.setFont(_mono_font(9, bold=False))
+        fm = painter.fontMetrics()
+        max_tw = 0
+        axis_ticks: list[tuple[str, float]] = []
+        for val, y_pos in (
+            (hi, plot_top),
+            (mid, plot_top + plot_h * 0.5),
+            (lo, plot_top + plot_h),
+        ):
+            txt = format_axis_value(val, span)
+            max_tw = max(max_tw, fm.horizontalAdvance(txt))
+            axis_ticks.append((txt, y_pos))
+        return max(26.0, float(max_tw) + 8.0), axis_ticks
+
+    def _paint_vertical_bar(
+        self,
+        painter: QPainter,
+        item: _BarItem,
+        shared: tuple[float, float],
+        layout: _VerticalBarLayout,
+    ) -> None:
+        t = self._theme
+        lo, hi = self._bounds_for(item, shared)
+        track = layout.track
+        x0 = track.left()
+        col_w = track.width()
+
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(t.raised))
+        painter.drawRect(track)
+
+        zero_frac = max(0.0, min(1.0, (0.0 - lo) / (hi - lo)))
+        zero_y = track.bottom() - zero_frac * track.height()
+        bar_color = QColor(t.red) if item.alerted else item.color
+
+        if item.inactive_page is not None:
+            painter.setFont(_mono_font(9, bold=True))
+            painter.setPen(QColor(t.amber))
+            painter.drawText(track, Qt.AlignmentFlag.AlignCenter, "N/A")
+        elif item.value is not None and math.isfinite(item.value):
+            val_frac = max(0.0, min(1.0, (item.value - lo) / (hi - lo)))
+            val_y = track.bottom() - val_frac * track.height()
+            fill_top = min(zero_y, val_y)
+            fill_h = max(2.0, abs(val_y - zero_y))
+            painter.setBrush(bar_color)
+            painter.drawRect(QRectF(x0, fill_top, col_w, fill_h))
+
+            val_text = f"{item.value:.0f}" if item.digits <= 0 else f"{item.value:.{item.digits}f}"
+            painter.setFont(_mono_font(10, bold=True))
+            painter.setPen(bar_color)
+            painter.drawText(
+                QRectF(x0 - 2.0, layout.top_offset, col_w + 4.0, layout.val_row_h),
+                Qt.AlignmentFlag.AlignCenter,
+                val_text,
+            )
+        else:
+            painter.setFont(_mono_font(10, bold=False))
+            painter.setPen(QColor(t.muted))
+            painter.drawText(
+                QRectF(x0, layout.top_offset, col_w, layout.val_row_h),
+                Qt.AlignmentFlag.AlignCenter,
+                "--",
+            )
+
+        if item.alerted:
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(QColor(t.red), 1.2))
+            painter.drawRect(track.adjusted(0.5, 0.5, -0.5, -0.5))
+
+        if lo < 0.0 < hi:
+            painter.setPen(QPen(QColor(t.muted), 1.0))
+            painter.drawLine(QPointF(x0, zero_y), QPointF(x0 + col_w, zero_y))
+
+        painter.setFont(_mono_font(9, bold=item.alerted))
+        painter.setPen(QColor(t.red if item.alerted else t.muted))
+        short = _short_bar_label(item.label)
+        elided = painter.fontMetrics().elidedText(
+            short, Qt.TextElideMode.ElideRight, int(col_w + layout.gap)
+        )
+        painter.drawText(
+            QRectF(x0 - 2.0, track.bottom() + 2.0, col_w + 4.0, layout.lbl_row_h),
+            Qt.AlignmentFlag.AlignCenter,
+            elided,
+        )
+
     def _paint_vertical(
         self, painter: QPainter, shared: tuple[float, float], *, top_offset: float
     ) -> None:
@@ -226,36 +339,16 @@ class _BarsCanvas(QWidget):
         plot_top = top_offset + val_row_h + 2.0
         plot_h = max(14.0, h - plot_top - lbl_row_h - 3.0)
 
-        # Compute dynamic left Y-axis width from actual formatted tick labels.
         axis_ticks: list[tuple[str, float]] = []
         axis_w = 6.0
         if has_axis:
-            lo, hi = (
-                (self._fixed_min, self._fixed_max)
-                if self._scale_mode == "fixed"
-                else shared
-            )
-            span = abs(hi - lo)
-            mid = (lo + hi) * 0.5
-            painter.setFont(_mono_font(9, bold=False))
-            fm = painter.fontMetrics()
-            max_tw = 0
-            for val, y_pos in (
-                (hi, plot_top),
-                (mid, plot_top + plot_h * 0.5),
-                (lo, plot_top + plot_h),
-            ):
-                txt = format_axis_value(val, span)
-                max_tw = max(max_tw, fm.horizontalAdvance(txt))
-                axis_ticks.append((txt, y_pos))
-            axis_w = max(26.0, float(max_tw) + 8.0)
+            axis_w, axis_ticks = self._compute_vertical_axis(painter, shared, plot_top, plot_h)
 
         area_x = axis_w + 2.0
         area_w = max(24.0, w - area_x - 6.0)
         gap = 5.0
         col_w = max(10.0, (area_w - gap * max(0, n - 1)) / n)
 
-        # Y-axis ticks on left (hi, mid, lo).
         if has_axis and axis_ticks:
             painter.setFont(_mono_font(9, bold=False))
             painter.setPen(QColor(t.wb_axis))
@@ -266,83 +359,25 @@ class _BarsCanvas(QWidget):
                     txt,
                 )
 
-        # Draw each vertical bar track, fill, top value, and bottom label.
         all_thresholds: set[float] = set()
         for idx, item in enumerate(self._items):
-            lo, hi = self._bounds_for(item, shared)
             x0 = area_x + idx * (col_w + gap)
-            track = QRectF(x0, plot_top, col_w, plot_h)
-
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor(t.raised))
-            painter.drawRect(track)
-
-            zero_frac = max(0.0, min(1.0, (0.0 - lo) / (hi - lo)))
-            zero_y = track.bottom() - zero_frac * track.height()
-            bar_color = QColor(t.red) if item.alerted else item.color
-
-            if item.inactive_page is not None:
-                painter.setFont(_mono_font(9, bold=True))
-                painter.setPen(QColor(t.amber))
-                painter.drawText(track, Qt.AlignmentFlag.AlignCenter, "N/A")
-            elif item.value is not None and math.isfinite(item.value):
-                val_frac = max(0.0, min(1.0, (item.value - lo) / (hi - lo)))
-                val_y = track.bottom() - val_frac * track.height()
-                fill_top = min(zero_y, val_y)
-                fill_h = max(2.0, abs(val_y - zero_y))
-                painter.setBrush(bar_color)
-                painter.drawRect(QRectF(x0, fill_top, col_w, fill_h))
-
-                val_text = f"{item.value:.0f}" if item.digits <= 0 else f"{item.value:.{item.digits}f}"
-                painter.setFont(_mono_font(10, bold=True))
-                painter.setPen(bar_color)
-                painter.drawText(
-                    QRectF(x0 - 2.0, top_offset, col_w + 4.0, val_row_h),
-                    Qt.AlignmentFlag.AlignCenter,
-                    val_text,
-                )
-            else:
-                painter.setFont(_mono_font(10, bold=False))
-                painter.setPen(QColor(t.muted))
-                painter.drawText(
-                    QRectF(x0, top_offset, col_w, val_row_h),
-                    Qt.AlignmentFlag.AlignCenter,
-                    "--",
-                )
-
-            # Prototype alert outline around the full track when tripped.
-            if item.alerted:
-                painter.setBrush(Qt.BrushStyle.NoBrush)
-                painter.setPen(QPen(QColor(t.red), 1.2))
-                painter.drawRect(track.adjusted(0.5, 0.5, -0.5, -0.5))
-
-            if lo < 0.0 < hi:
-                painter.setPen(QPen(QColor(t.muted), 1.0))
-                painter.drawLine(QPointF(x0, zero_y), QPointF(x0 + col_w, zero_y))
-
-            for th in item.alert_thresholds:
-                all_thresholds.add(th)
-
-            # Bottom compact channel label (CH 1..CH 6 or elided).
-            painter.setFont(_mono_font(9, bold=item.alerted))
-            painter.setPen(QColor(t.red if item.alerted else t.muted))
-            short = _short_bar_label(item.label)
-            elided = painter.fontMetrics().elidedText(
-                short, Qt.TextElideMode.ElideRight, int(col_w + gap)
+            self._paint_vertical_bar(
+                painter,
+                item,
+                shared,
+                _VerticalBarLayout(
+                    track=QRectF(x0, plot_top, col_w, plot_h),
+                    top_offset=top_offset,
+                    val_row_h=val_row_h,
+                    lbl_row_h=lbl_row_h,
+                    gap=gap,
+                ),
             )
-            painter.drawText(
-                QRectF(x0 - 2.0, plot_top + plot_h + 2.0, col_w + 4.0, lbl_row_h),
-                Qt.AlignmentFlag.AlignCenter,
-                elided,
-            )
+            all_thresholds.update(item.alert_thresholds)
 
-        # Shared dashed red threshold line across the entire bar plot area.
         if has_axis and all_thresholds:
-            lo, hi = (
-                (self._fixed_min, self._fixed_max)
-                if self._scale_mode == "fixed"
-                else shared
-            )
+            lo, hi = (self._fixed_min, self._fixed_max) if self._scale_mode == "fixed" else shared
             if hi > lo:
                 painter.setPen(QPen(QColor(t.red), 1.1, Qt.PenStyle.DashLine))
                 for th in sorted(all_thresholds):
@@ -400,7 +435,9 @@ class _BarsCanvas(QWidget):
                 val_x = track.left() + val_frac * track.width()
                 painter.setBrush(bar_color)
                 painter.drawRect(QRectF(min(zero_x, val_x), by, max(2.0, abs(val_x - zero_x)), bh))
-                val_text = f"{item.value:.0f}" if item.digits <= 0 else f"{item.value:.{item.digits}f}"
+                val_text = (
+                    f"{item.value:.0f}" if item.digits <= 0 else f"{item.value:.{item.digits}f}"
+                )
                 painter.setFont(_mono_font(10, bold=True))
                 painter.setPen(bar_color)
                 painter.drawText(
@@ -458,7 +495,9 @@ class CombinedBarsWidgetCard(WidgetCardBase):
                 lambda _checked=False, o=orient: self._update_option("orientation", o)
             )
         menu.addSeparator()
-        cur_mode = str(self.spec.options.get("scaleMode", self.spec.options.get("scale_mode", "auto")))
+        cur_mode = str(
+            self.spec.options.get("scaleMode", self.spec.options.get("scale_mode", "auto"))
+        )
         if cur_mode == "per_channel":
             cur_mode = "per-channel"
         for mode, label in (
@@ -469,9 +508,7 @@ class CombinedBarsWidgetCard(WidgetCardBase):
             act = menu.addAction(label)
             act.setCheckable(True)
             act.setChecked(cur_mode == mode)
-            act.triggered.connect(
-                lambda _checked=False, m=mode: self._update_scale_mode(m)
-            )
+            act.triggered.connect(lambda _checked=False, m=mode: self._update_scale_mode(m))
 
     def _update_scale_mode(self, mode: str) -> None:
         opts = dict(self.spec.options)
@@ -482,18 +519,43 @@ class CombinedBarsWidgetCard(WidgetCardBase):
             opts.setdefault("max", 50.0)
         self.options_updated.emit(self.spec.id, opts)
 
-    def _update_option(self, key: str, value) -> None:
+    def _update_option(self, key: str, value: object) -> None:
         opts = dict(self.spec.options)
         opts[key] = value
         self.options_updated.emit(self.spec.id, opts)
 
+    def _format_alert_badge(self, ctx: WidgetRenderContext, first_unit: str) -> str:
+        alerts = self.spec.alerts
+        if not alerts:
+            return ""
+        ctrl = as_controller(ctx.controller)
+        r0 = alerts[0]
+        ref_key = self.spec.ids[0] if (r0.channel == "*" and self.spec.ids) else r0.channel
+        ref_spec = ctx.catalog.get(ref_key) if (ctx.catalog is not None and ref_key) else None
+        r0_num = parse_numeric(r0.value)
+        if r0_num is not None and ref_key:
+            disp_thr = display_threshold_value(ctrl, ref_key, r0_num)
+            ref_digits = max(1, ref_spec.digits if ref_spec is not None else 1)
+            thr_txt = f"{disp_thr:.{ref_digits}f}".rstrip("0").rstrip(".")
+        else:
+            thr_txt = str(r0.value)
+        ref_unit = ref_spec.unit if ref_spec is not None else first_unit
+        u_sfx = f" {ref_unit}" if ref_unit else ""
+        return f"{r0.op} {thr_txt}{u_sfx}"
+
     def refresh(self, ctx: WidgetRenderContext) -> None:
+        ctrl = as_controller(ctx.controller)
         alert = self.evaluate_alerts(ctx)
         self.set_alert_active(alert)
-        player = getattr(ctx.controller, "player", None)
+        player = getattr(ctrl, "player", None)
         replay_playing = bool(ctx.replay_active and player is not None and player.playing)
         streaming = (not ctx.replay_active) or replay_playing
-        data_epoch = getattr(ctx.controller, "data_epoch", 0)
+        data_epoch = getattr(ctrl, "data_epoch", 0)
+        replay_pos = (
+            player.position
+            if (ctx.replay_active and player is not None and not replay_playing)
+            else None
+        )
         cfg_sig = (
             self.spec.ids,
             ctx.theme.name,
@@ -501,7 +563,7 @@ class CombinedBarsWidgetCard(WidgetCardBase):
             alert,
             data_epoch,
             ctx.replay_active,
-            player.position if (ctx.replay_active and player is not None and not replay_playing) else None,
+            replay_pos,
         )
         now_mono = time.monotonic()
         bucket = int(now_mono * 7.5)
@@ -522,21 +584,22 @@ class CombinedBarsWidgetCard(WidgetCardBase):
             unit = spec.unit if spec is not None else ""
             if not first_unit and unit:
                 first_unit = unit
-            val = ctx.controller.metric_value(key)
-            val_base = base_metric_value(ctx.controller, key)
+            val = ctrl.metric_value(key)
+            val_base = base_metric_value(ctrl, key)
             numeric = (
                 float(val)
-                if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
+                if isinstance(val, (int, float))
+                and not isinstance(val, bool)
+                and math.isfinite(val)
                 else None
             )
             thresholds = tuple(
-                display_threshold_value(ctx.controller, key, num)
+                display_threshold_value(ctrl, key, num)
                 for rule in alerts
                 if rule.channel in ("*", key) and (num := parse_numeric(rule.value)) is not None
             )
             item_alerted = any(
-                rule.channel in ("*", key) and eval_alert_rule(rule, val_base)
-                for rule in alerts
+                rule.channel in ("*", key) and eval_alert_rule(rule, val_base) for rule in alerts
             )
             any_alerted = any_alerted or item_alerted
             items.append(
@@ -553,39 +616,22 @@ class CombinedBarsWidgetCard(WidgetCardBase):
                 )
             )
 
-        badge = ""
-        if alerts:
-            r0 = alerts[0]
-            ref_key = (
-                self.spec.ids[0]
-                if (r0.channel == "*" and self.spec.ids)
-                else r0.channel
-            )
-            ref_spec = ctx.catalog.get(ref_key) if (ctx.catalog is not None and ref_key) else None
-            r0_num = parse_numeric(r0.value)
-            if r0_num is not None and ref_key:
-                disp_thr = display_threshold_value(ctx.controller, ref_key, r0_num)
-                ref_digits = max(1, ref_spec.digits if ref_spec is not None else 1)
-                thr_txt = f"{disp_thr:.{ref_digits}f}".rstrip("0").rstrip(".")
-            else:
-                thr_txt = str(r0.value)
-            ref_unit = ref_spec.unit if ref_spec is not None else first_unit
-            u_sfx = f" {ref_unit}" if ref_unit else ""
-            badge = f"{r0.op} {thr_txt}{u_sfx}"
-
+        badge = self._format_alert_badge(ctx, first_unit)
         opts = self.spec.options
         fixed_min = float(opts.get("min", 0.0))
         fixed_max = float(opts.get("max", 100.0))
         if self.spec.ids:
             ref_scale_key = self.spec.ids[0]
-            fixed_min = display_threshold_value(ctx.controller, ref_scale_key, fixed_min)
-            fixed_max = display_threshold_value(ctx.controller, ref_scale_key, fixed_max)
+            fixed_min = display_threshold_value(ctrl, ref_scale_key, fixed_min)
+            fixed_max = display_threshold_value(ctrl, ref_scale_key, fixed_max)
         self._canvas.set_state(
-            items=tuple(items),
-            orientation=str(opts.get("orientation", "vertical")),
-            scale_mode=str(opts.get("scaleMode", opts.get("scale_mode", "auto"))),
-            fixed_min=fixed_min,
-            fixed_max=fixed_max,
-            threshold_badge=badge,
-            any_alerted=any_alerted,
+            _BarsState(
+                items=tuple(items),
+                orientation=str(opts.get("orientation", "vertical")),
+                scale_mode=str(opts.get("scaleMode", opts.get("scale_mode", "auto"))),
+                fixed_min=fixed_min,
+                fixed_max=fixed_max,
+                threshold_badge=badge,
+                any_alerted=any_alerted,
+            )
         )

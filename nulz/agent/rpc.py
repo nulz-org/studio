@@ -2,16 +2,24 @@
 
 from __future__ import annotations
 
-from collections import deque
-from concurrent.futures import Future, TimeoutError as FutureTimeoutError
 import json
-import subprocess
+import logging
 import threading
 import time
-from typing import Any, Callable
+from collections import deque
+from collections.abc import Callable
+from concurrent.futures import Future
+from concurrent.futures import TimeoutError as FutureTimeoutError
+from contextlib import suppress
+from typing import TYPE_CHECKING, Any
 
 from nulz.agent.cli_discovery import terminate_process_tree
 from nulz.agent.engine import EngineError
+
+if TYPE_CHECKING:
+    import subprocess
+
+_logger = logging.getLogger(__name__)
 
 NotificationHandler = Callable[[str, dict[str, Any]], None]
 ServerRequestHandler = Callable[[str, dict[str, Any]], Any]
@@ -81,7 +89,9 @@ class StdioJsonRpcClient:
     def _send_raw(self, payload: dict[str, Any]) -> None:
         if self._closed or self.proc.stdin is None or self.proc.poll() is not None:
             raise EngineError(f"{self._name} subprocess is not running.")
-        line = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        line = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode(
+            "utf-8"
+        )
         with self._write_lock:
             try:
                 self.proc.stdin.write(line)
@@ -96,7 +106,9 @@ class StdioJsonRpcClient:
         self._send_raw(msg)
 
     def request_async(
-        self, method: str, params: dict[str, Any] | None = None
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
     ) -> tuple[int, Future[Any]]:
         with self._pending_lock:
             req_id = self._next_id
@@ -108,7 +120,7 @@ class StdioJsonRpcClient:
             msg["params"] = params
         try:
             self._send_raw(msg)
-        except Exception as error:
+        except Exception as error:  # noqa: BLE001
             with self._pending_lock:
                 self._pending.pop(req_id, None)
             fut.set_exception(error)
@@ -120,7 +132,7 @@ class StdioJsonRpcClient:
         params: dict[str, Any] | None = None,
         *,
         timeout_s: float = 30.0,
-    ) -> Any:
+    ) -> Any:  # noqa: ANN401
         req_id, fut = self.request_async(method, params)
         try:
             return fut.result(timeout=timeout_s)
@@ -138,7 +150,7 @@ class StdioJsonRpcClient:
         idle_timeout_s: float = 300.0,
         is_waiting_for_user: Callable[[], bool] = lambda: False,
         cancel_event: threading.Event | None = None,
-    ) -> Any:
+    ) -> Any:  # noqa: ANN401
         """Wait for ``future`` while enforcing an idle watchdog that pauses during user prompts."""
         self.touch_activity()
         while True:
@@ -197,27 +209,22 @@ class StdioJsonRpcClient:
         method = msg.get("method")
 
         if method is None and has_id:
-            # Response to our outbound request.
             req_id = msg["id"]
             with self._pending_lock:
                 fut = self._pending.pop(req_id, None)
             if fut is not None and not fut.done():
                 if "error" in msg and msg["error"] is not None:
                     err = msg["error"]
-                    err_msg = (
-                        err.get("message", str(err))
-                        if isinstance(err, dict)
-                        else str(err)
-                    )
+                    err_msg = err.get("message", str(err)) if isinstance(err, dict) else str(err)
                     fut.set_exception(EngineError(str(err_msg)))
                 else:
                     fut.set_result(msg.get("result"))
             return
 
         if isinstance(method, str) and has_id:
-            # Inbound server -> client request (e.g. approval / permission check).
             req_id = msg["id"]
-            params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+            raw_params = msg.get("params")
+            params: dict[str, Any] = raw_params if isinstance(raw_params, dict) else {}
             threading.Thread(
                 target=self._handle_server_request,
                 args=(req_id, method, params),
@@ -227,22 +234,30 @@ class StdioJsonRpcClient:
             return
 
         if isinstance(method, str):
-            params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+            raw_params = msg.get("params")
+            params = raw_params if isinstance(raw_params, dict) else {}
             handler = self._on_notification
             if handler is not None:
                 try:
                     handler(method, params)
                 except Exception:
-                    pass
+                    _logger.debug(
+                        "Ignoring JSON-RPC notification handler error for %s",
+                        method,
+                        exc_info=True,
+                    )
 
     def _handle_server_request(
-        self, req_id: Any, method: str, params: dict[str, Any]
+        self,
+        req_id: Any,  # noqa: ANN401
+        method: str,
+        params: dict[str, Any],
     ) -> None:
         handler = self._on_server_request
         try:
             result = handler(method, params) if handler is not None else {}
             self._send_raw({"jsonrpc": "2.0", "id": req_id, "result": result})
-        except Exception as error:
+        except Exception as error:  # noqa: BLE001
             try:
                 self._send_raw(
                     {
@@ -252,7 +267,7 @@ class StdioJsonRpcClient:
                     }
                 )
             except Exception:
-                pass
+                _logger.debug("Failed sending JSON-RPC error response", exc_info=True)
 
     def _fail_all(self, detail: str) -> None:
         with self._pending_lock:
@@ -264,10 +279,8 @@ class StdioJsonRpcClient:
 
     def close(self) -> None:
         self._closed = True
-        try:
+        with suppress(OSError):
             if self.proc.stdin is not None:
                 self.proc.stdin.close()
-        except OSError:
-            pass
         terminate_process_tree(self.proc)
         self._fail_all(f"{self._name} closed")

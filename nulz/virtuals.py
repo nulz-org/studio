@@ -7,33 +7,38 @@ Re-exports the shared AST formula compiler and ``DerivedEngine`` from
 
 from __future__ import annotations
 
-from array import array
-from dataclasses import dataclass
 import math
 import re
-from typing import Any, Callable, Iterable, Mapping, Sequence
+from array import array
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, cast
 
-from nulz.channels import (
-    ChannelCatalog,
-    ChannelSpec,
-    sanitize_alias,
-)
 from nulz_telemetry.formulas import (
-    CompiledFormula,
-    DerivedEngine,
-    FormulaError,
-    FormulaValidation,
     MAX_AST_DEPTH,
     MAX_AST_NODES,
     MAX_FORMULA_LENGTH,
     MAX_POWER_EXPONENT,
     MAX_STATEFUL_HISTORY,
+    CompiledFormula,
+    DerivedEngine,
+    FormulaError,
+    FormulaValidation,
     StatefulEvalContext,
     compile_formula,
     detect_cycle,
     eval_compiled_vector,
     evaluate_compiled,
 )
+
+from nulz.channels import (
+    ChannelCatalog,
+    ChannelSpec,
+    sanitize_alias,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterable, Sequence
 
 MAX_VIRTUAL_PARAMS = 100
 
@@ -169,9 +174,7 @@ class VirtualEngine:
             if compiled is not None:
                 cycle = detect_cycle(key, compiled.dependencies, dep_graph)
                 if cycle is not None:
-                    self._errors[key] = (
-                        "Circular reference: " + " -> ".join(cycle) + "."
-                    )
+                    self._errors[key] = "Circular reference: " + " -> ".join(cycle) + "."
                     deps: tuple[str, ...] = ()
                 else:
                     self._compiled[key] = compiled
@@ -244,9 +247,7 @@ class VirtualEngine:
         extra_params: Iterable[VirtualParam] = (),
     ) -> FormulaValidation:
         """Validate a formula draft against current and candidate virtuals."""
-        all_params: list[VirtualParam] = [
-            param for param in self._params if param.key != self_key
-        ]
+        all_params: list[VirtualParam] = [param for param in self._params if param.key != self_key]
         all_params.extend(extra_params)
         if self_key is not None and not any(p.key == self_key for p in all_params):
             all_params.append(
@@ -322,7 +323,8 @@ class VirtualEngine:
             return None
         stack.add(key)
         try:
-            def resolve_dep(dep_key: str) -> Any:
+
+            def resolve_dep(dep_key: str) -> object:
                 if dep_key in self._by_key:
                     return self.evaluate(
                         dep_key,
@@ -345,35 +347,19 @@ class VirtualEngine:
         columns: Mapping[str, Sequence[float]],
         length: int,
         *,
-        _memo: dict[str, array] | None = None,
-    ) -> array:
+        _memo: dict[str, array[float]] | None = None,
+    ) -> array[float]:
         """Vector-evaluate a virtual parameter over aligned ``array('f')`` columns."""
         return self.evaluate_column_slice(key, columns, 0, max(0, int(length)), _memo=_memo)
 
-    def evaluate_column_slice(
+    def _resolve_dep_columns(
         self,
-        key: str,
+        compiled: CompiledFormula,
         columns: Mapping[str, Sequence[float]],
-        start: int,
-        stop: int,
-        *,
-        _memo: dict[str, array] | None = None,
-    ) -> array:
-        """Vector-evaluate a virtual parameter over ``[start:stop]`` of aligned columns."""
-        if _memo is not None and key in _memo:
-            return _memo[key]
-        nan = math.nan
-        s0 = max(0, int(start))
-        s1 = max(s0, int(stop))
-        length = s1 - s0
-        compiled = self._compiled.get(key)
-        if compiled is None or length <= 0:
-            res = array("f", [nan] * max(0, length))
-            if _memo is not None:
-                _memo[key] = res
-            return res
-
-        memo = _memo if _memo is not None else {}
+        bounds: tuple[int, int, int],
+        memo: dict[str, array[float]],
+    ) -> tuple[list[Sequence[float]], dict[str, Sequence[float]]]:
+        s0, s1, length = bounds
         dep_cols: list[Sequence[float] | None] = []
         cols_by_key: dict[str, Sequence[float]] = {}
         for dep in compiled.col_deps:
@@ -389,70 +375,144 @@ class VirtualEngine:
                     sl = raw_col if (s0 == 0 and len(raw_col) == length) else raw_col[s0:s1]
                     dep_cols.append(sl)
                     cols_by_key[dep] = sl
+        if any(col is None for col in dep_cols):
+            missing_col = array("f", [math.nan] * length)
+            resolved = [missing_col if col is None else col for col in dep_cols]
+        else:
+            resolved = [col for col in dep_cols if col is not None]
+        return resolved, cols_by_key
+
+    @staticmethod
+    def _eval_compiled_col_eval_1(
+        col_eval: Callable[[list[float]], float | None],
+        c0: Sequence[float],
+        length: int,
+    ) -> list[float]:
+        row = [0.0]
+        out_list = [math.nan] * length
+        for i in range(length):
+            row[0] = c0[i]
+            v = col_eval(row)
+            if v is not None:
+                out_list[i] = v
+        return out_list
+
+    @staticmethod
+    def _eval_compiled_col_eval_2(
+        col_eval: Callable[[list[float]], float | None],
+        c0: Sequence[float],
+        c1: Sequence[float],
+        length: int,
+    ) -> list[float]:
+        row = [0.0, 0.0]
+        out_list = [math.nan] * length
+        for i in range(length):
+            row[0] = c0[i]
+            row[1] = c1[i]
+            v = col_eval(row)
+            if v is not None:
+                out_list[i] = v
+        return out_list
+
+    @staticmethod
+    def _eval_compiled_col_eval_4(
+        col_eval: Callable[[list[float]], float | None],
+        cols: list[Sequence[float]],
+        length: int,
+    ) -> list[float]:
+        c0, c1, c2, c3 = cols
+        row = [0.0, 0.0, 0.0, 0.0]
+        out_list = [math.nan] * length
+        for i in range(length):
+            row[0] = c0[i]
+            row[1] = c1[i]
+            row[2] = c2[i]
+            row[3] = c3[i]
+            v = col_eval(row)
+            if v is not None:
+                out_list[i] = v
+        return out_list
+
+    @staticmethod
+    def _eval_compiled_col_eval_n(
+        col_eval: Callable[[list[float]], float | None],
+        cols: list[Sequence[float]],
+        length: int,
+    ) -> list[float]:
+        n_deps = len(cols)
+        row = [0.0] * n_deps
+        out_list = [math.nan] * length
+        for i in range(length):
+            for d_idx in range(n_deps):
+                row[d_idx] = cols[d_idx][i]
+            v = col_eval(row)
+            if v is not None:
+                out_list[i] = v
+        return out_list
+
+    @classmethod
+    def _eval_compiled_col_eval(
+        cls,
+        col_eval: Callable[[list[float]], float | None],
+        resolved_cols: list[Sequence[float]],
+        length: int,
+    ) -> array[float]:
+        n_deps = len(resolved_cols)
+        if n_deps == 0:
+            val = col_eval([])
+            fill = math.nan if val is None else val
+            return array("f", [fill] * length)
+        if n_deps == 1:
+            out_list = cls._eval_compiled_col_eval_1(col_eval, resolved_cols[0], length)
+        elif n_deps == 2:
+            out_list = cls._eval_compiled_col_eval_2(
+                col_eval, resolved_cols[0], resolved_cols[1], length
+            )
+        elif n_deps == 4:
+            out_list = cls._eval_compiled_col_eval_4(col_eval, resolved_cols, length)
+        else:
+            out_list = cls._eval_compiled_col_eval_n(col_eval, resolved_cols, length)
+        out = array("f")
+        out.fromlist(out_list)
+        return out
+
+    def evaluate_column_slice(
+        self,
+        key: str,
+        columns: Mapping[str, Sequence[float]],
+        start: int,
+        stop: int,
+        *,
+        _memo: dict[str, array[float]] | None = None,
+    ) -> array[float]:
+        """Vector-evaluate a virtual parameter over ``[start:stop]`` of aligned columns."""
+        if _memo is not None and key in _memo:
+            return _memo[key]
+        nan = math.nan
+        s0 = max(0, int(start))
+        s1 = max(s0, int(stop))
+        length = s1 - s0
+        compiled = self._compiled.get(key)
+        if compiled is None or length <= 0:
+            res = array("f", [nan] * max(0, length))
+            if _memo is not None:
+                _memo[key] = res
+            return res
+
+        memo = _memo if _memo is not None else {}
+        resolved_cols, cols_by_key = self._resolve_dep_columns(
+            compiled, columns, (s0, s1, length), memo
+        )
 
         vec_out = eval_compiled_vector(compiled, cols_by_key, length)
         if vec_out is not None:
-            memo[key] = vec_out
-            return vec_out
-
-        if any(col is None for col in dep_cols):
-            missing_col = array("f", [nan] * length)
-            resolved_cols = [missing_col if col is None else col for col in dep_cols]
-        else:
-            resolved_cols = dep_cols  # type: ignore[assignment]
+            typed_vec = cast("array[float]", vec_out)
+            memo[key] = typed_vec
+            return typed_vec
 
         col_eval = compiled.col_eval
-        out = array("f")
         if col_eval is not None:
-            n_deps = len(resolved_cols)
-            if n_deps == 0:
-                val = col_eval(())
-                fill = nan if val is None else val
-                out = array("f", [fill] * length)
-            elif n_deps == 1:
-                c0 = resolved_cols[0]
-                row = [0.0]
-                out_list = [nan] * length
-                for i in range(length):
-                    row[0] = c0[i]
-                    v = col_eval(row)
-                    if v is not None:
-                        out_list[i] = v
-                out.fromlist(out_list)
-            elif n_deps == 2:
-                c0, c1 = resolved_cols
-                row = [0.0, 0.0]
-                out_list = [nan] * length
-                for i in range(length):
-                    row[0] = c0[i]
-                    row[1] = c1[i]
-                    v = col_eval(row)
-                    if v is not None:
-                        out_list[i] = v
-                out.fromlist(out_list)
-            elif n_deps == 4:
-                c0, c1, c2, c3 = resolved_cols
-                row = [0.0, 0.0, 0.0, 0.0]
-                out_list = [nan] * length
-                for i in range(length):
-                    row[0] = c0[i]
-                    row[1] = c1[i]
-                    row[2] = c2[i]
-                    row[3] = c3[i]
-                    v = col_eval(row)
-                    if v is not None:
-                        out_list[i] = v
-                out.fromlist(out_list)
-            else:
-                row = [0.0] * n_deps
-                out_list = [nan] * length
-                for i in range(length):
-                    for d_idx in range(n_deps):
-                        row[d_idx] = resolved_cols[d_idx][i]
-                    v = col_eval(row)
-                    if v is not None:
-                        out_list[i] = v
-                out.fromlist(out_list)
+            out = self._eval_compiled_col_eval(col_eval, resolved_cols, length)
         else:
             out_list = [nan] * length
             for i in range(length):
@@ -464,6 +524,7 @@ class VirtualEngine:
                 v = self.evaluate(key, row_map.get)
                 if v is not None:
                     out_list[i] = v
+            out = array("f")
             out.fromlist(out_list)
         memo[key] = out
         return out
@@ -484,16 +545,16 @@ class VirtualEngine:
 
 
 __all__ = [
-    "CompiledFormula",
-    "DerivedEngine",
-    "FormulaError",
-    "FormulaValidation",
     "MAX_AST_DEPTH",
     "MAX_AST_NODES",
     "MAX_FORMULA_LENGTH",
     "MAX_POWER_EXPONENT",
     "MAX_STATEFUL_HISTORY",
     "MAX_VIRTUAL_PARAMS",
+    "CompiledFormula",
+    "DerivedEngine",
+    "FormulaError",
+    "FormulaValidation",
     "StatefulEvalContext",
     "VirtualEngine",
     "VirtualParam",

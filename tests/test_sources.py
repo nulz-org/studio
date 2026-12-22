@@ -1,4 +1,4 @@
-"""Tests for PCAN/transport sources, reconnect serialization, pacing, burst drain, and OBD/UDS identity."""
+"""Tests for PCAN/transport sources, reconnect serialization, pacing, burst drain, and identity."""
 
 from __future__ import annotations
 
@@ -8,18 +8,19 @@ import threading
 import time
 import types
 import unittest
+from typing import Any, cast
 from unittest import mock
 
 from nulz import (
     PRODUCT_SLUG,
     app,
     cli,
-    controller as dashboard_controller,
-    inbox as dashboard_inbox,
     model,
     presentation,
     sources,
 )
+from nulz import controller as dashboard_controller
+from nulz import inbox as dashboard_inbox
 
 
 def _sample_decoder(can_id: int, data: bytes, **_kwargs):
@@ -45,7 +46,6 @@ class PcanReconnectTest(unittest.TestCase):
 
             def recv(self, timeout):
                 self.stop.wait(timeout)
-                return None
 
             def shutdown(self):
                 actions.append(("shutdown", self.name))
@@ -71,17 +71,27 @@ class PcanReconnectTest(unittest.TestCase):
 
         def emit_new(event):
             new_events.append(event)
-            if isinstance(event, sources.SourceStatus) and event.state in {"connecting", "connected"}:
+            if isinstance(event, sources.SourceStatus) and event.state in {
+                "connecting",
+                "connected",
+            }:
                 new_decision.set()
 
         config = sources.PcanConfiguration(reset_channel=True)
-        old = threading.Thread(target=sources.run_pcan, args=(config, old_stop, emit_old), name="old")
-        new = threading.Thread(target=sources.run_pcan, args=(config, new_stop, emit_new), name="new")
-        fake_can = types.SimpleNamespace(
-            Bus=open_bus, BusState=types.SimpleNamespace(PASSIVE="passive", ACTIVE="active"),
+        old = threading.Thread(
+            target=sources.run_pcan, args=(config, old_stop, emit_old), name="old"
         )
-        with mock.patch.dict(sys.modules, {"can": fake_can}), \
-                mock.patch.object(sources, "_reset_pcan_channel", side_effect=reset):
+        new = threading.Thread(
+            target=sources.run_pcan, args=(config, new_stop, emit_new), name="new"
+        )
+        fake_can = types.SimpleNamespace(
+            Bus=open_bus,
+            BusState=types.SimpleNamespace(PASSIVE="passive", ACTIVE="active"),
+        )
+        with (
+            mock.patch.dict(sys.modules, {"can": fake_can}),
+            mock.patch.object(sources, "_reset_pcan_channel", side_effect=reset),
+        ):
             try:
                 old.start()
                 self.assertTrue(old_connected.wait(1))
@@ -122,7 +132,9 @@ class PcanReconnectTest(unittest.TestCase):
         if cancel_waiting:
             self.assertNotIn(("open", "new"), actions)
         else:
-            last_old_reset = max(index for index, action in enumerate(actions) if action == ("reset", "old"))
+            last_old_reset = max(
+                index for index, action in enumerate(actions) if action == ("reset", "old")
+            )
             self.assertLess(actions.index(("released", "old")), last_old_reset)
             self.assertLess(last_old_reset, actions.index(("reset", "new")))
             self.assertLess(last_old_reset, actions.index(("open", "new")))
@@ -137,11 +149,14 @@ class PcanReconnectTest(unittest.TestCase):
         stopped = threading.Event()
         stopped.set()
         fake_can = types.SimpleNamespace(
-            Bus=mock.Mock(), BusState=types.SimpleNamespace(PASSIVE="passive", ACTIVE="active"),
+            Bus=mock.Mock(),
+            BusState=types.SimpleNamespace(PASSIVE="passive", ACTIVE="active"),
         )
         events = []
-        with mock.patch.dict(sys.modules, {"can": fake_can}), \
-                mock.patch.object(sources, "_reset_pcan_channel") as reset:
+        with (
+            mock.patch.dict(sys.modules, {"can": fake_can}),
+            mock.patch.object(sources, "_reset_pcan_channel") as reset,
+        ):
             sources.run_pcan(sources.PcanConfiguration(reset_channel=True), stopped, events.append)
         fake_can.Bus.assert_not_called()
         reset.assert_not_called()
@@ -153,7 +168,6 @@ class PcanReconnectTest(unittest.TestCase):
         class FakeBus:
             def recv(self, timeout):
                 stop.set()
-                return None
 
             def shutdown(self):
                 shutdown()
@@ -249,9 +263,7 @@ class PcanFrameSelectionTest(unittest.TestCase):
 class ReplayOptionTest(unittest.TestCase):
     def test_invalid_replay_speed_is_rejected_before_the_window_opens(self):
         for speed in ("0", "-1", "nan", "inf"):
-            with self.subTest(speed=speed), mock.patch.object(
-                app, "_launch_qt"
-            ) as window:
+            with self.subTest(speed=speed), mock.patch.object(app, "_launch_qt") as window:
                 with self.assertRaises(SystemExit) as caught:
                     app.main(["--replay-speed", speed, "--no-log-file"])
                 self.assertEqual(
@@ -262,9 +274,7 @@ class ReplayOptionTest(unittest.TestCase):
 
     def test_replay_loop_is_a_command_line_option(self):
         self.assertFalse(app.build_parser().parse_args([]).replay_loop)
-        self.assertTrue(
-            app.build_parser().parse_args(["--replay-loop"]).replay_loop
-        )
+        self.assertTrue(app.build_parser().parse_args(["--replay-loop"]).replay_loop)
 
 
 class PcanSourceTest(unittest.TestCase):
@@ -272,19 +282,19 @@ class PcanSourceTest(unittest.TestCase):
         sent = []
         events = []
         requests = sources.queue.Queue()
-        requests.put(sources.ControlRequest(
-            "start",
-            0x7E0,
-            bytes.fromhex("0201000000000000"),
-        ))
+        requests.put(
+            sources.ControlRequest(
+                "start",
+                0x7E0,
+                bytes.fromhex("0201000000000000"),
+            )
+        )
 
         class FakeMessage:
             def __init__(self, **kwargs):
                 self.__dict__.update(kwargs)
 
-        bus = types.SimpleNamespace(
-            send=lambda message, timeout: sent.append((message, timeout))
-        )
+        bus = types.SimpleNamespace(send=lambda message, timeout: sent.append((message, timeout)))
         can_module = types.SimpleNamespace(Message=FakeMessage)
 
         sources._send_control_requests(
@@ -343,10 +353,13 @@ class PcanSourceTest(unittest.TestCase):
         def reset(channel):
             actions.append(("reset", channel))
 
-        with mock.patch.dict(sys.modules, {"can": fake_can}), mock.patch.object(
-            sources,
-            "_reset_pcan_channel",
-            side_effect=reset,
+        with (
+            mock.patch.dict(sys.modules, {"can": fake_can}),
+            mock.patch.object(
+                sources,
+                "_reset_pcan_channel",
+                side_effect=reset,
+            ),
         ):
             sources.run_pcan(
                 sources.PcanConfiguration(reset_channel=True),
@@ -412,10 +425,13 @@ class PcanSourceTest(unittest.TestCase):
         def reset(channel):
             actions.append(("reset", channel))
 
-        with mock.patch.dict(sys.modules, {"can": fake_can}), mock.patch.object(
-            sources,
-            "_reset_pcan_channel",
-            side_effect=reset,
+        with (
+            mock.patch.dict(sys.modules, {"can": fake_can}),
+            mock.patch.object(
+                sources,
+                "_reset_pcan_channel",
+                side_effect=reset,
+            ),
         ):
             sources.run_pcan(
                 sources.PcanConfiguration(reset_channel=True),
@@ -501,7 +517,7 @@ class PcanSourceTest(unittest.TestCase):
                 "can.interfaces.pcan.basic",
             )
         }
-        modules["can.interfaces.pcan.basic"].PCANBasic = FakePCANBasic
+        cast("Any", modules["can.interfaces.pcan.basic"]).PCANBasic = FakePCANBasic
         with mock.patch.dict(sys.modules, modules):
             sources._check_pcan_driver()
 
@@ -524,12 +540,8 @@ class PcanSourceTest(unittest.TestCase):
     def test_active_ack_state_is_the_default(self):
         self.assertFalse(sources.PcanConfiguration().listen_only)
         self.assertFalse(app.build_parser().parse_args([]).listen_only)
-        self.assertTrue(
-            app.build_parser().parse_args(["--listen-only"]).listen_only
-        )
-        with self.assertRaises(SystemExit), mock.patch.object(
-            sys, "stderr"
-        ):
+        self.assertTrue(app.build_parser().parse_args(["--listen-only"]).listen_only)
+        with self.assertRaises(SystemExit), mock.patch.object(sys, "stderr"):
             app.build_parser().parse_args(["--active"])
 
 
@@ -559,17 +571,15 @@ class ControlPacingTest(unittest.TestCase):
         events = []
         requests = sources.queue.Queue()
         for index in range(3):
-            requests.put(sources.ControlRequest(
-                "ctrl", 0x7E0, bytes((0xC1, index, 0, 0, 0, 0, 0, 0)), 0.02
-            ))
+            requests.put(
+                sources.ControlRequest("ctrl", 0x7E0, bytes((0xC1, index, 0, 0, 0, 0, 0, 0)), 0.02)
+            )
 
         class FakeMessage:
             def __init__(self, **kwargs):
                 self.__dict__.update(kwargs)
 
-        bus = types.SimpleNamespace(
-            send=lambda message, timeout: sent.append(message.data[1])
-        )
+        bus = types.SimpleNamespace(send=lambda message, timeout: sent.append(message.data[1]))
 
         def send():
             sources._send_control_requests(
@@ -635,9 +645,12 @@ class DashboardUtilityTest(unittest.TestCase):
         self.assertEqual(cli.parse_standard_can_id("0x6f0"), 0x6F0)
         self.assertEqual(cli.parse_standard_can_id("0x7ff"), 0x7FF)
         for value in ("", "invalid", "0", "0x800", "-1"):
-            with self.subTest(value=value), self.assertRaisesRegex(
-                ValueError,
-                "0x001..0x7FF",
+            with (
+                self.subTest(value=value),
+                self.assertRaisesRegex(
+                    ValueError,
+                    "0x001..0x7FF",
+                ),
             ):
                 cli.parse_standard_can_id(value)
 
@@ -683,9 +696,12 @@ class DashboardUtilityTest(unittest.TestCase):
 
         first = inbox.try_pop()
         second = inbox.try_pop()
+        assert first.envelope is not None and second.envelope is not None
         self.assertEqual(first.envelope.event, frame)
         self.assertEqual(second.envelope.event, status)
-        self.assertEqual(inbox.try_stats(port).port_frame_limit_drops, 1)
+        stats = inbox.try_stats(port)
+        assert stats is not None
+        self.assertEqual(stats.port_frame_limit_drops, 1)
 
     def test_nonfinite_values_render_as_missing(self):
         metric = presentation.Metric("gps_lat", "GPS", "deg", 6)
@@ -694,9 +710,12 @@ class DashboardUtilityTest(unittest.TestCase):
 
     def test_cli_rejects_nonfinite_replay_speed_before_gui_initialization(self):
         for value in ("nan", "inf"):
-            with self.subTest(value=value), self.assertRaisesRegex(
-                SystemExit,
-                "replay speed must be positive",
+            with (
+                self.subTest(value=value),
+                self.assertRaisesRegex(
+                    SystemExit,
+                    "replay speed must be positive",
+                ),
             ):
                 app.main(["--replay-speed", value, "--no-auto-connect"])
 
@@ -709,7 +728,7 @@ class CalibrationReadTest(unittest.TestCase):
         self.events = []
         self.bus = types.SimpleNamespace(send=mock.Mock())
         self.can = types.SimpleNamespace(
-            Message=lambda **kwargs: types.SimpleNamespace(**kwargs),
+            Message=types.SimpleNamespace,
             CanError=RuntimeError,
         )
 
@@ -724,9 +743,14 @@ class CalibrationReadTest(unittest.TestCase):
         )
 
     def identify(self, *, listen_only=False):
-        self.requests.put(sources.ControlRequest(
-            sources.IDENTIFY_ECU, 0x7E0, sources.CALIBRATION_REQUEST, identity_run=2,
-        ))
+        self.requests.put(
+            sources.ControlRequest(
+                sources.IDENTIFY_ECU,
+                0x7E0,
+                sources.CALIBRATION_REQUEST,
+                identity_run=2,
+            )
+        )
         self.send(listen_only=listen_only)
 
     def receive(self, payload, can_id=0x7E8, **flags):
@@ -742,7 +766,9 @@ class CalibrationReadTest(unittest.TestCase):
         # First frame carrying "CAL01A" (length = 3 + 16 = 0x13).
         self.receive("10 13 49 04 01 43 41 4C")
         flow = self.bus.send.call_args.args[0]
-        self.assertEqual((flow.arbitration_id, flow.data), (0x7E0, sources.CALIBRATION_FLOW_CONTROL))
+        self.assertEqual(
+            (flow.arbitration_id, flow.data), (0x7E0, sources.CALIBRATION_FLOW_CONTROL)
+        )
         self.receive("21 30 31 41 00 00 00 00")
         self.assertEqual(self.events, [])
         self.receive("22 00 00 00 00 00 00 00")
@@ -842,11 +868,11 @@ class PcanBurstThroughputTest(unittest.TestCase):
                 timeouts.append(timeout)
                 self.count += 1
                 if self.count == 2:
-                    requests.put_nowait(
-                        sources.ControlRequest("start", 0x7E0, bytes(8))
-                    )
+                    requests.put_nowait(sources.ControlRequest("start", 0x7E0, bytes(8)))
                 if self.count <= 4:
-                    return model.FrameRecord(0x180, bytes([self.count]) * 8, 10.0 + self.count * 0.01)
+                    return model.FrameRecord(
+                        0x180, bytes([self.count]) * 8, 10.0 + self.count * 0.01
+                    )
                 stop.set()
                 return None
 
@@ -865,7 +891,7 @@ class PcanBurstThroughputTest(unittest.TestCase):
             sources.run_pcan(
                 sources.PcanConfiguration(),
                 stop,
-                port,
+                cast("Any", port),
                 control_requests=requests,
             )
 
@@ -877,6 +903,7 @@ class PcanBurstThroughputTest(unittest.TestCase):
             pulled = inbox.try_pop()
             if pulled.kind != "item":
                 break
+            assert pulled.envelope is not None
             if isinstance(pulled.envelope.event, model.FrameRecord):
                 drained.append(pulled.envelope.event.data[0])
         self.assertEqual(drained, [1, 2, 3, 4])
@@ -892,7 +919,7 @@ class PcanBurstThroughputTest(unittest.TestCase):
             def recv(self, timeout):
                 self.calls += 1
                 if self.calls == 1:
-                    return model.FrameRecord(0x180, b"\xAA" * 8, 1.0)
+                    return model.FrameRecord(0x180, b"\xaa" * 8, 1.0)
                 raise RuntimeError("burst recv failed")
 
             def shutdown(self):
@@ -903,13 +930,14 @@ class PcanBurstThroughputTest(unittest.TestCase):
             BusState=types.SimpleNamespace(PASSIVE="passive", ACTIVE="active"),
         )
         with mock.patch.dict(sys.modules, {"can": fake_can}):
-            sources.run_pcan(sources.PcanConfiguration(), threading.Event(), port)
+            sources.run_pcan(sources.PcanConfiguration(), threading.Event(), cast("Any", port))
 
         events = []
         while True:
             pulled = inbox.try_pop()
             if pulled.kind != "item":
                 break
+            assert pulled.envelope is not None
             events.append(pulled.envelope.event)
         frames = [e for e in events if isinstance(e, model.FrameRecord)]
         statuses = [e for e in events if isinstance(e, sources.SourceStatus)]
@@ -945,13 +973,14 @@ class PcanBurstThroughputTest(unittest.TestCase):
             BusState=types.SimpleNamespace(PASSIVE="passive", ACTIVE="active"),
         )
         with mock.patch.dict(sys.modules, {"can": fake_can}):
-            sources.run_pcan(sources.PcanConfiguration(), stop, port)
+            sources.run_pcan(sources.PcanConfiguration(), stop, cast("Any", port))
 
         events = []
         while True:
             pulled = inbox.try_pop()
             if pulled.kind != "item":
                 break
+            assert pulled.envelope is not None
             events.append(pulled.envelope.event)
         frames = [e for e in events if isinstance(e, model.FrameRecord)]
         statuses = [e for e in events if isinstance(e, sources.SourceStatus)]
@@ -971,6 +1000,7 @@ class PcanBurstThroughputTest(unittest.TestCase):
         te = clock.elapsed(f_err, 10.505)
         tj = clock.elapsed(f_jitter, 10.510)
         t2 = clock.elapsed(f2, 10.520)
+        assert t1 is not None and te is not None and tj is not None and t2 is not None
         self.assertEqual([t1, te, tj, t2], sorted([t1, te, tj, t2]))
         self.assertGreaterEqual(t2, t1)
 

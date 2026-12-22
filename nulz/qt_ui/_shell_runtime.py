@@ -1,0 +1,603 @@
+"""Theme application, adaptive tick loop, and live chrome synchronization."""
+
+from __future__ import annotations
+
+import time
+from typing import TYPE_CHECKING
+
+from PySide6.QtCore import QSignalBlocker, QSize, Qt, QTimer
+from PySide6.QtWidgets import QApplication, QWidget
+
+from nulz import logfile as dashboard_log
+from nulz import settings as dashboard_settings
+from nulz.channels import assign_workspace_colors
+from nulz.controller import PumpBudget, ViewSnapshot
+from nulz.qt_ui.grid import WidgetRenderContext
+from nulz.qt_ui.icons import render_icon, render_pixmap
+from nulz.qt_ui.menubar import sync_menu_states as sync_window_menu_states
+from nulz.qt_ui.theme import (
+    MONO_CSS,
+    apply_theme,
+    current_ui_scale,
+    scaled_px,
+)
+
+if TYPE_CHECKING:
+    from nulz.qt_ui.shell import DashboardMainWindow
+    from nulz.replay import ReplayProgress
+
+LOG = dashboard_log.logger()
+
+
+class _ShellRuntimeMixin:
+    """Theme scaling, adaptive pump/paint timers, and live status/chrome updates."""
+
+    def apply_theme_name(
+        self: DashboardMainWindow,
+        name: str,
+        *,
+        ui_scale: float | None = None,
+        force: bool = False,
+    ) -> None:
+        norm_name = dashboard_settings.normalize_theme(name)
+        norm_scale = (
+            dashboard_settings.normalize_ui_scale(ui_scale)
+            if ui_scale is not None
+            else current_ui_scale()
+        )
+        if not force and self._applied_appearance == (norm_name, norm_scale):
+            return
+        self._applied_appearance = (norm_name, norm_scale)
+
+        preserve_geom = self.isVisible() and not self.isMaximized() and not self.isFullScreen()
+        prev_geom = self.geometry() if preserve_geom else None
+
+        app = QApplication.instance()
+        target = app if app is not None else self
+        self._theme = apply_theme(target, norm_name, ui_scale=norm_scale)
+        self._apply_chrome_scale()
+        self.channel_dock.set_theme(self._theme)
+        self.dock_host.set_theme(self._theme)
+        self.workspace_area.set_theme(self._theme)
+        self.replay_bar.set_theme(self._theme)
+        self.footer.set_theme(self._theme)
+        self.fps_overlay.set_theme(self._theme)
+        self._last_src_badge_html = ""
+        self._last_widget_paint_sig = None
+        self._refresh_top_icons(force=True)
+        for listener in tuple(self._theme_listeners):
+            listener(self._theme)
+        for bar in (*self._all_top_toolbars(), self.tab_bar, self.footer, self.replay_bar):
+            bar.style().unpolish(bar)
+            bar.style().polish(bar)
+            bar.updateGeometry()
+            bar.update()
+        # Re-apply tab bar button sizes after QSS polish so NewTabBtn keeps its size.
+        self.tab_bar.set_theme(self._theme)
+        self.toasts.reposition()
+        if hasattr(self, "_paint_timer"):
+            now = self.controller.clock.monotonic()
+            self._sync_chrome(self.controller.snapshot(now), now)
+            self._paint_active_widgets()
+        if prev_geom is not None:
+            if self.geometry() != prev_geom:
+                self.setGeometry(prev_geom)
+            QTimer.singleShot(
+                0,
+                lambda g=prev_geom: (
+                    self.setGeometry(g)
+                    if (
+                        not self.closed
+                        and self.isVisible()
+                        and not self.isMaximized()
+                        and not self.isFullScreen()
+                        and self.geometry() != g
+                    )
+                    else None
+                ),
+            )
+        cw = self.centralWidget()
+        if cw is not None:
+            cw.update()
+
+    def _apply_chrome_scale(self: DashboardMainWindow) -> None:
+        """Resize toolbar icon metrics and badge bounds cleanly to match the live UI scale."""
+        self.brand_label.setMaximumWidth(scaled_px(180))
+        ico_s = scaled_px(14)
+        for tb in self._all_top_toolbars():
+            tb.setIconSize(QSize(ico_s, ico_s))
+        self.channels_btn.setFixedHeight(scaled_px(24))
+        self.channels_btn.setIconSize(QSize(scaled_px(14), scaled_px(14)))
+        clk_s = scaled_px(13)
+        self.clock_icon_label.setFixedSize(clk_s, clk_s)
+        for div in self._dividers:
+            div.setFixedSize(1, scaled_px(15))
+
+    def _apply_ui_rate(self: DashboardMainWindow, rate_hz: int) -> None:
+        self._active_paint_interval_ms = max(16, 1000 // max(1, int(rate_hz)))
+        if self._paint_timer.interval() < 200:
+            self._paint_timer.setInterval(self._active_paint_interval_ms)
+
+    def _set_btn_prop(self: DashboardMainWindow, widget: QWidget, prop: str, value: str) -> None:
+        if widget.property(prop) != value:
+            widget.setProperty(prop, value)
+            widget.style().unpolish(widget)
+            widget.style().polish(widget)
+
+    def _refresh_top_icons(self: DashboardMainWindow, *, force: bool = False) -> None:
+        t = self._theme
+        connected = self.controller.source_is_active() and self.controller.player is None
+        recording = self.controller.recorder is not None
+        in_replay = self.controller.player is not None
+        replay_open = bool(
+            in_replay or self._replay_bar_open or self.controller.replay_loading is not None
+        )
+        conn_active = connected
+        ch_open = self.dock_host.is_dock_visible("channels")
+        sig: tuple[object, ...] = (
+            t.name,
+            connected,
+            recording,
+            in_replay,
+            replay_open,
+            conn_active,
+            ch_open,
+        )
+        if not force and sig == self._last_icon_sig:
+            return
+        self._last_icon_sig = sig
+
+        fs = scaled_px(11)
+        ico_s = scaled_px(14)
+        self.act_connect.setIcon(
+            render_icon(
+                "plug" if connected else "plugOff",
+                t.green if conn_active else t.soft,
+                ico_s,
+            )
+        )
+        self.act_connect.setIconText("Disconnect" if connected else "Connect")
+
+        self.act_record.setIcon(render_icon("rec", t.red if recording else t.soft, ico_s))
+        self.act_record.setIconText("Stop Rec" if recording else "Record")
+
+        self.act_mark.setIcon(render_icon("mark", t.soft, ico_s))
+
+        self.act_replay.setIcon(render_icon("replay", t.amber if in_replay else t.soft, ico_s))
+        self.act_replay.setIconText("Live" if in_replay else "Replay")
+        with QSignalBlocker(self.act_replay):
+            self.act_replay.setChecked(replay_open)
+
+        self.act_flasher.setIcon(render_icon("chip", t.soft, ico_s))
+        self.act_settings.setIcon(render_icon("gear", t.soft, ico_s))
+
+        ch_icon = render_icon("channels", t.text if ch_open else t.soft, scaled_px(14))
+        self.channels_btn.setIcon(ch_icon)
+        self.dock_host.set_dock_icon("channels", ch_icon)
+        self._set_btn_prop(self.channels_btn, "active", "true" if ch_open else "false")
+
+        self.clock_icon_label.setPixmap(render_pixmap("rec", t.red, scaled_px(10)))
+        self.brand_label.setStyleSheet(
+            f"color: {t.muted}; font-family: {MONO_CSS}; font-size: {fs}px;"
+        )
+        clk_fs = scaled_px(10)
+        self.trc_badge.setStyleSheet(
+            f"color: {t.amber}; font-family: {MONO_CSS}; font-size: {clk_fs}px; font-weight: 700;"
+        )
+        self.clock_title_label.setStyleSheet(
+            f"color: {t.soft}; font-family: {MONO_CSS}; font-size: {clk_fs}px; font-weight: 600;"
+        )
+        self.clock_label.setStyleSheet(
+            f"color: {t.text}; font-family: {MONO_CSS}; font-size: {clk_fs}px; font-weight: 700;"
+        )
+        for div in self._dividers:
+            div.setStyleSheet(f"background-color: {t.line}; border: none;")
+
+    def _start_demo_checked(self: DashboardMainWindow) -> bool:
+        if self.controller.start_demo():
+            return True
+        self._demo = False
+        self.toasts.push(self.controller.source_detail or "Demo source unavailable")
+        return False
+
+    def _start_initial_source(self: DashboardMainWindow) -> None:
+        if self.plan.replay is not None:
+            self.controller.start_replay(self.plan.replay)
+        elif self._demo:
+            self._start_demo_checked()
+        elif not self.plan.no_auto_connect and self.controller.settings.auto_connect:
+            self._start_live_transport()
+        if self.plan.record is not None:
+            self.controller.start_recording(self.plan.record)
+
+    def _pump_tick(self: DashboardMainWindow) -> None:
+        if self.closed:
+            return
+        result = self.controller.pump_step(PumpBudget())
+        for notice in result.notices:
+            self.toasts.push(notice.detail)
+        if result.more_work:
+            QTimer.singleShot(0, self._pump_tick)
+
+    def _adjust_timer_cadence(
+        self: DashboardMainWindow,
+        *,
+        want_fast: bool,
+        loading_replay: bool,
+    ) -> None:
+        app = QApplication.instance()
+        bg_window = (
+            isinstance(app, QApplication)
+            and app.platformName() != "offscreen"
+            and app.applicationState() != Qt.ApplicationState.ApplicationActive
+        )
+        if self.isMinimized() or not self.isVisible():
+            target_paint_ms = 250
+        elif want_fast:
+            target_paint_ms = (
+                max(self._active_paint_interval_ms, 100)
+                if bg_window
+                else self._active_paint_interval_ms
+            )
+        elif loading_replay:
+            target_paint_ms = 50
+        else:
+            target_paint_ms = 250
+        target_pump_ms = 15 if want_fast else (25 if loading_replay else 80)
+        paint_timer_type = (
+            Qt.TimerType.PreciseTimer
+            if (want_fast and not bg_window and target_paint_ms <= 20)
+            else Qt.TimerType.CoarseTimer
+        )
+        pump_timer_type = (
+            Qt.TimerType.PreciseTimer if (want_fast and not bg_window) else Qt.TimerType.CoarseTimer
+        )
+        if self._paint_timer.timerType() != paint_timer_type:
+            self._paint_timer.setTimerType(paint_timer_type)
+        if self._paint_timer.interval() != target_paint_ms:
+            self._paint_timer.setInterval(target_paint_ms)
+        if self._pump_timer.timerType() != pump_timer_type:
+            self._pump_timer.setTimerType(pump_timer_type)
+        if self._pump_timer.interval() != target_pump_ms:
+            self._pump_timer.setInterval(target_pump_ms)
+
+    def _build_widget_paint_sig(
+        self: DashboardMainWindow, view: ViewSnapshot
+    ) -> tuple[object, ...]:
+        player = self.controller.player
+        rom_session = self.rom_plugin.session if self.rom_plugin is not None else None
+        cmp_session = (
+            getattr(rom_session, "compare_session", None) if rom_session is not None else None
+        )
+        compare_bytes_id = (
+            id(rom_session.compare_bytes)
+            if (rom_session is not None and rom_session.compare_bytes is not None)
+            else 0
+        )
+        return (
+            view.completed_groups,
+            self.controller.data_epoch,
+            getattr(self.controller.history, "version", 0),
+            getattr(self.controller.model, "watch_active_generation", 0),
+            player.position if player is not None else None,
+            player.region() if player is not None else None,
+            self._workspace.active_tab_id,
+            self._theme.name,
+            round(current_ui_scale(), 2),
+            self.controller.settings.unit_system,
+            tuple(sorted(self.controller.settings.channel_units.items())),
+            id(self.controller.catalog),
+            id(self._workspace),
+            id(rom_session) if rom_session is not None else 0,
+            rom_session.revision if rom_session is not None else -1,
+            id(cmp_session) if cmp_session is not None else 0,
+            cmp_session.revision if cmp_session is not None else -1,
+            compare_bytes_id,
+            getattr(self.rom_plugin, "_compare_view", ""),
+        )
+
+    def _paint_tick(self: DashboardMainWindow) -> None:
+        if self.closed:
+            return
+        t0 = time.perf_counter()
+        now = self.controller.clock.monotonic()
+        view = self.controller.snapshot(now)
+        self._sync_chrome(view, now)
+
+        player = self.controller.player
+        in_replay = player is not None
+        loading_replay = self.controller.replay_loading is not None
+        replay_playing = bool(player is not None and player.playing)
+        want_fast = (view.source_active and not in_replay and not loading_replay) or replay_playing
+        self._adjust_timer_cadence(want_fast=want_fast, loading_replay=loading_replay)
+
+        if self.isMinimized():
+            return
+
+        paint_sig = self._build_widget_paint_sig(view)
+        if want_fast or paint_sig != self._last_widget_paint_sig:
+            self._last_widget_paint_sig = paint_sig
+            self._paint_active_widgets()
+        work_ms = (time.perf_counter() - t0) * 1000.0
+        if self.fps_overlay.isVisible():
+            self.fps_overlay.record_frame(work_ms, now, idle=not want_fast)
+
+    def update_ecu_identity_label(self: DashboardMainWindow) -> None:
+        """Display the active engine/MCU identity beside ROM when known; hide when unknown."""
+        session = self.rom_plugin.session if self.rom_plugin is not None else None
+        sig = (id(session) if session is not None else 0,)
+        if sig == self._last_ecu_identity_sig:
+            return
+        self._last_ecu_identity_sig = sig
+
+        label = ""
+        tip = ""
+        if session is not None:
+            rid = session.definition.rom_id
+            engine = (rid.submodel or rid.model or rid.xmlid).strip()
+            mcu = (rid.memmodel or "").strip()
+            label = f"{engine} / {mcu}" if (engine and mcu) else (engine or mcu)
+            parts = [p for p in (rid.make, rid.model, rid.submodel, rid.memmodel, rid.xmlid) if p]
+            tip = " \u00b7 ".join(parts)
+        if label:
+            if self.brand_label.text() != label:
+                self.brand_label.setText(label)
+                self.brand_label.setToolTip(tip)
+        elif self.brand_label.text():
+            self.brand_label.setText("")
+            self.brand_label.setToolTip("")
+
+    def _sync_topbar_button_states(
+        self: DashboardMainWindow,
+        *,
+        in_replay: bool | None = None,
+        loading_replay: ReplayProgress | None = None,
+        recording: bool | None = None,
+        connected: bool | None = None,
+    ) -> None:
+        eff_in_replay = (
+            (self.controller.player is not None) if in_replay is None else bool(in_replay)
+        )
+        eff_loading = self.controller.replay_loading if loading_replay is None else loading_replay
+        eff_recording = (
+            (self.controller.recorder is not None) if recording is None else bool(recording)
+        )
+        eff_connected = (
+            bool(self.controller.source_is_active() and not eff_in_replay and eff_loading is None)
+            if connected is None
+            else bool(connected)
+        )
+        flashing = bool(self._flashing_active)
+        self.act_connect.setEnabled(not eff_in_replay and not flashing)
+        self.act_record.setEnabled(
+            not eff_in_replay and not flashing and (eff_recording or eff_connected)
+        )
+        self.act_mark.setEnabled(eff_recording and not eff_in_replay and not flashing)
+        self.act_replay.setEnabled(not flashing)
+        self.act_flasher.setEnabled(not flashing)
+        self.act_settings.setEnabled(not flashing)
+
+    def _sync_audio_cues(self: DashboardMainWindow, *, connected: bool) -> None:
+        streaming = connected and getattr(self.controller, "stream_command", "") == "stop"
+        if self._last_audio_connected is not None and connected != self._last_audio_connected:
+            self.audio.play("connect" if connected else "disconnect")
+        elif (
+            self._last_audio_streaming is not None
+            and connected
+            and self._last_audio_connected is True
+            and streaming != self._last_audio_streaming
+        ):
+            self.audio.play("stream_start" if streaming else "stream_stop")
+        self._last_audio_connected = connected
+        self._last_audio_streaming = streaming
+
+    def _sync_source_badge(
+        self: DashboardMainWindow,
+        *,
+        connected: bool,
+        in_replay: bool,
+        loading_replay: ReplayProgress | None,
+    ) -> None:
+        t = self._theme
+        if loading_replay is not None:
+            src_label, dot_color, text_color = "LOADING", t.amber, t.amber
+        elif in_replay:
+            src_label, dot_color, text_color = "REPLAY", t.amber, t.amber
+        elif self._demo and connected:
+            src_label, dot_color, text_color = "DEMO", t.green, t.text
+        elif not connected:
+            src_label, dot_color, text_color = "DISCONNECTED", t.red, t.text
+        elif self._ack:
+            src_label, dot_color, text_color = "CONNECTED", t.green, t.text
+        else:
+            src_label, dot_color, text_color = "LISTEN-ONLY", t.amber, t.text
+
+        badge_fs = scaled_px(11)
+        src_html = (
+            f'<span style="color:{dot_color};font-size:{badge_fs}px;">\u25cf</span> '
+            f'<span style="color:{text_color};font-family:{MONO_CSS};'
+            f'font-size:{badge_fs}px;font-weight:600;">{src_label}</span>'
+        )
+        if src_html != self._last_src_badge_html:
+            self._last_src_badge_html = src_html
+            self.source_badge.setText(src_html)
+
+    def _sync_replay_bar(
+        self: DashboardMainWindow,
+        *,
+        loading_replay: ReplayProgress | None,
+        now: float,
+    ) -> None:
+        player = self.controller.player
+        if loading_replay is not None:
+            self.replay_bar.show()
+            self.replay_bar.sync_loading(loading_replay, now)
+        elif player is not None:
+            self._replay_bar_open = True
+            self.replay_bar.show()
+            self.replay_bar.sync(
+                filename=player.timeline.path.name,
+                position=player.position,
+                duration=player.duration,
+                playing=player.playing,
+                loop=player.loop,
+                loop_in=player.loop_in,
+                loop_out=player.loop_out,
+                speed=player.speed,
+                events=self.controller.events(),
+                note=self.controller.replay_note,
+            )
+        elif self._replay_bar_open:
+            self.replay_bar.show()
+            self.replay_bar.sync_empty()
+        else:
+            self.replay_bar.hide()
+
+    def _sync_record_clock(
+        self: DashboardMainWindow,
+        *,
+        recording: bool,
+        in_replay: bool,
+        now: float,
+    ) -> None:
+        if recording and not in_replay:
+            if self._record_started_mono is None:
+                self._record_started_mono = now
+            sec = max(0, int(now - self._record_started_mono))
+            clock_pair = ("REC", f"{sec // 60:02d}:{sec % 60:02d}")
+            if not self._clock_group.isVisible():
+                self._clock_group.show()
+            if clock_pair != self._last_clock_text:
+                self._last_clock_text = clock_pair
+                self.clock_title_label.setText(clock_pair[0])
+                self.clock_label.setText(clock_pair[1])
+        else:
+            self._record_started_mono = None
+            if self._clock_group.isVisible():
+                self._clock_group.hide()
+            self._last_clock_text = ("", "")
+
+    def _sync_chrome(self: DashboardMainWindow, view: ViewSnapshot, now: float) -> None:
+        t = self._theme
+        in_replay = self.controller.player is not None
+        loading_replay = self.controller.replay_loading
+        recording = self.controller.recorder is not None
+        connected = view.source_active and not in_replay and loading_replay is None
+
+        self._sync_topbar_button_states(
+            in_replay=in_replay,
+            loading_replay=loading_replay,
+            recording=recording,
+            connected=connected,
+        )
+        self.update_ecu_identity_label()
+        self._sync_audio_cues(connected=connected)
+        self._sync_source_badge(
+            connected=connected,
+            in_replay=in_replay,
+            loading_replay=loading_replay,
+        )
+
+        for listener in tuple(self._chrome_sync_listeners):
+            listener(view, t)
+
+        mismatch = view.status.label == "SCHEMA MISMATCH"
+        self.schema_warn_badge.setVisible(mismatch)
+        if mismatch:
+            self.schema_warn_badge.setText(
+                f'<span style="color:{t.red};font-family:{MONO_CSS};'
+                f'font-size:11px;font-weight:700;">SCHEMA MISMATCH</span>'
+            )
+
+        show_trc = recording and getattr(self.controller, "_live_trc_path", None) is not None
+        self.trc_badge.setVisible(show_trc)
+        self._sync_replay_bar(loading_replay=loading_replay, now=now)
+        self._sync_record_clock(recording=recording, in_replay=in_replay, now=now)
+
+        if self.dock_host.is_dock_visible("channels") and (
+            now - self._last_dock_refresh_mono >= 0.25
+        ):
+            self._last_dock_refresh_mono = now
+            self.channel_dock.refresh_values(self.controller)
+        source_short = (
+            "Trace" if in_replay else ("Demo" if self._demo else self._format_channel_display())
+        )
+        plugin_segments: list[tuple[str, str]] = []
+        for contributor in tuple(self._status_bar_contributors):
+            try:
+                segs = contributor(view, t)
+                if segs:
+                    plugin_segments.extend(segs)
+            except Exception:
+                LOG.debug("status bar contributor raised", exc_info=True)
+                continue
+        self.footer.update_from_snapshot(
+            view,
+            record_status=self.controller.record_status,
+            raw_record_status=self.controller.raw_record_status,
+            control_status=self.controller.control_status,
+            source_short=source_short,
+            bitrate=self._bitrate,
+            in_replay=in_replay,
+            demo=self._demo,
+            plugin_segments=plugin_segments,
+        )
+        self._refresh_top_icons()
+        self._sync_menu_states()
+
+    def _sync_menu_states(self: DashboardMainWindow, *, force: bool = False) -> None:
+        sync_window_menu_states(self, force=force)
+
+    def _effective_colors(self: DashboardMainWindow) -> dict[str, str]:
+        cat = self.controller.catalog
+        key: tuple[object, ...] = (id(self._workspace), id(cat))
+        if key != self._cached_colors_key:
+            self._cached_colors = (
+                assign_workspace_colors(
+                    self._workspace.tabs,
+                    cat,
+                    color_mode=self._workspace.color_mode,
+                    overrides=self._workspace.colors,
+                ).effective
+                if cat is not None
+                else {}
+            )
+            self._cached_colors_key = key
+        return self._cached_colors
+
+    def _schedule_scroll_refresh(self: DashboardMainWindow) -> None:
+        if self.closed or self._scroll_refresh_timer.isActive():
+            return
+        elapsed_ms = (time.monotonic() - self._last_scroll_refresh_mono) * 1000.0
+        delay_ms = 0 if elapsed_ms >= 16.0 else max(1, int(16.0 - elapsed_ms))
+        self._scroll_refresh_timer.start(delay_ms)
+
+    def _flush_scroll_refresh(self: DashboardMainWindow) -> None:
+        if self.closed or self.isMinimized():
+            return
+        self._last_scroll_refresh_mono = time.monotonic()
+        self._last_widget_paint_sig = None
+        self._paint_active_widgets()
+
+    def _paint_active_widgets(self: DashboardMainWindow) -> None:
+        ctx = WidgetRenderContext(
+            controller=self.controller,
+            catalog=self.controller.catalog,
+            theme=self._theme,
+            colors=self._effective_colors(),
+            replay_active=self.controller.player is not None,
+        )
+        self.workspace_area.canvas.refresh_all(ctx)
+
+    def _sync_workspace_ui(self: DashboardMainWindow) -> None:
+        self._cached_colors_key = None
+        self.workspace_area.sync_workspace(self._workspace)
+        cat = self.controller.catalog
+        cat_sig: tuple[object, ...] = (
+            id(cat) if cat is not None else 0,
+            self.controller.settings.unit_system,
+            tuple(sorted(self.controller.settings.channel_units.items())),
+        )
+        if cat_sig != self._last_dock_catalog_sig:
+            self._last_dock_catalog_sig = cat_sig
+            self.channel_dock.set_catalog(cat)

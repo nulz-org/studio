@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import math
 import time
-from typing import Literal, Protocol
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Literal, Protocol
 
 from nulz import PRODUCT_SLUG, __version__
 from nulz.inbox import DEFAULT_DRAIN_LIMIT, Notice
-from nulz.model import TelemetryModel
 from nulz.settings import HeroChoice
 
+if TYPE_CHECKING:
+    from nulz.model import TelemetryModel
+    from nulz.presentation import Metric, Presentation
+    from nulz.replay import Timeline
 
 CONTROL_QUEUE_SIZE = 64
 HERO_HISTORY_LIMIT = 180
@@ -73,7 +76,7 @@ class SeekToken:
 @dataclass
 class _PendingSeek:
     token: SeekToken
-    timeline: object
+    timeline: Timeline
     target: float
     anchor_host: float
     warmup_first: int
@@ -146,7 +149,7 @@ class ViewSnapshot:
         return ()
 
 
-def hero_catalog(layout):
+def hero_catalog(layout: Presentation) -> tuple[dict[str, Metric], tuple[HeroChoice, ...]]:
     """Return every metric a hero card can show and the corresponding HeroChoice list."""
     metrics = {metric.key: metric for metric in layout.hero}
     choices = [
@@ -175,7 +178,7 @@ def hero_catalog(layout):
     return metrics, tuple(choices)
 
 
-def schema_status(model) -> str:
+def schema_status(model: object) -> str:
     """Return concise active stream/decoder status for the status bar."""
     decoders = getattr(model, "can_decoders", None)
     providers = decoders.providers() if hasattr(decoders, "providers") else ()
@@ -193,12 +196,12 @@ def format_replay_time(seconds: float) -> str:
     return f"{int(minutes)}:{rest:04.1f}"
 
 
-def format_metric(metric, value) -> str:
+def format_metric(metric: Metric, value: float | str | None) -> str:
     if value is None:
         return "--"
     if isinstance(value, str):
         return value
-    if isinstance(value, (int, float)) and not math.isfinite(value):
+    if not math.isfinite(value):
         return "--"
     if metric.hexadecimal:
         width = 4 if value > 0xFF else 2

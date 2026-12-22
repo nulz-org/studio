@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import argparse
-import os
-from pathlib import Path
+import contextlib
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 
 BRIDGE_DIR = Path(__file__).resolve().parent
 BRIDGE_SOURCE = BRIDGE_DIR / "j2534_bridge.c"
@@ -27,7 +27,7 @@ _VCVARS32_REL_PATHS: tuple[str, ...] = (
 
 def _find_vswhere() -> Path | None:
     found = shutil.which("vswhere.exe") or shutil.which("vswhere")
-    if found:
+    if found is not None and found:
         return Path(found)
     for cand in _VSWHERE_CANDIDATES:
         if cand.is_file():
@@ -35,47 +35,51 @@ def _find_vswhere() -> Path | None:
     return None
 
 
-def _no_window_kwargs() -> dict[str, int]:
+def _no_window_flags() -> int:
     if sys.platform == "win32":
-        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
-    return {}
+        return int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
+    return 0
+
+
+def _vswhere_roots() -> list[Path]:
+    vswhere = _find_vswhere()
+    if vswhere is None:
+        return []
+    proc = subprocess.run(  # noqa: S603
+        [
+            str(vswhere),
+            "-latest",
+            "-products",
+            "*",
+            "-requires",
+            "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+            "-property",
+            "installationPath",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        creationflags=_no_window_flags(),
+    )
+    if proc.returncode != 0:
+        return []
+    return [Path(raw) for line in proc.stdout.splitlines() if (raw := line.strip())]
+
+
+def _standard_vs_roots() -> list[Path]:
+    roots: list[Path] = []
+    for year in ("2022", "2019"):
+        for edition in ("Enterprise", "Professional", "Community", "BuildTools"):
+            for base in (r"C:\Program Files", r"C:\Program Files (x86)"):
+                cand = Path(rf"{base}\Microsoft Visual Studio\{year}\{edition}")
+                if cand.is_dir():
+                    roots.append(cand)
+    return roots
 
 
 def find_msvc_vcvars32() -> tuple[Path, tuple[str, ...]] | None:
     """Locate Visual Studio's x86 build environment script on Windows."""
-    vswhere = _find_vswhere()
-    roots: list[Path] = []
-    if vswhere is not None:
-        proc = subprocess.run(
-            [
-                str(vswhere),
-                "-latest",
-                "-products",
-                "*",
-                "-requires",
-                "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
-                "-property",
-                "installationPath",
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-            **_no_window_kwargs(),
-        )
-        if proc.returncode == 0:
-            for line in proc.stdout.splitlines():
-                raw = line.strip()
-                if raw:
-                    roots.append(Path(raw))
-    for year in ("2022", "2019"):
-        for edition in ("Enterprise", "Professional", "Community", "BuildTools"):
-            cand = Path(rf"C:\Program Files\Microsoft Visual Studio\{year}\{edition}")
-            if cand.is_dir():
-                roots.append(cand)
-            cand86 = Path(rf"C:\Program Files (x86)\Microsoft Visual Studio\{year}\{edition}")
-            if cand86.is_dir():
-                roots.append(cand86)
-
+    roots = _vswhere_roots() + _standard_vs_roots()
     for root in roots:
         vcvars32 = root / _VCVARS32_REL_PATHS[0]
         if vcvars32.is_file():
@@ -90,23 +94,108 @@ def find_mingw32_gcc() -> Path | None:
     """Locate an i686-w64-mingw32 C compiler if available."""
     for name in ("i686-w64-mingw32-gcc", "i686-w64-mingw32-gcc.exe"):
         found = shutil.which(name)
-        if found:
+        if found is not None and found:
             return Path(found)
     return None
 
 
 def _run_checked(cmd: list[str] | str, *, cwd: Path, shell: bool = False) -> None:
-    res = subprocess.run(
+    res = subprocess.run(  # noqa: S603
         cmd,
         cwd=str(cwd),
         shell=shell,
         capture_output=True,
         text=True,
-        **_no_window_kwargs(),
+        check=False,
+        creationflags=_no_window_flags(),
     )
     if res.returncode != 0:
         detail = (res.stderr or res.stdout or "").strip()
         raise RuntimeError(f"J2534 bridge compilation failed (rc={res.returncode}): {detail}")
+
+
+def _build_with_msvc(src: Path, out: Path, tmp_out: Path) -> bool:
+    vc = find_msvc_vcvars32()
+    if vc is None:
+        return False
+    vcvars_path, vcvars_args = vc
+    obj_path = out.with_name(f".{out.stem}.obj")
+    bat_path = out.with_name(f".{out.stem}.build.cmd")
+    vcvars_call = f'call "{vcvars_path}"'
+    if vcvars_args:
+        vcvars_call += " " + " ".join(vcvars_args)
+    bat_path.write_text(
+        "\r\n".join(
+            (
+                "@echo off",
+                f"{vcvars_call} || exit /b 1",
+                (
+                    "cl.exe /nologo /O2 /W4 /WX /MT /D_CRT_SECURE_NO_WARNINGS "
+                    f'/Fo:"{obj_path}" /Fe:"{tmp_out}" "{src}" kernel32.lib'
+                ),
+            )
+        )
+        + "\r\n",
+        encoding="utf-8",
+    )
+    try:
+        _run_checked(["cmd.exe", "/d", "/c", str(bat_path)], cwd=out.parent)
+    finally:
+        for artifact in (obj_path, bat_path):
+            if artifact.exists():
+                with contextlib.suppress(OSError):
+                    artifact.unlink()
+    return True
+
+
+def _build_with_mingw(src: Path, out: Path, tmp_out: Path) -> bool:
+    gcc = find_mingw32_gcc()
+    if gcc is None:
+        return False
+    _run_checked(
+        [
+            str(gcc),
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-std=c99",
+            "-static",
+            "-o",
+            str(tmp_out),
+            str(src),
+            "-lkernel32",
+        ],
+        cwd=out.parent,
+    )
+    return True
+
+
+def _verify_bridge_binary(tmp_out: Path) -> None:
+    from nulz.transport.j2534 import read_pe_bitness  # noqa: PLC0415
+
+    if not tmp_out.is_file():
+        raise RuntimeError(f"Compiler did not produce {tmp_out}")
+    bits = read_pe_bitness(str(tmp_out))
+    if bits != 32:
+        tmp_out.unlink(missing_ok=True)
+        raise RuntimeError(f"Expected 32-bit PE executable for J2534 bridge, got {bits}-bit")
+
+    if sys.platform == "win32":
+        ping = subprocess.run(  # noqa: S603
+            [str(tmp_out), "--ping"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+            creationflags=_no_window_flags(),
+        )
+        if ping.returncode != 0 or "32-bit" not in (ping.stdout or ""):
+            tmp_out.unlink(missing_ok=True)
+            raise RuntimeError(
+                f"J2534 bridge --ping failed (rc={ping.returncode}): "
+                f"{ping.stdout!r} {ping.stderr!r}"
+            )
 
 
 def build_bridge_x86(
@@ -116,8 +205,6 @@ def build_bridge_x86(
     compiler: str = "auto",
 ) -> Path:
     """Compile ``j2534_bridge.c`` into a 32-bit Windows PE executable and verify it."""
-    from nulz.transport.j2534 import read_pe_bitness
-
     src = Path(source).resolve()
     if not src.is_file():
         raise FileNotFoundError(f"J2534 bridge source not found: {src}")
@@ -131,92 +218,23 @@ def build_bridge_x86(
     built = False
 
     if mode in ("auto", "msvc") and sys.platform == "win32":
-        vc = find_msvc_vcvars32()
-        if vc is not None:
-            vcvars_path, vcvars_args = vc
-            obj_path = out.with_name(f".{out.stem}.obj")
-            bat_path = out.with_name(f".{out.stem}.build.cmd")
-            vcvars_call = f'call "{vcvars_path}"'
-            if vcvars_args:
-                vcvars_call += " " + " ".join(vcvars_args)
-            bat_path.write_text(
-                "\r\n".join(
-                    (
-                        "@echo off",
-                        f"{vcvars_call} || exit /b 1",
-                        (
-                            "cl.exe /nologo /O2 /W4 /WX /MT /D_CRT_SECURE_NO_WARNINGS "
-                            f'/Fo:"{obj_path}" /Fe:"{tmp_out}" "{src}" kernel32.lib'
-                        ),
-                    )
-                )
-                + "\r\n",
-                encoding="utf-8",
-            )
-            try:
-                _run_checked(["cmd.exe", "/d", "/c", str(bat_path)], cwd=out.parent)
-                built = True
-            finally:
-                for artifact in (obj_path, bat_path):
-                    if artifact.exists():
-                        try:
-                            artifact.unlink()
-                        except OSError:
-                            pass
-        elif mode == "msvc":
+        built = _build_with_msvc(src, out, tmp_out)
+        if not built and mode == "msvc":
             raise RuntimeError("MSVC x86 toolchain (vcvars32.bat / vcvarsall.bat) was not found")
 
     if not built and mode in ("auto", "mingw"):
-        gcc = find_mingw32_gcc()
-        if gcc is not None:
-            _run_checked(
-                [
-                    str(gcc),
-                    "-O2",
-                    "-Wall",
-                    "-Wextra",
-                    "-Werror",
-                    "-std=c99",
-                    "-static",
-                    "-o",
-                    str(tmp_out),
-                    str(src),
-                    "-lkernel32",
-                ],
-                cwd=out.parent,
-            )
-            built = True
-        elif mode == "mingw":
+        built = _build_with_mingw(src, out, tmp_out)
+        if not built and mode == "mingw":
             raise RuntimeError("i686-w64-mingw32-gcc was not found in PATH")
 
     if not built:
         raise RuntimeError(
-            "No 32-bit Windows C compiler found (install MSVC x86 Build Tools or i686-w64-mingw32-gcc)"
+            "No 32-bit Windows C compiler found "
+            "(install MSVC x86 Build Tools or i686-w64-mingw32-gcc)"
         )
 
-    if not tmp_out.is_file():
-        raise RuntimeError(f"Compiler did not produce {tmp_out}")
-    bits = read_pe_bitness(str(tmp_out))
-    if bits != 32:
-        tmp_out.unlink(missing_ok=True)
-        raise RuntimeError(f"Expected 32-bit PE executable for J2534 bridge, got {bits}-bit")
-
-    if sys.platform == "win32":
-        ping = subprocess.run(
-            [str(tmp_out), "--ping"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-            **_no_window_kwargs(),
-        )
-        if ping.returncode != 0 or "32-bit" not in (ping.stdout or ""):
-            tmp_out.unlink(missing_ok=True)
-            raise RuntimeError(
-                f"J2534 bridge --ping failed (rc={ping.returncode}): {ping.stdout!r} {ping.stderr!r}"
-            )
-
-    os.replace(tmp_out, out)
+    _verify_bridge_binary(tmp_out)
+    tmp_out.replace(out)
     return out
 
 
@@ -236,7 +254,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
     out = build_bridge_x86(args.output, compiler=args.compiler)
-    print(f"status=PASS output={out} bytes={out.stat().st_size}")
+    sys.stdout.write(f"status=PASS output={out} bytes={out.stat().st_size}\n")
     return 0
 
 

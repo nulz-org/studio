@@ -7,22 +7,24 @@ importing PySide6 or any vendor-specific protocol constants.
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import StrEnum
 from types import MappingProxyType
-from typing import Any, Callable, Mapping, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
-from nulz.rom.defs import TableDef
-from nulz.rom.engine import RomSession
+if TYPE_CHECKING:
+    from nulz.rom.engine import RomSession
+    from nulz.rom.models import TableDef
 
 
 def _freeze_mapping(raw: Mapping[str, Any] | None) -> Mapping[str, Any]:
-    if not raw:
+    if raw is None or not raw:
         return MappingProxyType({})
     return MappingProxyType(dict(raw))
 
 
-class LiveSyncState(str, Enum):
+class LiveSyncState(StrEnum):
     """Per-offset or per-table live RAM synchronization state."""
 
     IDLE = "idle"
@@ -34,7 +36,7 @@ class LiveSyncState(str, Enum):
 class LiveTuningError(RuntimeError):
     """Raised when a live-tuning control operation fails or violates a safety gate."""
 
-    def __init__(self, message: str, *, status: Any = None) -> None:
+    def __init__(self, message: str, *, status: object = None) -> None:
         super().__init__(message)
         self.status = status
 
@@ -52,7 +54,7 @@ class LiveResourceUsage:
     def pct(self) -> int:
         if self.total <= 0:
             return 0
-        return max(0, min(100, int(round((100.0 * self.used) / self.total))))
+        return max(0, min(100, round((100.0 * self.used) / self.total)))
 
     def format_short(self) -> str:
         suffix = f" {self.unit}" if self.unit else ""
@@ -103,25 +105,19 @@ class LiveTuningManagerProtocol(Protocol):
     """Runtime contract implemented by plugin-provided live-tuning session managers."""
 
     @property
-    def armed(self) -> bool:
-        ...
+    def armed(self) -> bool: ...
 
     @property
-    def status(self) -> LiveTuningStatus:
-        ...
+    def status(self) -> LiveTuningStatus: ...
 
     @property
-    def session(self) -> RomSession:
-        ...
+    def session(self) -> RomSession: ...
 
-    def add_listener(self, listener: LiveTuningStateListener) -> None:
-        ...
+    def add_listener(self, listener: LiveTuningStateListener) -> None: ...
 
-    def remove_listener(self, listener: LiveTuningStateListener) -> None:
-        ...
+    def remove_listener(self, listener: LiveTuningStateListener) -> None: ...
 
-    def arm(self, session_key: int | None = None) -> LiveTuningStatus:
-        ...
+    def arm(self, session_key: int | None = None) -> LiveTuningStatus: ...
 
     def disarm(
         self,
@@ -129,41 +125,29 @@ class LiveTuningManagerProtocol(Protocol):
         revert: bool = False,
         lock_keep_ram: bool = False,
         session_key: int | None = None,
-    ) -> LiveTuningStatus:
-        ...
+    ) -> LiveTuningStatus: ...
 
-    def revert_all(self) -> LiveTuningStatus:
-        ...
+    def revert_all(self) -> LiveTuningStatus: ...
 
-    def readback_verify_all(self) -> tuple[bool, list[str]]:
-        ...
+    def readback_verify_all(self) -> tuple[bool, list[str]]: ...
 
-    def reconnect_sync(self) -> LiveTuningStatus:
-        ...
+    def reconnect_sync(self) -> LiveTuningStatus: ...
 
-    def unmap_item(self, item_id: str) -> LiveTuningStatus:
-        ...
+    def unmap_item(self, item_id: str) -> LiveTuningStatus: ...
 
-    def cell_state(self, rom_addr: int) -> LiveSyncState:
-        ...
+    def cell_state(self, rom_addr: int) -> LiveSyncState: ...
 
-    def table_state(self, table: TableDef) -> LiveSyncState:
-        ...
+    def table_state(self, table: TableDef) -> LiveSyncState: ...
 
-    def on_bus_disconnect(self) -> None:
-        ...
+    def on_bus_disconnect(self) -> None: ...
 
-    def on_ecu_reset(self) -> None:
-        ...
+    def on_ecu_reset(self) -> None: ...
 
-    def required_telemetry_semantics(self) -> frozenset[str]:
-        ...
+    def required_telemetry_semantics(self) -> frozenset[str]: ...
 
-    def on_telemetry_context(self, values: Mapping[str, Any]) -> None:
-        ...
+    def on_telemetry_context(self, values: Mapping[str, Any]) -> None: ...
 
-    def close(self) -> None:
-        ...
+    def close(self) -> None: ...
 
 
 LiveTuningSession = LiveTuningManagerProtocol

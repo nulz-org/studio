@@ -1,0 +1,486 @@
+"""Runtime helpers, target transport setup, and confirmation gates for diagnostic MCP tools."""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, TypeVar
+
+from nulz.diagnostics import (
+    BUILTIN_OBD2_TARGET,
+    DiagnosticsProvider,
+    DiagnosticTargetSpec,
+    DtcDescriptionCatalog,
+    format_diagnostic_error,
+)
+from nulz.mcp.bridge import CanTxConfirmationRequest
+from nulz.mcp.errors import McpToolError
+from nulz.protocols.base import DtcEntry, ProtocolSession
+from nulz.transport.base import TransportConfig, TransportConnection
+
+if TYPE_CHECKING:
+    from nulz.mcp.bridge import WorkbenchBridge
+    from nulz.protocols.base import ProtocolRegistry
+    from nulz.transport.base import TransportRegistry
+
+_LOGGER = logging.getLogger(__name__)
+T = TypeVar("T")
+
+
+@dataclass(frozen=True)
+class _DiagAdapterInfo:
+    provider_id: str
+    interface: str
+    channel: str
+    bitrate: int
+    reset_channel: bool
+    live_bus_busy_reason: str
+    source_generation: int
+
+
+@dataclass(frozen=True)
+class _DiagnosticsSnapshot:
+    adapter: _DiagAdapterInfo
+    targets: list[DiagnosticTargetSpec]
+    active_sessions: dict[str, ProtocolSession]
+    transport_reg: TransportRegistry | None
+    proto_reg: ProtocolRegistry | None
+    catalog: DtcDescriptionCatalog
+
+
+def _opt_int(options: Mapping[str, object] | None, key: str, default: int = -1) -> int:
+    if options is None or not options:
+        return default
+    raw = options.get(key)
+    if raw is None or isinstance(raw, bool):
+        return default
+    if not isinstance(raw, (int, str)):
+        return default
+    try:
+        return int(raw, 0) if isinstance(raw, str) else int(raw)
+    except (TypeError, ValueError):
+        return default
+
+
+def _transport_kind_for(provider_id: str, interface: str) -> str:
+    pid = (provider_id or "").strip().lower()
+    iface = (interface or "").strip().lower()
+    if pid == "serial-kline" or iface in ("kline", "iso9141", "iso14230"):
+        return "kline"
+    if pid in ("python-can", "j2534") or iface in (
+        "can",
+        "iso15765",
+        "pcan",
+        "gs_usb",
+        "socketcan",
+        "slcan",
+        "kvaser",
+        "vector",
+        "virtual",
+    ):
+        return "can"
+    return ""
+
+
+def _build_adapter_info(ctrl: object) -> _DiagAdapterInfo:
+    provider_id = str(getattr(ctrl, "transport_provider", "") or "").strip().lower()
+    interface = str(getattr(ctrl, "transport_interface", "") or "").strip().lower()
+    channel = str(getattr(ctrl, "pcan_channel", "") or "").strip()
+    bitrate = int(getattr(ctrl, "bitrate", 500_000) or 500_000)
+    reset_channel = bool(getattr(ctrl, "pcan_reset_channel", False))
+    source_generation = int(getattr(ctrl, "generation", 0) or 0)
+
+    worker = getattr(ctrl, "worker", None)
+    worker_name = getattr(worker, "name", "")
+    source_is_active_fn = getattr(ctrl, "source_is_active", None)
+    source_active = bool(source_is_active_fn()) if callable(source_is_active_fn) else False
+    live_can = bool(
+        source_active
+        and getattr(ctrl, "player", None) is None
+        and getattr(ctrl, "replay_loading", None) is None
+        and worker_name != "replay-loader"
+        and not bool(getattr(ctrl, "demo_source", False))
+    )
+    retiring_live_fn = getattr(ctrl, "active_retiring_live_workers", None)
+    retiring_live = bool(retiring_live_fn()) if callable(retiring_live_fn) else False
+    bus_rec = getattr(ctrl, "bus_recording", None)
+    bus_rec_active = bool(bus_rec.is_active()) if bus_rec is not None else False
+
+    busy_parts: list[str] = []
+    if live_can:
+        p_label = provider_id or "can"
+        i_label = interface or "can"
+        c_label = channel or "adapter"
+        busy_parts.append(f"live CAN stream active on {p_label}/{i_label} ({c_label})")
+    elif retiring_live:
+        busy_parts.append("previous live CAN worker is still shutting down")
+    if bus_rec_active:
+        busy_parts.append("active CAN bus recording")
+    return _DiagAdapterInfo(
+        provider_id=provider_id,
+        interface=interface,
+        channel=channel,
+        bitrate=bitrate,
+        reset_channel=reset_channel,
+        live_bus_busy_reason=", ".join(busy_parts),
+        source_generation=source_generation,
+    )
+
+
+def _collect_targets(
+    proto_reg: ProtocolRegistry | None,
+    diag_reg: object,
+) -> list[DiagnosticTargetSpec]:
+    registered_protos = (
+        {p.protocol_id.strip().lower() for p in proto_reg.providers()}
+        if proto_reg is not None
+        else set()
+    )
+    targets: list[DiagnosticTargetSpec] = []
+    seen: set[str] = set()
+    if BUILTIN_OBD2_TARGET.protocol_id in registered_protos:
+        targets.append(BUILTIN_OBD2_TARGET)
+        seen.add(BUILTIN_OBD2_TARGET.target_id.lower())
+    diag_targets_fn = getattr(diag_reg, "diagnostic_targets", None)
+    if callable(diag_targets_fn):
+        for tgt in diag_targets_fn():
+            tid = tgt.target_id.strip().lower()
+            if tid in seen or tgt.protocol_id.strip().lower() not in registered_protos:
+                continue
+            seen.add(tid)
+            targets.append(tgt)
+    targets.sort(key=lambda t: (int(t.order), t.name.lower(), t.target_id.lower()))
+    return targets
+
+
+def _snapshot_diagnostics_context(bridge: WorkbenchBridge) -> _DiagnosticsSnapshot:
+    """Capture immutable diagnostic registries, targets, sessions, and adapter config."""
+    ctrl = bridge.controller()
+    host = getattr(ctrl, "plugin_host", None)
+    transport_reg = getattr(ctrl, "transport_registry", None)
+    proto_reg = getattr(ctrl, "protocol_registry", None)
+    diag_reg = getattr(host, "diagnostics", None) if host is not None else None
+
+    adapter = _build_adapter_info(ctrl)
+    targets = _collect_targets(proto_reg, diag_reg)
+
+    active_sessions: dict[str, ProtocolSession] = {}
+    raw_sessions = getattr(ctrl, "_protocol_sessions", None)
+    if isinstance(raw_sessions, Mapping):
+        for sid, entry in raw_sessions.items():
+            sess = entry[0] if isinstance(entry, tuple) and entry else entry
+            if isinstance(sess, ProtocolSession):
+                active_sessions[str(sid)] = sess
+
+    providers = diag_reg.providers() if diag_reg is not None else ()
+    catalog = DtcDescriptionCatalog(
+        logger_def=getattr(ctrl, "logger_xml_definition", None),
+        rom_session=bridge.rom_session(),
+        providers=providers,
+    )
+    return _DiagnosticsSnapshot(
+        adapter=adapter,
+        targets=targets,
+        active_sessions=active_sessions,
+        transport_reg=transport_reg,
+        proto_reg=proto_reg,
+        catalog=catalog,
+    )
+
+
+def _compatibility_reason(
+    target: DiagnosticTargetSpec,
+    adapter: _DiagAdapterInfo,
+    transport_reg: TransportRegistry | None,
+) -> str:
+    if transport_reg is None:
+        return "No transport registry configured."
+    if not adapter.provider_id:
+        return "No adapter configured."
+    try:
+        prov = transport_reg.get(adapter.provider_id)
+    except KeyError:
+        return f"Transport provider {adapter.provider_id!r} is not available."
+    hint = (target.transport_hint or "").strip().lower()
+    caps = getattr(prov, "capabilities", None)
+    reason = ""
+    if hint == "can" and caps is not None and not (caps.can_frames or caps.isotp_native):
+        reason = f"Requires CAN adapter (current: {adapter.provider_id})."
+    elif hint == "kline" and caps is not None and not caps.kline_bytes:
+        reason = f"Requires K-Line adapter (current: {adapter.provider_id})."
+    elif not adapter.channel:
+        reason = "No adapter channel configured."
+    return reason
+
+
+def _compatible_targets_for_scan(
+    targets: list[DiagnosticTargetSpec],
+    adapter: _DiagAdapterInfo,
+    transport_reg: TransportRegistry | None,
+) -> list[DiagnosticTargetSpec]:
+    cur_kind = _transport_kind_for(adapter.provider_id, adapter.interface)
+    out: list[DiagnosticTargetSpec] = []
+    for tgt in targets:
+        if _compatibility_reason(tgt, adapter, transport_reg):
+            continue
+        hint = (tgt.transport_hint or "").strip().lower()
+        if cur_kind and hint and hint != cur_kind:
+            continue
+        out.append(tgt)
+    has_native_ecm = any(
+        t.target_id != BUILTIN_OBD2_TARGET.target_id
+        and (t.transport_hint or "").strip().lower() == "can"
+        and _opt_int(t.protocol_options, "tx_id") == 0x7E0
+        and _opt_int(t.protocol_options, "rx_id") == 0x7E8
+        for t in out
+    )
+    if has_native_ecm:
+        out = [t for t in out if t.target_id != BUILTIN_OBD2_TARGET.target_id]
+    return out
+
+
+def _preflight_target(
+    target: DiagnosticTargetSpec,
+    snap: _DiagnosticsSnapshot,
+) -> None:
+    if snap.proto_reg is None:
+        raise McpToolError("No protocol registry configured.")
+    if snap.transport_reg is None:
+        raise McpToolError("No transport registry configured.")
+    reason = _compatibility_reason(target, snap.adapter, snap.transport_reg)
+    if reason:
+        raise McpToolError(f"{target.name}: {reason}")
+    if snap.adapter.live_bus_busy_reason:
+        raise McpToolError(
+            f"Adapter is busy ({snap.adapter.live_bus_busy_reason}). "
+            "Stop the live telemetry stream first via control_can_connection(action='disconnect')."
+        )
+
+
+def _build_target_transport_config(
+    target: DiagnosticTargetSpec,
+    adapter: _DiagAdapterInfo,
+) -> TransportConfig:
+    hint = (target.transport_hint or "").strip().lower()
+    iface = adapter.interface
+    bitrate = adapter.bitrate
+    options: dict[str, Any] = {}
+    if hint == "kline":
+        if adapter.provider_id == "j2534" and iface not in ("iso14230", "iso9141"):
+            iface = "iso14230"
+        elif adapter.provider_id == "serial-kline" and not iface:
+            iface = "kline"
+        if bitrate >= 50_000 or bitrate <= 0:
+            bitrate = 10_400
+        protocol = iface if iface in ("iso14230", "iso9141") else "kline"
+    elif hint == "can":
+        if adapter.provider_id == "j2534" and iface in ("iso14230", "iso9141"):
+            iface = "can"
+        if bitrate < 50_000:
+            bitrate = 500_000
+        protocol = "iso15765" if (adapter.provider_id == "j2534" and iface == "iso15765") else "can"
+        if protocol == "iso15765":
+            tx_id = _opt_int(target.protocol_options, "tx_id")
+            rx_id = _opt_int(target.protocol_options, "rx_id")
+            if tx_id >= 0 and rx_id >= 0:
+                options["isotp_tx_id"] = tx_id
+                options["isotp_rx_id"] = rx_id
+    else:
+        protocol = iface or "can"
+
+    return TransportConfig(
+        provider_id=adapter.provider_id,
+        interface=iface,
+        channel=adapter.channel,
+        bitrate=bitrate,
+        listen_only=False,
+        protocol=protocol,
+        reset_channel=adapter.reset_channel,
+        options=options,
+    )
+
+
+def _open_target_connection(
+    target: DiagnosticTargetSpec,
+    adapter: _DiagAdapterInfo,
+    transport_reg: TransportRegistry | None,
+) -> TransportConnection:
+    if transport_reg is None:
+        raise McpToolError("No transport registry configured.")
+    reason = _compatibility_reason(target, adapter, transport_reg)
+    if reason:
+        raise McpToolError(f"{target.name}: {reason}")
+    if adapter.live_bus_busy_reason:
+        raise McpToolError(
+            f"Adapter is busy ({adapter.live_bus_busy_reason}). "
+            "Stop the live telemetry stream first via control_can_connection(action='disconnect')."
+        )
+    prov = transport_reg.get(adapter.provider_id)
+    cfg = _build_target_transport_config(target, adapter)
+    conn = prov.open(cfg)
+    if not getattr(conn, "is_open", False):
+        conn.open()
+    return conn
+
+
+def _close_connection_quietly(conn: TransportConnection) -> None:
+    try:
+        conn.close()
+    except Exception:
+        _LOGGER.debug("Diagnostic transport close failed", exc_info=True)
+
+
+def _run_on_target(
+    target: DiagnosticTargetSpec,
+    snap: _DiagnosticsSnapshot,
+    fn: Callable[[DiagnosticsProvider], T],
+) -> T:
+    _preflight_target(target, snap)
+    if snap.proto_reg is None:
+        raise McpToolError("No protocol registry configured.")
+    conn = _open_target_connection(target, snap.adapter, snap.transport_reg)
+    try:
+        proto_prov = snap.proto_reg.get(target.protocol_id)
+        sess = proto_prov.create_session(conn, **dict(target.protocol_options or {}))
+        with sess:
+            dprov = DiagnosticsProvider(sess, catalog=snap.catalog)
+            return fn(dprov)
+    finally:
+        _close_connection_quietly(conn)
+
+
+def _serialize_dtc(
+    entry: DtcEntry,
+    *,
+    module_name: str,
+    target_id: str,
+) -> dict[str, Any]:
+    raw_int = int(entry.raw_code)
+    return {
+        "module": module_name,
+        "target_id": target_id,
+        "code": entry.code,
+        "status": entry.status,
+        "description": entry.description,
+        "raw_code_hex": f"0x{raw_int:06X}" if raw_int > 0xFFFF else f"0x{raw_int:04X}",
+        "status_byte_hex": (
+            f"0x{int(entry.status_byte):02X}" if entry.status_byte is not None else None
+        ),
+    }
+
+
+def _session_can_tx(sess: ProtocolSession) -> bool:
+    conn = getattr(sess, "connection", None)
+    cfg = getattr(conn, "config", None)
+    return bool(
+        getattr(sess, "is_open", False)
+        and getattr(conn, "is_open", False)
+        and not bool(getattr(cfg, "listen_only", True))
+    )
+
+
+def _find_matching_session(
+    target_id: str,
+    active_sessions: Mapping[str, ProtocolSession],
+) -> tuple[str, ProtocolSession] | None:
+    if not active_sessions:
+        return None
+    tid = target_id.strip().lower()
+    if tid in active_sessions:
+        return tid, active_sessions[tid]
+    for sid, sess in active_sessions.items():
+        if sid.lower() == tid or (sess.protocol_id or "").strip().lower() == tid:
+            return sid, sess
+    return None
+
+
+def _default_tx_session(
+    active_sessions: Mapping[str, ProtocolSession],
+) -> tuple[str, ProtocolSession] | None:
+    for sid, sess in active_sessions.items():
+        if _session_can_tx(sess):
+            return sid, sess
+    return None
+
+
+def _tx_ids_for_targets(targets: Sequence[DiagnosticTargetSpec]) -> tuple[int, ...]:
+    ids: set[int] = set()
+    for tgt in targets:
+        tx_id = _opt_int(tgt.protocol_options, "tx_id")
+        if tx_id >= 0:
+            ids.add(tx_id)
+    return tuple(sorted(ids))
+
+
+def _tx_ids_for_session(sess: ProtocolSession) -> tuple[int, ...]:
+    raw = getattr(sess, "tx_id", None)
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0:
+        return (raw,)
+    return ()
+
+
+def _confirm_diagnostic_tx(  # noqa: PLR0913
+    bridge: WorkbenchBridge,
+    *,
+    action: str,
+    rationale: str,
+    adapter: _DiagAdapterInfo,
+    tx_ids: tuple[int, ...] = (),
+    allow_session_grant: bool = True,
+) -> tuple[bool, str, bool]:
+    """Gate active diagnostic bus TX through ``CanTxGate`` (fail-closed without confirmer)."""
+    iface_desc = (
+        f"{adapter.provider_id}:{adapter.interface}:{adapter.channel}".strip(":")
+        or "active-session"
+    )
+    can_grant = bool(allow_session_grant and tx_ids)
+    req = CanTxConfirmationRequest(
+        kind="send_frames" if can_grant else "control_connection",
+        action=action,
+        rationale=rationale,
+        interface=iface_desc,
+        bitrate=adapter.bitrate,
+        ack_mode=True,
+        tx_ids=tx_ids,
+        allow_session_grant=can_grant,
+        source_generation=adapter.source_generation,
+    )
+    return bridge.can_tx_gate().evaluate(
+        req,
+        confirmer=lambda r: bridge.invoke(lambda: bridge.confirm_can_tx(r), timeout_s=300.0),
+    )
+
+
+def _parse_timeout(args: Mapping[str, Any], default: float) -> float:
+    raw = args.get("timeout_s", default)
+    if isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
+        raise McpToolError("timeout_s must be numeric.")
+    try:
+        val = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise McpToolError("timeout_s must be numeric.") from exc
+    if not (0.2 <= val <= 10.0):
+        raise McpToolError("timeout_s must be between 0.2 and 10.0 seconds.")
+    return val
+
+
+def _parse_frame_number(args: Mapping[str, Any], default: int = 0) -> int:
+    raw = args.get("frame_number", default)
+    if raw is None:
+        return default
+    if isinstance(raw, bool) or not isinstance(raw, (int, str)):
+        raise McpToolError("frame_number must be an integer in 0..255.")
+    try:
+        val = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise McpToolError("frame_number must be an integer in 0..255.") from exc
+    if not (0 <= val <= 0xFF):
+        raise McpToolError("frame_number must be in 0..255.")
+    return val
+
+
+def _format_diag_tool_error(exc: Exception, *, action: str, target_name: str) -> McpToolError:
+    u_msg, tech = format_diagnostic_error(exc, action=action, target_name=target_name)
+    msg = f"{u_msg} [{tech}]" if tech and tech not in u_msg else u_msg
+    return McpToolError(msg)

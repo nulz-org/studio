@@ -8,12 +8,14 @@ auto-matching order follows the user's priority list.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import os
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any
 
-from nulz.rom.defs import (
+from nulz.rom.def_sharded import is_sharded_index_file
+from nulz.rom.models import (
     DEFAULT_INDEX_NAME,
     DEFAULT_PACK_NAME,
     SCHEMA_VERSION,
@@ -21,19 +23,17 @@ from nulz.rom.defs import (
     RomDefinitionPack,
     RomSupersession,
     _normalize_rom_id_token,
-    is_sharded_index_file,
     merge_supersessions,
 )
-from nulz.rom.providers import (
-    RomFormatRegistry,
-    default_format_registry,
-)
+from nulz.rom.providers import RomFormatRegistry, default_format_registry
 from nulz.rom.romraider_xml import (
     RomRaiderXmlProvider,
-    _RawRom,
     _parse_source_xml_documents,
+    _RawRom,
     _register_file_raw_roms,
 )
+
+_ParsedXmlDoc = tuple[Path, list[_RawRom], dict[str, dict[str, str]]]
 
 
 @dataclass(frozen=True)
@@ -68,6 +68,83 @@ def _norm_path_key(path: Path | str) -> str:
         return os.path.normcase(str(Path(raw).expanduser().resolve()))
     except OSError:
         return os.path.normcase(raw)
+
+
+def _check_supersession_entry_conflicts(
+    sup_entry: RomSupersession,
+    merged_supersessions: dict[str, RomSupersession],
+    existing_by_src_tok: Mapping[str, tuple[str, RomSupersession]],
+    existing_by_dst_tok: Mapping[str, list[str]],
+    poisoned_sup_tokens: set[str],
+) -> tuple[set[str], list[str]]:
+    conflict_reasons: list[str] = []
+    conflict_tokens: set[str] = set()
+    src_tok = _normalize_rom_id_token(sup_entry.source)
+    dst_tok = _normalize_rom_id_token(sup_entry.target)
+    if src_tok in poisoned_sup_tokens:
+        conflict_tokens.add(src_tok)
+        conflict_reasons.append(
+            f"conflicting supersession for previously disputed source {sup_entry.source!r}"
+        )
+    if src_tok in existing_by_src_tok:
+        ex_k, ex_v = existing_by_src_tok[src_tok]
+        if ex_v != sup_entry:
+            conflict_tokens.add(src_tok)
+            merged_supersessions.pop(ex_k, None)
+            conflict_reasons.append(
+                f"conflicting duplicate supersession for source {sup_entry.source!r}: "
+                f"{ex_v.source}->{ex_v.target} vs {sup_entry.source}->{sup_entry.target}"
+            )
+    if dst_tok in existing_by_src_tok:
+        ex_k, ex_v = existing_by_src_tok[dst_tok]
+        conflict_tokens.update({src_tok, dst_tok})
+        merged_supersessions.pop(ex_k, None)
+        conflict_reasons.append(
+            f"multi-hop supersession chain is not allowed: "
+            f"{sup_entry.source} -> {sup_entry.target} -> {ex_v.target}"
+        )
+    if src_tok in existing_by_dst_tok:
+        for ex_k in existing_by_dst_tok[src_tok]:
+            ex_v = merged_supersessions.pop(ex_k, None)
+            conflict_tokens.update({src_tok, _normalize_rom_id_token(ex_k)})
+            if ex_v is not None:
+                conflict_reasons.append(
+                    f"multi-hop supersession chain is not allowed: "
+                    f"{ex_v.source} -> {ex_v.target} -> {sup_entry.target}"
+                )
+    return conflict_tokens, conflict_reasons
+
+
+def _merge_source_supersessions(
+    merged_supersessions: dict[str, RomSupersession],
+    source_supersessions: Mapping[str, RomSupersession],
+    poisoned_sup_tokens: set[str],
+) -> dict[str, RomSupersession]:
+    if not source_supersessions:
+        return merged_supersessions
+    existing_by_src_tok: dict[str, tuple[str, RomSupersession]] = {
+        _normalize_rom_id_token(k): (k, v) for k, v in merged_supersessions.items()
+    }
+    existing_by_dst_tok: dict[str, list[str]] = {}
+    for k, v in merged_supersessions.items():
+        existing_by_dst_tok.setdefault(_normalize_rom_id_token(v.target), []).append(k)
+
+    conflict_reasons: list[str] = []
+    conflict_tokens: set[str] = set()
+    for sup_entry in source_supersessions.values():
+        entry_tokens, entry_reasons = _check_supersession_entry_conflicts(
+            sup_entry,
+            merged_supersessions,
+            existing_by_src_tok,
+            existing_by_dst_tok,
+            poisoned_sup_tokens,
+        )
+        conflict_tokens.update(entry_tokens)
+        conflict_reasons.extend(entry_reasons)
+    if conflict_tokens:
+        poisoned_sup_tokens.update(conflict_tokens)
+        raise ValueError("; ".join(conflict_reasons))
+    return merge_supersessions(merged_supersessions, source_supersessions)
 
 
 class DefinitionManager:
@@ -153,7 +230,7 @@ class DefinitionManager:
         self._entries.insert(target, item)
         return True
 
-    def set_enabled(self, index: int, enabled: bool) -> bool:
+    def set_enabled(self, index: int, enabled: bool) -> bool:  # noqa: FBT001
         if not (0 <= index < len(self._entries)):
             return False
         cur = self._entries[index]
@@ -163,14 +240,12 @@ class DefinitionManager:
     def _collect_shared_xml_pool(
         self,
     ) -> tuple[
-        dict[int, list[tuple[Path, list[_RawRom], dict[str, dict[str, str]]]]],
+        dict[int, list[_ParsedXmlDoc]],
         dict[int, list[Exception]],
         dict[int, Exception],
     ]:
         """Parse enabled XML sources once for cross-file ROM and scaling resolution."""
-        preparsed: dict[
-            int, list[tuple[Path, list[_RawRom], dict[str, dict[str, str]]]]
-        ] = {}
+        preparsed: dict[int, list[_ParsedXmlDoc]] = {}
         preparsed_errors: dict[int, list[Exception]] = {}
         parse_errors: dict[int, Exception] = {}
 
@@ -178,8 +253,7 @@ class DefinitionManager:
         if not isinstance(xml_provider, RomRaiderXmlProvider):
             return preparsed, preparsed_errors, parse_errors
 
-        for idx in range(len(self._entries)):
-            entry = self._entries[idx]
+        for idx, entry in enumerate(self._entries):
             if not entry.enabled:
                 continue
             src = Path(entry.path).expanduser()
@@ -194,23 +268,19 @@ class DefinitionManager:
                 docs, errs = _parse_source_xml_documents(src)
                 preparsed[idx] = docs
                 preparsed_errors[idx] = errs
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 parse_errors[idx] = exc
         return preparsed, preparsed_errors, parse_errors
 
     def _build_external_xml_pool(
         self,
-        preparsed: Mapping[
-            int, list[tuple[Path, list[_RawRom], dict[str, dict[str, str]]]]
-        ],
+        preparsed: Mapping[int, list[_ParsedXmlDoc]],
         *,
         exclude_idx: int,
     ) -> tuple[dict[str, _RawRom], dict[str, dict[str, str]]]:
         """Build cross-source ROM/scaling pools excluding ``exclude_idx``."""
         shared_roms: dict[str, _RawRom] = {}
         shared_scalings: dict[str, dict[str, str]] = {}
-        # Lowest priority -> highest priority so higher-priority sources override lower ones,
-        # while first file within a single source wins consistently with RomRaiderXmlProvider.load.
         for j in range(len(self._entries) - 1, -1, -1):
             if j == exclude_idx or j not in preparsed:
                 continue
@@ -229,7 +299,7 @@ class DefinitionManager:
                     base_batch: list[_RawRom] = []
                     for raw in raw_roms:
                         rk = raw.xmlid.strip().upper()
-                        if raw.base and raw.base.strip().upper() == rk:
+                        if raw.base is not None and raw.base.strip().upper() == rk:
                             deferred_refinements.append(raw)
                         else:
                             base_batch.append(raw)
@@ -255,13 +325,61 @@ class DefinitionManager:
                 )
         return shared_roms, shared_scalings
 
+    def _load_one_source(
+        self,
+        idx: int,
+        src: Path,
+        preparsed_xml: Mapping[int, list[_ParsedXmlDoc]],
+        preparsed_xml_errors: Mapping[int, list[Exception]],
+        xml_parse_errors: Mapping[int, Exception],
+    ) -> tuple[list[RomDefinition], dict[str, RomSupersession], str]:
+        matching_providers = [p for p in self._registry.providers() if p.can_load(src)]
+        if not matching_providers:
+            raise ValueError(f"unsupported definition format: {src.name}")
+
+        single_provider_only = (src.is_file() and src.suffix.lower() != ".zip") or (
+            src.is_dir()
+            and (
+                (src / DEFAULT_PACK_NAME).is_file()
+                or is_sharded_index_file(src / DEFAULT_INDEX_NAME)
+            )
+        )
+        if single_provider_only:
+            matching_providers = matching_providers[:1]
+
+        source_roms: list[RomDefinition] = []
+        source_supersessions: dict[str, RomSupersession] = {}
+        fmt_ids: list[str] = []
+        for provider in matching_providers:
+            if isinstance(provider, RomRaiderXmlProvider):
+                if idx in xml_parse_errors:
+                    raise xml_parse_errors[idx]
+                ext_roms, ext_scalings = self._build_external_xml_pool(
+                    preparsed_xml, exclude_idx=idx
+                )
+                sub_pack = provider.load(
+                    src,
+                    extra_base_roms=ext_roms,
+                    extra_scaling_bases=ext_scalings,
+                    preparsed_docs=preparsed_xml.get(idx),
+                    preparsed_errors=preparsed_xml_errors.get(idx),
+                )
+            else:
+                sub_pack = provider.load(src)
+            if sub_pack.supersessions:
+                source_supersessions = merge_supersessions(
+                    source_supersessions, sub_pack.supersessions
+                )
+            source_roms.extend(sub_pack.roms)
+            fmt_ids.append(provider.format_id)
+        fmt_label = fmt_ids[0] if len(fmt_ids) == 1 else "mixed"
+        return source_roms, source_supersessions, fmt_label
+
     def load_all(
         self,
     ) -> tuple[RomDefinitionPack, tuple[DefinitionSourceStatus, ...]]:
         """Load all enabled sources in priority order and build the merged pack."""
-        preparsed_xml, preparsed_xml_errors, xml_parse_errors = (
-            self._collect_shared_xml_pool()
-        )
+        preparsed_xml, preparsed_xml_errors, xml_parse_errors = self._collect_shared_xml_pool()
         merged_roms: list[RomDefinition] = []
         seen_rom_keys: set[str] = set()
         merged_supersessions: dict[str, RomSupersession] = {}
@@ -298,101 +416,12 @@ class DefinitionManager:
                 continue
 
             try:
-                matching_providers = [
-                    p for p in self._registry.providers() if p.can_load(src)
-                ]
-                if not matching_providers:
-                    raise ValueError(f"unsupported definition format: {src.name}")
-
-                source_roms: list[RomDefinition] = []
-                source_supersessions: dict[str, RomSupersession] = {}
-                fmt_ids: list[str] = []
-                if src.is_file() and src.suffix.lower() != ".zip":
-                    matching_providers = matching_providers[:1]
-                elif src.is_dir() and (
-                    (src / DEFAULT_PACK_NAME).is_file()
-                    or is_sharded_index_file(src / DEFAULT_INDEX_NAME)
-                ):
-                    matching_providers = matching_providers[:1]
-                for provider in matching_providers:
-                    if isinstance(provider, RomRaiderXmlProvider):
-                        if idx in xml_parse_errors:
-                            raise xml_parse_errors[idx]
-                        ext_roms, ext_scalings = self._build_external_xml_pool(
-                            preparsed_xml, exclude_idx=idx
-                        )
-                        sub_pack = provider.load(
-                            src,
-                            extra_base_roms=ext_roms,
-                            extra_scaling_bases=ext_scalings,
-                            preparsed_docs=preparsed_xml.get(idx),
-                            preparsed_errors=preparsed_xml_errors.get(idx),
-                        )
-                    else:
-                        sub_pack = provider.load(src)
-                    if sub_pack.supersessions:
-                        source_supersessions = merge_supersessions(
-                            source_supersessions, sub_pack.supersessions
-                        )
-                    source_roms.extend(sub_pack.roms)
-                    fmt_ids.append(provider.format_id)
-
-                if source_supersessions:
-                    existing_by_src_tok: dict[str, tuple[str, RomSupersession]] = {
-                        _normalize_rom_id_token(k): (k, v)
-                        for k, v in merged_supersessions.items()
-                    }
-                    existing_by_dst_tok: dict[str, list[str]] = {}
-                    for k, v in merged_supersessions.items():
-                        existing_by_dst_tok.setdefault(
-                            _normalize_rom_id_token(v.target), []
-                        ).append(k)
-
-                    conflict_reasons: list[str] = []
-                    conflict_tokens: set[str] = set()
-                    for sup_entry in source_supersessions.values():
-                        src_tok = _normalize_rom_id_token(sup_entry.source)
-                        dst_tok = _normalize_rom_id_token(sup_entry.target)
-                        if src_tok in poisoned_sup_tokens:
-                            conflict_tokens.add(src_tok)
-                            conflict_reasons.append(
-                                f"conflicting supersession for previously disputed source {sup_entry.source!r}"
-                            )
-                        if src_tok in existing_by_src_tok:
-                            ex_k, ex_v = existing_by_src_tok[src_tok]
-                            if ex_v != sup_entry:
-                                conflict_tokens.add(src_tok)
-                                merged_supersessions.pop(ex_k, None)
-                                conflict_reasons.append(
-                                    f"conflicting duplicate supersession for source {sup_entry.source!r}: "
-                                    f"{ex_v.source}->{ex_v.target} vs {sup_entry.source}->{sup_entry.target}"
-                                )
-                        if dst_tok in existing_by_src_tok:
-                            ex_k, ex_v = existing_by_src_tok[dst_tok]
-                            conflict_tokens.add(src_tok)
-                            conflict_tokens.add(dst_tok)
-                            merged_supersessions.pop(ex_k, None)
-                            conflict_reasons.append(
-                                f"multi-hop supersession chain is not allowed: "
-                                f"{sup_entry.source} -> {sup_entry.target} -> {ex_v.target}"
-                            )
-                        if src_tok in existing_by_dst_tok:
-                            for ex_k in existing_by_dst_tok[src_tok]:
-                                ex_v = merged_supersessions.pop(ex_k, None)
-                                conflict_tokens.add(src_tok)
-                                conflict_tokens.add(_normalize_rom_id_token(ex_k))
-                                if ex_v is not None:
-                                    conflict_reasons.append(
-                                        f"multi-hop supersession chain is not allowed: "
-                                        f"{ex_v.source} -> {ex_v.target} -> {sup_entry.target}"
-                                    )
-                    if conflict_tokens:
-                        poisoned_sup_tokens.update(conflict_tokens)
-                        raise ValueError("; ".join(conflict_reasons))
-                    merged_supersessions = merge_supersessions(
-                        merged_supersessions, source_supersessions
-                    )
-
+                source_roms, source_supersessions, fmt_label = self._load_one_source(
+                    idx, src, preparsed_xml, preparsed_xml_errors, xml_parse_errors
+                )
+                merged_supersessions = _merge_source_supersessions(
+                    merged_supersessions, source_supersessions, poisoned_sup_tokens
+                )
                 if first_loaded_path is None:
                     first_loaded_path = src
                 for rom in source_roms:
@@ -400,7 +429,6 @@ class DefinitionManager:
                     if rkey not in seen_rom_keys:
                         seen_rom_keys.add(rkey)
                         merged_roms.append(rom)
-                fmt_label = fmt_ids[0] if len(fmt_ids) == 1 else "mixed"
                 statuses.append(
                     DefinitionSourceStatus(
                         entry=entry,
@@ -410,7 +438,7 @@ class DefinitionManager:
                         rom_ids=tuple(r.rom_id.xmlid for r in source_roms),
                     )
                 )
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 statuses.append(
                     DefinitionSourceStatus(
                         entry=entry,
@@ -448,15 +476,12 @@ class DefinitionManager:
         )
 
     def to_settings_list(self) -> list[dict[str, Any]]:
-        return [
-            {"path": entry.path, "enabled": bool(entry.enabled)}
-            for entry in self._entries
-        ]
+        return [{"path": entry.path, "enabled": bool(entry.enabled)} for entry in self._entries]
 
     @classmethod
     def from_settings_list(
         cls,
-        raw_items: Sequence[Mapping[str, Any] | str],
+        raw_items: Sequence[object],
         *,
         registry: RomFormatRegistry | None = None,
     ) -> DefinitionManager:

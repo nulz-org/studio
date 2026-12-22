@@ -1,13 +1,14 @@
-"""Unit tests for the universal ECU flashing subsystem: state machine, simulator, utilities, and UDS."""
+"""Unit tests for the ECU flashing subsystem: state machine, simulator, utilities, and UDS."""
 
 from __future__ import annotations
 
-from collections import deque
 import hashlib
 import json
-from pathlib import Path
 import tempfile
 import unittest
+from collections import deque
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, cast
 
 from nulz.flashing import (
     FlashCapabilities,
@@ -23,6 +24,9 @@ from nulz.flashing import (
     write_atomic_backup,
 )
 from nulz.flashing.engine import _ids_compatible, _probe_battery_voltage
+
+if TYPE_CHECKING:
+    from nulz.flashing.types import FlashProgress
 from nulz.model import FrameRecord
 from nulz.plugins import (
     UDS_FLASH_PROVIDER_ID,
@@ -121,7 +125,16 @@ class _LoopbackIsoTpConnection(TransportConnection):
             )
         )
 
-    def send_frame(self, can_id: int, data: bytes, *, is_extended_id: bool = False) -> None:
+    def send_frame(
+        self,
+        can_id: int,
+        data: bytes,
+        *,
+        is_extended_id: bool = False,
+        is_remote_frame: bool = False,
+        timeout_s: float = 0.1,
+    ) -> None:
+        del is_remote_frame, timeout_s
         if can_id not in self._pending_ecu_rx:
             return
         self._pending_ecu_rx[can_id].append((can_id, bytes(data), is_extended_id))
@@ -206,7 +219,7 @@ def _empty_checksum_report(_img: bytes) -> ChecksumReport:
 
 class FlashingSubsystemTests(unittest.TestCase):
     def test_crc16_ccitt_reflected_and_save_atomic_backup(self) -> None:
-        # Standard reflected CRC-16-CCITT check value on ASCII "123456789" (poly 0x8408, init 0xFFFF).
+        # Standard reflected CRC-16-CCITT check on ASCII "123456789" (poly 0x8408, init 0xFFFF).
         self.assertEqual(crc16_ccitt_reflected(b"123456789"), 0x6F91)
         self.assertEqual(crc16_ccitt_reflected(b""), 0xFFFF)
         # Incremental chaining using init=prev_crc matches single-pass calculation.
@@ -216,7 +229,7 @@ class FlashingSubsystemTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             dst = Path(tmp) / "nested" / "backup.bin"
-            payload = b"\xDE\xAD\xBE\xEF" * 16
+            payload = b"\xde\xad\xbe\xef" * 16
             saved = save_atomic_backup(payload, dst, overwrite=False)
             self.assertEqual(saved, dst)
             self.assertEqual(dst.read_bytes(), payload)
@@ -227,7 +240,7 @@ class FlashingSubsystemTests(unittest.TestCase):
             self.assertEqual(dst.read_bytes(), payload)
 
             # overwrite=True atomically replaces file and verifies SHA-256.
-            new_payload = b"\xCA\xFE\xBA\xBE" * 8
+            new_payload = b"\xca\xfe\xba\xbe" * 8
             save_atomic_backup(new_payload, dst, overwrite=True)
             self.assertEqual(dst.read_bytes(), new_payload)
 
@@ -254,8 +267,8 @@ class FlashingSubsystemTests(unittest.TestCase):
             compare_rom_images(stock, tuned, block_size=0)
 
         # Mismatched lengths with active trailing diff coalesce into one contiguous region.
-        a = b"\x00\x00\xAA\xAA"
-        b = b"\x00\x00\xBB\xBB\xCC\xCC"
+        a = b"\x00\x00\xaa\xaa"
+        b = b"\x00\x00\xbb\xbb\xcc\xcc"
         tail_cmp = compare_rom_images(a, b, block_size=0x100)
         self.assertEqual(len(tail_cmp.diff_regions), 1)
         self.assertEqual(tail_cmp.diff_regions[0].offset, 2)
@@ -296,7 +309,7 @@ class FlashingSubsystemTests(unittest.TestCase):
         self.assertFalse(_ids_compatible("1", "SW-UDS-1"))
         self.assertFalse(_ids_compatible("CAL99B", "CAL01A"))
 
-        # With declared ecu_part_prefixes, exact prefix match succeeds while unrelated prefixes fail.
+        # With declared ecu_part_prefixes, exact prefix match succeeds while unrelated ones fail.
         prefixes = ("ECU10", "OEM99")
         self.assertTrue(_ids_compatible("ECU10-CAL01A", "CAL01A", part_prefixes=prefixes))
         self.assertTrue(_ids_compatible("CAL01A", "ECU10CAL01A", part_prefixes=prefixes))
@@ -304,8 +317,8 @@ class FlashingSubsystemTests(unittest.TestCase):
         self.assertFalse(_ids_compatible("OTHER-CAL01A", "CAL01A", part_prefixes=prefixes))
         self.assertFalse(_ids_compatible("ECU10-A", "A", part_prefixes=prefixes))
 
-        # provider_capabilities() auto-detects supports_eeprom and supports_reboot when not declared,
-        # and preserves explicit capability-driven metadata (cal_region_range, ecu_part_prefixes, etc.).
+        # provider_capabilities() auto-detects supports_eeprom and supports_reboot if undeclared,
+        # and preserves explicit capability-driven metadata (cal_region_range, ecu_part_prefixes).
         class _ImplicitCapProvider:
             provider_id = "test.implicit"
             display_name = "Implicit"
@@ -355,13 +368,16 @@ class FlashingSubsystemTests(unittest.TestCase):
                     battery_voltage=12.6,
                 )
 
-            def read_rom(self, _conn, *, on_progress=None):
+            def read_rom(self, connection, *, on_progress=None):
+                del connection, on_progress
                 return _make_rom_image(0x1000, rom_id="CAL01A")
 
-            def verify_rom(self, _conn, _img):
+            def verify_rom(self, connection, image):
+                del connection, image
                 return FlashResult(ok=True)
 
-            def write_rom(self, _conn, _img, *, confirmed=False, on_progress=None):
+            def write_rom(self, connection, image, *, confirmed=False, on_progress=None):
+                del connection, image, on_progress
                 return FlashResult(ok=confirmed)
 
         exp_prov = _ExplicitCapProvider()
@@ -422,6 +438,7 @@ class FlashingSubsystemTests(unittest.TestCase):
                 checksum_verifier=_valid_checksum_report,
             )
             self.assertFalse(out_ro.ok)
+            assert out_ro.preflight is not None
             codes = {c.code for c in out_ro.preflight.blocking_failures}
             self.assertIn("read_only_mode", codes)
             self.assertIn("hardware_qualification", codes)
@@ -442,6 +459,7 @@ class FlashingSubsystemTests(unittest.TestCase):
                 checksum_verifier=_valid_checksum_report,
             )
             self.assertFalse(out_no_def.ok)
+            assert out_no_def.preflight is not None
             self.assertIn("rom_id_match", {c.code for c in out_no_def.preflight.blocking_failures})
 
             # 3) Corrupted/blank embedded ROM ID bytes in target image fail closed.
@@ -454,10 +472,13 @@ class FlashingSubsystemTests(unittest.TestCase):
                 rom_definition=rom_def,
                 policy=p_live,
                 confirmed=True,
-                confirm_token=expected_confirmation_token("CAL01A", hashlib.sha256(bytes(bad_id_img)).hexdigest()),
+                confirm_token=expected_confirmation_token(
+                    "CAL01A", hashlib.sha256(bytes(bad_id_img)).hexdigest()
+                ),
                 checksum_verifier=_valid_checksum_report,
             )
             self.assertFalse(out_bad_id.ok)
+            assert out_bad_id.preflight is not None
             self.assertIn("rom_id_match", {c.code for c in out_bad_id.preflight.blocking_failures})
 
             # 4) Missing checksum verifier / 0-domain ChecksumReport / invalid checksum fail closed.
@@ -471,6 +492,7 @@ class FlashingSubsystemTests(unittest.TestCase):
                 confirm_token=good_token,
             )
             self.assertFalse(out_no_cs.ok)
+            assert out_no_cs.preflight is not None
             self.assertIn("checksum_valid", {c.code for c in out_no_cs.preflight.blocking_failures})
 
             out_zero_cs = fsm.write_rom(
@@ -484,7 +506,10 @@ class FlashingSubsystemTests(unittest.TestCase):
                 checksum_verifier=_empty_checksum_report,
             )
             self.assertFalse(out_zero_cs.ok)
-            self.assertIn("checksum_valid", {c.code for c in out_zero_cs.preflight.blocking_failures})
+            assert out_zero_cs.preflight is not None
+            self.assertIn(
+                "checksum_valid", {c.code for c in out_zero_cs.preflight.blocking_failures}
+            )
 
             out_bad_cs = fsm.write_rom(
                 sim,
@@ -497,9 +522,13 @@ class FlashingSubsystemTests(unittest.TestCase):
                 checksum_verifier=_invalid_checksum_report,
             )
             self.assertFalse(out_bad_cs.ok)
-            self.assertIn("checksum_valid", {c.code for c in out_bad_cs.preflight.blocking_failures})
+            assert out_bad_cs.preflight is not None
+            self.assertIn(
+                "checksum_valid", {c.code for c in out_bad_cs.preflight.blocking_failures}
+            )
 
             # 5) Wrong confirmation token fails closed.
+            wrong_tok = "FLASH-WRONG"
             out_bad_tok = fsm.write_rom(
                 sim,
                 None,
@@ -507,18 +536,21 @@ class FlashingSubsystemTests(unittest.TestCase):
                 rom_definition=rom_def,
                 policy=p_live,
                 confirmed=True,
-                confirm_token="FLASH-WRONG",
+                confirm_token=wrong_tok,
                 checksum_verifier=_valid_checksum_report,
             )
             self.assertFalse(out_bad_tok.ok)
+            assert out_bad_tok.preflight is not None
             self.assertIn(
                 "operator_confirmation",
                 {c.code for c in out_bad_tok.preflight.blocking_failures},
             )
 
-            # 6) Low battery voltage fails closed AND stale caller ecu_identity cannot bypass live probe!
+            # 6) Low battery voltage fails closed; stale caller ecu_identity cannot bypass probe!
             sim.battery_voltage = 11.1
-            stale_ident = FlashEcuIdentity(ecu_id="CAL01A", rom_id="CAL01A", rom_size=0x1000, battery_voltage=13.0)
+            stale_ident = FlashEcuIdentity(
+                ecu_id="CAL01A", rom_id="CAL01A", rom_size=0x1000, battery_voltage=13.0
+            )
             out_low_v = fsm.write_rom(
                 sim,
                 None,
@@ -531,7 +563,10 @@ class FlashingSubsystemTests(unittest.TestCase):
                 ecu_identity=stale_ident,
             )
             self.assertFalse(out_low_v.ok)
-            self.assertIn("battery_voltage", {c.code for c in out_low_v.preflight.blocking_failures})
+            assert out_low_v.preflight is not None
+            self.assertIn(
+                "battery_voltage", {c.code for c in out_low_v.preflight.blocking_failures}
+            )
             sim.battery_voltage = 12.6
 
             # 7) Wrong image size fails closed.
@@ -548,7 +583,10 @@ class FlashingSubsystemTests(unittest.TestCase):
                 checksum_verifier=_valid_checksum_report,
             )
             self.assertFalse(out_size.ok)
-            self.assertIn("image_size_match", {c.code for c in out_size.preflight.blocking_failures})
+            assert out_size.preflight is not None
+            self.assertIn(
+                "image_size_match", {c.code for c in out_size.preflight.blocking_failures}
+            )
 
             # 8) Missing backup_dir fails closed when automatic backup is required.
             p_nobkp = FlashPolicy(read_only=False, dry_run=False, backup_dir=None)
@@ -563,9 +601,12 @@ class FlashingSubsystemTests(unittest.TestCase):
                 checksum_verifier=_valid_checksum_report,
             )
             self.assertFalse(out_nobkp.ok)
-            self.assertIn("backup_dir_ready", {c.code for c in out_nobkp.preflight.blocking_failures})
+            assert out_nobkp.preflight is not None
+            self.assertIn(
+                "backup_dir_ready", {c.code for c in out_nobkp.preflight.blocking_failures}
+            )
 
-            # 9) Provider without supports_verify or supports_read fails closed when policy requires them.
+            # 9) Provider lacking supports_verify/supports_read fails closed when required.
             class _NoVerifyReadProv:
                 provider_id = "bare.prov"
                 display_name = "Bare"
@@ -579,16 +620,22 @@ class FlashingSubsystemTests(unittest.TestCase):
                     block_size=0x400,
                 )
 
-                def identify_ecu(self, _conn):
-                    return FlashEcuIdentity(ecu_id="CAL01A", rom_id="CAL01A", rom_size=0x1000, battery_voltage=12.6)
+                def identify_ecu(self, connection):
+                    del connection
+                    return FlashEcuIdentity(
+                        ecu_id="CAL01A", rom_id="CAL01A", rom_size=0x1000, battery_voltage=12.6
+                    )
 
-                def read_rom(self, _conn, *, on_progress=None):
+                def read_rom(self, connection, *, on_progress=None):
+                    del connection, on_progress
                     raise NotImplementedError
 
-                def write_rom(self, _conn, _img, *, confirmed=False, on_progress=None):
+                def write_rom(self, connection, image, *, confirmed=False, on_progress=None):
+                    del connection, image, confirmed, on_progress
                     return FlashResult(ok=True)
 
-                def verify_rom(self, _conn, _img):
+                def verify_rom(self, connection, image):
+                    del connection, image
                     raise NotImplementedError
 
             self.assertFalse(provider_capabilities(_NoVerifyReadProv()).supports_verify)
@@ -612,7 +659,7 @@ class FlashingSubsystemTests(unittest.TestCase):
         stock = _make_rom_image(0x1000, rom_id="CAL01A")
         rom_def = _make_rom_def(0x1000, rom_id="CAL01A")
         tuned = bytearray(stock)
-        tuned[0x400:0x420] = b"\xAA" * 0x20  # block 1 only
+        tuned[0x400:0x420] = b"\xaa" * 0x20  # block 1 only
         tuned_bytes = bytes(tuned)
         tuned_sha = hashlib.sha256(tuned_bytes).hexdigest()
         stock_sha = hashlib.sha256(stock).hexdigest()
@@ -653,7 +700,7 @@ class FlashingSubsystemTests(unittest.TestCase):
             self.assertEqual(cmp_out.compare_report.differing_blocks, (1,))
             self.assertEqual(cmp_out.compare_report.differing_bytes, 32)
 
-            # 2) Dry-run simulation plans block 1 without modifying ECU flash OR writing disk backups.
+            # 2) Dry-run plans block 1 without modifying ECU flash or writing disk backups.
             dry_out = fsm.write_rom(
                 sim,
                 None,
@@ -670,13 +717,15 @@ class FlashingSubsystemTests(unittest.TestCase):
             self.assertEqual(sim.write_calls, 0)
             self.assertEqual(sim.rom_bytes, stock)
 
-            # 3) Write-abort during backup stage aborts cleanly before erase; concurrent preflight blocked.
+            # 3) Write-abort during backup aborts cleanly before erase; preflight is blocked.
             busy_check: list[bool] = []
 
             def _abort_on_backup(prog) -> None:
                 if prog.state == "backup" and prog.bytes_done > 0:
                     pf_busy = fsm.preflight_write(sim, None, tuned_bytes, rom_definition=rom_def)
-                    busy_check.append("operation_busy" in {c.code for c in pf_busy.blocking_failures})
+                    busy_check.append(
+                        "operation_busy" in {c.code for c in pf_busy.blocking_failures}
+                    )
                     fsm.abort()
 
             live_policy = FlashPolicy(read_only=False, dry_run=False, backup_dir=bdir)
@@ -699,7 +748,7 @@ class FlashingSubsystemTests(unittest.TestCase):
             self.assertFalse(fsm.is_active)
             self.assertEqual(sim.write_calls, 0)
 
-            # 4) Abort requested AFTER entering point-of-no-return (writing) does NOT raise mid-write!
+            # 4) Abort requested after point-of-no-return (writing) does NOT raise mid-write.
             def _abort_after_ponr(prog) -> None:
                 if prog.state == "writing":
                     fsm.abort()
@@ -723,7 +772,7 @@ class FlashingSubsystemTests(unittest.TestCase):
             assert ok_out.backup_path is not None
             self.assertEqual(ok_out.backup_path.read_bytes(), stock)
 
-            # 5) Fault during write corrupts ECU and sets ecu_corrupted_possible=True; Recovery restores stock.
+            # 5) Fault during write corrupts ECU (ecu_corrupted_possible=True); recovery restores.
             tuned2 = bytearray(tuned_bytes)
             tuned2[0x800:0x810] = b"\x55" * 0x10
             tuned2_bytes = bytes(tuned2)
@@ -774,7 +823,7 @@ class FlashingSubsystemTests(unittest.TestCase):
             ("j2534", "python-can"),
         )
 
-        # Size chosen so 4-byte chunks produce 260 consecutive 0x36 transfers, exercising 0xFE->0xFF->0x00->0x01!
+        # Size chosen so 4-byte chunks produce 260 0x36 transfers (0xFE->0xFF->0x00->0x01).
         rom_size = 0x820  # 2080 B; block 0 = 1040 B (260 x 4 B chunks)
         block_size = 0x410
         rom = bytearray(_make_rom_image(rom_size, rom_id="SW-UDS-1"))
@@ -782,9 +831,12 @@ class FlashingSubsystemTests(unittest.TestCase):
         tuned = bytearray(rom)
         tuned[0x040:0x060] = b"\x77" * 0x20
         tuned_bytes = bytes(tuned)
-        seed = b"\xAA\xBB\xCC\xDD"
-        key_fn = lambda s: bytes(b ^ 0x5A for b in s)
-        st: dict[str, object] = {
+        seed = b"\xaa\xbb\xcc\xdd"
+
+        def key_fn(s: bytes) -> bytes:
+            return bytes(b ^ 0x5A for b in s)
+
+        st: dict[str, Any] = {
             "unlocked": False,
             "dl_addr": 0,
             "dl_off": 0,
@@ -799,43 +851,44 @@ class FlashingSubsystemTests(unittest.TestCase):
 
         def _uds_ecu(_req_id: int, pdu: bytes) -> bytes:
             sid = pdu[0]
+            resp = bytes((0x7F, sid, 0x11))
             if sid == 0x10:
-                if st["reject_session"]:
-                    return bytes((0x7F, 0x10, 0x22))
-                return bytes((0x50, pdu[1]))
-            if sid == 0x22:
+                resp = bytes((0x7F, 0x10, 0x22)) if st["reject_session"] else bytes((0x50, pdu[1]))
+            elif sid == 0x22:
                 if st["dead_dids"]:
-                    return bytes((0x7F, 0x22, 0x31))
-                did = (pdu[1] << 8) | pdu[2]
-                if did == 0xF189:
-                    return bytes((0x62, 0xF1, 0x89)) + b"SW-UDS-1"
-                if did == 0xF187:
-                    return bytes((0x62, 0xF1, 0x87)) + b"PART-01"
-                if did == 0xF190:
-                    return bytes((0x62, 0xF1, 0x90)) + b"JN1CV6AR000000001"
-            if sid == 0x27 and pdu[1] == 0x01:
-                return bytes((0x67, 0x01)) + seed
-            if sid == 0x27 and pdu[1] == 0x02:
+                    resp = bytes((0x7F, 0x22, 0x31))
+                else:
+                    did = (pdu[1] << 8) | pdu[2]
+                    if did == 0xF189:
+                        resp = bytes((0x62, 0xF1, 0x89)) + b"SW-UDS-1"
+                    elif did == 0xF187:
+                        resp = bytes((0x62, 0xF1, 0x87)) + b"PART-01"
+                    elif did == 0xF190:
+                        resp = bytes((0x62, 0xF1, 0x90)) + b"JN1CV6AR000000001"
+            elif sid == 0x27 and pdu[1] == 0x01:
+                resp = bytes((0x67, 0x01)) + seed
+            elif sid == 0x27 and pdu[1] == 0x02:
                 if pdu[2:] == key_fn(seed):
                     st["unlocked"] = True
-                    return bytes((0x67, 0x02))
-                return bytes((0x7F, 0x27, 0x35))
-            if sid == 0x23:
+                    resp = bytes((0x67, 0x02))
+                else:
+                    resp = bytes((0x7F, 0x27, 0x35))
+            elif sid == 0x23:
                 alfid = pdu[1]
                 alen = alfid & 0x0F
                 slen = (alfid >> 4) & 0x0F
                 addr = int.from_bytes(pdu[2 : 2 + alen], "big")
                 nbytes = int.from_bytes(pdu[2 + alen : 2 + alen + slen], "big")
-                return bytes((0x63,)) + bytes(rom[addr : addr + nbytes])
-            if sid == 0x31 and pdu[1] == 0x01 and pdu[2:4] == b"\xFF\x00":
+                resp = bytes((0x63,)) + bytes(rom[addr : addr + nbytes])
+            elif sid == 0x31 and pdu[1] == 0x01 and pdu[2:4] == b"\xff\x00":
                 addr = int.from_bytes(pdu[4:7], "big")
                 length = int.from_bytes(pdu[7:9], "big")
-                st["erased"].append((addr, length))  # type: ignore[union-attr]
-                rom[addr : addr + length] = b"\xFF" * length
-                return bytes((0x71, 0x01, 0xFF, 0x00))
-            if sid == 0x31 and pdu[1] == 0x01 and pdu[2:4] == b"\x02\x02":
-                return bytes((0x71, 0x01, 0x02, 0x02, int(st["check_mem_status"])))
-            if sid == 0x34 and st["unlocked"]:
+                st["erased"].append((addr, length))
+                rom[addr : addr + length] = b"\xff" * length
+                resp = bytes((0x71, 0x01, 0xFF, 0x00))
+            elif sid == 0x31 and pdu[1] == 0x01 and pdu[2:4] == b"\x02\x02":
+                resp = bytes((0x71, 0x01, 0x02, 0x02, int(st["check_mem_status"])))
+            elif sid == 0x34 and st["unlocked"]:
                 alfid = pdu[2]
                 alen = alfid & 0x0F
                 addr = int.from_bytes(pdu[3 : 3 + alen], "big")
@@ -843,24 +896,25 @@ class FlashingSubsystemTests(unittest.TestCase):
                 st["dl_off"] = 0
                 st["expected_bsc"] = 1
                 # maxNumberOfBlockLength = 6 (4 payload + 2 header) -> 260 packets for 1040 B!
-                return bytes((0x74, 0x10, 0x06))
-            if sid == 0x36 and st["unlocked"]:
+                resp = bytes((0x74, 0x10, 0x06))
+            elif sid == 0x36 and st["unlocked"]:
                 bsc = pdu[1]
                 if bsc != st["expected_bsc"]:
-                    return bytes((0x7F, 0x36, 0x73))
-                st["seen_bscs"].append(bsc)  # type: ignore[union-attr]
-                st["expected_bsc"] = (bsc + 1) & 0xFF
-                chunk = pdu[2:]
-                pos = int(st["dl_addr"]) + int(st["dl_off"])
-                rom[pos : pos + len(chunk)] = chunk
-                st["dl_off"] = int(st["dl_off"]) + len(chunk)
-                return bytes((0x76, bsc))
-            if sid == 0x37 and st["unlocked"]:
-                return bytes((0x77,))
-            if sid == 0x11:
+                    resp = bytes((0x7F, 0x36, 0x73))
+                else:
+                    st["seen_bscs"].append(bsc)
+                    st["expected_bsc"] = (bsc + 1) & 0xFF
+                    chunk = pdu[2:]
+                    pos = int(st["dl_addr"]) + int(st["dl_off"])
+                    rom[pos : pos + len(chunk)] = chunk
+                    st["dl_off"] = int(st["dl_off"]) + len(chunk)
+                    resp = bytes((0x76, bsc))
+            elif sid == 0x37 and st["unlocked"]:
+                resp = bytes((0x77,))
+            elif sid == 0x11:
                 st["reset"] = True
-                return bytes((0x51, pdu[1]))
-            return bytes((0x7F, sid, 0x11))
+                resp = bytes((0x51, pdu[1]))
+            return resp
 
         conn = _LoopbackIsoTpConnection(_uds_ecu, rx_ids=(0x7E0,), tx_map={0x7E0: 0x7E8})
         prov = UdsFlashProvider(
@@ -961,7 +1015,9 @@ class FlashingSubsystemTests(unittest.TestCase):
         wrapped = IsoTpRequestClient(dummy_conn, tx_id=0x7E1, rx_id=0x7E9)
         self.assertAlmostEqual(UdsFlashProvider().read_battery_voltage(wrapped) or 0.0, 12.6)
         uds_prov = UdsFlashProvider(
-            UdsFlashConfig(tx_id=0x7E0, rx_id=0x7E8, rom_size=0x400, block_size=0x200, hardware_qualified=True)
+            UdsFlashConfig(
+                tx_id=0x7E0, rx_id=0x7E8, rom_size=0x400, block_size=0x200, hardware_qualified=True
+            )
         )
         rebound = uds_prov._client(wrapped)
         self.assertEqual((rebound.tx_id, rebound.rx_id), (0x7E0, 0x7E8))
@@ -969,7 +1025,7 @@ class FlashingSubsystemTests(unittest.TestCase):
         self.assertFalse(oob.ok)
         self.assertIn("out-of-range", oob.detail)
 
-        # EraseMemory returning non-zero status byte fails; 0x11 HardReset 0x7F fails; silent reset succeeds.
+        # EraseMemory non-zero status fails; 0x11 HardReset 0x7F fails; silent reset succeeds.
         bad_erase_conn = _LoopbackIsoTpConnection(
             lambda _rid, pdu: (
                 bytes((0x50, pdu[1]))
@@ -1022,11 +1078,15 @@ class FlashingSubsystemTests(unittest.TestCase):
                 raise IsoTpTimeoutError("ECU rebooted immediately without 0x51")
             return bytes((0x7F, pdu[0], 0x11))
 
-        conn_silent = _LoopbackIsoTpConnection(_silent_reset, rx_ids=(0x7E0,), tx_map={0x7E0: 0x7E8})
-        uds_ok = UdsFlashProvider(UdsFlashConfig(rom_size=0x200, block_size=0x200, hardware_qualified=True))
+        conn_silent = _LoopbackIsoTpConnection(
+            _silent_reset, rx_ids=(0x7E0,), tx_map={0x7E0: 0x7E8}
+        )
+        uds_ok = UdsFlashProvider(
+            UdsFlashConfig(rom_size=0x200, block_size=0x200, hardware_qualified=True)
+        )
         self.assertTrue(uds_ok.write_blocks(conn_silent, b"\x11" * 0x200, (0,), confirmed=True).ok)
 
-        # Pre-erase validation (transfer_chunk_size <= 0, ALFID overflow, empty seed, zero rom_size).
+        # Pre-erase validation (chunk size <= 0, ALFID overflow, empty seed, zero rom_size).
         erased_calls: list[bytes] = []
         conn_track = _LoopbackIsoTpConnection(
             lambda _rid, pdu: (
@@ -1041,13 +1101,24 @@ class FlashingSubsystemTests(unittest.TestCase):
         )
         self.assertFalse(
             UdsFlashProvider(
-                UdsFlashConfig(rom_size=0x200, block_size=0x100, transfer_chunk_size=0, hardware_qualified=True)
-            ).write_blocks(conn_track, b"\x00" * 0x200, (0,), confirmed=True).ok
+                UdsFlashConfig(
+                    rom_size=0x200, block_size=0x100, transfer_chunk_size=0, hardware_qualified=True
+                )
+            )
+            .write_blocks(conn_track, b"\x00" * 0x200, (0,), confirmed=True)
+            .ok
         )
         self.assertFalse(
             UdsFlashProvider(
-                UdsFlashConfig(rom_size=0x200, block_size=0x100, address_len_format=0x21, hardware_qualified=True)
-            ).write_blocks(conn_track, b"\x00" * 0x200, (0, 1), confirmed=True).ok
+                UdsFlashConfig(
+                    rom_size=0x200,
+                    block_size=0x100,
+                    address_len_format=0x21,
+                    hardware_qualified=True,
+                )
+            )
+            .write_blocks(conn_track, b"\x00" * 0x200, (0, 1), confirmed=True)
+            .ok
         )
         self.assertEqual(erased_calls, [])
 
@@ -1057,17 +1128,19 @@ class FlashingSubsystemTests(unittest.TestCase):
             tx_map={0x7E0: 0x7E8},
         )
         with self.assertRaises(ProtocolError):
-            UdsFlashProvider(UdsFlashConfig(rom_size=0x100, seed_key_fn=lambda s: s)).read_rom(empty_seed_conn)
+            UdsFlashProvider(UdsFlashConfig(rom_size=0x100, seed_key_fn=lambda s: s)).read_rom(
+                empty_seed_conn
+            )
         with self.assertRaises(ProtocolError):
             UdsFlashProvider(UdsFlashConfig(rom_size=0, read_chunk_size=0)).read_rom(conn_track)
 
-        # 3) FlashStateMachine._op_lock never leaks on invalid inputs; gapped erase_blocks & bad checksum fail closed.
+        # 3) _op_lock never leaks on invalid inputs; gapped erase_blocks & bad checksum fail closed.
         stock = _make_rom_image(0x400)
         sim = SimulatedFlashProvider(stock, block_size=0x200)
         fsm = FlashStateMachine()
-        self.assertFalse(fsm.write_rom(sim, None, None).ok)  # type: ignore[arg-type]
-        self.assertFalse(fsm.recover_ecu(sim, None, None).ok)  # type: ignore[arg-type]
-        bad_mode_out = fsm.write_rom(sim, None, stock, mode="BLOCK")  # type: ignore[arg-type]
+        self.assertFalse(fsm.write_rom(sim, None, cast("Any", None)).ok)
+        self.assertFalse(fsm.recover_ecu(sim, None, cast("Any", None)).ok)
+        bad_mode_out = fsm.write_rom(sim, None, stock, mode=cast("Any", "BLOCK"))
         self.assertFalse(bad_mode_out.ok)
         self.assertIn("invalid flash write mode", bad_mode_out.error)
         self.assertTrue(fsm.read_rom(sim, None).ok)
@@ -1088,8 +1161,21 @@ class FlashingSubsystemTests(unittest.TestCase):
                     block_size=0x100,
                 )
 
-            def identify_ecu(self, _conn):
+            def identify_ecu(self, connection):
+                del connection
                 return FlashEcuIdentity(ecu_id="CAL01A", rom_id="CAL01A", rom_size=0x400)
+
+            def read_rom(self, connection, *, on_progress=None):
+                del connection, on_progress
+                return stock
+
+            def write_rom(self, connection, image, *, confirmed=False, on_progress=None):
+                del connection, image, on_progress
+                return FlashResult(ok=confirmed)
+
+            def verify_rom(self, connection, image):
+                del connection, image
+                return FlashResult(ok=True)
 
         rom_def = _make_rom_def(0x400)
         pf_gap = fsm.preflight_write(
@@ -1098,7 +1184,7 @@ class FlashingSubsystemTests(unittest.TestCase):
             stock,
             rom_definition=rom_def,
             policy=FlashPolicy(read_only=False, dry_run=True),
-            checksum_verifier=lambda _b: "CHECKSUM FAILED!",  # type: ignore[arg-type]
+            checksum_verifier=cast("Any", lambda _b: "CHECKSUM FAILED!"),
         )
         self.assertFalse(pf_gap.passed)
         fail_codes = {c.code for c in pf_gap.blocking_failures}
@@ -1115,7 +1201,7 @@ class FlashingSubsystemTests(unittest.TestCase):
 
         # _probe_battery_voltage unwraps IsoTpRequestClient and rejects boolean voltage.
         low_v_conn = _LoopbackIsoTpConnection(
-            lambda _rid, pdu: b"\x7F\x00\x11",
+            lambda _rid, pdu: b"\x7f\x00\x11",
             rx_ids=(0x7E0,),
             tx_map={0x7E0: 0x7E8},
             battery_voltage=9.5,
@@ -1149,7 +1235,7 @@ class FlashingSubsystemTests(unittest.TestCase):
         register_can_tools(reg, bridge)
         register_write_tools(reg, bridge)
 
-        def _call_tool(name: str, args: dict) -> dict:
+        def _call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             spec = reg.get(name)
             assert spec is not None
             return spec.handler(args)
@@ -1172,14 +1258,10 @@ class FlashingSubsystemTests(unittest.TestCase):
         bridge.close()
 
     def test_write_rom_emits_block_progress_and_live_vbat(self) -> None:
-        from nulz.flashing.engine import FlashStateMachine, expected_confirmation_token
-        from nulz.flashing.simulator import SimulatedFlashProvider
-        from nulz.flashing.types import FlashPolicy, FlashProgress
-
-        orig = bytearray(b"\xAA" * 0x10000)
+        orig = bytearray(b"\xaa" * 0x10000)
         mod = bytearray(orig)
-        mod[0x4000:0x8000] = b"\xBB" * 0x4000
-        mod[0x8000:0xC000] = b"\xCC" * 0x4000
+        mod[0x4000:0x8000] = b"\xbb" * 0x4000
+        mod[0x8000:0xC000] = b"\xcc" * 0x4000
         prov = SimulatedFlashProvider(
             orig,
             block_size=0x4000,
@@ -1187,7 +1269,7 @@ class FlashingSubsystemTests(unittest.TestCase):
             battery_voltage=12.40,
             write_hardware_qualified=True,
         )
-        prov.last_battery_voltage = 12.15  # type: ignore[attr-defined]
+        cast("Any", prov).last_battery_voltage = 12.15
         sm = FlashStateMachine()
         events: list[FlashProgress] = []
         with tempfile.TemporaryDirectory() as td:
@@ -1233,7 +1315,7 @@ class FlashingSubsystemTests(unittest.TestCase):
         self.assertEqual(_format_progress_size(1048576), "1.0 MB")
         self.assertEqual(_format_progress_size(1310720), "1.25 MB")
         self.assertEqual(_format_progress_size(1572864), "1.5 MB")
-        # Exact size formatter keeps raw bytes for non-KiB-aligned values (e.g. size-mismatch errors).
+        # Exact size formatter keeps raw bytes for non-KiB-aligned values (e.g. size-mismatch).
         self.assertEqual(_format_size(61504), "61504 B")
 
         rom = bytes(range(256)) * 256  # 64 KiB
@@ -1245,7 +1327,7 @@ class FlashingSubsystemTests(unittest.TestCase):
             chunk_size=496,
             battery_voltage=11.44,
         )
-        prov.last_battery_voltage = 11.44  # type: ignore[attr-defined]
+        cast("Any", prov).last_battery_voltage = 11.44
         sm = FlashStateMachine()
 
         cmp_events: list[FlashProgress] = []
@@ -1268,10 +1350,6 @@ class FlashingSubsystemTests(unittest.TestCase):
 
     def test_read_rom_probes_j2534_live_vbat_with_rate_limiting(self) -> None:
         from types import SimpleNamespace
-
-        from nulz.flashing.engine import FlashStateMachine
-        from nulz.flashing.simulator import SimulatedFlashProvider
-        from nulz.flashing.types import FlashProgress
 
         rom = bytes(range(256)) * 64  # 16 KiB
         prov = SimulatedFlashProvider(

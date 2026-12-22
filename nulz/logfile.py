@@ -14,17 +14,21 @@ the length of a run, and rotation bounds it: `MAX_BYTES` per file and
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import logging
-from logging.handlers import RotatingFileHandler
-from pathlib import Path
 import sys
 import threading
 import traceback
+from dataclasses import dataclass
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+from typing import TYPE_CHECKING
 
 from nulz import PRODUCT_SLUG
 from nulz import settings as dashboard_settings
 
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+    from types import TracebackType
 
 FILE_NAME = f"{PRODUCT_SLUG}.log"
 LOGGER_NAME = PRODUCT_SLUG
@@ -43,7 +47,7 @@ class UnhandledErrors:
     failed: bool = False
 
 
-def logger():
+def logger() -> logging.Logger:
     """Return the dashboard logger, silent until a file is configured."""
     log = logging.getLogger(LOGGER_NAME)
     log.propagate = False
@@ -53,7 +57,7 @@ def logger():
     return log
 
 
-def flasher_logger():
+def flasher_logger() -> logging.Logger:
     """Return the dedicated ECU flasher logger, silent until configured."""
     log = logging.getLogger(FLASHER_LOGGER_NAME)
     log.propagate = False
@@ -63,7 +67,13 @@ def flasher_logger():
     return log
 
 
-def default_path(product_name, product_slug, *, platform=None, environ=None):
+def default_path(
+    product_name: str,
+    product_slug: str,
+    *,
+    platform: str | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> Path:
     """Return the per-user log file, beside the settings file."""
     return dashboard_settings.default_path(
         product_name,
@@ -73,7 +83,13 @@ def default_path(product_name, product_slug, *, platform=None, environ=None):
     ).with_name(FILE_NAME)
 
 
-def flasher_default_path(product_name, product_slug, *, platform=None, environ=None):
+def flasher_default_path(
+    product_name: str,
+    product_slug: str,
+    *,
+    platform: str | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> Path:
     """Return the per-user dedicated flasher log file, beside the settings file."""
     return dashboard_settings.default_path(
         product_name,
@@ -85,7 +101,7 @@ def flasher_default_path(product_name, product_slug, *, platform=None, environ=N
 
 def _configure_rotating(
     log: logging.Logger,
-    path,
+    path: str | Path,
     *,
     max_bytes: int,
     backup_count: int,
@@ -94,11 +110,11 @@ def _configure_rotating(
     for handler in tuple(log.handlers):
         log.removeHandler(handler)
         handler.close()
-    path = Path(path)
+    target = Path(path)
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
+        target.parent.mkdir(parents=True, exist_ok=True)
         handler = RotatingFileHandler(
-            path,
+            target,
             maxBytes=max_bytes,
             backupCount=backup_count,
             encoding="utf-8",
@@ -112,7 +128,12 @@ def _configure_rotating(
     return log
 
 
-def configure(path, *, max_bytes=MAX_BYTES, backup_count=BACKUP_COUNT):
+def configure(
+    path: str | Path,
+    *,
+    max_bytes: int = MAX_BYTES,
+    backup_count: int = BACKUP_COUNT,
+) -> logging.Logger:
     """Send the dashboard log to a rotating file at path.
 
     A file that cannot be opened leaves the logger silent instead of ending
@@ -128,11 +149,11 @@ def configure(path, *, max_bytes=MAX_BYTES, backup_count=BACKUP_COUNT):
 
 
 def configure_flasher(
-    path,
+    path: str | Path,
     *,
-    max_bytes=FLASHER_MAX_BYTES,
-    backup_count=FLASHER_BACKUP_COUNT,
-):
+    max_bytes: int = FLASHER_MAX_BYTES,
+    backup_count: int = FLASHER_BACKUP_COUNT,
+) -> logging.Logger:
     """Send ECU flasher activity to a dedicated rotating ``flasher.log`` file."""
     return _configure_rotating(
         flasher_logger(),
@@ -143,33 +164,47 @@ def configure_flasher(
     )
 
 
-def install_hooks(log, root=None):
+def install_hooks(log: logging.Logger, root: object | None = None) -> UnhandledErrors:
     """Report unhandled errors to the log and available stderr; retain failure."""
     errors = UnhandledErrors()
 
-    def report(message, kind, value, trace):
+    def report(
+        message: str,
+        kind: type[BaseException],
+        value: BaseException | None,
+        trace: TracebackType | None,
+    ) -> None:
         errors.failed = True
         try:
-            log.error(message, exc_info=(kind, value, trace))
+            if value is not None:
+                log.error(message, exc_info=(kind, value, trace))
+            else:
+                log.error(message)
         finally:
-            if sys.stderr is not None:
+            if sys.stderr is not None and value is not None:
                 traceback.print_exception(kind, value, trace, file=sys.stderr)
 
-    def on_exception(kind, value, trace):
+    def on_exception(
+        kind: type[BaseException],
+        value: BaseException,
+        trace: TracebackType | None,
+    ) -> None:
         report("unhandled exception", kind, value, trace)
 
     sys.excepthook = on_exception
 
-    def on_thread_exception(args):
+    def on_thread_exception(args: threading.ExceptHookArgs) -> None:
         if args.exc_type is SystemExit:
             return
         name = args.thread.name if args.thread is not None else "unknown"
         report(
             f"unhandled exception in thread {name}",
-            args.exc_type, args.exc_value, args.exc_traceback,
+            args.exc_type,
+            args.exc_value,
+            args.exc_traceback,
         )
 
     threading.excepthook = on_thread_exception
     if root is not None:
-        root.report_callback_exception = on_exception
+        setattr(root, "report_callback_exception", on_exception)  # noqa: B010
     return errors

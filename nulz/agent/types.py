@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import time
-from typing import Any, Literal
 import uuid
+from dataclasses import dataclass, field
+from typing import Any, Literal
 
 EngineName = Literal["codex", "claude", "antigravity", "cursor", "opencode", "kimi"]
 AttachmentKind = Literal[
@@ -18,6 +18,27 @@ AttachmentKind = Literal[
     "screenshot",
     "file",
 ]
+MessageRole = Literal["user", "assistant", "system"]
+AgentEventKind = Literal[
+    "status",
+    "text_delta",
+    "thinking_delta",
+    "tool_activity",
+    "context_usage",
+    "question_asked",
+    "question_resolved",
+    "permission_asked",
+    "permission_resolved",
+    "can_tx_confirm_asked",
+    "can_tx_confirm_resolved",
+    "queue_changed",
+    "agreements_changed",
+    "session_updated",
+    "compacted",
+    "message_added",
+    "turn_done",
+    "error",
+]
 AgentTurnStatus = Literal[
     "idle",
     "running",
@@ -28,6 +49,30 @@ AgentTurnStatus = Literal[
     "error",
 ]
 AgreementStatus = Literal["active", "revoked"]
+
+_ATTACHMENT_KINDS: dict[str, AttachmentKind] = {
+    "channel": "channel",
+    "widget": "widget",
+    "rom_table": "rom_table",
+    "rom_cells": "rom_cells",
+    "replay_range": "replay_range",
+    "event": "event",
+    "screenshot": "screenshot",
+    "file": "file",
+}
+_MESSAGE_ROLES: dict[str, MessageRole] = {
+    "user": "user",
+    "assistant": "assistant",
+    "system": "system",
+}
+
+
+def _parse_attachment_kind(raw: object) -> AttachmentKind:
+    return _ATTACHMENT_KINDS.get(str(raw), "file")
+
+
+def _parse_message_role(raw: object) -> MessageRole:
+    return _MESSAGE_ROLES.get(str(raw), "assistant")
 
 
 def new_agent_id(prefix: str) -> str:
@@ -190,7 +235,7 @@ class UiAttachment:
     def from_dict(cls, data: dict[str, Any]) -> UiAttachment:
         return cls(
             id=str(data.get("id") or new_agent_id("att")),
-            kind=str(data.get("kind", "file")),  # type: ignore[arg-type]
+            kind=_parse_attachment_kind(data.get("kind", "file")),
             label=str(data.get("label", "")),
             dedupe_key=str(data.get("dedupe_key", "")),
             comment=str(data.get("comment", "")),
@@ -329,7 +374,7 @@ class ChatMessage:
     """One persisted turn message in a chat session."""
 
     id: str
-    role: Literal["user", "assistant", "system"]
+    role: MessageRole
     text: str
     created_at: float = field(default_factory=time.time)
     thinking: str = ""
@@ -346,8 +391,9 @@ class ChatMessage:
         synthesized: list[dict[str, Any]] = []
         if self.thinking.strip():
             synthesized.append({"type": "thinking", "text": self.thinking})
-        for act in self.tool_activities:
-            synthesized.append({"type": "tool", "activity": act.to_dict()})
+        synthesized.extend(
+            {"type": "tool", "activity": act.to_dict()} for act in self.tool_activities
+        )
         if self.text.strip():
             synthesized.append({"type": "text", "text": self.text})
         return tuple(synthesized)
@@ -374,7 +420,7 @@ class ChatMessage:
         parsed_parts = tuple(dict(p) for p in raw_parts if isinstance(p, dict) and p.get("type"))
         return cls(
             id=str(data.get("id") or new_agent_id("msg")),
-            role=str(data.get("role", "assistant")),  # type: ignore[arg-type]
+            role=_parse_message_role(data.get("role", "assistant")),
             text=str(data.get("text", "")),
             created_at=float(data.get("created_at", time.time())),
             thinking=str(data.get("thinking", "")),
@@ -414,26 +460,7 @@ class QueuedMessage:
 class AgentEvent:
     """Streaming event emitted by ChatAgent to UI or test subscribers."""
 
-    kind: Literal[
-        "status",
-        "text_delta",
-        "thinking_delta",
-        "tool_activity",
-        "context_usage",
-        "question_asked",
-        "question_resolved",
-        "permission_asked",
-        "permission_resolved",
-        "can_tx_confirm_asked",
-        "can_tx_confirm_resolved",
-        "queue_changed",
-        "agreements_changed",
-        "session_updated",
-        "compacted",
-        "message_added",
-        "turn_done",
-        "error",
-    ]
+    kind: AgentEventKind
     session_id: str
     payload: dict[str, Any] = field(default_factory=dict)
     timestamp: float = field(default_factory=time.time)

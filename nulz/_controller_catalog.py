@@ -1,0 +1,447 @@
+"""Catalog, workspace runtime, settings, presets, and display-unit helpers for controller."""
+
+from __future__ import annotations
+
+import math
+from collections import deque
+from dataclasses import replace
+from typing import TYPE_CHECKING, Any
+
+from nulz import channels as dashboard_channels
+from nulz import presets as dashboard_presets
+from nulz import road_dyno as dashboard_dyno
+from nulz import settings as dashboard_settings
+from nulz import units as dashboard_units
+from nulz import virtuals as dashboard_virtuals
+from nulz import workspace as dashboard_workspace
+from nulz._controller_host import _ControllerHost
+from nulz.acceleration import DEFAULT_RANGES
+from nulz.controller_types import HERO_HISTORY_LIMIT, RUN_METRICS
+from nulz.events import EVENT_KINDS
+from nulz.inbox import Origin
+from nulz.recording import build_bindings
+from nulz.runtime import AsyncSettingsWriter
+from nulz.telemetry import (
+    ChannelDef,
+    channel_def_to_spec,
+    telemetry_def_channel_specs,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Mapping, Sequence
+
+    from nulz.protocols import ProtocolParameter
+
+
+def _spec_from_decoder_item(
+    item: object,
+    extra_desc: Mapping[str, str],
+    extra_aliases: Mapping[str, str],
+) -> dashboard_channels.ChannelSpec | None:
+    if isinstance(item, dashboard_channels.ChannelSpec):
+        return item
+    if isinstance(item, ChannelDef):
+        spec = channel_def_to_spec(item, source="telemetry")
+        extra_text = extra_desc.get(spec.key)
+        if not spec.description and extra_text is not None and extra_text:
+            return replace(spec, description=extra_text)
+        return spec
+    key = str(getattr(item, "key", "") or "").strip()
+    if not key:
+        return None
+    base_u = str(getattr(item, "unit", "") or "")
+    extra_units_fn = getattr(item, "extra_units", None)
+    extra_u = extra_units_fn() if callable(extra_units_fn) else ()
+    lp = getattr(item, "logparam", None)
+    raw_sem = getattr(item, "semantics", ()) or ()
+    semantics = tuple(str(s).strip() for s in raw_sem if str(s).strip())
+    return dashboard_channels.ChannelSpec(
+        key=key,
+        label=str(getattr(item, "label", key) or key),
+        group=str(getattr(item, "group", "Telemetry") or "Telemetry"),
+        unit=base_u,
+        base_unit=base_u,
+        digits=int(getattr(item, "digits", 2)),
+        alias=str(getattr(item, "alias", "") or extra_aliases.get(key, "")),
+        numeric=bool(getattr(item, "numeric", True)),
+        hexadecimal=bool(getattr(item, "hexadecimal", False)),
+        description=str(getattr(item, "description", "") or extra_desc.get(key, "")),
+        source="telemetry",
+        raw_name=str(getattr(item, "param_id", key) or key),
+        semantics=semantics,
+        semantic_priority=int(getattr(item, "semantic_priority", 100)),
+        logparam=str(lp).strip() if lp else None,
+        unit_choices=dashboard_units.unit_choices_for(base_u, extra_u),
+    )
+
+
+class _ControllerCatalogMixin(_ControllerHost):
+    """Settings persistence, workspace/catalog projection, and metric display helpers."""
+
+    def _bind_plugin_settings_store(self) -> None:
+        def _get(plugin_id: str) -> dict[str, Any]:
+            current = self.settings.plugin_settings.get(plugin_id, {})
+            return dict(current)
+
+        def _set(plugin_id: str, data: Mapping[str, Any]) -> None:
+            merged = dict(self.settings.plugin_settings)
+            merged[plugin_id] = dict(data)
+            cleaned = dashboard_settings.normalize_plugin_settings(merged)
+            self.store_settings(plugin_settings=cleaned)
+
+        self.plugin_host.set_plugin_settings_store(_get, _set)
+
+    def _plugin_channel_descriptions(self) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for provider in self.plugin_host.presets.providers():
+            try:
+                out.update(provider.channel_descriptions())
+            except Exception:
+                self.log.debug("plugin channel_descriptions() failed", exc_info=True)
+        return out
+
+    def _plugin_channel_aliases(self) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for provider in self.plugin_host.presets.providers():
+            try:
+                out.update(provider.channel_aliases())
+            except Exception:
+                self.log.debug("plugin channel_aliases() failed", exc_info=True)
+        return out
+
+    def dyno_presets(self) -> dict[str, dashboard_dyno.VehicleDynoProfile]:
+        """Return merged built-in generic and plugin-registered Road Dyno presets."""
+        merged = dict(dashboard_dyno.VEHICLE_DYNO_PRESETS)
+        merged.update(self.plugin_host.dyno_presets.all())
+        return merged
+
+    def all_presets(self) -> tuple[dashboard_workspace.SessionPreset, ...]:
+        """Return built-in, plugin-registered, and user-saved session presets."""
+        seen: set[str] = set()
+        out: list[dashboard_workspace.SessionPreset] = []
+        for preset in (
+            *dashboard_presets.builtin_presets(),
+            *self.plugin_host.presets.all_presets(),
+            *self.settings.presets,
+        ):
+            if preset.id in seen:
+                continue
+            seen.add(preset.id)
+            out.append(preset)
+        return tuple(out)
+
+    def event_kinds(self) -> tuple[str, ...]:
+        """Return core event kinds plus any custom kinds registered by plugins."""
+        kinds = list(EVENT_KINDS)
+        for kind in self.plugin_host.event_rules.event_kinds():
+            if kind and kind not in kinds:
+                kinds.append(kind)
+        return tuple(kinds)
+
+    def _ensure_settings_writer(self) -> AsyncSettingsWriter:
+        if self._settings_writer is None:
+            self._next_instance_id += 1
+            origin = Origin("settings", self._next_instance_id)
+            port = self.inbox.producer(origin)
+            self._pending_resources.add(origin)
+            self._settings_writer = AsyncSettingsWriter(port, clock=self.clock.monotonic)
+        return self._settings_writer
+
+    def store_settings(self, **changes: Any) -> OSError | None:  # noqa: ANN401
+        """Adopt changed settings and persist asynchronously when a file is configured."""
+        prev_unit_sys = getattr(self.settings, "unit_system", dashboard_units.DEFAULT_UNIT_SYSTEM)
+        prev_ch_units = dict(getattr(self.settings, "channel_units", {}) or {})
+        self.settings = replace(self.settings, **changes)
+        units_changed = (
+            getattr(self.settings, "unit_system", dashboard_units.DEFAULT_UNIT_SYSTEM)
+            != prev_unit_sys
+            or dict(getattr(self.settings, "channel_units", {}) or {}) != prev_ch_units
+        )
+        if units_changed:
+            self.hero_history.clear()
+            self.data_epoch += 1
+        if "workspace" in changes or "plugin_settings" in changes or units_changed:
+            self.sync_workspace_runtime()
+        if self.settings_path is None:
+            return None
+        self._ensure_settings_writer().submit(self.settings_path, self.settings)
+        return None
+
+    def flush_settings(self, timeout: float = 2.0) -> bool:
+        """Wait for any queued settings.json write to finish on disk."""
+        writer = self._settings_writer
+        if writer is None:
+            return True
+        return writer.wait_idle(timeout=timeout)
+
+    def _collect_decoder_specs(
+        self,
+        decoder: object,
+        extra_desc: Mapping[str, str],
+        extra_aliases: Mapping[str, str],
+    ) -> list[dashboard_channels.ChannelSpec]:
+        did = getattr(decoder, "decoder_id", type(decoder).__name__)
+        tdef = getattr(decoder, "telemetry_def", None)
+        if tdef is not None and hasattr(tdef, "all_channel_defs"):
+            try:
+                decoder_specs = telemetry_def_channel_specs(tdef, source="telemetry")
+            except Exception:
+                self.log.exception("failed to project TelemetryDef channels from decoder %s", did)
+                return []
+            return [
+                replace(spec, description=extra_text)
+                if not spec.description
+                and (extra_text := extra_desc.get(spec.key)) is not None
+                and extra_text
+                else spec
+                for spec in decoder_specs
+            ]
+
+        raw_items: tuple[object, ...] = ()
+        for attr_name in ("channel_defs", "supported_parameters"):
+            hook = getattr(decoder, attr_name, None)
+            if callable(hook):
+                try:
+                    raw_items = tuple(hook() or ())
+                except Exception:
+                    self.log.exception("failed to query %s() from decoder %s", attr_name, did)
+                    raw_items = ()
+                break
+        result: list[dashboard_channels.ChannelSpec] = []
+        for item in raw_items:
+            spec = _spec_from_decoder_item(item, extra_desc, extra_aliases)
+            if spec is not None and spec.key:
+                result.append(spec)
+        return result
+
+    def _can_decoder_channels(self) -> tuple[dashboard_channels.ChannelSpec, ...]:
+        """Collect ``ChannelSpec`` descriptors from registered CAN frame decoders."""
+        extra_desc = self._plugin_channel_descriptions()
+        extra_aliases = self._plugin_channel_aliases()
+        specs: list[dashboard_channels.ChannelSpec] = []
+        seen: set[str] = set()
+        for decoder in self.plugin_host.can_decoders.providers():
+            for spec in self._collect_decoder_specs(decoder, extra_desc, extra_aliases):
+                if spec.key not in seen:
+                    seen.add(spec.key)
+                    specs.append(spec)
+        return tuple(specs)
+
+    def _filtered_protocol_channels(
+        self,
+        *,
+        include_replay: bool,
+        include_live_sessions: bool,
+    ) -> tuple[ProtocolParameter, ...]:
+        if include_replay and include_live_sessions:
+            return tuple(self._protocol_channel_defs.values())
+        merged: dict[str, ProtocolParameter] = dict(self._logger_xml_channel_defs)
+        for tap_defs in self._static_protocol_channel_defs.values():
+            merged.update(tap_defs)
+        if include_replay:
+            merged.update(self._replay_channel_defs)
+        if include_live_sessions:
+            for other_sid, (other_sess, _ev, _th, _p, _orig) in self._protocol_sessions.items():
+                for ch in other_sess.channel_defs():
+                    merged[ch.key] = ch
+                for k in self._protocol_keys.get(other_sid, ()):
+                    if k not in merged and k in self._protocol_channel_defs:
+                        merged[k] = self._protocol_channel_defs[k]
+        return tuple(merged.values())
+
+    def base_catalog(
+        self,
+        *,
+        include_replay: bool = True,
+        include_live_sessions: bool = True,
+    ) -> dashboard_channels.ChannelCatalog:
+        """Build the non-virtual base catalog of core, plugin, external, and protocol channels."""
+        plugin_lps = self.plugin_host.logparam_aliases.all()
+        base_cat = dashboard_channels.ChannelCatalog.default(
+            extra_descriptions=self._plugin_channel_descriptions(),
+            extra_aliases=self._plugin_channel_aliases(),
+            extra_logparams=plugin_lps,
+        )
+        decoder_channels = self._can_decoder_channels()
+        if decoder_channels:
+            base_cat = base_cat.with_channels(decoder_channels)
+        ext_channels = tuple(self._external_channel_defs.values())
+        proto_channels = self._filtered_protocol_channels(
+            include_replay=include_replay,
+            include_live_sessions=include_live_sessions,
+        )
+        if ext_channels:
+            base_cat = base_cat.with_external_channels(ext_channels)
+        if proto_channels:
+            base_cat = base_cat.with_protocol_channels(proto_channels)
+        if plugin_lps:
+            base_cat = base_cat.with_logparam_aliases(plugin_lps)
+        if include_replay and self._replay_logparam_aliases:
+            base_cat = base_cat.with_logparam_aliases(self._replay_logparam_aliases)
+        return base_cat
+
+    def sync_workspace_runtime(self) -> None:
+        """Rebuild channel catalog, virtual engine, and custom timer ranges from settings."""
+        workspace = dashboard_settings.effective_workspace(
+            self.settings,
+            preset_registry=self.plugin_host.presets,
+        )
+        virtuals = workspace.virtuals
+        decoder_channels = self._can_decoder_channels()
+        ext_channels = tuple(self._external_channel_defs.values())
+        proto_channels = tuple(self._protocol_channel_defs.values())
+        unit_system = dashboard_units.normalize_unit_system(
+            getattr(self.settings, "unit_system", dashboard_units.DEFAULT_UNIT_SYSTEM)
+        )
+        channel_units = dict(getattr(self.settings, "channel_units", {}) or {})
+        catalog_sig = (
+            virtuals,
+            decoder_channels,
+            ext_channels,
+            proto_channels,
+            tuple(sorted(self._replay_logparam_aliases.items())),
+            tuple(sorted(self.plugin_host.logparam_aliases.all().items())),
+            tuple(sorted(self._plugin_channel_descriptions().items())),
+            tuple(sorted(self._plugin_channel_aliases().items())),
+            unit_system,
+            tuple(sorted(channel_units.items())),
+        )
+        if catalog_sig != getattr(self, "_workspace_catalog_sig", None):
+            self._workspace_catalog_sig = catalog_sig
+            base_cat = self.base_catalog()
+            self.virtual_engine = dashboard_virtuals.VirtualEngine(base_cat, virtuals)
+            self.catalog = self.virtual_engine.catalog.with_unit_preferences(
+                unit_system=unit_system,
+                channel_units=channel_units,
+            )
+            self._mlg_bindings = build_bindings(
+                tuple(base_cat),
+                external_channels=ext_channels,
+                protocol_channels=proto_channels,
+            )
+        ranges: list[tuple[float, float]] = list(DEFAULT_RANGES)
+        for tab in workspace.tabs:
+            for widget in tab.widgets:
+                if widget.type == "timers":
+                    for tr in dashboard_workspace.sanitize_timer_ranges(
+                        widget.options.get("ranges")
+                    ):
+                        pair = (float(tr.from_kph), float(tr.to_kph))
+                        if pair not in ranges:
+                            ranges.append(pair)
+        self.ensure_timer_ranges(ranges)
+
+    def ensure_timer_ranges(self, ranges: Iterable[tuple[float, float]]) -> bool:
+        """Ensure every ``(from_kph, to_kph)`` acceleration range is tracked."""
+        current = list(self._timer_ranges)
+        changed = False
+        for start_kph, end_kph in ranges:
+            pair = (float(start_kph), float(end_kph))
+            if pair not in current:
+                current.append(pair)
+                changed = True
+        if changed:
+            self._timer_ranges = tuple(current)
+        drive = getattr(self.model, "drive", None)
+        accel = getattr(drive, "acceleration", None)
+        model_added = (
+            bool(accel.ensure_ranges(self._timer_ranges))
+            if accel is not None and hasattr(accel, "ensure_ranges")
+            else False
+        )
+        replay_added = False
+        if self.player is not None:
+            replay_added = self.player.timeline.ensure_timer_ranges(self._timer_ranges)
+        return changed or model_added or replay_added
+
+    def apply_hero_keys(self, keys: Sequence[str]) -> OSError | None:
+        normalized = dashboard_settings.normalize_hero(keys, self.hero_catalog)
+        error = self.store_settings(hero=normalized)
+        self.hero_history = {
+            key: self.hero_history.get(key, deque(maxlen=HERO_HISTORY_LIMIT)) for key in normalized
+        }
+        return error
+
+    def toggle_theme(self) -> tuple[str, OSError | None]:
+        name = "day" if self.settings.theme == "dark" else "dark"
+        error = self.store_settings(theme=name)
+        return name, error
+
+    def set_unit_system(self, unit_system: str) -> OSError | None:
+        """Switch global display unit system ('metric' | 'imperial') and refresh catalog."""
+        norm = dashboard_units.normalize_unit_system(unit_system)
+        if norm == self.settings.unit_system:
+            return None
+        return self.store_settings(unit_system=norm)
+
+    def set_channel_unit(self, key: str, unit: str | None) -> OSError | None:
+        """Override display unit for one channel (or clear when unit is None/empty)."""
+        cleaned_key = str(key or "").strip()
+        if not cleaned_key:
+            return None
+        updated = dict(self.settings.channel_units)
+        cleaned_unit = str(unit or "").strip()
+        if not cleaned_unit:
+            if cleaned_key not in updated:
+                return None
+            del updated[cleaned_key]
+        else:
+            disp = dashboard_units.display_unit_label(cleaned_unit)
+            if updated.get(cleaned_key) == disp:
+                return None
+            updated[cleaned_key] = disp
+        return self.store_settings(channel_units=updated)
+
+    def toggle_timer(self) -> OSError | None:
+        return self.store_settings(timer=not self.settings.timer)
+
+    def toggle_record_trc(self) -> tuple[bool, OSError | None]:
+        enabled = not self.settings.record_trc
+        error = self.store_settings(record_trc=enabled)
+        writer = self.bus_recording.writer
+        if writer is None or (writer.done.is_set() and writer.error is None):
+            self._set_raw_record_status("TRC: idle" if enabled else "TRC: off")
+        return enabled, error
+
+    def metric_value(
+        self,
+        key: str,
+        now: float | None = None,
+        *,
+        convert_units: bool = True,
+    ) -> object:
+        del now
+        if key.startswith("fx:") and self.virtual_engine is not None:
+            numeric = self.model.numeric_values()
+            val: object = self.virtual_engine.evaluate(key, numeric.get)
+        elif key in RUN_METRICS:
+            run = self.model.drive.acceleration.run(RUN_METRICS[key])
+            val = None if run.last is None else run.last.seconds
+        else:
+            val = self.model.value(key)
+        if (
+            convert_units
+            and isinstance(val, (int, float))
+            and not isinstance(val, bool)
+            and math.isfinite(val)
+        ):
+            conv = self._display_unit_conversion(key)
+            if conv is not None:
+                return conv.apply(float(val))
+        return val
+
+    def convert_display_value(self, key: str, base_value: float) -> float:
+        """Convert a canonical base-unit scalar to active display units."""
+        fval = float(base_value)
+        if not math.isfinite(fval):
+            return fval
+        conv = self._display_unit_conversion(key)
+        return conv.apply(fval) if conv is not None else fval
+
+    def describe_metric(self, key: str) -> str:
+        """Return human-readable channel description from presentation or catalog."""
+        text = self.presentation.describe(key)
+        if text:
+            return text
+        spec = self.catalog.get(key) if self.catalog is not None else None
+        return spec.description if spec is not None and spec.description else ""

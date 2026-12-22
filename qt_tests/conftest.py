@@ -10,6 +10,7 @@ O(N^2) slower.
 
 from __future__ import annotations
 
+import contextlib
 import gc
 
 import pytest
@@ -22,24 +23,18 @@ def _cleanup_qt_top_level_widgets():
     from PySide6.QtWidgets import QApplication
 
     app = QApplication.instance()
-    if app is None:
+    if not isinstance(app, QApplication):
         return
     for _ in range(3):
         for widget in list(app.topLevelWidgets()):
             shutdown = getattr(widget, "shutdown", None)
             if callable(shutdown):
-                try:
+                with contextlib.suppress(Exception):
                     shutdown()
-                except Exception:
-                    pass
-            try:
+            with contextlib.suppress(Exception):
                 widget.close()
-            except Exception:
-                pass
-            try:
+            with contextlib.suppress(Exception):
                 widget.deleteLater()
-            except Exception:
-                pass
         gc.collect()
         QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         app.processEvents()

@@ -2,28 +2,44 @@
 
 from __future__ import annotations
 
-from collections import deque
-from dataclasses import dataclass
-from pathlib import Path
 import threading
 import time
-from typing import Callable, Literal
+from collections import deque
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Literal, Protocol, cast, runtime_checkable
 
-from nulz.model import FrameRecord
+from nulz.model import FrameRecord, SnapshotRecord
 from nulz.protocols.base import ProtocolSample
 from nulz.replay import ReplayLoaded, ReplayProgress
 from nulz.sources import ControlStatus, EcuIdentity, SourceStatus
 from nulz.transport.external_sensors import ExternalSensorSample
 
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from pathlib import Path
+
 Resource = Literal["source", "mlg", "trc", "excerpt", "settings", "external", "protocol"]
 Offer = Literal["accepted", "frame_limit", "sealed"]
 PullKind = Literal["item", "empty", "busy"]
 WriterStage = Literal["open", "append", "backlog", "finalize", "publish", "close"]
-NoticeKind = Literal["source", "control", "recording", "export", "settings", "application"]
+NoticeKind = Literal[
+    "source",
+    "control",
+    "recording",
+    "export",
+    "settings",
+    "application",
+    "protocol",
+]
 NoticeSeverity = Literal["info", "warning", "error"]
 
 DEFAULT_FRAME_LIMIT = 20_000
 DEFAULT_DRAIN_LIMIT = 4_000
+
+
+@runtime_checkable
+class _MonotonicClock(Protocol):
+    def monotonic(self) -> float: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,6 +74,7 @@ class WriterFailed:
 
 InboxEvent = (
     FrameRecord
+    | SnapshotRecord
     | ExternalSensorSample
     | ProtocolSample
     | SourceStatus
@@ -121,11 +138,11 @@ class ProducerPort:
     """Single-resource producer handle posting into a shared sequenced Inbox."""
 
     __slots__ = (
-        "_inbox",
-        "origin",
-        "_sealed",
         "_frame_limit_drops",
+        "_inbox",
+        "_sealed",
         "_sealed_frame_drops",
+        "origin",
     )
 
     def __init__(self, inbox: Inbox, origin: Origin) -> None:
@@ -134,6 +151,19 @@ class ProducerPort:
         self._sealed = False
         self._frame_limit_drops = 0
         self._sealed_frame_drops = 0
+
+    def is_sealed(self) -> bool:
+        return self._sealed
+
+    @property
+    def frame_limit_drops(self) -> int:
+        return self._frame_limit_drops
+
+    def record_sealed_drop(self, count: int = 1) -> None:
+        self._sealed_frame_drops += count
+
+    def record_limit_drop(self, count: int = 1) -> None:
+        self._frame_limit_drops += count
 
     def seal_frames(self) -> None:
         """Stop admitting new FrameRecord events while keeping reliable events open."""
@@ -145,13 +175,13 @@ class ProducerPort:
         *,
         recording_id: int | None = None,
     ) -> Offer:
-        return self._inbox._post(self, event, recording_id=recording_id)
+        return self._inbox.post_from_port(self, event, recording_id=recording_id)
 
     def post_frames(self, frames: list[FrameRecord] | tuple[FrameRecord, ...]) -> int:
         """Append a burst of FrameRecord items under a single inbox lock acquisition."""
         if not frames:
             return 0
-        return self._inbox._post_frames(self, frames)
+        return self._inbox.post_frames_from_port(self, frames)
 
     def __call__(self, event: InboxEvent) -> Offer:
         return self.post(event)
@@ -167,7 +197,7 @@ class Inbox:
 
     def __init__(
         self,
-        clock: Callable[[], float] | object | None = None,
+        clock: Callable[[], float] | _MonotonicClock | None = None,
         *,
         frame_limit: int = DEFAULT_FRAME_LIMIT,
     ) -> None:
@@ -176,9 +206,11 @@ class Inbox:
         if clock is None:
             self._monotonic: Callable[[], float] = time.monotonic
         elif callable(clock):
-            self._monotonic = clock
-        else:
+            self._monotonic = cast("Callable[[], float]", clock)
+        elif isinstance(clock, _MonotonicClock):
             self._monotonic = clock.monotonic
+        else:
+            raise TypeError("clock must be callable or provide a monotonic() method")
         self._frame_limit = frame_limit
         self._lock = threading.Lock()
         self._queue: deque[Envelope] = deque()
@@ -191,7 +223,7 @@ class Inbox:
     def producer(self, origin: Origin) -> ProducerPort:
         return ProducerPort(self, origin)
 
-    def _post(
+    def post_from_port(
         self,
         port: ProducerPort,
         event: InboxEvent,
@@ -199,19 +231,19 @@ class Inbox:
         recording_id: int | None = None,
     ) -> Offer:
         is_frame = isinstance(event, (FrameRecord, ExternalSensorSample, ProtocolSample))
-        if is_frame and port._sealed:
+        if is_frame and port.is_sealed():
             with self._lock:
-                port._sealed_frame_drops += 1
+                port.record_sealed_drop()
                 self._sealed_frame_drops += 1
             return "sealed"
         with self._lock:
             if is_frame:
-                if port._sealed:
-                    port._sealed_frame_drops += 1
+                if port.is_sealed():
+                    port.record_sealed_drop()
                     self._sealed_frame_drops += 1
                     return "sealed"
                 if self._pending_frames >= self._frame_limit:
-                    port._frame_limit_drops += 1
+                    port.record_limit_drop()
                     self._frame_limit_drops += 1
                     return "frame_limit"
                 self._pending_frames += 1
@@ -228,7 +260,7 @@ class Inbox:
             self._queue.append(envelope)
         return "accepted"
 
-    def _post_frames(
+    def post_frames_from_port(
         self,
         port: ProducerPort,
         frames: list[FrameRecord] | tuple[FrameRecord, ...],
@@ -236,27 +268,27 @@ class Inbox:
         count = len(frames)
         if not count:
             return 0
-        if port._sealed:
+        if port.is_sealed():
             with self._lock:
-                port._sealed_frame_drops += count
+                port.record_sealed_drop(count)
                 self._sealed_frame_drops += count
             return 0
         accepted = 0
         with self._lock:
-            if port._sealed:
-                port._sealed_frame_drops += count
+            if port.is_sealed():
+                port.record_sealed_drop(count)
                 self._sealed_frame_drops += count
                 return 0
             available = self._frame_limit - self._pending_frames
             if available <= 0:
-                port._frame_limit_drops += count
+                port.record_limit_drop(count)
                 self._frame_limit_drops += count
                 return 0
             now = self._monotonic()
             origin = port.origin
             seq = self._sequence
             q_append = self._queue.append
-            take = count if count <= available else available
+            take = min(count, available)
             for idx in range(take):
                 seq += 1
                 q_append(
@@ -273,7 +305,7 @@ class Inbox:
             accepted = take
             dropped = count - take
             if dropped:
-                port._frame_limit_drops += dropped
+                port.record_limit_drop(dropped)
                 self._frame_limit_drops += dropped
         return accepted
 
@@ -304,9 +336,7 @@ class Inbox:
                 frame_limit_drops=self._frame_limit_drops,
                 sealed_frame_drops=self._sealed_frame_drops,
                 last_sequence=self._sequence,
-                port_frame_limit_drops=(
-                    None if port is None else port._frame_limit_drops
-                ),
+                port_frame_limit_drops=(None if port is None else port.frame_limit_drops),
             )
         finally:
             self._lock.release()

@@ -1,0 +1,338 @@
+"""Static typing host contract shared by ``DashboardController`` mixins."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import logging
+    import queue
+    import threading
+    from collections import deque
+    from collections.abc import Callable, Iterable, Mapping, Sequence
+    from pathlib import Path
+
+    from nulz import channels as dashboard_channels
+    from nulz import csv_log as dashboard_csv
+    from nulz import presentation as dashboard_presentation
+    from nulz import settings as dashboard_settings
+    from nulz import units as dashboard_units
+    from nulz import virtuals as dashboard_virtuals
+    from nulz.controller_types import Clock, PumpResult, SeekToken, _PendingSeek
+    from nulz.events import EventDetector, EventRecord, TimeSeriesBuffer
+    from nulz.inbox import Inbox, Notice, NoticeKind, NoticeSeverity, Origin, ProducerPort
+    from nulz.model import FrameClock, FrameRecord, SnapshotRecord, TelemetryModel
+    from nulz.plugins.host import PluginHost
+    from nulz.protocols import (
+        LoggerXmlDefinition,
+        ProtocolParameter,
+        ProtocolRegistry,
+        ProtocolSample,
+        ProtocolSession,
+    )
+    from nulz.raw_bus import RawBusMonitor
+    from nulz.raw_log import BusRecording
+    from nulz.recording import FieldBinding, TelemetryMlgRecorder
+    from nulz.replay import ReplayPlayer, ReplayProgress, Timeline
+    from nulz.runtime import AsyncMlgWriter, AsyncSettingsWriter, MlgMarker, MlgRow
+    from nulz.sources import ControlMailbox, GateHolder
+    from nulz.transport import (
+        ExternalChannelDef,
+        ExternalSensorConnection,
+        ExternalSensorSample,
+        TransportRegistry,
+    )
+
+
+class _ControllerHost:
+    """Type-checking base declaring shared ``DashboardController`` attributes and methods."""
+
+    if TYPE_CHECKING:
+        bitrate: int
+        reset_channel: bool
+        replay_speed: float
+        replay_loop: bool
+        clock: Clock
+        log: logging.Logger
+        thread_factory: Callable[..., threading.Thread]
+        recorder_factory: Callable[..., TelemetryMlgRecorder]
+        _on_source_status: Callable[[str, str], None] | None
+        _on_control_status: Callable[[str], None] | None
+        _on_record_status: Callable[[str], None] | None
+        _on_raw_record_status: Callable[[str], None] | None
+        _on_record_state: Callable[[bool], None] | None
+        _on_replay_bar: Callable[[], None] | None
+        _on_replay_controls: Callable[[], None] | None
+        _on_replay_note: Callable[[str], None] | None
+        _on_settings_error: Callable[[Path | None, str], None] | None
+        _snapshot_listeners: list[Callable[[dict[str, float], float, bool], None]]
+
+        settings_path: Path | None
+        settings: dashboard_settings.Settings
+        plugin_host: PluginHost
+        presentation: dashboard_presentation.Presentation
+        hero_catalog: dict[str, dashboard_presentation.Metric]
+        hero_choices: tuple[dashboard_settings.HeroChoice, ...]
+
+        inbox: Inbox
+        generation: int
+        _next_instance_id: int
+        active_source_port: ProducerPort | None
+        source_drops: int
+        stale_discards: int
+        _next_notice_id: int
+        _notices: list[Notice]
+        _last_watermark: float | None
+        _pending_resources: set[Origin]
+        _source_stop_callbacks: list[Callable[[], None]]
+        closing: bool
+
+        _timer_ranges: tuple[tuple[float, float], ...]
+        model: TelemetryModel
+
+        _settings_writer: AsyncSettingsWriter | None
+        stop_event: threading.Event | None
+        worker: threading.Thread | None
+        _retiring_workers: list[threading.Thread]
+        control_requests: ControlMailbox | queue.Queue[object] | None
+        control_active: bool
+        source_gate: GateHolder
+        _request_id_lock: threading.Lock
+        _next_request_id: int
+        _can_rx_lock: threading.Lock
+        _can_rx_listeners: list[tuple[int | None, Callable[[int, bytes], None]]]
+        _can_rx_capture_seen: dict[int, FrameRecord]
+        _bus_lifecycle_lock: threading.Lock
+        _bus_lifecycle_listeners: list[Callable[[str], None]]
+        _disconnect_emitted_gen: int
+        source_state: str
+        source_detail: str
+        control_status: str
+        _last_raw_status_at: float
+        demo_source: bool
+
+        transport_registry: TransportRegistry
+        log_format_registry: object
+        protocol_registry: ProtocolRegistry
+        transport_provider: str
+        transport_interface: str
+        pcan_channel: str
+        pcan_listen_only: bool
+
+        _external_sensors: dict[
+            str,
+            tuple[
+                ExternalSensorConnection,
+                threading.Event,
+                threading.Thread | None,
+                ProducerPort | None,
+                Origin | None,
+            ],
+        ]
+        _external_sensor_by_origin: dict[Origin, str]
+        _external_sensor_keys: dict[str, set[str]]
+        _external_channel_defs: dict[str, ExternalChannelDef]
+        _external_sensor_seq: int
+
+        _protocol_sessions: dict[
+            str,
+            tuple[
+                ProtocolSession,
+                threading.Event,
+                threading.Thread | None,
+                ProducerPort | None,
+                Origin | None,
+            ],
+        ]
+        _protocol_by_origin: dict[Origin, str]
+        _protocol_keys: dict[str, set[str]]
+        _protocol_logparams: dict[str, set[str]]
+        _logger_xml_channel_defs: dict[str, ProtocolParameter]
+        _static_protocol_channel_defs: dict[str, dict[str, ProtocolParameter]]
+        _can_protocol_taps: dict[
+            str,
+            tuple[
+                Callable[[FrameRecord, float], ProtocolSample | None],
+                tuple[ProtocolParameter, ...],
+            ],
+        ]
+        _replay_channel_defs: dict[str, ProtocolParameter]
+        _replay_logparam_aliases: dict[str, str]
+        _protocol_channel_defs: dict[str, ProtocolParameter]
+        _logger_xml_def: LoggerXmlDefinition | None
+        _protocol_seq: int
+
+        player: ReplayPlayer | None
+        replay_loading: ReplayProgress | None
+        replay_note: str
+        _next_seek_serial: int
+        _pending_seek: _PendingSeek | None
+        _loop_start_cache: tuple[int, float, float, TelemetryModel] | None
+        data_epoch: int
+        last_pump_result: PumpResult | None
+
+        _next_recording_id: int
+        _active_recording_id: int | None
+        _active_recording_start_epoch: float
+        _last_recording_elapsed: float
+        _deferred_mlg_row: MlgRow | MlgMarker | None
+        recorder: AsyncMlgWriter | TelemetryMlgRecorder | dashboard_csv.CsvLogRecorder | None
+        recording_clock: FrameClock | None
+        bus_recording: BusRecording
+        raw_bus_monitor: RawBusMonitor
+        record_status: str
+        raw_record_status: str
+
+        catalog: dashboard_channels.ChannelCatalog | None
+        virtual_engine: dashboard_virtuals.VirtualEngine | None
+        _mlg_bindings: tuple[FieldBinding, ...]
+        history: TimeSeriesBuffer
+        _live_time_origin: float | None
+        _live_event_detector: EventDetector
+        live_events: list[EventRecord]
+        _live_manual_markers: list[EventRecord]
+        _live_marker_renames: dict[str, str]
+        _live_mlg_path: Path | None
+        _live_trc_path: Path | None
+        _workspace_catalog_sig: object
+        _eval_numeric_cache: (
+            tuple[
+                TelemetryModel,
+                dict[str, float],
+                dashboard_virtuals.VirtualEngine,
+                dict[str, float],
+            ]
+            | None
+        )
+
+        last_ui_group: int
+        hero_history: dict[str, deque[float]]
+
+        def base_catalog(
+            self,
+            *,
+            include_replay: bool = True,
+            include_live_sessions: bool = True,
+        ) -> dashboard_channels.ChannelCatalog: ...
+
+        def sync_workspace_runtime(self) -> None: ...
+        def ensure_timer_ranges(self, ranges: Iterable[tuple[float, float]]) -> bool: ...
+        def store_settings(self, **changes: object) -> OSError | None: ...
+        def set_source_status(self, state: str, detail: str) -> None: ...
+        def set_control_status(self, text: str) -> None: ...
+        def _set_record_status(self, text: str) -> None: ...
+        def _set_raw_record_status(self, text: str) -> None: ...
+        def _notify_record_state(self) -> None: ...
+        def _set_replay_note(self, text: str) -> None: ...
+        def new_model(self) -> None: ...
+        def allocate_source_port(self) -> ProducerPort: ...
+        def _spawn_source_worker(
+            self,
+            *,
+            target: Callable[..., object],
+            args: tuple[object, ...],
+            port: ProducerPort,
+            name: str,
+        ) -> threading.Thread: ...
+        def source_is_active(self, *, has_player: bool | None = None) -> bool: ...
+        def stop_source(
+            self,
+            *,
+            on_stop_recording: Callable[[], None] | None = None,
+            on_clear_player: Callable[[], None] | None = None,
+        ) -> None: ...
+        def stop_recording(self) -> None: ...
+        def stop_all_protocol_sessions(self) -> None: ...
+        def detach_external_sensor(self, sensor_id: str) -> bool: ...
+        def detach_protocol_session(self, session_id: str) -> bool: ...
+        def _rebuild_protocol_channel_defs(self) -> None: ...
+        def _rebuild_external_runtime(self) -> None: ...
+        def _dispatch_can_rx(self, frame: FrameRecord, *, from_capture: bool) -> None: ...
+        def emit_bus_lifecycle(self, event: str) -> None: ...
+        def ingest_external_sample(
+            self,
+            sample: ExternalSensorSample,
+            *,
+            channels: tuple[ExternalChannelDef, ...] = (),
+            sensor_id: str | None = None,
+            now: float | None = None,
+        ) -> bool: ...
+        def ingest_protocol_sample(
+            self,
+            sample: ProtocolSample,
+            *,
+            channels: tuple[ProtocolParameter, ...] = (),
+            session_id: str | None = None,
+            now: float | None = None,
+            record: bool = True,
+        ) -> bool: ...
+        def _submit_mlg_row(self, row: MlgRow | MlgMarker) -> bool: ...
+        def record_snapshot(
+            self,
+            item: FrameRecord | SnapshotRecord | None,
+            now: float,
+        ) -> None: ...
+        def _record_live_sample(self, now: float) -> None: ...
+        def _current_numeric_values(self) -> dict[str, float]: ...
+        def _notify_snapshot_listeners(
+            self,
+            values: dict[str, float],
+            timestamp: float,
+            *,
+            is_seek: bool = False,
+        ) -> None: ...
+        def _display_unit_conversion(self, key: str) -> dashboard_units.UnitConversion | None: ...
+        def metric_value(
+            self,
+            key: str,
+            now: float | None = None,
+            *,
+            convert_units: bool = True,
+        ) -> object: ...
+        def open_replay(self, timeline: Timeline) -> None: ...
+        def replay_seek(self, target: float, *, keep_recording: bool = False) -> None: ...
+        def start_seek(
+            self,
+            target: float,
+            *,
+            keep_recording: bool = False,
+            now: float | None = None,
+        ) -> SeekToken | None: ...
+        def _step_pending_seek(
+            self,
+            *,
+            max_items: int,
+            start_ns: int,
+            max_ns: int,
+            host_now: float,
+        ) -> tuple[int, bool, bool]: ...
+        def _advance_replay_budgeted(
+            self,
+            now: float,
+            *,
+            max_items: int,
+            start_ns: int,
+            max_ns: int,
+        ) -> tuple[bool, int, bool]: ...
+        @staticmethod
+        def _budget_exhausted(start_ns: int, max_ns: int) -> bool: ...
+        def _emit_notice(  # noqa: PLR0913
+            self,
+            *,
+            origin_sequence: int | None = None,
+            origin: Origin | None = None,
+            retired: bool = False,
+            kind: NoticeKind,
+            severity: NoticeSeverity,
+            detail: str,
+            retained: Path | None = None,
+        ) -> Notice: ...
+        def drain_notices(self) -> tuple[Notice, ...]: ...
+        def _sync_drop_stats(self) -> None: ...
+        @property
+        def close_ready(self) -> bool: ...
+        def _plugin_channel_descriptions(self) -> dict[str, str]: ...
+        def _plugin_channel_aliases(self) -> dict[str, str]: ...
+        def _bind_plugin_settings_store(self) -> None: ...
+        def _normalize_hero(self, keys: Sequence[str]) -> tuple[str, ...]: ...
+        def _has_settings(self, data: Mapping[str, object]) -> bool: ...

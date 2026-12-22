@@ -3,10 +3,11 @@
 import contextlib
 import errno
 import io
-from pathlib import Path
 import tempfile
 import types
 import unittest
+from pathlib import Path
+from typing import Any, cast
 from unittest import mock
 
 from nulz import app
@@ -29,12 +30,14 @@ class RecordingFailureControllerTest(unittest.TestCase):
         statuses = []
         states = []
         ctrl = DashboardController(
-            model=object(),
+            model=cast("Any", object()),
             on_record_status=statuses.append,
             on_record_state=states.append,
         )
-        ctrl.recorder = recorder
-        ctrl.recording_clock = types.SimpleNamespace(elapsed=mock.Mock(return_value=0.1))
+        ctrl.recorder = cast("Any", recorder)
+        ctrl.recording_clock = cast(
+            "Any", types.SimpleNamespace(elapsed=mock.Mock(return_value=0.1))
+        )
         return ctrl, recorder, retained, statuses, states
 
     def test_append_error_reports_the_retained_path_and_stops_recording(self):
@@ -80,15 +83,17 @@ class ReceiveClockControllerTest(unittest.TestCase):
                 snapshot = capture.capture(FrameRecord(0x280, bytes(8), 1000.01, 10.1))
                 capture.capture(FrameRecord(0x123, b"", 1000.02, 10.1))
                 ctrl = DashboardController(
-                    model=object(),
+                    model=cast("Any", object()),
                 )
-                ctrl.recorder = types.SimpleNamespace(append=mock.Mock())
+                recorder = types.SimpleNamespace(append=mock.Mock())
+                ctrl.recorder = cast("Any", recorder)
                 ctrl.recording_clock = clock
                 ctrl.record_snapshot(snapshot, 11.0)
-                ctrl.recorder.append.assert_called_once()
-                self.assertAlmostEqual(ctrl.recorder.append.call_args.args[1], 0.11)
+                recorder.append.assert_called_once()
+                self.assertAlmostEqual(recorder.append.call_args.args[1], 0.11)
             finally:
                 capture.stop()
+                assert capture.writer is not None
                 self.assertTrue(capture.writer.done.wait(2))
 
 
@@ -103,10 +108,20 @@ class RecordingRecoveryCommandTest(unittest.TestCase):
             original = source.read_bytes()
             output = Path(directory) / "recovered.mlg"
             stdout = io.StringIO()
-            with mock.patch.object(app, "_launch_qt") as launch_qt, contextlib.redirect_stdout(stdout), self.assertLogs(app.LOG.name):
-                status = app.main([
-                    "--recover-recording", str(source), "--recovery-output", str(output), "--no-log-file"
-                ])
+            with (
+                mock.patch.object(app, "_launch_qt") as launch_qt,
+                contextlib.redirect_stdout(stdout),
+                self.assertLogs(app.LOG.name),
+            ):
+                status = app.main(
+                    [
+                        "--recover-recording",
+                        str(source),
+                        "--recovery-output",
+                        str(output),
+                        "--no-log-file",
+                    ]
+                )
             self.assertEqual(status, 0)
             launch_qt.assert_not_called()
             self.assertEqual(mlvlg.validate_mlg(output).data_records, 1)
@@ -122,19 +137,35 @@ class RecordingRecoveryCommandTest(unittest.TestCase):
 
     def test_recovery_cannot_start_live_recording(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
-            app.main([
-                "--recover-recording", "retained.tmp", "--recovery-output", "recovered.mlg",
-                "--record", "live.mlg", "--no-log-file",
-            ])
+            app.main(
+                [
+                    "--recover-recording",
+                    "retained.tmp",
+                    "--recovery-output",
+                    "recovered.mlg",
+                    "--record",
+                    "live.mlg",
+                    "--no-log-file",
+                ]
+            )
         self.assertEqual(error.exception.code, 2)
 
     def test_recovery_rejects_diagnostic_modes_before_hardware_or_gui(self):
         for option in ("--pcan-driver-check", "--smoke-test"):
             with self.subTest(option=option), mock.patch.object(app, "_launch_qt") as launch_qt:
-                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
-                    app.main([
-                        "--recover-recording", "retained.tmp", "--recovery-output", "recovered.mlg",
-                        option, "--no-log-file",
-                    ])
+                with (
+                    contextlib.redirect_stderr(io.StringIO()),
+                    self.assertRaises(SystemExit) as error,
+                ):
+                    app.main(
+                        [
+                            "--recover-recording",
+                            "retained.tmp",
+                            "--recovery-output",
+                            "recovered.mlg",
+                            option,
+                            "--no-log-file",
+                        ]
+                    )
                 self.assertEqual(error.exception.code, 2)
                 launch_qt.assert_not_called()

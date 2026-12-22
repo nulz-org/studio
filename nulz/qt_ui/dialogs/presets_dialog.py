@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Callable
+from typing import TYPE_CHECKING
 
 from PySide6.QtWidgets import (
     QDialog,
@@ -22,14 +22,18 @@ from PySide6.QtWidgets import (
 )
 
 from nulz import presets as dashboard_presets
-from nulz.extensions import WidgetRegistry
 from nulz.workspace import SessionPreset, Workspace
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from nulz.extensions import WidgetRegistry
 
 
 class PresetsDialog(QDialog):
     """Manage built-in and user-saved workbench session presets."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         *,
         current_workspace: Workspace,
@@ -88,6 +92,15 @@ class PresetsDialog(QDialog):
         self.error_label.hide()
         root.addWidget(self.error_label)
 
+        root.addLayout(self._build_actions())
+
+        close_box = QDialogButtonBox(QDialogButtonBox.StandardButton.Close, self)
+        close_box.rejected.connect(self.accept)
+        root.addWidget(close_box)
+
+        self._rebuild()
+
+    def _build_actions(self) -> QHBoxLayout:
         actions = QHBoxLayout()
         actions.setSpacing(6)
         self.load_btn = QPushButton("Load")
@@ -117,13 +130,7 @@ class PresetsDialog(QDialog):
         self.export_btn = QPushButton("Export...")
         self.export_btn.clicked.connect(self._export_json)
         actions.addWidget(self.export_btn)
-        root.addLayout(actions)
-
-        close_box = QDialogButtonBox(QDialogButtonBox.StandardButton.Close, self)
-        close_box.rejected.connect(self.accept)
-        root.addWidget(close_box)
-
-        self._rebuild()
+        return actions
 
     def _all_entries(self) -> list[tuple[bool, SessionPreset]]:
         return [(True, p) for p in self._builtin] + [(False, p) for p in self._user_presets]
@@ -187,18 +194,22 @@ class PresetsDialog(QDialog):
 
     def _save_current(self) -> None:
         default_name = ""
-        if self._active_preset_id and any(p.id == self._active_preset_id for p in self._user_presets):
+        if self._active_preset_id and any(
+            p.id == self._active_preset_id for p in self._user_presets
+        ):
             default_name = self._active_preset_name
-        name, ok = QInputDialog.getText(
-            self, "Save Session", "Session name:", text=default_name
-        )
+        name, ok = QInputDialog.getText(self, "Save Session", "Session name:", text=default_name)
         cleaned = name.strip()
         if not ok or not cleaned:
             return
-        slug = "".join(ch if ch.isalnum() else "-" for ch in cleaned.lower()).strip("-") or "session"
+        slug = (
+            "".join(ch if ch.isalnum() else "-" for ch in cleaned.lower()).strip("-") or "session"
+        )
         preset_id = f"user-{slug}"
         new_preset = SessionPreset(id=preset_id, name=cleaned, workspace=self._current)
-        self._user_presets = [p for p in self._user_presets if p.id != preset_id and p.name != cleaned]
+        self._user_presets = [
+            p for p in self._user_presets if p.id != preset_id and p.name != cleaned
+        ]
         self._user_presets.append(new_preset)
         self._active_preset_id = preset_id
         self._active_preset_name = cleaned
@@ -219,11 +230,17 @@ class PresetsDialog(QDialog):
         cleaned = name.strip()
         if not ok or not cleaned or cleaned == preset.name:
             return
-        slug = "".join(ch if ch.isalnum() else "-" for ch in cleaned.lower()).strip("-") or "session"
+        slug = (
+            "".join(ch if ch.isalnum() else "-" for ch in cleaned.lower()).strip("-") or "session"
+        )
         new_id = f"user-{slug}"
         # Avoid silent overwrite of a different saved session with the same name.
         conflict = next(
-            (p for p in self._user_presets if p.id != preset.id and (p.id == new_id or p.name == cleaned)),
+            (
+                p
+                for p in self._user_presets
+                if p.id != preset.id and (p.id == new_id or p.name == cleaned)
+            ),
             None,
         )
         if conflict is not None:
@@ -295,9 +312,12 @@ class PresetsDialog(QDialog):
             return
         self.error_label.setText("")
         self.error_label.hide()
-        if self._is_dirty and self._on_confirm_switch is not None:
-            if not self._on_confirm_switch(Path(chosen).name):
-                return
+        if (
+            self._is_dirty
+            and self._on_confirm_switch is not None
+            and not self._on_confirm_switch(Path(chosen).name)
+        ):
+            return
         self._on_load(workspace, Path(chosen).name)
         self.accept()
 

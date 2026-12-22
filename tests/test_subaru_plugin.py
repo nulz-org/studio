@@ -41,9 +41,7 @@ def test_subaru_plugin_manifest_and_disabled_by_default() -> None:
         isinstance(p, (Subaru32BitDensoChecksumProvider, Subaru16BitChecksumProvider))
         for p in host.checksums.providers()
     )
-    assert not any(
-        isinstance(p, SubaruDiagnosticsProvider) for p in host.diagnostics.providers()
-    )
+    assert not any(isinstance(p, SubaruDiagnosticsProvider) for p in host.diagnostics.providers())
     assert "subaru_wrx_5mt" not in host.dyno_presets
 
 
@@ -96,8 +94,6 @@ def test_subaru_plugin_activation_capabilities_contract_and_clean_unload() -> No
         isinstance(p, (Subaru32BitDensoChecksumProvider, Subaru16BitChecksumProvider))
         for p in host.checksums.providers()
     )
-    assert not any(
-        isinstance(p, SubaruDiagnosticsProvider) for p in host.diagnostics.providers()
-    )
+    assert not any(isinstance(p, SubaruDiagnosticsProvider) for p in host.diagnostics.providers())
     assert "P0244" not in host.diagnostics.merged_dtc_descriptions()
     assert "subaru_wrx_5mt" not in host.dyno_presets

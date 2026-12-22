@@ -6,16 +6,16 @@ import hashlib
 import logging
 import os
 from pathlib import Path
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtWidgets import QApplication
 
 from nulz import logfile
-from nulz.flashing.utils import save_atomic_backup
 from nulz.flashing.simulator import SimulatedFlashProvider
-from nulz.flashing.types import FlashAbortedError, FlashCapabilities
+from nulz.flashing.types import FlashAbortedError, FlashCapabilities, FlashState
+from nulz.flashing.utils import save_atomic_backup
 from nulz.plugins.api import FlashRegistry, FlashResult
 from nulz.qt_ui.dialogs.flash_dialog import (
     EepromWriteConfirmDialog,
@@ -23,7 +23,17 @@ from nulz.qt_ui.dialogs.flash_dialog import (
 )
 from nulz.qt_ui.dialogs.settings_dialog import SettingsDialog
 from nulz.rom.checksums import ChecksumDomainStatus, ChecksumReport
-from nulz.transport.base import DiscoveredDevice, TransportRegistry
+from nulz.transport.base import (
+    DiscoveredDevice,
+    TransportCapabilities,
+    TransportConfig,
+    TransportConnection,
+    TransportProvider,
+    TransportRegistry,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 EEP_TOTAL_SIZE = 4096
 EEP_PAGE_SIZE = 32
@@ -35,9 +45,9 @@ CAL_RANGE = (0x4000, 0x20000)
 
 def _ensure_qapp() -> QApplication:
     app = QApplication.instance()
-    if app is None:
+    if not isinstance(app, QApplication):
         app = QApplication([])
-    return app  # type: ignore[return-value]
+    return app
 
 
 def _build_synthetic_rom(size: int = ROM_SIZE, *, tag: bytes = b"SYNROM01") -> bytearray:
@@ -107,7 +117,10 @@ class _CapabilityDrivenFlashProvider(SimulatedFlashProvider):
             eeprom_description="4 KB Serial EEPROM",
             supports_reboot=True,
             protected_region_label="Bootloader",
-            notes="Simulated provider exercising capability-driven FlashDialog EEPROM & cal-only flows.",
+            notes=(
+                "Simulated provider exercising capability-driven FlashDialog "
+                "EEPROM & cal-only flows."
+            ),
         )
 
     def verify_image_checksums(self, image: bytes | bytearray) -> ChecksumReport:
@@ -218,7 +231,7 @@ def test_flash_dialog_eeprom_buttons_confirm_dialog_and_e2e_read_write(tmp_path:
     stock = bytes(_build_synthetic_rom())
     orig_eep = bytes((i * 31 + 7) & 0xFF for i in range(EEP_TOTAL_SIZE))
     clone_eep = bytearray(orig_eep)
-    clone_eep[0x01E0:0x0200] = b"\xCA\xFE\xBA\xBE" * 8
+    clone_eep[0x01E0:0x0200] = b"\xca\xfe\xba\xbe" * 8
 
     reg = FlashRegistry()
     basic_sim = SimulatedFlashProvider(stock, provider_id="sim.basic", block_size=0x4000)
@@ -371,7 +384,12 @@ def test_flash_dialog_post_write_baseline_labels_settings_gs_usb_and_flasher_log
         assert "ROM" in flash_log_path.read_text(encoding="utf-8")
 
         # 2. Load calmod via Browse (reference_image=None) -> provider-fallback checksum badge.
-        dlg.set_target_image(calmod_bytes, rom_definition=None, reference_image=None, label="calmod.bin")
+        dlg.set_target_image(
+            calmod_bytes,
+            rom_definition=None,
+            reference_image=None,
+            label="calmod.bin",
+        )
         assert "OK" in dlg.check_checksum_badge.text()
 
         # 3. Write calmod in fast cal-only mode -> updates ECU baseline to calmod_bytes.
@@ -385,7 +403,12 @@ def test_flash_dialog_post_write_baseline_labels_settings_gs_usb_and_flasher_log
 
         # 4. Browse back to stock_bytes -> confirm dialog detects diff against calmod baseline
         # within cal_region_range (0x4000..0x1FFFF) and offers fast cal-only write.
-        dlg.set_target_image(stock_bytes, rom_definition=None, reference_image=None, label="stock.bin")
+        dlg.set_target_image(
+            stock_bytes,
+            rom_definition=None,
+            reference_image=None,
+            label="stock.bin",
+        )
         confirm = dlg.build_confirm_dialog("write")
         try:
             assert confirm.mode_combo is not None
@@ -394,13 +417,11 @@ def test_flash_dialog_post_write_baseline_labels_settings_gs_usb_and_flasher_log
         finally:
             confirm.close()
 
-        # 5. SettingsDialog displays friendly gs_usb label while committing technical channel "128:5".
-        class _FakeGsUsbProvider:
+        # 5. SettingsDialog shows friendly gs_usb label while committing technical channel "128:5".
+        class _FakeGsUsbProvider(TransportProvider):
             provider_id = "python-can"
             display_name = "python-can"
-
-            class capabilities:
-                can_frames = True
+            capabilities = TransportCapabilities(can_frames=True)
 
             def live_can_interfaces(self):
                 return ("pcan", "gs_usb")
@@ -422,8 +443,12 @@ def test_flash_dialog_post_write_baseline_labels_settings_gs_usb_and_flasher_log
                     )
                 ]
 
+            def open(self, config: TransportConfig) -> TransportConnection:
+                del config
+                raise NotImplementedError
+
         treg = TransportRegistry()
-        treg.register(_FakeGsUsbProvider())  # type: ignore[arg-type]
+        treg.register(_FakeGsUsbProvider())
         sdlg = SettingsDialog(
             theme="dark",
             channel="128:5",
@@ -525,10 +550,11 @@ def test_flash_dialog_logs_consistent_sampled_blocks_for_read_compare_verify() -
         total = 1024 * 1024
         blk_sz = 4096
         blk_total = 256
-        for state, label in (
+        states: tuple[tuple[FlashState, str], ...] = (
             ("reading", "Reading ECU ROM"),
             ("verifying", "Reading ECU for compare"),
-        ):
+        )
+        for state, label in states:
             dlg.log_box.clear()
             dlg._last_progress_state = None
             dlg._last_progress_block = None
@@ -537,7 +563,7 @@ def test_flash_dialog_logs_consistent_sampled_blocks_for_read_compare_verify() -
 
             dlg._handle_progress(
                 FlashProgress(
-                    state=state,  # type: ignore[arg-type]
+                    state=state,
                     bytes_done=0,
                     bytes_total=total,
                     block_index=0,
@@ -550,21 +576,23 @@ def test_flash_dialog_logs_consistent_sampled_blocks_for_read_compare_verify() -
             while done < total:
                 done = min(total, done + 496)
                 blk_idx = min(blk_total, (done + blk_sz - 1) // blk_sz)
+                done_txt = _format_progress_size(done)
+                total_txt = _format_progress_size(total)
                 dlg._handle_progress(
                     FlashProgress(
-                        state=state,  # type: ignore[arg-type]
+                        state=state,
                         bytes_done=done,
                         bytes_total=total,
                         block_index=blk_idx,
                         block_total=blk_total,
-                        message=f"{label} ({_format_progress_size(done)} / {_format_progress_size(total)})...",
+                        message=f"{label} ({done_txt} / {total_txt})...",
                         battery_voltage=11.44,
                     )
                 )
             # Duplicate terminal event must be deduplicated.
             dlg._handle_progress(
                 FlashProgress(
-                    state=state,  # type: ignore[arg-type]
+                    state=state,
                     bytes_done=total,
                     bytes_total=total,
                     block_index=blk_total,

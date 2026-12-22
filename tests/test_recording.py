@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import errno
 import math
-from pathlib import Path
 import struct
 import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from nulz import model, recording
@@ -51,7 +51,11 @@ def read_f32_records(path: Path | str):
             records.append(values)
             offset += 4 + record_length + 1
         elif block_type == 1:
-            msg = data[offset + 4 : offset + 4 + mlvlg.MLG_MARKER_MESSAGE_SIZE].split(b"\x00", 1)[0].decode("ascii")
+            msg = (
+                data[offset + 4 : offset + 4 + mlvlg.MLG_MARKER_MESSAGE_SIZE]
+                .split(b"\x00", 1)[0]
+                .decode("ascii")
+            )
             markers.append(msg)
             offset += 4 + mlvlg.MLG_MARKER_MESSAGE_SIZE
         else:
@@ -65,9 +69,7 @@ class TelemetryMlgRecorderTest(unittest.TestCase):
         gen = model.DemoGenerator()
         dashboard = model.TelemetryModel()
         dashboard.ingest_snapshot(gen.step(0.1, received_monotonic=0.1))
-        recorder = recording.TelemetryMlgRecorder(
-            output, 1_776_000_000, channels=tuple(catalog)
-        )
+        recorder = recording.TelemetryMlgRecorder(output, 1_776_000_000, channels=tuple(catalog))
         recorder.append(dashboard, 0.0)
         recorder._stream.flush()
         return recorder, dashboard
@@ -168,9 +170,12 @@ class TelemetryMlgRecorderTest(unittest.TestCase):
             output = Path(directory) / "full-disk.mlg"
             recorder, dashboard = self._one_record(output)
             try:
-                with mock.patch.object(
-                    recorder._writer, "write", side_effect=OSError(errno.ENOSPC, "disk full")
-                ), self.assertRaises(OSError):
+                with (
+                    mock.patch.object(
+                        recorder._writer, "write", side_effect=OSError(errno.ENOSPC, "disk full")
+                    ),
+                    self.assertRaises(OSError),
+                ):
                     recorder.append(dashboard, 0.05)
                 retained = recorder.abort()
                 self.assertIsNotNone(retained)

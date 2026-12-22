@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import os
-from pathlib import Path
 import tempfile
+from pathlib import Path
 
 from nulz.flashing.types import FlashSafetyError
 
@@ -36,9 +37,10 @@ def crc16_ccitt_reflected(
     """
     crc = int(init) & 0xFFFF
     table = _CRC16_REFLECTED_TABLE
-    for byte in data:
-        crc = (crc >> 8) ^ table[(crc ^ byte) & 0xFF]
-    return crc & 0xFFFF
+    raw: bytes = bytes(data)
+    for byte in raw:
+        crc = (crc >> 8) ^ table[(crc ^ int(byte)) & 0xFF]
+    return int(crc & 0xFFFF)
 
 
 def _fsync_dir(directory: Path) -> None:
@@ -50,14 +52,44 @@ def _fsync_dir(directory: Path) -> None:
     except OSError:
         return
     try:
-        os.fsync(dir_fd)
-    except OSError:
-        pass
+        with contextlib.suppress(OSError):
+            os.fsync(dir_fd)
     finally:
-        try:
+        with contextlib.suppress(OSError):
             os.close(dir_fd)
-        except OSError:
-            pass
+
+
+def _write_exclusive_fallback(target: Path, payload: bytes) -> None:
+    ex_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    ex_fd = os.open(str(target), ex_flags, 0o600)
+    ex_owned = True
+    try:
+        ex_ctx = os.fdopen(ex_fd, "wb")
+        ex_owned = False
+        with ex_ctx as efh:
+            efh.write(payload)
+            efh.flush()
+            os.fsync(efh.fileno())
+    except BaseException:
+        if ex_owned:
+            with contextlib.suppress(OSError):
+                os.close(ex_fd)
+        target.unlink(missing_ok=True)
+        raise
+
+
+def _commit_temp_file(tmp_path: Path, target: Path, payload: bytes, *, overwrite: bool) -> None:
+    if overwrite:
+        tmp_path.replace(target)
+        return
+    try:
+        os.link(tmp_path, target)
+    except FileExistsError:
+        raise
+    except OSError:
+        _write_exclusive_fallback(target, payload)
+    with contextlib.suppress(OSError):
+        tmp_path.unlink(missing_ok=True)
 
 
 def save_atomic_backup(
@@ -91,47 +123,14 @@ def save_atomic_backup(
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
-        if overwrite:
-            os.replace(tmp_path, target)
-        else:
-            try:
-                os.link(tmp_path, target)
-            except FileExistsError:
-                raise
-            except OSError:
-                ex_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
-                ex_fd = os.open(str(target), ex_flags, 0o600)
-                ex_owned = True
-                try:
-                    ex_ctx = os.fdopen(ex_fd, "wb")
-                    ex_owned = False
-                    with ex_ctx as efh:
-                        efh.write(payload)
-                        efh.flush()
-                        os.fsync(efh.fileno())
-                except BaseException:
-                    if ex_owned:
-                        try:
-                            os.close(ex_fd)
-                        except OSError:
-                            pass
-                    target.unlink(missing_ok=True)
-                    raise
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+        _commit_temp_file(tmp_path, target, payload, overwrite=overwrite)
         _fsync_dir(target.parent)
     except BaseException:
         if fd_owned:
-            try:
+            with contextlib.suppress(OSError):
                 os.close(fd)
-            except OSError:
-                pass
-        try:
+        with contextlib.suppress(OSError):
             tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
         raise
 
     actual_sha = hashlib.sha256(target.read_bytes()).hexdigest()

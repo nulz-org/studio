@@ -2,17 +2,17 @@
 
 from __future__ import annotations
 
-from http import HTTPStatus
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import contextlib
 import json
-import socket
+import logging
 import threading
 import time
-from typing import Any, Callable
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import TYPE_CHECKING, Any, NoReturn, cast
 from urllib.parse import urlparse
 
 from nulz import PRODUCT_NAME, __version__
-from nulz.mcp.bridge import WorkbenchBridge
 from nulz.mcp.connect_snippets import default_stdio_command
 from nulz.mcp.grants import AgentGrants, AuthStore
 from nulz.mcp.protocol import (
@@ -27,15 +27,27 @@ from nulz.mcp.tools_correlate import register_correlate_tools
 from nulz.mcp.tools_diagnostics import register_diagnostics_tools
 from nulz.mcp.tools_read import register_read_tools
 from nulz.mcp.tools_write import register_write_tools
+from nulz.plugins import default_plugin_host
 from nulz.settings import DEFAULT_MCP_PORT
+
+if TYPE_CHECKING:
+    from nulz.mcp.bridge import WorkbenchBridge
+    from nulz.plugins.api import McpExtensionRegistry
+    from nulz.settings import AgentSettings
+
+_LOGGER = logging.getLogger(__name__)
 
 LOOPBACK_HOST = "127.0.0.1"
 MAX_BODY_BYTES = 10 * 1024 * 1024
 CHAT_SLASH_COMMANDS: tuple[str, ...] = ("/compact", "/debug", "/selfcheck")
 
 
+def _reject_json_constant(token: str) -> NoReturn:
+    raise ValueError(f"Non-standard JSON constant {token!r} is not allowed")
+
+
 def _parse_bearer_token(header: str | None) -> str:
-    if not header:
+    if header is None or not header:
         return ""
     parts = header.strip().split(None, 1)
     if len(parts) != 2 or parts[0].lower() != "bearer":
@@ -47,7 +59,12 @@ class _LoopbackHttpServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, server_address, handler_cls, owner: DashboardMcpServer) -> None:
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        handler_cls: type[BaseHTTPRequestHandler],
+        owner: DashboardMcpServer,
+    ) -> None:
         self.owner = owner
         super().__init__(server_address, handler_cls)
 
@@ -55,33 +72,47 @@ class _LoopbackHttpServer(ThreadingHTTPServer):
 class _McpRequestHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
-    def log_message(self, format: str, *args: Any) -> None:
+    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
         # Keep stdout/stderr clean; errors are routed through dashboard logging.
         del format, args
 
     @property
     def _owner(self) -> DashboardMcpServer:
-        return self.server.owner  # type: ignore[attr-defined]
+        server = self.server
+        if not isinstance(server, _LoopbackHttpServer):
+            raise RuntimeError("Unexpected HTTP server type")
+        return server.owner
 
-    def _send_json(self, status: int, body: Any, *, extra_headers: dict[str, str] | None = None) -> None:
-        raw = json.dumps(
-            body, ensure_ascii=False, separators=(",", ":"), allow_nan=False
-        ).encode("utf-8")
+    def _send_json(
+        self,
+        status: int,
+        body: object,
+        *,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
+        raw = json.dumps(body, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode(
+            "utf-8"
+        )
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("Cache-Control", "no-store")
-        if extra_headers:
+        if extra_headers is not None:
             for key, value in extra_headers.items():
                 self.send_header(key, value)
         self.end_headers()
         self.wfile.write(raw)
 
-    def _send_empty(self, status: int, *, extra_headers: dict[str, str] | None = None) -> None:
+    def _send_empty(
+        self,
+        status: int,
+        *,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
         self.send_response(status)
         self.send_header("Content-Length", "0")
         self.send_header("Cache-Control", "no-store")
-        if extra_headers:
+        if extra_headers is not None:
             for key, value in extra_headers.items():
                 self.send_header(key, value)
         self.end_headers()
@@ -95,17 +126,21 @@ class _McpRequestHandler(BaseHTTPRequestHandler):
         except ValueError:
             return False, (HTTPStatus.BAD_REQUEST, {"error": "Invalid Content-Length"})
         if length < 0 or length > MAX_BODY_BYTES:
-            return False, (HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "Request body too large"})
+            return False, (
+                HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                {"error": "Request body too large"},
+            )
         raw = self.rfile.read(length) if length > 0 else b""
         try:
-            def _reject_constant(token: str) -> Any:
-                raise ValueError(f"Non-standard JSON constant {token!r} is not allowed")
-
-            return True, json.loads(raw.decode("utf-8"), parse_constant=_reject_constant)
+            return True, json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
         except (UnicodeDecodeError, ValueError):
             return False, (
                 HTTPStatus.BAD_REQUEST,
-                {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}},
+                {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": -32700, "message": "Parse error"},
+                },
             )
 
     def do_GET(self) -> None:
@@ -118,19 +153,23 @@ class _McpRequestHandler(BaseHTTPRequestHandler):
         if path == "/mcp":
             token = _parse_bearer_token(self.headers.get("Authorization"))
             if not self._owner.auth.verify(token):
-                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Invalid or missing bearer token"})
+                self._send_json(
+                    HTTPStatus.UNAUTHORIZED, {"error": "Invalid or missing bearer token"}
+                )
                 return
             # Stateless Streamable HTTP: SSE push streams are not required for tools/call.
             self._send_empty(HTTPStatus.METHOD_NOT_ALLOWED, extra_headers={"Allow": "POST, DELETE"})
             return
         if path.startswith("/agent-mcp/"):
-            server_name = path[len("/agent-mcp/"):].strip("/")
+            server_name = path[len("/agent-mcp/") :].strip("/")
             token = _parse_bearer_token(self.headers.get("Authorization"))
             if self._owner.grants.find(token) is None:
                 self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Invalid agent grant token"})
                 return
             if self._owner.resolve_agent_server(server_name) is None:
-                self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown MCP server {server_name!r}"})
+                self._send_json(
+                    HTTPStatus.NOT_FOUND, {"error": f"Unknown MCP server {server_name!r}"}
+                )
                 return
             self._send_empty(HTTPStatus.METHOD_NOT_ALLOWED, extra_headers={"Allow": "POST, DELETE"})
             return
@@ -141,7 +180,9 @@ class _McpRequestHandler(BaseHTTPRequestHandler):
         if path == "/mcp":
             token = _parse_bearer_token(self.headers.get("Authorization"))
             if not self._owner.auth.verify(token):
-                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Invalid or missing bearer token"})
+                self._send_json(
+                    HTTPStatus.UNAUTHORIZED, {"error": "Invalid or missing bearer token"}
+                )
                 return
             self._send_empty(HTTPStatus.NO_CONTENT)
             return
@@ -157,8 +198,8 @@ class _McpRequestHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         try:
             self._handle_post()
-        except Exception as error:
-            try:
+        except Exception as error:  # noqa: BLE001
+            with contextlib.suppress(OSError):
                 self._send_json(
                     HTTPStatus.INTERNAL_SERVER_ERROR,
                     {
@@ -167,73 +208,70 @@ class _McpRequestHandler(BaseHTTPRequestHandler):
                         "error": {"code": -32603, "message": f"Internal server error: {error}"},
                     },
                 )
-            except OSError:
-                pass
+
+    def _send_protocol_response(self, response: object) -> None:
+        if response is None:
+            self._send_empty(HTTPStatus.ACCEPTED)
+            return
+        self._send_json(
+            HTTPStatus.OK,
+            response,
+            extra_headers={"MCP-Protocol-Version": SUPPORTED_PROTOCOL_VERSIONS[0]},
+        )
+
+    def _handle_post_mcp(self, token: str) -> None:
+        if not self._owner.auth.verify(token):
+            self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Invalid or missing bearer token"})
+            return
+        ok, payload = self._read_json_body()
+        if not ok:
+            status, err_body = payload
+            self._send_json(status, err_body)
+            return
+        response = self._owner.protocol.handle_payload(payload, read_only=False)
+        self._send_protocol_response(response)
+
+    def _handle_post_agent_mcp(self, server_name: str, token: str) -> None:
+        grant = self._owner.grants.find(token)
+        if grant is None:
+            self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Invalid agent grant token"})
+            return
+        handler = self._owner.resolve_agent_server(server_name)
+        if handler is None:
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown MCP server {server_name!r}"})
+            return
+        ok, payload = self._read_json_body()
+        if not ok:
+            status, err_body = payload
+            self._send_json(status, err_body)
+            return
+        if is_tool_call_payload(payload) and not self._owner.grants.is_active(token):
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": "No active agent turn for tool call"})
+            return
+        response = handler.handle_payload(
+            payload,
+            read_only=grant.read_only,
+            on_activity=grant.on_activity,
+        )
+        self._send_protocol_response(response)
 
     def _handle_post(self) -> None:
         path = urlparse(self.path).path
         token = _parse_bearer_token(self.headers.get("Authorization"))
-
         if path == "/mcp":
-            if not self._owner.auth.verify(token):
-                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Invalid or missing bearer token"})
-                return
-            ok, payload = self._read_json_body()
-            if not ok:
-                status, err_body = payload
-                self._send_json(status, err_body)
-                return
-            response = self._owner.protocol.handle_payload(payload, read_only=False)
-            if response is None:
-                self._send_empty(HTTPStatus.ACCEPTED)
-                return
-            self._send_json(
-                HTTPStatus.OK,
-                response,
-                extra_headers={"MCP-Protocol-Version": SUPPORTED_PROTOCOL_VERSIONS[0]},
-            )
+            self._handle_post_mcp(token)
             return
-
         if path.startswith("/agent-mcp/"):
-            server_name = path[len("/agent-mcp/"):].strip("/")
-            grant = self._owner.grants.find(token)
-            if grant is None:
-                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Invalid agent grant token"})
-                return
-            handler = self._owner.resolve_agent_server(server_name)
-            if handler is None:
-                self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown MCP server {server_name!r}"})
-                return
-            ok, payload = self._read_json_body()
-            if not ok:
-                status, err_body = payload
-                self._send_json(status, err_body)
-                return
-            if is_tool_call_payload(payload) and not self._owner.grants.is_active(token):
-                self._send_json(HTTPStatus.FORBIDDEN, {"error": "No active agent turn for tool call"})
-                return
-            response = handler.handle_payload(
-                payload,
-                read_only=grant.read_only,
-                on_activity=grant.on_activity,
-            )
-            if response is None:
-                self._send_empty(HTTPStatus.ACCEPTED)
-                return
-            self._send_json(
-                HTTPStatus.OK,
-                response,
-                extra_headers={"MCP-Protocol-Version": SUPPORTED_PROTOCOL_VERSIONS[0]},
-            )
+            server_name = path[len("/agent-mcp/") :].strip("/")
+            self._handle_post_agent_mcp(server_name, token)
             return
-
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
 
 
 class DashboardMcpServer:
     """Lifecycle owner for the loopback Streamable HTTP MCP server."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         bridge: WorkbenchBridge,
         *,
@@ -245,7 +283,7 @@ class DashboardMcpServer:
         extra_agent_servers: dict[str, McpProtocolHandler] | None = None,
         auto_register_plugin_servers: bool | None = None,
         auto_register_repo_proxies: bool = True,
-        mcp_extensions=None,
+        mcp_extensions: McpExtensionRegistry | None = None,
     ) -> None:
         self.bridge = bridge
         self.auth = auth or AuthStore()
@@ -262,11 +300,10 @@ class DashboardMcpServer:
         if mcp_extensions is None:
             ctrl = bridge.controller()
             host = getattr(ctrl, "plugin_host", None)
-            if host is not None:
-                mcp_extensions = host.mcp_extensions
+            host_ext = getattr(host, "mcp_extensions", None)
+            if host_ext is not None:
+                mcp_extensions = cast("McpExtensionRegistry", host_ext)
             else:
-                from nulz.plugins import default_plugin_host
-
                 mcp_extensions = default_plugin_host().mcp_extensions
         self._mcp_extensions = mcp_extensions
         self._mcp_extensions.register_all_tools(self.registry, self.bridge)
@@ -281,7 +318,7 @@ class DashboardMcpServer:
         if self._auto_register_plugin_servers:
             agent_cfg = bridge.controller().settings.agent
             self._apply_plugin_servers_unlocked(agent_cfg)
-        if extra_agent_servers:
+        if extra_agent_servers is not None:
             self._extra_servers.update(extra_agent_servers)
 
         self._lock = threading.Lock()
@@ -290,7 +327,7 @@ class DashboardMcpServer:
         self._started_at: float | None = None
         self._bound_port: int | None = None
 
-    def _apply_plugin_servers_unlocked(self, agent_cfg: Any) -> None:
+    def _apply_plugin_servers_unlocked(self, agent_cfg: AgentSettings) -> None:
         for old_name in self._plugin_server_names:
             self._extra_servers.pop(old_name, None)
         self._plugin_server_names.clear()
@@ -298,14 +335,14 @@ class DashboardMcpServer:
         self._extra_servers.update(built)
         self._plugin_server_names.update(built.keys())
 
-    def reload_plugin_servers(self, agent_cfg: Any | None = None) -> tuple[str, ...]:
+    def reload_plugin_servers(self, agent_cfg: AgentSettings | None = None) -> tuple[str, ...]:
         """Rebuild optional read-only plugin MCP servers from updated AgentSettings."""
         cfg = agent_cfg if agent_cfg is not None else self.bridge.controller().settings.agent
         with self._lock:
             self._apply_plugin_servers_unlocked(cfg)
             return tuple(sorted(self._extra_servers.keys()))
 
-    def reload_repo_proxies(self, agent_cfg: Any | None = None) -> tuple[str, ...]:
+    def reload_repo_proxies(self, agent_cfg: AgentSettings | None = None) -> tuple[str, ...]:
         """Backward-compatible alias for ``reload_plugin_servers``."""
         return self.reload_plugin_servers(agent_cfg)
 
@@ -326,9 +363,9 @@ class DashboardMcpServer:
         with self._lock:
             return tuple(sorted(self._extra_servers.keys()))
 
-    def system_prompt_fragments(self, agent_cfg: Any | None = None) -> tuple[str, ...]:
+    def system_prompt_fragments(self, agent_cfg: AgentSettings | None = None) -> tuple[str, ...]:
         cfg = agent_cfg if agent_cfg is not None else self.bridge.controller().settings.agent
-        return self._mcp_extensions.system_prompt_fragments(cfg)
+        return tuple(str(item) for item in self._mcp_extensions.system_prompt_fragments(cfg))
 
     def resolve_agent_server(self, name: str) -> McpProtocolHandler | None:
         if name == "dashboard":
@@ -352,7 +389,7 @@ class DashboardMcpServer:
         return None if port is None else f"http://{LOOPBACK_HOST}:{port}"
 
     def start(self, *, port: int | None = None) -> str:
-        """Bind on 127.0.0.1:<preferred_port> (falling back to an ephemeral port) and start serving."""
+        """Bind on 127.0.0.1:<preferred_port> (falling back to ephemeral port) and serve."""
         with self._lock:
             if self._httpd is not None and self._bound_port is not None:
                 return f"http://{LOOPBACK_HOST}:{self._bound_port}"
@@ -372,10 +409,8 @@ class DashboardMcpServer:
             thread.start()
             url = f"http://{LOOPBACK_HOST}:{bound_port}"
             if self.write_runtime_file:
-                try:
+                with contextlib.suppress(OSError):
                     self.auth.write_runtime(url=url, version=__version__)
-                except OSError:
-                    pass
             return url
 
     def _bind_loopback(self, target_port: int) -> _LoopbackHttpServer:
@@ -398,11 +433,11 @@ class DashboardMcpServer:
             try:
                 httpd.shutdown()
             except Exception:
-                pass
+                _LOGGER.debug("HTTP server shutdown raised", exc_info=True)
             try:
                 httpd.server_close()
             except Exception:
-                pass
+                _LOGGER.debug("HTTP server close raised", exc_info=True)
         if thread is not None and thread.is_alive():
             thread.join(timeout=2.0)
         if self.write_runtime_file:
@@ -417,36 +452,33 @@ class DashboardMcpServer:
         }
         if not authenticated:
             return payload
-        payload["url"] = self.base_url
-        payload["mcpUrl"] = f"{self.base_url}/mcp" if self.base_url else None
+        base_url = self.base_url
+        payload["url"] = base_url
+        payload["mcpUrl"] = f"{base_url}/mcp" if base_url is not None else None
         payload["mcpStdioCommand"] = default_stdio_command()
         payload["tools"] = len(self.registry.list_specs())
         payload["extraServers"] = list(self.available_extra_servers())
         payload["canTxSessionGrants"] = [
             f"0x{cid:X}" for cid in self.bridge.can_tx_gate().granted_tx_ids()
         ]
+
         def _dashboard_health() -> dict[str, Any]:
             ctrl = self.bridge.controller()
             model = ctrl.model
             decoder = getattr(model, "decoder", None)
             expected_id = (
-                getattr(decoder, "expected_identity", None)
-                if decoder is not None
-                else None
+                getattr(decoder, "expected_identity", None) if decoder is not None else None
             )
             protocol_version = (
                 expected_id[0]
                 if isinstance(expected_id, (tuple, list)) and len(expected_id) >= 1
                 else getattr(model, "protocol_version", None)
             )
+            raw_crc = getattr(model, "schema_crc16", None)
             schema_crc16 = (
                 f"0x{expected_id[1]:04X}"
                 if isinstance(expected_id, (tuple, list)) and len(expected_id) >= 2
-                else (
-                    f"0x{model.schema_crc16:04X}"
-                    if getattr(model, "schema_crc16", None) is not None
-                    else None
-                )
+                else (f"0x{raw_crc:04X}" if raw_crc is not None else None)
             )
             active_protocols = (
                 list(ctrl.active_protocol_sessions())
@@ -460,16 +492,12 @@ class DashboardMcpServer:
                 "schema_crc16": schema_crc16,
                 "active_protocols": active_protocols,
                 "source_state": ctrl.source_state,
-                "rom": (
-                    rom_sess.definition.rom_id.xmlid
-                    if rom_sess is not None
-                    else None
-                ),
+                "rom": rom_sess.definition.rom_id.xmlid if rom_sess is not None else None,
             }
 
         try:
             state = self.bridge.invoke(_dashboard_health, timeout_s=2.0)
             payload["dashboard"] = state
-        except Exception:
+        except Exception:  # noqa: BLE001
             payload["dashboard"] = None
         return payload

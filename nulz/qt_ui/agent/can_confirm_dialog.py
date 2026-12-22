@@ -48,7 +48,8 @@ class CanTxConfirmDialog(QDialog):
 
         mode_text = "active/ACK" if request.ack_mode else "listen-only"
         meta = QLabel(
-            f"Interface: {request.interface}  |  Bitrate: {request.bitrate} bit/s  |  Mode: {mode_text}"
+            f"Interface: {request.interface}  |  Bitrate: {request.bitrate} bit/s  |  "
+            f"Mode: {mode_text}"
         )
         meta.setStyleSheet("font-family: monospace; font-size: 11px;")
         root.addWidget(meta)
@@ -57,45 +58,50 @@ class CanTxConfirmDialog(QDialog):
         rationale_lbl.setWordWrap(True)
         root.addWidget(rationale_lbl)
 
-        self.warning_banner: QFrame | None = None
-        if request.dangerous_sids:
-            banner = QFrame(self)
-            banner.setObjectName("CanTxDangerBanner")
-            banner.setStyleSheet(
-                "background-color: #4a1717; color: #ffd4d4; "
-                "border: 1px solid #d9534f; border-radius: 4px; padding: 8px;"
-            )
-            b_layout = QVBoxLayout(banner)
-            b_layout.setContentsMargins(8, 6, 8, 6)
-            details = ", ".join(
-                f"0x{cid:X} SID 0x{sid:02X} ({name})"
-                for cid, sid, name in request.dangerous_sids
-            )
-            warn_lbl = QLabel(
-                f"WARNING: Sensitive ECU diagnostic/programming service detected: {details}. "
-                "Session-level auto-approval is disabled for this request."
-            )
-            warn_lbl.setWordWrap(True)
-            warn_lbl.setStyleSheet("font-weight: 600; color: #ffd4d4; border: none;")
-            b_layout.addWidget(warn_lbl)
-            root.addWidget(banner)
-            self.warning_banner = banner
+        self.warning_banner = self._build_warning_banner(request)
+        if self.warning_banner is not None:
+            root.addWidget(self.warning_banner)
 
-        self.table = QTableWidget(len(request.frames), 5, self)
-        self.table.setHorizontalHeaderLabels(["#", "CAN ID", "Flags", "DLC", "Data (Hex)"])
-        self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        self.table.setSelectionMode(QTableWidget.SelectionMode.NoSelection)
-        self.table.verticalHeader().setVisible(False)
-        header = self.table.horizontalHeader()
-        header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        self.table = self._build_frames_table(request)
+        root.addWidget(self.table, 1)
+        root.addLayout(self._build_buttons(request))
+
+    def _build_warning_banner(self, request: CanTxConfirmationRequest) -> QFrame | None:
+        if not request.dangerous_sids:
+            return None
+        banner = QFrame(self)
+        banner.setObjectName("CanTxDangerBanner")
+        banner.setStyleSheet(
+            "background-color: #4a1717; color: #ffd4d4; "
+            "border: 1px solid #d9534f; border-radius: 4px; padding: 8px;"
+        )
+        b_layout = QVBoxLayout(banner)
+        b_layout.setContentsMargins(8, 6, 8, 6)
+        details = ", ".join(
+            f"0x{cid:X} SID 0x{sid:02X} ({name})" for cid, sid, name in request.dangerous_sids
+        )
+        warn_lbl = QLabel(
+            f"WARNING: Sensitive ECU diagnostic/programming service detected: {details}. "
+            "Session-level auto-approval is disabled for this request."
+        )
+        warn_lbl.setWordWrap(True)
+        warn_lbl.setStyleSheet("font-weight: 600; color: #ffd4d4; border: none;")
+        b_layout.addWidget(warn_lbl)
+        return banner
+
+    def _build_frames_table(self, request: CanTxConfirmationRequest) -> QTableWidget:
+        table = QTableWidget(len(request.frames), 5, self)
+        table.setHorizontalHeaderLabels(["#", "CAN ID", "Flags", "DLC", "Data (Hex)"])
+        table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        table.setSelectionMode(QTableWidget.SelectionMode.NoSelection)
+        table.verticalHeader().setVisible(False)
+        header = table.horizontalHeader()
+        for col in range(4):
+            header.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
 
         for row_idx, frame in enumerate(request.frames):
-            flags = []
-            flags.append("EXT" if frame.is_extended_id else "STD")
+            flags = ["EXT" if frame.is_extended_id else "STD"]
             if frame.is_remote_frame:
                 flags.append("RTR")
             if frame.delay_ms > 0:
@@ -110,11 +116,12 @@ class CanTxConfirmDialog(QDialog):
             for col_idx, text in enumerate(cells):
                 item = QTableWidgetItem(text)
                 item.setTextAlignment(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft)
-                self.table.setItem(row_idx, col_idx, item)
+                table.setItem(row_idx, col_idx, item)
         if not request.frames:
-            self.table.hide()
-        root.addWidget(self.table, 1)
+            table.hide()
+        return table
 
+    def _build_buttons(self, request: CanTxConfirmationRequest) -> QHBoxLayout:
         btn_row = QHBoxLayout()
         btn_row.setSpacing(8)
         btn_row.addStretch(1)
@@ -142,8 +149,7 @@ class CanTxConfirmDialog(QDialog):
             )
         self.approve_session_btn.clicked.connect(self._on_approve_session)
         btn_row.addWidget(self.approve_session_btn)
-
-        root.addLayout(btn_row)
+        return btn_row
 
     def _on_deny(self) -> None:
         self._decision = CanTxApprovalDecision(decision="deny", note="Denied by operator")

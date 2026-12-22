@@ -6,7 +6,6 @@ import math
 import struct
 import unittest
 
-from nulz import model
 from nulz.model import (
     DEMO_CHANNEL_KEYS,
     DashboardModel,
@@ -63,6 +62,7 @@ class TelemetryModelTest(unittest.TestCase):
         stats = dashboard.stats(now=20.1)
         self.assertEqual(stats.completed_groups, 200)
         self.assertGreater(stats.snapshot_hz, 5.0)
+        assert stats.last_snapshot_age is not None
         self.assertAlmostEqual(stats.last_snapshot_age, 0.1, places=5)
 
     def test_can_frame_decoder_and_error_frame_accounting(self):
@@ -79,9 +79,7 @@ class TelemetryModelTest(unittest.TestCase):
         self.assertAlmostEqual(dashboard.value("throttle_pct"), 42.5)
 
         # Unknown CAN ID does not increment completed groups.
-        self.assertFalse(
-            dashboard.ingest_frame(FrameRecord(0x777, b"\x00" * 8), now=10.05)
-        )
+        self.assertFalse(dashboard.ingest_frame(FrameRecord(0x777, b"\x00" * 8), now=10.05))
         # Error frame increments error counter.
         self.assertFalse(
             dashboard.ingest_frame(
@@ -107,7 +105,9 @@ class TelemetryModelTest(unittest.TestCase):
         self.assertAlmostEqual(dashboard.value("coolant_temp_c"), 91.5)
         self.assertAlmostEqual(dashboard.value("coolant"), 91.5)
         self.assertEqual(dashboard.logparam_values["P2"], 91.5)
-        self.assertAlmostEqual(dashboard.field_age("coolant_temp_c", now=52.5), 2.5)
+        age = dashboard.field_age("coolant_temp_c", now=52.5)
+        assert age is not None
+        self.assertAlmostEqual(age, 2.5)
 
         self.assertTrue(
             dashboard.ingest_external_sample(
@@ -137,12 +137,12 @@ class TelemetryModelTest(unittest.TestCase):
     def test_clone_and_reset_isolate_state(self):
         dashboard = TelemetryModel()
         dashboard.ingest_snapshot(
-            SnapshotRecord(1.0, {"engine_rpm": 3200.0, "coolant_temp_c": 88.0}, received_monotonic=10.0)
+            SnapshotRecord(
+                1.0, {"engine_rpm": 3200.0, "coolant_temp_c": 88.0}, received_monotonic=10.0
+            )
         )
         cloned = dashboard.clone()
-        cloned.ingest_snapshot(
-            SnapshotRecord(2.0, {"engine_rpm": 6400.0}, received_monotonic=11.0)
-        )
+        cloned.ingest_snapshot(SnapshotRecord(2.0, {"engine_rpm": 6400.0}, received_monotonic=11.0))
         self.assertAlmostEqual(dashboard.value("engine_rpm"), 3200.0)
         self.assertAlmostEqual(cloned.value("engine_rpm"), 6400.0)
 
@@ -158,29 +158,21 @@ class FrameClockTest(unittest.TestCase):
         self.assertIsNone(
             clock.elapsed(FrameRecord(0x100, b"", timestamp=999.0, received_monotonic=99.9))
         )
-        self.assertAlmostEqual(
-            clock.elapsed(FrameRecord(0x100, b"", timestamp=1000.1, received_monotonic=100.1)),
-            0.1,
-            places=6,
-        )
+        t1 = clock.elapsed(FrameRecord(0x100, b"", timestamp=1000.1, received_monotonic=100.1))
+        assert t1 is not None
+        self.assertAlmostEqual(t1, 0.1, places=6)
         # Driver timestamps stay precise within tolerance even when monotonic arrival jitters.
-        self.assertAlmostEqual(
-            clock.elapsed(FrameRecord(0x100, b"", timestamp=1000.25, received_monotonic=100.3)),
-            0.25,
-            places=6,
-        )
+        t2 = clock.elapsed(FrameRecord(0x100, b"", timestamp=1000.25, received_monotonic=100.3))
+        assert t2 is not None
+        self.assertAlmostEqual(t2, 0.25, places=6)
         # Backward timestamp never decreases elapsed.
-        self.assertAlmostEqual(
-            clock.elapsed(FrameRecord(0x100, b"", timestamp=1000.20, received_monotonic=100.3)),
-            0.25,
-            places=6,
-        )
+        t3 = clock.elapsed(FrameRecord(0x100, b"", timestamp=1000.20, received_monotonic=100.3))
+        assert t3 is not None
+        self.assertAlmostEqual(t3, 0.25, places=6)
         # Large driver-clock jump beyond tolerance re-anchors onto monotonic elapsed.
-        self.assertAlmostEqual(
-            clock.elapsed(FrameRecord(0x100, b"", timestamp=2000.0, received_monotonic=101.5)),
-            1.5,
-            places=6,
-        )
+        t4 = clock.elapsed(FrameRecord(0x100, b"", timestamp=2000.0, received_monotonic=101.5))
+        assert t4 is not None
+        self.assertAlmostEqual(t4, 1.5, places=6)
 
 
 class DriveObserverTest(unittest.TestCase):

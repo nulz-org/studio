@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import uuid
+from typing import TYPE_CHECKING, cast
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSignalBlocker, Qt
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
@@ -18,20 +19,21 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QPushButton,
     QSpinBox,
-    QSplitter,
     QTextEdit,
     QVBoxLayout,
     QWidget,
 )
 
 from nulz.channels import ChannelCatalog, sanitize_alias
-from nulz.controller import DashboardController
 from nulz.qt_ui.theme import MONO_CSS, configure_form_layout
 from nulz.virtuals import (
     VirtualEngine,
     VirtualParam,
     evaluate_compiled,
 )
+
+if TYPE_CHECKING:
+    from nulz.controller import DashboardController
 
 OPERATOR_CHIPS: tuple[tuple[str, str], ...] = (
     ("abs()", "abs()"),
@@ -74,7 +76,25 @@ class VirtualsDialog(QDialog):
         body = QHBoxLayout()
         body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(14)
-        # Left pane: list + CRUD buttons
+        body.addWidget(self._build_left_pane())
+        body.addWidget(self._build_right_pane(base_catalog), 1)
+        root.addLayout(body, 1)
+
+        box = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel, self)
+        self.save_btn = box.addButton("Save && Apply", QDialogButtonBox.ButtonRole.AcceptRole)
+        self.save_btn.setDefault(True)
+        self.save_btn.clicked.connect(self._on_save)
+        box.rejected.connect(self.reject)
+        root.addWidget(box)
+
+        for widget in (self.name_edit, self.alias_edit, self.unit_edit, self.desc_edit):
+            widget.textChanged.connect(self._on_form_edited)
+        self.digits_spin.valueChanged.connect(self._on_form_edited)
+        self.formula_edit.textChanged.connect(self._on_form_edited)
+
+        self._rebuild_list(select_row=0 if self._params else -1)
+
+    def _build_left_pane(self) -> QWidget:
         left = QWidget(self)
         left.setFixedWidth(250)
         lbox = QVBoxLayout(left)
@@ -99,8 +119,9 @@ class VirtualsDialog(QDialog):
         lbtns.addWidget(self.dup_btn)
         lbtns.addWidget(self.del_btn)
         lbox.addLayout(lbtns)
+        return left
 
-        # Right pane: form + operator chips + alias picker + live preview
+    def _build_right_pane(self, base_catalog: ChannelCatalog) -> QWidget:
         right = QWidget(self)
         rbox = QVBoxLayout(right)
         rbox.setContentsMargins(0, 0, 0, 0)
@@ -125,40 +146,13 @@ class VirtualsDialog(QDialog):
         form.addRow("Description:", self.desc_edit)
         rbox.addLayout(form)
 
-        # Channel alias insert picker
-        insert_row = QHBoxLayout()
-        insert_row.setSpacing(8)
-        insert_row.addWidget(QLabel("Insert channel:"))
-        self.channel_picker = QComboBox()
-        for spec in base_catalog:
-            if spec.numeric:
-                self.channel_picker.addItem(f"{spec.label} [{spec.alias}]", spec.alias)
-        insert_row.addWidget(self.channel_picker, 1)
-        insert_btn = QPushButton("Insert")
-        insert_btn.clicked.connect(self._insert_selected_channel)
-        insert_row.addWidget(insert_btn)
-        rbox.addLayout(insert_row)
-
-        # Operator / template chips arranged in 2 neat rows so labels never clip.
-        chips_grid = QGridLayout()
-        chips_grid.setContentsMargins(0, 2, 0, 2)
-        chips_grid.setHorizontalSpacing(6)
-        chips_grid.setVerticalSpacing(6)
-        per_row = 5
-        for idx, (caption, snippet) in enumerate(OPERATOR_CHIPS):
-            chip = QPushButton(caption)
-            chip.setObjectName("VirtualChipBtn")
-            chip.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
-            chip.clicked.connect(lambda _c=False, sn=snippet: self._insert_snippet(sn))
-            chips_grid.addWidget(chip, idx // per_row, idx % per_row)
-        rbox.addLayout(chips_grid)
+        rbox.addLayout(self._build_channel_insert_row(base_catalog))
+        rbox.addLayout(self._build_operator_chips())
 
         formula_hdr = QLabel("Formula")
         formula_hdr.setStyleSheet("font-weight: 600;")
         rbox.addWidget(formula_hdr)
-        fn_hint = QLabel(
-            "Functions: abs, min, max, avg, clamp, sqrt, pow, round, if, and, or, not"
-        )
+        fn_hint = QLabel("Functions: abs, min, max, avg, clamp, sqrt, pow, round, if, and, or, not")
         fn_hint.setProperty("role", "muted")
         rbox.addWidget(fn_hint)
         self.formula_edit = QTextEdit()
@@ -177,31 +171,41 @@ class VirtualsDialog(QDialog):
         self.preview_label.setProperty("role", "muted")
         rbox.addWidget(self.preview_label)
         rbox.addStretch(1)
+        return right
 
-        body.addWidget(left)
-        body.addWidget(right, 1)
-        root.addLayout(body, 1)
+    def _build_channel_insert_row(self, base_catalog: ChannelCatalog) -> QHBoxLayout:
+        insert_row = QHBoxLayout()
+        insert_row.setSpacing(8)
+        insert_row.addWidget(QLabel("Insert channel:"))
+        self.channel_picker = QComboBox()
+        for spec in base_catalog:
+            if spec.numeric:
+                self.channel_picker.addItem(f"{spec.label} [{spec.alias}]", spec.alias)
+        insert_row.addWidget(self.channel_picker, 1)
+        insert_btn = QPushButton("Insert")
+        insert_btn.clicked.connect(self._insert_selected_channel)
+        insert_row.addWidget(insert_btn)
+        return insert_row
 
-        box = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel, self)
-        self.save_btn = box.addButton("Save && Apply", QDialogButtonBox.ButtonRole.AcceptRole)
-        self.save_btn.setDefault(True)
-        self.save_btn.clicked.connect(self._on_save)
-        box.rejected.connect(self.reject)
-        root.addWidget(box)
-
-        for widget in (self.name_edit, self.alias_edit, self.unit_edit, self.desc_edit):
-            widget.textChanged.connect(self._on_form_edited)
-        self.digits_spin.valueChanged.connect(self._on_form_edited)
-        self.formula_edit.textChanged.connect(self._on_form_edited)
-
-        self._rebuild_list(select_row=0 if self._params else -1)
+    def _build_operator_chips(self) -> QGridLayout:
+        chips_grid = QGridLayout()
+        chips_grid.setContentsMargins(0, 2, 0, 2)
+        chips_grid.setHorizontalSpacing(6)
+        chips_grid.setVerticalSpacing(6)
+        per_row = 5
+        for idx, (caption, snippet) in enumerate(OPERATOR_CHIPS):
+            chip = QPushButton(caption)
+            chip.setObjectName("VirtualChipBtn")
+            chip.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+            chip.clicked.connect(lambda _c=False, sn=snippet: self._insert_snippet(sn))
+            chips_grid.addWidget(chip, idx // per_row, idx % per_row)
+        return chips_grid
 
     def _rebuild_list(self, select_row: int) -> None:
-        self.list_widget.blockSignals(True)
-        self.list_widget.clear()
-        for param in self._params:
-            self.list_widget.addItem(QListWidgetItem(f"{param.name}  ({param.key})"))
-        self.list_widget.blockSignals(False)
+        with QSignalBlocker(self.list_widget):
+            self.list_widget.clear()
+            for param in self._params:
+                self.list_widget.addItem(QListWidgetItem(f"{param.name}  ({param.key})"))
         if 0 <= select_row < len(self._params):
             self.list_widget.setCurrentRow(select_row)
             self._load_param(select_row)
@@ -258,7 +262,7 @@ class VirtualsDialog(QDialog):
             description=self.desc_edit.text().strip(),
         )
         self._params[self._current_index] = updated
-        item = self.list_widget.item(self._current_index)
+        item = cast("QListWidgetItem | None", self.list_widget.item(self._current_index))
         if item is not None:
             item.setText(f"{updated.name}  ({updated.key})")
         self._validate_and_preview()
@@ -358,7 +362,9 @@ class VirtualsDialog(QDialog):
     def _on_save(self) -> None:
         engine = VirtualEngine(self._base_catalog, self._params)
         for idx, param in enumerate(self._params):
-            val = engine.validate_candidate(param.formula, self_key=param.key, extra_params=self._params)
+            val = engine.validate_candidate(
+                param.formula, self_key=param.key, extra_params=self._params
+            )
             if not val.ok:
                 self._rebuild_list(select_row=idx)
                 return

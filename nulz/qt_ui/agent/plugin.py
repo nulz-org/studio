@@ -1,18 +1,18 @@
-"""Workbench extension plugin hosting the local MCP server, embedded ChatAgent, and AI Chat dock."""
+"""Workbench extension plugin hosting the local MCP server, ChatAgent, and AI Chat dock."""
 
 from __future__ import annotations
 
+import contextlib
+import tempfile
 from dataclasses import replace
 from pathlib import Path
-import tempfile
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
-from PySide6.QtCore import QEventLoop, QSize, Qt
+from PySide6.QtCore import QEventLoop, QSize
 from PySide6.QtWidgets import QPushButton, QToolButton
 
 from nulz.agent.chat_agent import ChatAgent, EngineFactory
 from nulz.agent.session_store import SessionStore
-from nulz.agent.types import ModelCatalog, UiAttachment
 from nulz.extensions import DockSpec, MenuContribution, MenuItemSpec
 from nulz.mcp.bridge import (
     CanTxApprovalDecision,
@@ -30,6 +30,11 @@ from nulz.qt_ui.icons import render_icon
 from nulz.qt_ui.theme import ThemeTokens, scaled_px
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+    from PySide6.QtGui import QAction
+
+    from nulz.agent.types import ModelCatalog, UiAttachment
     from nulz.qt_ui.shell import DashboardMainWindow
 
 AGENT_MENU_ID = "agent"
@@ -48,7 +53,7 @@ AGENT_DOCK_SPEC = DockSpec(
 
 
 class AgentWorkbenchPlugin:
-    """Self-contained MCP and embedded AI Chat plugin attached via workbench extension registries."""
+    """Self-contained MCP and embedded AI Chat plugin attached via workbench registries."""
 
     def __init__(
         self,
@@ -62,22 +67,16 @@ class AgentWorkbenchPlugin:
         self.window = window
         smoke = bool(getattr(window.plan, "smoke_test", False))
         self._temp_dir: tempfile.TemporaryDirectory[str] | None = None
-        if config_dir is not None:
-            resolved_dir = Path(config_dir)
-        elif smoke:
-            self._temp_dir = tempfile.TemporaryDirectory(prefix="nulz-mcp-smoke-")
-            resolved_dir = Path(self._temp_dir.name)
-        elif window.plan.settings is not None:
-            resolved_dir = Path(window.plan.settings).parent
-        else:
-            resolved_dir = None
+        resolved_dir = self._resolve_config_dir(window, config_dir, smoke=smoke)
 
         self.auth = AuthStore(config_dir=resolved_dir)
         base_dir = resolved_dir if resolved_dir is not None else self.auth.config_dir
         self.bridge = QtWorkbenchBridge(window, artifacts_dir=base_dir / "mcp_artifacts")
         agent_cfg = window.controller.settings.agent
         preferred_port = 0 if smoke else int(agent_cfg.mcp_port)
-        should_write_runtime = (not smoke) if write_runtime_file is None else bool(write_runtime_file)
+        should_write_runtime = (
+            (not smoke) if write_runtime_file is None else bool(write_runtime_file)
+        )
 
         self.server = DashboardMcpServer(
             self.bridge,
@@ -85,7 +84,6 @@ class AgentWorkbenchPlugin:
             port=preferred_port,
             write_runtime_file=should_write_runtime,
         )
-
         self.session_store = SessionStore(base_dir / "agent_sessions")
         self.chat_agent = ChatAgent(
             self.server,
@@ -93,7 +91,36 @@ class AgentWorkbenchPlugin:
             engine_factory=engine_factory,
         )
 
-        # Register left-side AgentChatDock (coexists with right-side Channels & ROM docks)
+        self._setup_ui_components(window)
+        self._chat_status = "idle"
+        window.register_theme_listener(self._on_theme_changed)
+        window.register_shutdown_listener(self.shutdown)
+
+        should_start = (
+            (not smoke and agent_cfg.mcp_auto_start) if auto_start is None else bool(auto_start)
+        )
+        if should_start:
+            self.start_server()
+        else:
+            self._refresh_chrome()
+
+    def _resolve_config_dir(
+        self,
+        window: DashboardMainWindow,
+        config_dir: Path | None,
+        *,
+        smoke: bool,
+    ) -> Path | None:
+        if config_dir is not None:
+            return Path(config_dir)
+        if smoke:
+            self._temp_dir = tempfile.TemporaryDirectory(prefix="nulz-mcp-smoke-")
+            return Path(self._temp_dir.name)
+        if window.plan.settings is not None:
+            return Path(window.plan.settings).parent
+        return None
+
+    def _setup_ui_components(self, window: DashboardMainWindow) -> None:
         window.dock_registry.register(AGENT_DOCK_SPEC, replace=True)
         self.chat_dock = AgentChatDock(window, self.chat_agent, parent=window)
         self.chat_dock.close_requested.connect(self._hide_chat_dock)
@@ -103,16 +130,14 @@ class AgentWorkbenchPlugin:
         self.chat_dock.status_changed.connect(self._on_chat_status_changed)
         window.dock_host.register_dock_widget(AGENT_DOCK_ID, self.chat_dock, visible=False)
 
-        # DevTools-style Pick Element controller (Alt+Shift+P)
         self.element_picker = ElementPickerController(window)
         self.element_picker.attachment_picked.connect(self._on_element_picked)
         self.element_picker.cancelled.connect(self._on_picker_cancelled)
 
-        # Route CAN TX confirmation inline into AgentChatDock during active embedded chat turns,
+        # Route CAN TX confirmation inline into AgentChatDock during active embedded turns,
         # falling back to modal CanTxConfirmDialog for external MCP agents.
         self.bridge.set_can_tx_confirmer(self._confirm_can_tx_adaptive)
 
-        # Keep MCP status label updated off-toolbar (MCP controls live in Tools -> AI Agent & AI dock).
         self.status_pill = QToolButton(window)
         self.status_pill.setObjectName("McpPillBtn")
         self.status_pill.setText("MCP: off")
@@ -120,7 +145,6 @@ class AgentWorkbenchPlugin:
         self.status_pill.clicked.connect(self.open_external_agent_dialog)
         self.status_pill.hide()
 
-        # Keep chat_toggle_btn off the tab strip now that PySide6-QtAds provides the side Auto-Hide tab.
         self.chat_toggle_btn = QPushButton("AI Agent", window.tab_bar)
         self.chat_toggle_btn.setObjectName("DockToolBtn")
         self.chat_toggle_btn.setIconSize(QSize(14, 14))
@@ -129,25 +153,9 @@ class AgentWorkbenchPlugin:
         self.chat_toggle_btn.clicked.connect(self.toggle_chat_dock)
         self.chat_toggle_btn.hide()
 
-        # Register AI Agent submenu contribution under Tools
         window.menu_registry.register(self._build_menu_contribution())
         window.register_menu_state_listener(self._sync_menu_states)
         window.rebuild_menubar()
-
-        self._chat_status = "idle"
-        # Subscribe to theme and shutdown lifecycle
-        window.register_theme_listener(self._on_theme_changed)
-        window.register_shutdown_listener(self.shutdown)
-
-        should_start = (
-            (not smoke and agent_cfg.mcp_auto_start)
-            if auto_start is None
-            else bool(auto_start)
-        )
-        if should_start:
-            self.start_server()
-        else:
-            self._refresh_chrome()
 
     def _build_menu_contribution(self) -> MenuContribution:
         return MenuContribution(
@@ -210,9 +218,7 @@ class AgentWorkbenchPlugin:
             ),
         )
 
-    def _confirm_can_tx_adaptive(
-        self, request: CanTxConfirmationRequest
-    ) -> CanTxApprovalDecision:
+    def _confirm_can_tx_adaptive(self, request: CanTxConfirmationRequest) -> CanTxApprovalDecision:
         if self.chat_agent.is_busy and self.window.dock_host.is_dock_visible(AGENT_DOCK_ID):
             loop = QEventLoop(self.chat_dock)
             result_box: list[CanTxApprovalDecision] = []
@@ -223,21 +229,15 @@ class AgentWorkbenchPlugin:
 
             self.chat_dock.show_inline_can_tx_confirm(request, _on_decided)
             loop.exec()
-            return (
-                result_box[0]
-                if result_box
-                else CanTxApprovalDecision("deny", "Cancelled")
-            )
+            return result_box[0] if result_box else CanTxApprovalDecision("deny", "Cancelled")
         dlg = CanTxConfirmDialog(request, parent=self.window)
         dlg.exec()
         return dlg.decision()
 
-    def attach_to_chat(
-        self, attachment: UiAttachment, *, show_dock: bool = True
-    ) -> bool:
+    def attach_to_chat(self, attachment: UiAttachment, *, show_dock: bool = True) -> bool:
         """Attach a UiAttachment chip to the AI Chat composer and reveal the dock."""
         if show_dock and not self.window.dock_host.is_dock_visible(AGENT_DOCK_ID):
-            self.window.dock_host.set_dock_visible(AGENT_DOCK_ID, True)
+            self.window.dock_host.set_dock_visible(AGENT_DOCK_ID, visible=True)
             self._refresh_chrome()
         added = self.chat_dock.add_attachment(attachment)
         if added:
@@ -246,11 +246,11 @@ class AgentWorkbenchPlugin:
 
     def toggle_chat_dock(self) -> None:
         visible = self.window.dock_host.is_dock_visible(AGENT_DOCK_ID)
-        self.window.dock_host.set_dock_visible(AGENT_DOCK_ID, not visible)
+        self.window.dock_host.set_dock_visible(AGENT_DOCK_ID, visible=not visible)
         self._refresh_chrome()
 
     def _hide_chat_dock(self) -> None:
-        self.window.dock_host.set_dock_visible(AGENT_DOCK_ID, False)
+        self.window.dock_host.set_dock_visible(AGENT_DOCK_ID, visible=False)
         self._refresh_chrome()
 
     def toggle_element_picker(self) -> None:
@@ -258,7 +258,9 @@ class AgentWorkbenchPlugin:
             self.element_picker.stop(emit_cancel=True)
         else:
             self.element_picker.start()
-            self.window.toasts.push("Pick Element active: click any dashboard element (Esc to cancel)")
+            self.window.toasts.push(
+                "Pick Element active: click any dashboard element (Esc to cancel)"
+            )
         self._refresh_chrome()
 
     def _on_element_picked(self, att: UiAttachment) -> None:
@@ -292,7 +294,7 @@ class AgentWorkbenchPlugin:
             self.window.toasts.push("Local MCP server stopped")
         else:
             url = self.start_server()
-            if url:
+            if url is not None and url != "":
                 self.window.toasts.push(f"Local MCP server listening on {url}")
 
     def toggle_auto_start(self) -> None:
@@ -362,8 +364,12 @@ class AgentWorkbenchPlugin:
         dlg.exec()
         self._refresh_chrome()
 
-    def _sync_menu_states(self, actions=None) -> None:
-        menu_actions = self.window._menu_actions if actions is None else actions
+    def _sync_menu_states(self, actions: Mapping[str, QAction] | None = None) -> None:
+        menu_actions: Mapping[str, QAction] = (
+            cast("Mapping[str, QAction]", getattr(self.window, "_menu_actions", {}))
+            if actions is None
+            else actions
+        )
         chat_act = menu_actions.get("agent.chat_dock")
         if chat_act is not None:
             chat_act.setChecked(self.window.dock_host.is_dock_visible(AGENT_DOCK_ID))
@@ -427,7 +433,9 @@ class AgentWorkbenchPlugin:
         self.chat_toggle_btn.style().unpolish(self.chat_toggle_btn)
         self.chat_toggle_btn.style().polish(self.chat_toggle_btn)
         self.chat_dock.refresh_engine_badge()
-        self.window._sync_menu_states(force=True)
+        sync_fn = getattr(self.window, "_sync_menu_states", None)
+        if callable(sync_fn):
+            sync_fn(force=True)
 
     def shutdown(self) -> None:
         self.element_picker.stop(emit_cancel=False)
@@ -436,10 +444,8 @@ class AgentWorkbenchPlugin:
         self.bridge.close()
         self.server.stop()
         if self._temp_dir is not None:
-            try:
+            with contextlib.suppress(OSError):
                 self._temp_dir.cleanup()
-            except OSError:
-                pass
             self._temp_dir = None
 
 
@@ -459,5 +465,5 @@ def install_agent_plugin(
         write_runtime_file=write_runtime_file,
         engine_factory=engine_factory,
     )
-    window.agent_plugin = plugin  # type: ignore[attr-defined]
+    window.__dict__["agent_plugin"] = plugin
     return plugin

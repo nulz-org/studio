@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Callable, Sequence
+import logging
+from collections.abc import Callable, Sequence
+from typing import TYPE_CHECKING
 
 from PySide6.QtWidgets import (
     QDialog,
@@ -15,7 +17,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from nulz.controller import DashboardController
+if TYPE_CHECKING:
+    from nulz.controller import DashboardController
+
+logger = logging.getLogger(__name__)
 
 ProtocolInfoContributor = Callable[[], tuple[Sequence[tuple[str, str]], str]]
 
@@ -23,7 +28,7 @@ ProtocolInfoContributor = Callable[[], tuple[Sequence[tuple[str, str]], str]]
 class ProtocolInfoDialog(QDialog):
     """Display generic transport/link diagnostics plus plugin-contributed protocol fields."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         controller: DashboardController,
         *,
@@ -38,7 +43,7 @@ class ProtocolInfoDialog(QDialog):
         self.controller = controller
         self._channel = channel
         self._ack = ack
-        self._bitrate = int(bitrate) if bitrate and int(bitrate) > 0 else None
+        self._bitrate = int(bitrate) if bitrate is not None and int(bitrate) > 0 else None
         self._on_open_settings = on_open_settings
         self._plugin_contributors = tuple(plugin_contributors)
         self.setWindowTitle("Protocol & Schema Info")
@@ -49,8 +54,9 @@ class ProtocolInfoDialog(QDialog):
 
         self.table = QTableWidget(0, 2, self)
         self.table.setHorizontalHeaderLabels(["Field", "Value"])
-        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        hdr = self.table.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.table.verticalHeader().setVisible(False)
         root.addWidget(self.table, 1)
@@ -62,7 +68,9 @@ class ProtocolInfoDialog(QDialog):
 
         box = QDialogButtonBox(QDialogButtonBox.StandardButton.Close, self)
         if on_open_settings is not None:
-            settings_btn = box.addButton("Connection Settings...", QDialogButtonBox.ButtonRole.ActionRole)
+            settings_btn = box.addButton(
+                "Connection Settings...", QDialogButtonBox.ButtonRole.ActionRole
+            )
             settings_btn.clicked.connect(self._open_settings)
         box.rejected.connect(self.accept)
         root.addWidget(box)
@@ -93,6 +101,7 @@ class ProtocolInfoDialog(QDialog):
             try:
                 extra_rows, extra_note = contributor()
             except Exception:
+                logger.debug("Protocol info contributor failed", exc_info=True)
                 continue
             plugin_rows.extend((str(k), str(v)) for k, v in extra_rows)
             if extra_note:
@@ -117,7 +126,11 @@ class ProtocolInfoDialog(QDialog):
                 ("Live frame rate", f"{stats.telemetry_frame_hz:.1f} Hz"),
                 (
                     "Link diagnostics",
-                    f"errors {stats.error_frames} \u00b7 malformed {stats.malformed_frames} \u00b7 drops {ctrl.source_drops}",
+                    (
+                        f"errors {stats.error_frames} \u00b7 "
+                        f"malformed {stats.malformed_frames} \u00b7 "
+                        f"drops {ctrl.source_drops}"
+                    ),
                 ),
                 ("Last control status", ctrl.control_status),
             ]
@@ -129,5 +142,8 @@ class ProtocolInfoDialog(QDialog):
         self.note_label.setText(
             " ".join(notes)
             if notes
-            else "Transport and link diagnostics from the active adapter. Protocol plugins contribute additional protocol-specific fields when enabled."
+            else (
+                "Transport and link diagnostics from the active adapter. "
+                "Protocol plugins contribute additional protocol-specific fields when enabled."
+            )
         )

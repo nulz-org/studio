@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from typing import Callable
+from typing import TYPE_CHECKING
 
+from PySide6.QtCore import QSignalBlocker
 from PySide6.QtWidgets import (
-    QApplication,
     QComboBox,
     QDialog,
     QDialogButtonBox,
@@ -29,8 +29,13 @@ from nulz.mcp.connect_snippets import (
     effective_transport,
     snippet_filename,
 )
-from nulz.mcp.server import DashboardMcpServer
+from nulz.qt_ui.agent._helpers import opt_clipboard
 from nulz.qt_ui.theme import MONO_CSS
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from nulz.mcp.server import DashboardMcpServer
 
 
 class ExternalAgentDialog(QDialog):
@@ -61,7 +66,11 @@ class ExternalAgentDialog(QDialog):
         intro.setWordWrap(True)
         root.addWidget(intro)
 
-        # Server status row
+        self._build_status_and_pickers(root)
+        self._build_snippet_and_footer(root)
+        self.refresh()
+
+    def _build_status_and_pickers(self, root: QVBoxLayout) -> None:
         status_row = QHBoxLayout()
         self.status_label = QLabel()
         self.status_label.setStyleSheet(f"font-family: {MONO_CSS}; font-weight: 600;")
@@ -72,7 +81,6 @@ class ExternalAgentDialog(QDialog):
         status_row.addWidget(self.toggle_btn)
         root.addLayout(status_row)
 
-        # Client / mode / transport selectors
         picker_row = QHBoxLayout()
         picker_row.setSpacing(8)
 
@@ -98,7 +106,7 @@ class ExternalAgentDialog(QDialog):
         picker_row.addWidget(self.transport_combo)
         root.addLayout(picker_row)
 
-        # Target file / command caption + copy button
+    def _build_snippet_and_footer(self, root: QVBoxLayout) -> None:
         snippet_head = QHBoxLayout()
         self.filename_label = QLabel()
         self.filename_label.setStyleSheet(f"font-family: {MONO_CSS};")
@@ -122,7 +130,6 @@ class ExternalAgentDialog(QDialog):
         self.hint_label.setProperty("role", "muted")
         root.addWidget(self.hint_label)
 
-        # Token & native QDialogButtonBox footer
         box = QDialogButtonBox(QDialogButtonBox.StandardButton.Close, self)
         self.copy_token_btn = box.addButton("Copy Token", QDialogButtonBox.ButtonRole.ActionRole)
         self.copy_token_btn.clicked.connect(self._copy_token)
@@ -131,16 +138,18 @@ class ExternalAgentDialog(QDialog):
         box.rejected.connect(self.accept)
         root.addWidget(box)
 
-        self.refresh()
-
     def selected_client(self) -> AgentClient:
-        return self.client_combo.currentData()
+        raw = str(self.client_combo.currentData() or "")
+        for cid in AGENT_CLIENTS:
+            if cid == raw:
+                return cid
+        return AGENT_CLIENTS[0]
 
     def selected_mode(self) -> ClientMode:
-        return self.mode_combo.currentData()
+        return "desktop" if self.mode_combo.currentData() == "desktop" else "cli"
 
     def selected_transport(self) -> McpTransport:
-        return self.transport_combo.currentData()
+        return "stdio" if self.transport_combo.currentData() == "stdio" else "http"
 
     def refresh(self) -> None:
         running = self.server.running
@@ -160,9 +169,8 @@ class ExternalAgentDialog(QDialog):
         if is_claude_desktop:
             stdio_idx = self.transport_combo.findData("stdio")
             if stdio_idx >= 0 and self.transport_combo.currentIndex() != stdio_idx:
-                self.transport_combo.blockSignals(True)
-                self.transport_combo.setCurrentIndex(stdio_idx)
-                self.transport_combo.blockSignals(False)
+                with QSignalBlocker(self.transport_combo):
+                    self.transport_combo.setCurrentIndex(stdio_idx)
 
         self.filename_label.setText(f"Target: {snippet_filename(client, mode)}")
         snippet = build_connect_snippet(
@@ -176,13 +184,13 @@ class ExternalAgentDialog(QDialog):
         self.hint_label.setText(client_hint(client, mode, transport))
 
     def _copy_snippet(self) -> None:
-        clipboard = QApplication.clipboard()
+        clipboard = opt_clipboard()
         if clipboard is not None:
             clipboard.setText(self.snippet_view.toPlainText())
         self.copy_snippet_btn.setText("Copied")
 
     def _copy_token(self) -> None:
-        clipboard = QApplication.clipboard()
+        clipboard = opt_clipboard()
         if clipboard is not None:
             clipboard.setText(self.server.auth.token)
         self.copy_token_btn.setText("Token Copied")
@@ -190,11 +198,10 @@ class ExternalAgentDialog(QDialog):
     def _handle_toggle_server(self) -> None:
         if self._on_toggle_server is not None:
             self._on_toggle_server()
+        elif self.server.running:
+            self.server.stop()
         else:
-            if self.server.running:
-                self.server.stop()
-            else:
-                self.server.start()
+            self.server.start()
         self.refresh()
 
     def _handle_rotate_token(self) -> None:

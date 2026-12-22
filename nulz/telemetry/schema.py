@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from nulz_telemetry.schema import (
+    TELEMETRY_DEF_SCHEMA,
     ControlSpec,
     DerivedChannelDef,
     FrameDef,
@@ -10,7 +11,6 @@ from nulz_telemetry.schema import (
     PollSignalDef,
     SignalDef,
     SignalPlacement,
-    TELEMETRY_DEF_SCHEMA,
     TelemetryDef,
     TelemetryDefError,
     TelemetryFrameDecoder,
@@ -23,6 +23,7 @@ from nulz_telemetry.schema import (
 )
 
 __all__ = [
+    "TELEMETRY_DEF_SCHEMA",
     "ControlSpec",
     "DerivedChannelDef",
     "FrameDef",
@@ -30,7 +31,6 @@ __all__ = [
     "PollSignalDef",
     "SignalDef",
     "SignalPlacement",
-    "TELEMETRY_DEF_SCHEMA",
     "TelemetryDef",
     "TelemetryDefError",
     "TelemetryFrameDecoder",

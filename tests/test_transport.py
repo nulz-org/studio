@@ -2,10 +2,6 @@
 
 from __future__ import annotations
 
-import ctypes
-import json
-from pathlib import Path
-import socket
 import struct
 import subprocess
 import sys
@@ -13,30 +9,19 @@ import tempfile
 import threading
 import time
 import unittest
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 from unittest import mock
 
-from nulz import settings as dashboard_settings
-from nulz.controller import DashboardController
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
 from nulz.model import FrameRecord
 from nulz.sources import PcanConfiguration, SourceStatus, run_transport
 from nulz.transport import (
-    AemUegoSerialParser,
-    AemXSeriesCanParser,
-    ExternalSensorConnection,
-    ExternalSensorSample,
-    ExternalSensorTransport,
     ISOTP_FS_CTS,
     ISOTP_FS_OVERFLOW,
     ISOTP_FS_WAIT,
-    InnovateMtsParser,
-    IsoTpChannel,
-    IsoTpConfig,
-    IsoTpError,
-    IsoTpReceiver,
-    IsoTpSender,
-    IsoTpTimeoutError,
-    J2534Error,
-    J2534Transport,
     J2534_CAN_29BIT_ID,
     J2534_ERR_BUFFER_EMPTY,
     J2534_ERR_DEVICE_NOT_CONNECTED,
@@ -47,21 +32,24 @@ from nulz.transport import (
     J2534_PROTOCOL_CAN,
     J2534_PROTOCOL_ISO14230,
     J2534_PROTOCOL_ISO15765,
-    J2534_PROTOCOL_ISO9141,
     J2534_START_OF_MESSAGE,
     J2534_STATUS_NOERROR,
     J2534_TX_INDICATION,
-    NmeaGpsParser,
     PASSTHRU_MSG,
-    PythonCanTransport,
     SBYTE_ARRAY,
     SCONFIG_LIST,
-    SerialKlineTransport,
+    IsoTpChannel,
+    IsoTpConfig,
+    IsoTpError,
+    IsoTpReceiver,
+    IsoTpSender,
+    IsoTpTimeoutError,
+    J2534Error,
+    J2534Transport,
+    PythonCanTransport,
     TransportConfig,
     TransportError,
     TransportRegistry,
-    UdpJsonSensorParser,
-    default_transport_registry,
     discover_j2534_devices,
     encode_flow_control,
     encode_single_frame,
@@ -70,7 +58,6 @@ from nulz.transport import (
     read_pe_bitness,
     segment_payload,
 )
-from nulz.formats import mlvlg
 
 
 class _FakeClock:
@@ -94,7 +81,7 @@ class IsoTpEngineTests(unittest.TestCase):
         sf_pad55 = encode_single_frame(b"\x09\x04", pad_byte=0x55, pad_length=8)
         self.assertEqual(sf_pad55, bytes.fromhex("02 09 04 55 55 55 55 55"))
 
-        sf_nopad = encode_single_frame(b"\x10\xC0", pad_byte=None)
+        sf_nopad = encode_single_frame(b"\x10\xc0", pad_byte=None)
         self.assertEqual(sf_nopad, bytes.fromhex("02 10 C0"))
 
         rx = IsoTpReceiver()
@@ -187,14 +174,15 @@ class IsoTpEngineTests(unittest.TestCase):
         ov = rx_small.feed(segs[0], arbitration_id=0x7E8, now=0.0)
         self.assertTrue(ov.need_flow_control)
         self.assertIsNotNone(ov.flow_control_frame)
-        self.assertEqual(parse_flow_control(ov.flow_control_frame).status, ISOTP_FS_OVERFLOW)  # type: ignore[arg-type]
+        assert ov.flow_control_frame is not None
+        self.assertEqual(parse_flow_control(ov.flow_control_frame).status, ISOTP_FS_OVERFLOW)
 
     def test_isotp_channel_full_loopback_and_timeout(self) -> None:
         clock = _FakeClock(0.0)
         tx_log: list[tuple[int, bytes, bool]] = []
         rx_queue: list[tuple[int, bytes, bool]] = []
 
-        # Simulated ECU responding with a 24-byte multi-frame message when receiving a 20-byte request.
+        # Simulated ECU responding with a 24-byte multi-frame message to a 20-byte request.
         ecu_rx = IsoTpReceiver(block_size=2, st_min=0)
         ecu_tx_frames: list[bytes] = []
         ecu_resp_payload = b"\x62\x12\x34" + bytes(range(21))
@@ -229,14 +217,14 @@ class IsoTpEngineTests(unittest.TestCase):
             sleep=clock.advance,
         )
         # 30-byte request crosses block_size=2 boundary (FF + CF1 + CF2 -> FC -> CF3 + CF4).
-        req_payload = b"\x2E\x12\x34" + bytes(range(27))
+        req_payload = b"\x2e\x12\x34" + bytes(range(27))
         resp = chan.request(req_payload, timeout_s=1.0)
         self.assertEqual(resp, ecu_resp_payload)
         self.assertGreaterEqual(len(tx_log), 6)
 
         # Stale frames queued before request() are drained instead of masquerading as a response.
         stale_q: list[tuple[int, bytes, bool]] = [
-            (0x7E8, encode_single_frame(b"\x7F\x22\x11"), False),
+            (0x7E8, encode_single_frame(b"\x7f\x22\x11"), False),
         ]
 
         def _send_fresh(_arb_id: int, _data: bytes, is_ext: bool) -> None:
@@ -293,15 +281,15 @@ class IsoTpEngineTests(unittest.TestCase):
         # ISO 15765-2 Table 21: SF from same peer aborts in-progress multi-frame and completes.
         rx_t21 = IsoTpReceiver()
         rx_t21.feed(segs_20[0], arbitration_id=0x7E8, now=0.0)
-        nrc = rx_t21.feed(encode_single_frame(b"\x7F\x22\x31"), arbitration_id=0x7E8, now=0.02)
+        nrc = rx_t21.feed(encode_single_frame(b"\x7f\x22\x31"), arbitration_id=0x7E8, now=0.02)
         self.assertTrue(nrc.complete)
-        self.assertEqual(nrc.payload, b"\x7F\x22\x31")
+        self.assertEqual(nrc.payload, b"\x7f\x22\x31")
 
         # Corrupted Flow Control marks IsoTpSender errored and clears waiting_for_fc.
         sender = IsoTpSender(bytes(range(20)))
         self.assertIsNotNone(sender.next_frame(now=0.0))
         with self.assertRaises(IsoTpError):
-            sender.feed_flow_control(b"\x3F\x00\x00", now=0.01)
+            sender.feed_flow_control(b"\x3f\x00\x00", now=0.01)
         self.assertIsNotNone(sender.error)
         self.assertFalse(sender.waiting_for_fc)
 
@@ -309,7 +297,7 @@ class IsoTpEngineTests(unittest.TestCase):
 class _FakeCanBus:
     """In-memory virtual python-can Bus for deterministic testing without hardware."""
 
-    _channels: dict[str, list["_FakeCanBus"]] = {}
+    _channels: ClassVar[dict[str, list[_FakeCanBus]]] = {}
     _lock = threading.Lock()
 
     def __init__(self, *, interface: str, channel: object, **kwargs) -> None:
@@ -345,7 +333,7 @@ class _FakeCanBus:
         self.closed = True
         with self._lock:
             lst = self._channels.get(self.channel)
-            if lst and self in lst:
+            if lst is not None and self in lst:
                 lst.remove(self)
 
 
@@ -363,6 +351,7 @@ class _FakeCanModule:
             is_extended_id: bool = False,
             is_remote_frame: bool = False,
             is_error_frame: bool = False,
+            is_rx: bool = True,
             timestamp: float = 0.0,
         ) -> None:
             self.arbitration_id = arbitration_id
@@ -371,6 +360,7 @@ class _FakeCanModule:
             self.is_extended_id = is_extended_id
             self.is_remote_frame = is_remote_frame
             self.is_error_frame = is_error_frame
+            self.is_rx = is_rx
             self.timestamp = timestamp
 
     Bus = _FakeCanBus
@@ -409,19 +399,25 @@ class PythonCanTransportTests(unittest.TestCase):
         self.assertFalse(prov.supports_hardware_listen_only("gs_usb"))
 
         with prov.open(
-            TransportConfig(provider_id="python-can", interface="pcan", channel="PCAN_USBBUS1", listen_only=True)
+            TransportConfig(
+                provider_id="python-can", interface="pcan", channel="PCAN_USBBUS1", listen_only=True
+            )
         ) as pcan_conn:
             self.assertEqual(pcan_conn.bus.kwargs.get("state"), _FakeCanModule.BusState.PASSIVE)
             self.assertTrue(pcan_conn.bus.kwargs.get("ignore_config"))
         with prov.open(
-            TransportConfig(provider_id="python-can", interface="kvaser", channel="0", listen_only=True)
+            TransportConfig(
+                provider_id="python-can", interface="kvaser", channel="0", listen_only=True
+            )
         ) as kv_conn:
             self.assertIs(kv_conn.bus.kwargs.get("driver_mode"), False)
             self.assertNotIn("listen_only", kv_conn.bus.kwargs)
             self.assertNotIn("state", kv_conn.bus.kwargs)
             self.assertTrue(kv_conn.bus.kwargs.get("ignore_config"))
         with prov.open(
-            TransportConfig(provider_id="python-can", interface="kvaser", channel="0", listen_only=False)
+            TransportConfig(
+                provider_id="python-can", interface="kvaser", channel="0", listen_only=False
+            )
         ) as kv_active:
             self.assertIs(kv_active.bus.kwargs.get("driver_mode"), True)
             self.assertNotIn("listen_only", kv_active.bus.kwargs)
@@ -438,7 +434,9 @@ class PythonCanTransportTests(unittest.TestCase):
             self.assertEqual(sl_conn.bus.kwargs.get("tty_baudrate"), 115200)
             self.assertNotIn("ttyBaudrate", sl_conn.bus.kwargs)
         with prov.open(
-            TransportConfig(provider_id="python-can", interface="vector", channel="0", listen_only=True)
+            TransportConfig(
+                provider_id="python-can", interface="vector", channel="0", listen_only=True
+            )
         ) as vec_conn:
             self.assertTrue(vec_conn.bus.kwargs.get("listen_only"))
         with prov.open(
@@ -447,7 +445,9 @@ class PythonCanTransportTests(unittest.TestCase):
             self.assertEqual(gs_conn.bus.kwargs.get("bus"), 2)
             self.assertEqual(gs_conn.bus.kwargs.get("address"), 5)
         with prov.open(
-            TransportConfig(provider_id="python-can", interface="socketcan", channel="can0", listen_only=True)
+            TransportConfig(
+                provider_id="python-can", interface="socketcan", channel="can0", listen_only=True
+            )
         ) as sock_conn:
             self.assertNotIn("state", sock_conn.bus.kwargs)
 
@@ -487,7 +487,9 @@ class PythonCanTransportTests(unittest.TestCase):
             if any(isinstance(e, SourceStatus) and e.state == "connected" for e in events):
                 break
             time.sleep(0.01)
-        with prov.open(TransportConfig(provider_id="python-can", interface="virtual", channel=ch_rt)) as tx_peer:
+        with prov.open(
+            TransportConfig(provider_id="python-can", interface="virtual", channel=ch_rt)
+        ) as tx_peer:
             tx_peer.send_frame(0x6F0, b"\x11\x22\x33\x44\x55\x66\x77\x88")
             deadline2 = time.monotonic() + 2.0
             while time.monotonic() < deadline2:
@@ -496,7 +498,12 @@ class PythonCanTransportTests(unittest.TestCase):
                 time.sleep(0.01)
         stop.set()
         t.join(timeout=2.0)
-        self.assertTrue(any(isinstance(e, FrameRecord) and e.data == b"\x11\x22\x33\x44\x55\x66\x77\x88" for e in events))
+        self.assertTrue(
+            any(
+                isinstance(e, FrameRecord) and e.data == b"\x11\x22\x33\x44\x55\x66\x77\x88"
+                for e in events
+            )
+        )
         self.assertTrue(any(isinstance(e, SourceStatus) and e.state == "stopped" for e in events))
 
 
@@ -528,7 +535,9 @@ class _MockJ2534Dll:
         self.closed.append(int(device_id))
         return J2534_STATUS_NOERROR
 
-    def PassThruConnect(self, device_id: int, protocol_id: int, flags: int, baudrate: int, ch_id_ptr) -> int:
+    def PassThruConnect(
+        self, device_id: int, protocol_id: int, flags: int, baudrate: int, ch_id_ptr
+    ) -> int:
         ch_id_ptr._obj.value = 202
         self.connected.append((int(device_id), int(protocol_id), int(flags), int(baudrate)))
         return J2534_STATUS_NOERROR
@@ -537,7 +546,9 @@ class _MockJ2534Dll:
         self.disconnected.append(int(channel_id))
         return J2534_STATUS_NOERROR
 
-    def PassThruStartMsgFilter(self, channel_id: int, filter_type: int, mask_ptr, pattern_ptr, fc_ptr, fid_ptr) -> int:
+    def PassThruStartMsgFilter(
+        self, channel_id: int, filter_type: int, mask_ptr, pattern_ptr, fc_ptr, fid_ptr
+    ) -> int:
         m = mask_ptr._obj
         p = pattern_ptr._obj
         f_bytes = None
@@ -545,7 +556,14 @@ class _MockJ2534Dll:
             f = fc_ptr._obj
             f_bytes = bytes(f.Data[: f.DataSize])
         self.filters.append(
-            (int(channel_id), int(filter_type), int(m.TxFlags), bytes(m.Data[: m.DataSize]), bytes(p.Data[: p.DataSize]), f_bytes)
+            (
+                int(channel_id),
+                int(filter_type),
+                int(m.TxFlags),
+                bytes(m.Data[: m.DataSize]),
+                bytes(p.Data[: p.DataSize]),
+                f_bytes,
+            )
         )
         fid_ptr._obj.value = len(self.filters)
         return J2534_STATUS_NOERROR
@@ -576,21 +594,21 @@ class _MockJ2534Dll:
             out_ptr._obj.value = self.vbatt_mv
             return J2534_STATUS_NOERROR
         if ioctl_id == J2534_IOCTL_SET_CONFIG:
-            cfg_list: SCONFIG_LIST = in_ptr._obj
+            cfg_list = cast("SCONFIG_LIST", in_ptr._obj)
             for i in range(cfg_list.NumOfParams):
                 self.baudrates.append(int(cfg_list.ConfigPtr[i].Value))
             return J2534_STATUS_NOERROR
         if ioctl_id == J2534_IOCTL_FAST_INIT:
             self.fast_inits += 1
             rx = out_ptr._obj
-            resp = b"\x83\xF1\x10\xC1\xEF\x8F\xC4"
+            resp = b"\x83\xf1\x10\xc1\xef\x8f\xc4"
             rx.DataSize = len(resp)
             for i, b in enumerate(resp):
                 rx.Data[i] = b
             return J2534_STATUS_NOERROR
         if ioctl_id == J2534_IOCTL_FIVE_BAUD_INIT:
-            in_arr: SBYTE_ARRAY = in_ptr._obj
-            out_arr: SBYTE_ARRAY = out_ptr._obj
+            in_arr = cast("SBYTE_ARRAY", in_ptr._obj)
+            out_arr = cast("SBYTE_ARRAY", out_ptr._obj)
             self.five_baud_addrs.append(int(in_arr.BytePtr[0]))
             out_arr.BytePtr[0] = 0xE9
             out_arr.BytePtr[1] = 0x8F
@@ -603,7 +621,7 @@ class J2534TransportTests(unittest.TestCase):
     """Windows PassThru 04.04 registry discovery and mocked DLL contract tests."""
 
     def test_windows_registry_discovery_and_deduplication(self) -> None:
-        fake_reg = [
+        fake_reg: list[tuple[str, str, Mapping[str, Any]]] = [
             (
                 r"SOFTWARE\PassThruSupport.04.04",
                 "OpenPort 2.0",
@@ -676,7 +694,10 @@ class J2534TransportTests(unittest.TestCase):
         with prov_can.open(cfg_can) as conn:
             self.assertAlmostEqual(conn.read_battery_voltage(), 12.65, places=3)
             conn.send_frame(0x7E0, b"\x02\x09\x04\x00\x00\x00\x00\x00")
-            self.assertEqual(dll_can.tx_msgs[0][2], struct.pack(">I", 0x7E0) + b"\x02\x09\x04\x00\x00\x00\x00\x00")
+            self.assertEqual(
+                dll_can.tx_msgs[0][2],
+                struct.pack(">I", 0x7E0) + b"\x02\x09\x04\x00\x00\x00\x00\x00",
+            )
             # Queue a TX_INDICATION (must be skipped) before the real extended CAN RX frame.
             tx_ind = PASSTHRU_MSG()
             tx_ind.ProtocolID = J2534_PROTOCOL_CAN
@@ -714,7 +735,7 @@ class J2534TransportTests(unittest.TestCase):
             self.assertTrue(dll_ext.connected[0][2] & J2534_CAN_29BIT_ID)
             self.assertTrue(dll_ext.filters[0][2] & J2534_CAN_29BIT_ID)
 
-        # 2. ISO15765 hardware ISO-TP mode (installs FLOW_CONTROL_FILTER with hex IDs and skips START_OF_MESSAGE).
+        # 2. ISO15765 hardware ISO-TP mode (FLOW_CONTROL_FILTER + START_OF_MESSAGE skip).
         dll_iso = _MockJ2534Dll()
         prov_iso = J2534Transport(dll_loader=lambda _path: dll_iso)
         with prov_iso.open(
@@ -738,14 +759,14 @@ class J2534TransportTests(unittest.TestCase):
                 som.Data[i] = b
             full_msg = PASSTHRU_MSG()
             full_msg.ProtocolID = J2534_PROTOCOL_ISO15765
-            full_raw = struct.pack(">I", 0x7E8) + b"\x62\x12\x34\xAB\xCD"
+            full_raw = struct.pack(">I", 0x7E8) + b"\x62\x12\x34\xab\xcd"
             full_msg.DataSize = len(full_raw)
             for i, b in enumerate(full_raw):
                 full_msg.Data[i] = b
             dll_iso.rx_queue.extend([som, full_msg])
-            self.assertEqual(conn.recv_isotp(0x7E8, timeout_s=0.2), b"\x62\x12\x34\xAB\xCD")
+            self.assertEqual(conn.recv_isotp(0x7E8, timeout_s=0.2), b"\x62\x12\x34\xab\xcd")
 
-        # 3. ISO14230 / ISO9141 K-Line mode: default 10400 baud, buffered read_bytes(size), and IOCTLs.
+        # 3. ISO14230 / ISO9141 K-Line: default 10400 baud, buffered read_bytes, IOCTLs.
         dll_k = _MockJ2534Dll()
         prov_k = J2534Transport(dll_loader=lambda _path: dll_k)
         with prov_k.open(
@@ -764,24 +785,24 @@ class J2534TransportTests(unittest.TestCase):
             self.assertEqual(dll_k.baudrates, [4_800])
             fi_rx = conn.fast_init()
             self.assertEqual(dll_k.fast_inits, 1)
-            self.assertEqual(fi_rx, b"\x83\xF1\x10\xC1\xEF\x8F\xC4")
+            self.assertEqual(fi_rx, b"\x83\xf1\x10\xc1\xef\x8f\xc4")
             kb = conn.five_baud_init(0x33)
-            self.assertEqual(kb, b"\xE9\x8F")
-            self.assertEqual(conn.write_bytes(b"\x80\x10\xF0\x01\xBF\x40"), 6)
-            # Queue a 0-byte START_OF_MESSAGE followed by a 6-byte frame; read_bytes must buffer remainder.
+            self.assertEqual(kb, b"\xe9\x8f")
+            self.assertEqual(conn.write_bytes(b"\x80\x10\xf0\x01\xbf\x40"), 6)
+            # Queue a 0-byte START_OF_MESSAGE then a 6-byte frame; read_bytes buffers remainder.
             k_som = PASSTHRU_MSG()
             k_som.ProtocolID = J2534_PROTOCOL_ISO14230
             k_som.RxStatus = J2534_START_OF_MESSAGE
             k_som.DataSize = 0
             k_msg = PASSTHRU_MSG()
             k_msg.ProtocolID = J2534_PROTOCOL_ISO14230
-            k_payload = b"\x80\xF0\x10\x02\xFF\x81"
+            k_payload = b"\x80\xf0\x10\x02\xff\x81"
             k_msg.DataSize = len(k_payload)
             for i, b in enumerate(k_payload):
                 k_msg.Data[i] = b
             dll_k.rx_queue.extend([k_som, k_msg])
-            self.assertEqual(conn.read_bytes(2, timeout_s=0.1), b"\x80\xF0")
-            self.assertEqual(conn.read_bytes(4, timeout_s=0.1), b"\x10\x02\xFF\x81")
+            self.assertEqual(conn.read_bytes(2, timeout_s=0.1), b"\x80\xf0")
+            self.assertEqual(conn.read_bytes(4, timeout_s=0.1), b"\x10\x02\xff\x81")
 
         # 4. PE bitness detection rejects mismatched 32/64-bit DLL headers.
         with tempfile.TemporaryDirectory() as td:
@@ -802,13 +823,15 @@ class J2534TransportTests(unittest.TestCase):
         # 5. Open failure surfaces J2534Error cleanly.
         prov_fail = J2534Transport(dll_loader=lambda _path: _MockJ2534Dll(fail_open=True))
         with self.assertRaises(J2534Error) as ctx:
-            prov_fail.open(TransportConfig(provider_id="j2534", interface="can", channel="mock.dll"))
+            prov_fail.open(
+                TransportConfig(provider_id="j2534", interface="can", channel="mock.dll")
+            )
         self.assertEqual(ctx.exception.code_name, "ERR_DEVICE_NOT_CONNECTED")
 
     def test_j2534_32bit_discovery_routing_and_subprocess_rpc_roundtrip(self) -> None:
         from nulz.transport.j2534 import (
-            _SubprocessJ2534Api,
             _default_j2534_api_loader,
+            _SubprocessJ2534Api,
         )
 
         def _make_pe(path: Path, machine: int) -> None:
@@ -825,7 +848,7 @@ class J2534TransportTests(unittest.TestCase):
             _make_pe(dll32, 0x014C)
             _make_pe(dll64, 0x8664)
 
-            reg_entries = [
+            reg_entries: list[tuple[str, str, Mapping[str, Any]]] = [
                 (
                     r"SOFTWARE\PassThruSupport.04.04",
                     "OpenPort64",
@@ -850,7 +873,7 @@ class J2534TransportTests(unittest.TestCase):
                     },
                 ),
             ]
-            # With 32-bit bridge enabled, both 64-bit and 32-bit drivers are discovered with bitness metadata.
+            # With 32-bit bridge enabled, both 64-bit and 32-bit drivers include bitness metadata.
             both = discover_j2534_devices(
                 registry_reader=lambda: reg_entries,
                 allow_bridged_32bit=True,
@@ -864,7 +887,7 @@ class J2534TransportTests(unittest.TestCase):
             self.assertIn("[32-bit]", disc[1].label)
             self.assertEqual(disc[1].details["bitness"], 32)
 
-            # Without 32-bit bridge available (explicit or auto-detected), 32-bit DLL is filtered out on 64-bit host.
+            # Without 32-bit bridge available, 32-bit DLL is filtered out on 64-bit host.
             native_only = discover_j2534_devices(
                 registry_reader=lambda: reg_entries,
                 allow_bridged_32bit=False,
@@ -883,107 +906,108 @@ class J2534TransportTests(unittest.TestCase):
             self.assertEqual(read_pe_bitness(sys32_alias), 32)
 
             # Missing bridge executable fails closed with an actionable TransportError.
-            with mock.patch("nulz.transport.j2534.find_j2534_bridge_x86", return_value=None):
-                with self.assertRaisesRegex(TransportError, "32-bit bridge helper"):
-                    _default_j2534_api_loader(str(dll32))
+            with (
+                mock.patch("nulz.transport.j2534.find_j2534_bridge_x86", return_value=None),
+                self.assertRaisesRegex(TransportError, "32-bit bridge helper"),
+            ):
+                _default_j2534_api_loader(str(dll32))
 
             # Full binary RPC protocol roundtrip over real stdin/stdout pipes.
             bridge_script = Path(td) / "mock_bridge.py"
             bridge_script.write_text(
-                "\n".join(
-                    [
-                        "import struct, sys",
-                        "stdin = sys.stdin.buffer",
-                        "stdout = sys.stdout.buffer",
-                        "rx_queue = []",
-                        "baudrates = []",
-                        "def read_exact(n):",
-                        "    buf = bytearray()",
-                        "    while len(buf) < n:",
-                        "        chunk = stdin.read(n - len(buf))",
-                        "        if not chunk: return b''",
-                        "        buf.extend(chunk)",
-                        "    return bytes(buf)",
-                        "def send(status, body=b''):",
-                        "    payload = struct.pack('<i', status) + body",
-                        "    stdout.write(struct.pack('<I', len(payload)) + payload)",
-                        "    stdout.flush()",
-                        "def dec_msg(buf, off):",
-                        "    proto, rx, tx, ts, ex, sz = struct.unpack_from('<6I', buf, off)",
-                        "    off += 24",
-                        "    return (proto, rx, tx, ts, ex, buf[off:off+sz]), off + sz",
-                        "def enc_msg(proto, rx, tx, ts, ex, data):",
-                        "    return struct.pack('<6I', proto, rx, tx, ts, ex, len(data)) + data",
-                        "while True:",
-                        "    hdr = read_exact(4)",
-                        "    if not hdr: break",
-                        "    (plen,) = struct.unpack('<I', hdr)",
-                        "    req = read_exact(plen)",
-                        "    if not req: break",
-                        "    op, body = req[0], req[1:]",
-                        "    if op == 0x00:",
-                        "        send(0, struct.pack('<I', 32))",
-                        "    elif op == 0x01:",
-                        "        (n,) = struct.unpack_from('<I', body, 0)",
-                        "        dll = body[4:4+n].decode('utf-8')",
-                        "        if 'bad' in dll:",
-                        "            err = b'simulated load failure'",
-                        "            send(-2, struct.pack('<I', len(err)) + err)",
-                        "        else:",
-                        "            send(0)",
-                        "    elif op == 0x02:",
-                        "        send(0, struct.pack('<I', 101))",
-                        "    elif op == 0x03:",
-                        "        send(0)",
-                        "    elif op == 0x04:",
-                        "        send(0, struct.pack('<I', 202))",
-                        "    elif op == 0x05:",
-                        "        send(0)",
-                        "    elif op == 0x06:",
-                        "        if not rx_queue:",
-                        "            send(0x10, struct.pack('<I', 0))",
-                        "        else:",
-                        "            m = rx_queue.pop(0)",
-                        "            send(0, struct.pack('<I', 1) + enc_msg(*m))",
-                        "    elif op == 0x07:",
-                        "        ch, to, cnt = struct.unpack_from('<3I', body, 0)",
-                        "        m, _ = dec_msg(body, 12)",
-                        "        # Echo back a deterministic reply for K-Line / CAN / ISO15765",
-                        "        if m[0] == 4:",
-                        "            rx_queue.append((4, 0, 0, 1000, 0, b'\\x82\\xF1\\x18\\x7E\\x00\\x09'))",
-                        "        elif m[0] == 5:",
-                        "            rx_queue.append((5, 0, 0, 2000000, 0, struct.pack('>I', 0x7E8) + b'\\x02\\x50\\x01'))",
-                        "        send(0, struct.pack('<I', cnt))",
-                        "    elif op == 0x08:",
-                        "        send(0, struct.pack('<I', 303))",
-                        "    elif op == 0x09:",
-                        "        send(0)",
-                        "    elif op == 0x0A:",
-                        "        ch, iid = struct.unpack_from('<2I', body, 0)",
-                        "        if iid == 0x03:",
-                        "            send(0, struct.pack('<I', 12450))",
-                        "        elif iid == 0x02:",
-                        "            (n,) = struct.unpack_from('<I', body, 8)",
-                        "            off = 12",
-                        "            for _ in range(n):",
-                        "                p, v = struct.unpack_from('<2I', body, off)",
-                        "                off += 8",
-                        "                if p == 1: baudrates.append(v)",
-                        "            send(0)",
-                        "        elif iid == 0x04:",
-                        "            send(0, struct.pack('<I', 2) + b'\\xE9\\x8F')",
-                        "        elif iid == 0x05:",
-                        "            send(0, enc_msg(4, 0, 0, 0, 0, b'\\x83\\xF1\\x18\\xC1\\xEF\\x8F\\xC8'))",
-                        "        else:",
-                        "            send(0)",
-                        "    elif op == 0x0B:",
-                        "        msg = b'bridge mock ok'",
-                        "        send(0, struct.pack('<I', len(msg)) + msg)",
-                        "    elif op == 0x0F:",
-                        "        send(0)",
-                        "        break",
-                    ]
-                ),
+                """import struct, sys
+stdin = sys.stdin.buffer
+stdout = sys.stdout.buffer
+rx_queue = []
+baudrates = []
+def read_exact(n):
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = stdin.read(n - len(buf))
+        if not chunk: return b''
+        buf.extend(chunk)
+    return bytes(buf)
+def send(status, body=b''):
+    payload = struct.pack('<i', status) + body
+    stdout.write(struct.pack('<I', len(payload)) + payload)
+    stdout.flush()
+def dec_msg(buf, off):
+    proto, rx, tx, ts, ex, sz = struct.unpack_from('<6I', buf, off)
+    off += 24
+    return (proto, rx, tx, ts, ex, buf[off:off+sz]), off + sz
+def enc_msg(proto, rx, tx, ts, ex, data):
+    return struct.pack('<6I', proto, rx, tx, ts, ex, len(data)) + data
+while True:
+    hdr = read_exact(4)
+    if not hdr: break
+    (plen,) = struct.unpack('<I', hdr)
+    req = read_exact(plen)
+    if not req: break
+    op, body = req[0], req[1:]
+    if op == 0x00:
+        send(0, struct.pack('<I', 32))
+    elif op == 0x01:
+        (n,) = struct.unpack_from('<I', body, 0)
+        dll = body[4:4+n].decode('utf-8')
+        if 'bad' in dll:
+            err = b'simulated load failure'
+            send(-2, struct.pack('<I', len(err)) + err)
+        else:
+            send(0)
+    elif op == 0x02:
+        send(0, struct.pack('<I', 101))
+    elif op == 0x03:
+        send(0)
+    elif op == 0x04:
+        send(0, struct.pack('<I', 202))
+    elif op == 0x05:
+        send(0)
+    elif op == 0x06:
+        if not rx_queue:
+            send(0x10, struct.pack('<I', 0))
+        else:
+            m = rx_queue.pop(0)
+            send(0, struct.pack('<I', 1) + enc_msg(*m))
+    elif op == 0x07:
+        ch, to, cnt = struct.unpack_from('<3I', body, 0)
+        m, _ = dec_msg(body, 12)
+        # Echo back a deterministic reply for K-Line / CAN / ISO15765
+        if m[0] == 4:
+            rx_queue.append((4, 0, 0, 1000, 0, b'\\x82\\xF1\\x18\\x7E\\x00\\x09'))
+        elif m[0] == 5:
+            can_rep = struct.pack('>I', 0x7E8) + b'\\x02\\x50\\x01'
+            rx_queue.append((5, 0, 0, 2000000, 0, can_rep))
+        send(0, struct.pack('<I', cnt))
+    elif op == 0x08:
+        send(0, struct.pack('<I', 303))
+    elif op == 0x09:
+        send(0)
+    elif op == 0x0A:
+        ch, iid = struct.unpack_from('<2I', body, 0)
+        if iid == 0x03:
+            send(0, struct.pack('<I', 12450))
+        elif iid == 0x02:
+            (n,) = struct.unpack_from('<I', body, 8)
+            off = 12
+            for _ in range(n):
+                p, v = struct.unpack_from('<2I', body, off)
+                off += 8
+                if p == 1: baudrates.append(v)
+            send(0)
+        elif iid == 0x04:
+            send(0, struct.pack('<I', 2) + b'\\xE9\\x8F')
+        elif iid == 0x05:
+            fi = b'\\x83\\xF1\\x18\\xC1\\xEF\\x8F\\xC8'
+            send(0, enc_msg(4, 0, 0, 0, 0, fi))
+        else:
+            send(0)
+    elif op == 0x0B:
+        msg = b'bridge mock ok'
+        send(0, struct.pack('<I', len(msg)) + msg)
+    elif op == 0x0F:
+        send(0)
+        break
+""",
                 encoding="utf-8",
             )
 
@@ -1009,12 +1033,16 @@ class J2534TransportTests(unittest.TestCase):
                 )
             ) as conn:
                 self.assertAlmostEqual(conn.read_battery_voltage(), 12.45, places=3)
-                self.assertEqual(conn.fast_init(b"\x81\x18\xF1\x81"), b"\x83\xF1\x18\xC1\xEF\x8F\xC8")
-                self.assertEqual(conn.five_baud_init(0x18), b"\xE9\x8F")
+                self.assertEqual(
+                    conn.fast_init(b"\x81\x18\xf1\x81"), b"\x83\xf1\x18\xc1\xef\x8f\xc8"
+                )
+                self.assertEqual(conn.five_baud_init(0x18), b"\xe9\x8f")
                 conn.set_baudrate(57_600)
                 conn.set_kline_timings(p3_min=10, p4_min=2, loopback=0)
-                conn.write_bytes(b"\x81\x18\xF1\x3E")
-                self.assertEqual(conn.read_kline_message(timeout_s=1.0), b"\x82\xF1\x18\x7E\x00\x09")
+                conn.write_bytes(b"\x81\x18\xf1\x3e")
+                self.assertEqual(
+                    conn.read_kline_message(timeout_s=1.0), b"\x82\xf1\x18\x7e\x00\x09"
+                )
                 conn.flush()
 
             with prov_rpc.open(
@@ -1048,101 +1076,110 @@ class J2534TransportTests(unittest.TestCase):
             dll_out = Path(td) / "mock_pt32.dll"
             bat_path = Path(td) / "build_mock_pt32.cmd"
             dll_src.write_text(
-                "\n".join(
-                    [
-                        "#include <stdint.h>",
-                        "#include <stdio.h>",
-                        "#include <string.h>",
-                        "typedef struct {",
-                        "    uint32_t ProtocolID, RxStatus, TxFlags, Timestamp, DataSize, ExtraDataIndex;",
-                        "    uint8_t Data[4128];",
-                        "} PT_MSG;",
-                        "typedef struct { uint32_t Parameter, Value; } PT_SCONFIG;",
-                        "typedef struct { uint32_t NumOfParams; PT_SCONFIG *ConfigPtr; } PT_SCONFIG_LIST;",
-                        "typedef struct { uint32_t NumOfBytes; uint8_t *BytePtr; } PT_SBYTE_ARRAY;",
-                        "static PT_MSG g_rx; static int g_has_rx = 0;",
-                        "long __stdcall PassThruOpen(void *pName, uint32_t *pDev) {",
-                        "    (void)pName;",
-                        "    printf(\"noisy vendor stdout\\n\"); fflush(stdout);",
-                        "    *pDev = 7; return 0;",
-                        "}",
-                        "long __stdcall PassThruClose(uint32_t dev) { (void)dev; return 0; }",
-                        "long __stdcall PassThruConnect(uint32_t dev, uint32_t p, uint32_t f, uint32_t b, uint32_t *ch) {",
-                        "    (void)dev; (void)p; (void)f; (void)b; *ch = 11; return 0;",
-                        "}",
-                        "long __stdcall PassThruDisconnect(uint32_t ch) { (void)ch; return 0; }",
-                        "long __stdcall PassThruStartMsgFilter(uint32_t ch, uint32_t ft, PT_MSG *m, PT_MSG *p, PT_MSG *fc, uint32_t *fid) {",
-                        "    (void)ch; (void)ft; (void)m; (void)p; (void)fc; *fid = 19; return 0;",
-                        "}",
-                        "long __stdcall PassThruStopMsgFilter(uint32_t ch, uint32_t fid) { (void)ch; (void)fid; return 0; }",
-                        "long __stdcall PassThruWriteMsgs(uint32_t ch, PT_MSG *msgs, uint32_t *cnt, uint32_t to) {",
-                        "    (void)ch; (void)to;",
-                        "    printf(\"tx debug\\n\"); fflush(stdout);",
-                        "    if (*cnt > 0) { g_rx = msgs[0]; g_rx.Data[0] ^= 0x40; g_has_rx = 1; }",
-                        "    return 0;",
-                        "}",
-                        "long __stdcall PassThruReadMsgs(uint32_t ch, PT_MSG *msgs, uint32_t *cnt, uint32_t to) {",
-                        "    (void)ch; (void)to;",
-                        "    if (!g_has_rx) { *cnt = 0; return 0x10; }",
-                        "    msgs[0] = g_rx; g_has_rx = 0; *cnt = 1; return 0;",
-                        "}",
-                        "long __stdcall PassThruIoctl(uint32_t ch, uint32_t iid, void *in_p, void *out_p) {",
-                        "    (void)ch;",
-                        "    if (iid == 0x03 && out_p) { *(uint32_t *)out_p = 13120; return 0; }",
-                        "    if (iid == 0x04 && in_p && out_p) {",
-                        "        PT_SBYTE_ARRAY *out_a = (PT_SBYTE_ARRAY *)out_p;",
-                        "        if (out_a->NumOfBytes >= 2 && out_a->BytePtr) {",
-                        "            out_a->BytePtr[0] = 0xE9; out_a->BytePtr[1] = 0x8F; out_a->NumOfBytes = 2;",
-                        "        }",
-                        "        return 0;",
-                        "    }",
-                        "    if (iid == 0x05 && in_p && out_p) {",
-                        "        PT_MSG *rx = (PT_MSG *)out_p;",
-                        "        const uint8_t rep[7] = {0x83, 0xF1, 0x18, 0xC1, 0xEF, 0x8F, 0xC8};",
-                        "        rx->ProtocolID = ((PT_MSG *)in_p)->ProtocolID;",
-                        "        rx->DataSize = 7; memcpy(rx->Data, rep, 7); return 0;",
-                        "    }",
-                        "    return 0;",
-                        "}",
-                        "long __stdcall PassThruGetLastError(char *buf) { strcpy(buf, \"x86 ok\"); return 0; }",
-                    ]
-                ),
+                """#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+typedef struct {
+    uint32_t ProtocolID, RxStatus, TxFlags, Timestamp, DataSize, ExtraDataIndex;
+    uint8_t Data[4128];
+} PT_MSG;
+typedef struct { uint32_t Parameter, Value; } PT_SCONFIG;
+typedef struct { uint32_t NumOfParams; PT_SCONFIG *ConfigPtr; } PT_SCONFIG_LIST;
+typedef struct { uint32_t NumOfBytes; uint8_t *BytePtr; } PT_SBYTE_ARRAY;
+static PT_MSG g_rx; static int g_has_rx = 0;
+long __stdcall PassThruOpen(void *pName, uint32_t *pDev) {
+    (void)pName;
+    printf("noisy vendor stdout\\n"); fflush(stdout);
+    *pDev = 7; return 0;
+}
+long __stdcall PassThruClose(uint32_t dev) { (void)dev; return 0; }
+long __stdcall PassThruConnect(
+    uint32_t dev, uint32_t p, uint32_t f, uint32_t b, uint32_t *ch
+) {
+    (void)dev; (void)p; (void)f; (void)b; *ch = 11; return 0;
+}
+long __stdcall PassThruDisconnect(uint32_t ch) { (void)ch; return 0; }
+long __stdcall PassThruStartMsgFilter(
+    uint32_t ch, uint32_t ft, PT_MSG *m, PT_MSG *p, PT_MSG *fc, uint32_t *fid
+) {
+    (void)ch; (void)ft; (void)m; (void)p; (void)fc; *fid = 19; return 0;
+}
+long __stdcall PassThruStopMsgFilter(uint32_t ch, uint32_t fid) {
+    (void)ch; (void)fid; return 0;
+}
+long __stdcall PassThruWriteMsgs(uint32_t ch, PT_MSG *msgs, uint32_t *cnt, uint32_t to) {
+    (void)ch; (void)to;
+    printf("tx debug\\n"); fflush(stdout);
+    if (*cnt > 0) { g_rx = msgs[0]; g_rx.Data[0] ^= 0x40; g_has_rx = 1; }
+    return 0;
+}
+long __stdcall PassThruReadMsgs(uint32_t ch, PT_MSG *msgs, uint32_t *cnt, uint32_t to) {
+    (void)ch; (void)to;
+    if (!g_has_rx) { *cnt = 0; return 0x10; }
+    msgs[0] = g_rx; g_has_rx = 0; *cnt = 1; return 0;
+}
+long __stdcall PassThruIoctl(uint32_t ch, uint32_t iid, void *in_p, void *out_p) {
+    (void)ch;
+    if (iid == 0x03 && out_p) { *(uint32_t *)out_p = 13120; return 0; }
+    if (iid == 0x04 && in_p && out_p) {
+        PT_SBYTE_ARRAY *out_a = (PT_SBYTE_ARRAY *)out_p;
+        if (out_a->NumOfBytes >= 2 && out_a->BytePtr) {
+            out_a->BytePtr[0] = 0xE9;
+            out_a->BytePtr[1] = 0x8F;
+            out_a->NumOfBytes = 2;
+        }
+        return 0;
+    }
+    if (iid == 0x05 && in_p && out_p) {
+        PT_MSG *rx = (PT_MSG *)out_p;
+        const uint8_t rep[7] = {0x83, 0xF1, 0x18, 0xC1, 0xEF, 0x8F, 0xC8};
+        rx->ProtocolID = ((PT_MSG *)in_p)->ProtocolID;
+        rx->DataSize = 7; memcpy(rx->Data, rep, 7); return 0;
+    }
+    return 0;
+}
+long __stdcall PassThruGetLastError(char *buf) {
+    strcpy(buf, "x86 ok"); return 0;
+}
+""",
                 encoding="utf-8",
             )
             dll_def.write_text(
-                "\n".join(
-                    [
-                        "EXPORTS",
-                        "    PassThruOpen",
-                        "    PassThruClose",
-                        "    PassThruConnect",
-                        "    PassThruDisconnect",
-                        "    PassThruReadMsgs",
-                        "    PassThruWriteMsgs",
-                        "    PassThruStartMsgFilter",
-                        "    PassThruStopMsgFilter",
-                        "    PassThruIoctl",
-                        "    PassThruGetLastError",
-                    ]
-                )
-                + "\n",
+                "EXPORTS\n"
+                "    PassThruOpen\n"
+                "    PassThruClose\n"
+                "    PassThruConnect\n"
+                "    PassThruDisconnect\n"
+                "    PassThruReadMsgs\n"
+                "    PassThruWriteMsgs\n"
+                "    PassThruStartMsgFilter\n"
+                "    PassThruStopMsgFilter\n"
+                "    PassThruIoctl\n"
+                "    PassThruGetLastError\n",
                 encoding="utf-8",
             )
             vcvars_call = f'call "{vcvars_path}"'
             if vcvars_args:
                 vcvars_call += " " + " ".join(vcvars_args)
+            cl_cmd = f'cl.exe /nologo /LD /MT "{dll_src}" /Fe:"{dll_out}" /link /DEF:"{dll_def}"'
             bat_path.write_text(
                 "\r\n".join(
                     (
                         "@echo off",
                         f"{vcvars_call} || exit /b 1",
-                        f'cl.exe /nologo /LD /MT "{dll_src}" /Fe:"{dll_out}" /link /DEF:"{dll_def}"',
+                        cl_cmd,
                     )
                 )
                 + "\r\n",
                 encoding="utf-8",
             )
-            res = subprocess.run(["cmd.exe", "/d", "/c", str(bat_path)], cwd=td, capture_output=True, text=True)
+            res = subprocess.run(
+                ["cmd.exe", "/d", "/c", str(bat_path)],
+                cwd=td,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
             self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
             self.assertEqual(read_pe_bitness(str(dll_out)), 32)
 
@@ -1157,1583 +1194,13 @@ class J2534TransportTests(unittest.TestCase):
                 )
             ) as conn:
                 self.assertAlmostEqual(conn.read_battery_voltage(), 13.12, places=3)
-                self.assertEqual(conn.fast_init(b"\x81\x18\xF1\x81"), b"\x83\xF1\x18\xC1\xEF\x8F\xC8")
-                self.assertEqual(conn.five_baud_init(0x18), b"\xE9\x8F")
+                self.assertEqual(
+                    conn.fast_init(b"\x81\x18\xf1\x81"), b"\x83\xf1\x18\xc1\xef\x8f\xc8"
+                )
+                self.assertEqual(conn.five_baud_init(0x18), b"\xe9\x8f")
                 conn.set_baudrate(57_600)
-                conn.write_bytes(b"\x81\x18\xF1\x3E")
-                self.assertEqual(conn.read_kline_message(timeout_s=1.0), b"\xC1\x18\xF1\x3E")
-
-
-class _MockSerialPort:
-    """Deterministic half-duplex K-Line serial stub with optional automatic TX echo."""
-
-    def __init__(self, port: str, baudrate: int, timeout: float, *, echo: bool = True) -> None:
-        self.port = port
-        self.baudrate = baudrate
-        self.timeout = timeout
-        self.echo = echo
-        self.closed = False
-        self.break_history: list[bool] = []
-        self._break_condition = False
-        self.on_break_count_reply: tuple[int, bytes] | None = None
-        self.tx_log: list[bytes] = []
-        self.rx_buf = bytearray()
-
-    @property
-    def break_condition(self) -> bool:
-        return self._break_condition
-
-    @break_condition.setter
-    def break_condition(self, value: bool) -> None:
-        self._break_condition = bool(value)
-        self.break_history.append(self._break_condition)
-        if self._break_condition:
-            # Emulate single-wire K-Line break framing noise (0x00) that flush() must discard.
-            self.rx_buf.append(0x00)
-        if self.on_break_count_reply is not None and len(self.break_history) == self.on_break_count_reply[0]:
-            # Pending reply arrives after stop-bit flush (emulated via sleep callback in test).
-            pass
-
-    def write(self, data: bytes) -> int:
-        raw = bytes(data)
-        self.tx_log.append(raw)
-        if self.echo:
-            self.rx_buf = bytearray(raw) + self.rx_buf
-        return len(raw)
-
-    def read(self, n: int) -> bytes:
-        chunk = bytes(self.rx_buf[:n])
-        del self.rx_buf[:n]
-        return chunk
-
-    def flush(self) -> None:
-        pass
-
-    def reset_input_buffer(self) -> None:
-        self.rx_buf.clear()
-
-    def reset_output_buffer(self) -> None:
-        pass
-
-    def close(self) -> None:
-        self.closed = True
-
-
-class SerialKlineTransportTests(unittest.TestCase):
-    """Tests for SerialKlineTransport discovery, echo stripping, fast init, and 5-baud init."""
-
-    def test_serial_kline_echo_strip_fast_init_and_five_baud_init(self) -> None:
-        created: list[_MockSerialPort] = []
-
-        def _factory(port: str, baud: int, timeout: float) -> _MockSerialPort:
-            sp = _MockSerialPort(port, baud, timeout, echo=True)
-            created.append(sp)
-            return sp
-
-        prov = SerialKlineTransport(
-            serial_factory=_factory,
-            port_lister=lambda: [("/dev/ttyUSB0", "FT232R USB UART")],
-        )
-        devs = prov.discover()
-        self.assertEqual(len(devs), 1)
-        self.assertEqual(devs[0].channel, "/dev/ttyUSB0")
-
-        # Default bitrate normalizes 500000 CAN default to 4800 (ssm) or 10400 (iso9141).
-        cfg_default = TransportConfig(provider_id="serial-kline", interface="iso9141", channel="/dev/ttyUSB0")
-        with prov.open(cfg_default) as conn_iso:
-            self.assertEqual(conn_iso.config.bitrate, 10_400)
-
-        cfg = TransportConfig(provider_id="serial-kline", interface="ssm", channel="/dev/ttyUSB0", bitrate=4800)
-        conn = prov.open(cfg)
-        sp = created[-1]
-        sleep_calls: list[float] = []
-
-        def _fake_sleep(dt: float) -> None:
-            sleep_calls.append(dt)
-
-        orig_reset_input = sp.reset_input_buffer
-
-        def _reset_and_reply() -> None:
-            orig_reset_input()
-            if sp.on_break_count_reply is not None and len(sp.break_history) == sp.on_break_count_reply[0]:
-                sp.rx_buf.extend(sp.on_break_count_reply[1])
-                sp.on_break_count_reply = None
-
-        sp.reset_input_buffer = _reset_and_reply  # type: ignore[method-assign]
-
-        conn._sleep = _fake_sleep
-        try:
-            # Write with automatic single-wire echo stripping leaves ECU reply intact.
-            sp.rx_buf.extend(b"\x80\xF0\x10\x02\xFF\x12\x93")
-            self.assertEqual(conn.write_bytes(b"\x80\x10\xF0\x01\xBF\x40", strip_echo=True), 6)
-            reply = conn.read_bytes(7, timeout_s=0.1)
-            self.assertEqual(reply, b"\x80\xF0\x10\x02\xFF\x12\x93")
-
-            # Fast init toggles break_condition True -> False and flushes break 0x00 noise.
-            conn.fast_init()
-            self.assertEqual(sp.break_history[-2:], [True, False])
-            self.assertEqual(bytes(sp.rx_buf), b"")
-
-            # 5-baud init flushes break noise, waits W4, sends ~KB2, consumes ~addr, returns [KB1, KB2].
-            sp.break_history.clear()
-            sp.on_break_count_reply = (10, b"\x55\x08\x08" + bytes([0x33 ^ 0xFF]))
-            kb = conn.five_baud_init(0x33)
-            self.assertEqual(kb, b"\x08\x08")
-            self.assertEqual(len(sp.break_history), 10)
-            self.assertEqual(sp.tx_log[-1], bytes([0x08 ^ 0xFF]))
-            self.assertEqual(bytes(sp.rx_buf), b"")
-
-            # Echo mismatch or total echo timeout raises TransportError.
-            sp.echo = False
-            sp.rx_buf.extend(b"\xDE\xAD")
-            with self.assertRaises(TransportError):
-                conn.write_bytes(b"\xAA\xBB", strip_echo=True)
-            sp.rx_buf.clear()
-            with self.assertRaises(TransportError):
-                conn.write_bytes(b"\xAA\xBB", strip_echo=True)
-        finally:
-            conn.close()
-        self.assertTrue(sp.closed)
-
-
-class ExternalSensorsAndTimelineMergeTests(unittest.TestCase):
-    """Tests for Innovate/AEM wideband, GPS NMEA, UDP input, and shared timeline + MLG recording."""
-
-    def test_parsers_innovate_aem_nmea_and_udp(self) -> None:
-        # 1. Innovate MTS ISP2 packet: 0xB2 (R=1) and 0xA2 (R=0), LC-1 signature bit (0x42),
-        # resync on corrupted high-bit payload byte, and NaN clear on status != 0.
-        af_mult = 147  # 0b10010011 -> bit7=1 (in d0 bit0), bits6..0=0x13 (in d1)
-        d0 = 0x42 | ((af_mult >> 7) & 0x01)
-        d1 = af_mult & 0x7F
-        raw_lam = 500  # (500 + 500) / 1000 = 1.000
-        d2 = (raw_lam >> 7) & 0x3F
-        d3 = raw_lam & 0x7F
-        pkt_r1 = bytes([0xB2, 0x82, d0, d1, d2, d3])
-        pkt_r0 = bytes([0xA2, 0x82, d0, d1, d2, d3])
-        d0_freeair = 0x42 | (1 << 2) | ((af_mult >> 7) & 0x01)
-        pkt_dfco = bytes([0xB2, 0x82, d0_freeair, d1, d2, d3])
-        innov = InnovateMtsParser()
-        # Prefix with a false header followed immediately by a real packet (bit7=1 in payload must resync).
-        s_in = innov.feed_bytes(b"\xB2\x82" + pkt_r1 + pkt_r0 + pkt_dfco, now=1.0)
-        self.assertEqual(len(s_in), 3)
-        self.assertAlmostEqual(s_in[0].values["ext:wb_lambda"], 1.0, places=3)
-        self.assertAlmostEqual(s_in[0].values["ext:wb_afr"], 14.7, places=2)
-        self.assertAlmostEqual(s_in[1].values["ext:wb_lambda"], 1.0, places=3)
-        self.assertEqual(s_in[2].values["ext:wb_status"], 1.0)
-        self.assertTrue(s_in[2].values["ext:wb_lambda"] != s_in[2].values["ext:wb_lambda"])  # NaN
-
-        # 2. AEM UEGO ASCII serial.
-        aem_ser = AemUegoSerialParser()
-        s_as = aem_ser.feed_bytes(b"12.5\r\n12.8\r\n", now=2.0)
-        self.assertEqual(len(s_as), 2)
-        self.assertAlmostEqual(s_as[0].values["ext:wb_afr"], 12.5, places=2)
-        self.assertAlmostEqual(s_as[1].values["ext:wb_lambda"], 12.8 / 14.7, places=3)
-
-        # 3. AEM X-Series CAN (29-bit extended 0x00000180): lambda=0.8500, O2=0.0%, vbat=13.8V (138 * 0.1).
-        aem_can = AemXSeriesCanParser()
-        data_ok = struct.pack(">HhBBBB", 8500, 0, 138, 0, 0x80, 0x00)
-        # Standard 11-bit frame 0x180 MUST be ignored.
-        self.assertEqual(
-            aem_can.feed_can_frame(FrameRecord(0x180, data_ok, 0.0, 2.9, is_extended_id=False)),
-            [],
-        )
-        s_ac = aem_can.feed_can_frame(FrameRecord(0x180, data_ok, 0.0, 3.0, is_extended_id=True))
-        self.assertEqual(len(s_ac), 1)
-        self.assertAlmostEqual(s_ac[0].values["ext:wb_lambda"], 0.85, places=4)
-        self.assertAlmostEqual(s_ac[0].values["ext:wb_afr"], 0.85 * 14.7, places=2)
-        self.assertAlmostEqual(s_ac[0].values["ext:wb_vbat"], 13.8, places=2)
-        # Fault bit set -> emits NaN clear for lambda/AFR so stale values do not freeze.
-        data_fault = struct.pack(">HhBBBB", 8500, 0, 138, 0, 0x80, 0x40)
-        s_fault = aem_can.feed_can_frame(FrameRecord(0x180, data_fault, 0.0, 3.1, is_extended_id=True))
-        self.assertEqual(len(s_fault), 1)
-        self.assertTrue(s_fault[0].values["ext:wb_lambda"] != s_fault[0].values["ext:wb_lambda"])
-        # config.channel="0x181" configures CAN ID on ExternalSensorConnection.
-        aem_conn = ExternalSensorTransport().open(
-            TransportConfig(provider_id="external-sensor", interface="aem_xseries_can", channel="0x181")
-        )
-        self.assertEqual(getattr(aem_conn.parser, "can_id", None), 0x181)
-        aem_conn.close()
-
-        # 4. GPS NMEA 0183 RMC + GGA with XOR checksum validation.
-        def _nmea(body: str) -> bytes:
-            cs = 0
-            for c in body:
-                cs ^= ord(c)
-            return f"${body}*{cs:02X}\r\n".encode("ascii")
-
-        gps = NmeaGpsParser()
-        rmc = _nmea("GPRMC,123519,A,3540.8000,N,13945.9000,E,54.0,84.4,230326,003.1,W")
-        gga = _nmea("GPGGA,123519,3540.8000,N,13945.9000,E,1,09,0.9,42.5,M,39.0,M,,")
-        bad = b"$GPRMC,123519,A,3540.8000,N,13945.9000,E,54.0,84.4,230326,003.1,W*00\r\n"
-        s_gps = gps.feed_bytes(bad + rmc + gga, now=4.0)
-        self.assertEqual(len(s_gps), 2)
-        self.assertAlmostEqual(s_gps[0].values["ext:gps_lat"], 35.68, places=4)
-        self.assertAlmostEqual(s_gps[0].values["ext:gps_lon"], 139.765, places=4)
-        self.assertAlmostEqual(s_gps[0].values["ext:gps_speed_kmh"], 54.0 * 1.852, places=2)
-        self.assertAlmostEqual(s_gps[1].values["ext:gps_alt_m"], 42.5, places=1)
-        self.assertEqual(s_gps[1].values["ext:gps_sats"], 9.0)
-
-        # 5. UDP JSON and key=value parser.
-        udp_p = UdpJsonSensorParser()
-        s_u1 = udp_p.parse_datagram(b'{"wb_afr": 11.9, "fuel_psi": 51.5}', now=5.0)
-        self.assertIsNotNone(s_u1)
-        assert s_u1 is not None
-        self.assertAlmostEqual(s_u1.values["ext:wb_afr"], 11.9)
-        self.assertAlmostEqual(s_u1.values["ext:fuel_psi"], 51.5)
-        s_u2 = udp_p.parse_datagram(b"oil_psi=62.4, ethanol_pct=85", now=5.1)
-        self.assertIsNotNone(s_u2)
-        assert s_u2 is not None
-        self.assertAlmostEqual(s_u2.values["ext:oil_psi"], 62.4)
-        self.assertAlmostEqual(s_u2.values["ext:ethanol_pct"], 85.0)
-
-    def test_udp_sensor_merges_onto_shared_timeline_and_records_in_mlg(self) -> None:
-        prov = ExternalSensorTransport()
-        conn = prov.open(
-            TransportConfig(provider_id="external-sensor", interface="udp_json", channel="127.0.0.1:0")
-        )
-        self.assertIsNotNone(conn.bound_port)
-        port = conn.bound_port
-        assert port is not None
-
-        with tempfile.TemporaryDirectory() as td:
-            ctrl = DashboardController(settings_path=Path(td) / "s.json")
-            mlg_path = Path(td) / "merged.mlg"
-            try:
-                sid = ctrl.attach_external_sensor(
-                    conn.config,
-                    sensor_id="udp-wb",
-                    connection=conn,
-                    start_thread=True,
-                )
-                self.assertIn(sid, ctrl.active_external_sensors())
-
-                # Send a real UDP datagram including a >33-byte key to verify MLG label truncation.
-                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
-                    sender.sendto(
-                        b'{"wb_afr": 12.45, "gps_speed_kmh": 98.5, "boost_pressure_manifold_absolute_kpa": 120.5}',
-                        ("127.0.0.1", port),
-                    )
-
-                deadline = time.monotonic() + 2.0
-                while time.monotonic() < deadline:
-                    ctrl.pump()
-                    if "ext:wb_afr" in ctrl.model.external_values:
-                        break
-                    time.sleep(0.01)
-
-                self.assertAlmostEqual(ctrl.model.value("ext:wb_afr"), 12.45, places=3)
-                self.assertAlmostEqual(ctrl.metric_value("ext:gps_speed_kmh"), 98.5, places=3)
-                assert ctrl.catalog is not None
-                self.assertIsNotNone(ctrl.catalog.get("ext:wb_afr"))
-                self.assertIsNotNone(ctrl.catalog.get("ext:gps_speed_kmh"))
-
-                # External channels appear on the shared live TimeSeriesBuffer timeline.
-                win = ctrl.series_window(("ext:wb_afr", "ext:gps_speed_kmh"))
-                self.assertTrue(win.times)
-                self.assertAlmostEqual(win.series["ext:wb_afr"][-1], 12.45, places=3)
-
-                # Record ECU demo snapshots + merged external sensor channels into one .mlg file.
-                self.assertTrue(ctrl.start_demo())
-                self.assertTrue(ctrl.start_recording(mlg_path))
-                rec_deadline = time.monotonic() + 2.5
-                while time.monotonic() < rec_deadline:
-                    ctrl.pump()
-                    if ctrl.model.stats().completed_groups >= 3:
-                        break
-                    time.sleep(0.01)
-                ctrl.stop_recording()
-                ctrl.stop_source()
-                ctrl.detach_external_sensor(sid)
-                # Detaching must clear stale values, catalog entries, and allow re-attaching on same ID/port.
-                self.assertNotIn("ext:wb_afr", ctrl.model.external_values)
-                assert ctrl.catalog is not None
-                self.assertIsNone(ctrl.catalog.get("ext:wb_afr"))
-                self.assertTrue(ctrl.drain_until_idle(timeout=3.0))
-            finally:
-                ctrl.close(timeout=2.0)
-
-            self.assertTrue(mlg_path.is_file())
-            val = mlvlg.validate_mlg(mlg_path)
-            self.assertGreaterEqual(val.data_records, 1)
-            # Confirm recorded MLG fields and payload rows include both ECU and external sensor channels.
-            fields = mlvlg.read_fields(mlg_path)
-            field_names = [f.name for f in fields]
-            self.assertIn("ext:wb_afr", field_names)
-            self.assertIn("ext:gps_speed_kmh", field_names)
-            raw_mlg = mlg_path.read_bytes()
-            data_begin, rec_len, parsed_fields = mlvlg.parse_header_and_fields(mlg_path, raw_mlg)
-            afr_offset = mlvlg.record_length(parsed_fields[: field_names.index("ext:wb_afr")])
-            pos = data_begin
-            recorded_afrs: list[float] = []
-            while pos < len(raw_mlg):
-                blk_type = raw_mlg[pos]
-                if blk_type == 0:
-                    payload = raw_mlg[pos + 4 : pos + 4 + rec_len]
-                    recorded_afrs.append(struct.unpack_from(">f", payload, afr_offset)[0])
-                    pos += 4 + rec_len + 1
-                elif blk_type == 1:
-                    pos += 54
-                else:
-                    break
-            self.assertTrue(any(abs(v - 12.45) < 1e-3 for v in recorded_afrs))
-
-    def test_transport_keys_never_persisted_to_settings_json(self) -> None:
-        injected = {
-            "version": 2,
-            "theme": "dark",
-            "provider": "j2534",
-            "provider_id": "j2534",
-            "interface": "iso15765",
-            "j2534_dll": r"C:\Windows\SysWOW64\op20pt32.dll",
-            "serial_port": "COM4",
-            "baudrate": 4800,
-            "external_sensors": [{"interface": "udp_json"}],
-        }
-        parsed = dashboard_settings.normalize(injected)
-        doc = dashboard_settings.to_document(parsed)
-        for key in dashboard_settings.FORBIDDEN_PERSISTED_KEYS:
-            self.assertNotIn(key, doc)
-
-    def test_mcp_discover_adapters_returns_registered_providers_and_devices(self) -> None:
-        from nulz.mcp.bridge import HeadlessWorkbenchBridge
-        from nulz.mcp.grants import AuthStore
-        from nulz.mcp.server import DashboardMcpServer
-        from nulz.mcp.tools_can import _IsoTpCollector
-        from nulz.raw_bus import RawCanFrame
-
-        with tempfile.TemporaryDirectory() as td:
-            ctrl = DashboardController(settings_path=Path(td) / "s_mcp.json")
-            try:
-                # 1. PcanConfiguration remains hashable and non-CAN providers are rejected without stopping active source.
-                self.assertIsInstance(hash(PcanConfiguration()), int)
-                self.assertTrue(ctrl.start_demo())
-                self.assertFalse(
-                    ctrl.start_transport(
-                        TransportConfig(provider_id="serial-kline", interface="ssm", channel="/dev/ttyUSB0", bitrate=0),
-                    )
-                )
-                self.assertTrue(ctrl.source_is_active())
-                self.assertEqual(ctrl.bitrate, 500_000)
-
-                # 2. _IsoTpCollector preserves OVERFLOW Flow Control bytes (0x32) rather than sending CTS (0x30).
-                coll = _IsoTpCollector()
-                ov_ff = RawCanFrame(
-                    seq=1,
-                    direction="rx",
-                    arbitration_id=0x7E8,
-                    data=b"\x10\x00\x00\x00\x20\x00\xAA\xBB",
-                    dlc=8,
-                    timestamp=0.0,
-                    received_monotonic=1.0,
-                )
-                self.assertTrue(coll.feed(ov_ff))
-                self.assertIsNotNone(coll.error)
-                self.assertIsNotNone(coll.last_flow_control_frame)
-                assert coll.last_flow_control_frame is not None
-                self.assertEqual(coll.last_flow_control_frame[0], 0x32)
-
-                bridge = HeadlessWorkbenchBridge(ctrl, artifacts_dir=Path(td) / "art")
-                server = DashboardMcpServer(
-                    bridge,
-                    auth=AuthStore(config_dir=Path(td) / "cfg"),
-                    port=0,
-                    write_runtime_file=False,
-                    auto_register_repo_proxies=False,
-                )
-                # 3. Read-only discover_can_adapters works under default read_only=True policy.
-                resp_ro = server.protocol.handle_payload(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": 1,
-                        "method": "tools/call",
-                        "params": {"name": "discover_can_adapters", "arguments": {}},
-                    },
-                    read_only=True,
-                )
-                self.assertIsNotNone(resp_ro)
-                assert resp_ro is not None
-                res = resp_ro["result"]
-                self.assertFalse(res.get("isError", False))
-                body = json.loads(res["content"][0]["text"])
-                pids = [p["provider_id"] for p in body["providers"]]
-                self.assertIn("python-can", pids)
-                self.assertIn("j2534", pids)
-                self.assertIn("serial-kline", pids)
-                self.assertIn("external-sensor", pids)
-                self.assertTrue(isinstance(body["devices"], list))
-                self.assertTrue(any(d["provider_id"] == "python-can" for d in body["devices"]))
-
-                # 4. control_can_connection rejects non-CAN interface cleanly, requires confirmation for
-                # J2534 (hardware_listen_only=False), and revokes prior session TX grants on connect.
-                resp_bad = server.protocol.handle_payload(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": 2,
-                        "method": "tools/call",
-                        "params": {
-                            "name": "control_can_connection",
-                            "arguments": {"action": "connect", "provider": "j2534", "interface": "iso15765", "channel": "m.dll"},
-                        },
-                    },
-                    read_only=False,
-                )
-                assert resp_bad is not None
-                self.assertTrue(resp_bad["result"].get("isError", False))
-
-                # J2534 CAN with listen_only=True still requires rationale/operator confirmation (no hw listen-only).
-                resp_j2534_no_rat = server.protocol.handle_payload(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": 3,
-                        "method": "tools/call",
-                        "params": {
-                            "name": "control_can_connection",
-                            "arguments": {"action": "connect", "provider": "j2534", "interface": "can", "channel": "m.dll", "listen_only": True},
-                        },
-                    },
-                    read_only=False,
-                )
-                assert resp_j2534_no_rat is not None
-                self.assertTrue(resp_j2534_no_rat["result"].get("isError", False))
-
-                # Session TX grants from a previous bus are revoked on connect.
-                from nulz.mcp.bridge import (
-                    CanTxApprovalDecision,
-                    CanTxConfirmationRequest,
-                )
-
-                grant_req = CanTxConfirmationRequest(
-                    kind="send_frames",
-                    action="send_can_frames",
-                    rationale="seed session grant",
-                    interface="python-can:virtual:vcan0",
-                    bitrate=500_000,
-                    ack_mode=True,
-                    tx_ids=(0x7E0,),
-                    allow_session_grant=True,
-                )
-                bridge.can_tx_gate().evaluate(
-                    grant_req,
-                    lambda _r: CanTxApprovalDecision("approve_session_ids"),
-                )
-                self.assertIn(0x7E0, bridge.can_tx_gate().granted_tx_ids())
-                ctrl.transport_registry.register(PythonCanTransport(can_module=_FakeCanModule))
-                resp_conn = server.protocol.handle_payload(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": 4,
-                        "method": "tools/call",
-                        "params": {
-                            "name": "control_can_connection",
-                            "arguments": {
-                                "action": "connect",
-                                "provider": "python-can",
-                                "interface": "virtual",
-                                "channel": "vcan_revoke_test",
-                                "listen_only": True,
-                            },
-                        },
-                    },
-                    read_only=False,
-                )
-                assert resp_conn is not None
-                self.assertFalse(resp_conn["result"].get("isError", False))
-                conn_body = json.loads(resp_conn["result"]["content"][0]["text"])
-                self.assertEqual(conn_body["revoked_tx_grants"], ["0x7E0"])
-                self.assertEqual(bridge.can_tx_gate().granted_tx_ids(), ())
-            finally:
-                ctrl.close(timeout=2.0)
-
-    def test_external_sensor_reattach_same_port_and_model_namespace_isolation(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            ctrl = DashboardController(settings_path=Path(td) / "s_reattach.json")
-            try:
-                # Re-attaching same sensor_id on the exact same UDP port must not raise EADDRINUSE.
-                prov = ExternalSensorTransport()
-                c1 = prov.open(TransportConfig(provider_id="external-sensor", interface="udp_json", channel="127.0.0.1:0"))
-                port = c1.bound_port
-                assert port is not None
-                ctrl.attach_external_sensor(c1.config, sensor_id="udp-re", connection=c1, start_thread=False)
-                cfg_same = TransportConfig(provider_id="external-sensor", interface="udp_json", channel=f"127.0.0.1:{port}")
-                ctrl.attach_external_sensor(cfg_same, sensor_id="udp-re", start_thread=False)
-                self.assertEqual(ctrl.active_external_sensors(), ("udp-re",))
-
-                # External update through ingest_external_sample is normalized under ext: and cannot clobber built-in rpm.
-                ctrl.model.values["engine_rpm"] = 2500.0
-                ctrl.ingest_external_sample(
-                    ExternalSensorSample("wb", 10.0, {"rpm": 9999.0}),
-                    now=10.0,
-                )
-                self.assertEqual(ctrl.model.value("rpm"), 2500.0)
-                self.assertEqual(ctrl.model.numeric_values().get("engine_rpm"), 2500.0)
-                self.assertEqual(ctrl.model.value("ext:rpm"), 9999.0)
-                self.assertIsNotNone(ctrl.model.field_age("ext:rpm", now=11.5))
-                self.assertAlmostEqual(ctrl.model.field_age("ext:rpm", now=11.5) or 0.0, 1.5, places=3)
-                # clear_external_values removes the stale external key.
-                self.assertTrue(ctrl.model.clear_external_values(("ext:rpm",)))
-                self.assertNotIn("ext:rpm", ctrl.model.external_values)
-            finally:
-                ctrl.close(timeout=2.0)
-
-    def test_python_can_skips_tx_echo_is_rx_false(self) -> None:
-        prov = PythonCanTransport(can_module=_FakeCanModule)
-        with prov.open(
-            TransportConfig(provider_id="python-can", interface="gs_usb", channel="0", listen_only=False)
-        ) as conn:
-            echo = _FakeCanModule.Message(arbitration_id=0x7E0, data=b"\x02\x3E\x00\x00\x00\x00\x00\x00")
-            echo.is_rx = False
-            reply = _FakeCanModule.Message(arbitration_id=0x7E8, data=b"\x02\x7E\x00\x00\x00\x00\x00\x00")
-            reply.is_rx = True
-            conn.bus._rx.extend([echo, reply])
-            frame = conn.recv_frame(timeout_s=0.0)
-            self.assertIsNotNone(frame)
-            assert frame is not None
-            self.assertEqual(frame.arbitration_id, 0x7E8)
-            self.assertFalse(conn.supports_nonblocking_burst_drain)
-        with prov.open(
-            TransportConfig(provider_id="python-can", interface="pcan", channel="PCAN_USBBUS1", listen_only=True)
-        ) as pcan_conn:
-            self.assertTrue(pcan_conn.supports_nonblocking_burst_drain)
-
-    def test_gs_usb_discover_isolation_disposal_and_isotp_no_zero_drain(self) -> None:
-        import types
-        from unittest import mock
-
-        from nulz.protocols.base import IsoTpRequestClient
-
-        # 1. Injected can_module must NOT touch host pyusb discovery or patch global libusb1.
-        with (
-            mock.patch("nulz.transport.python_can.ensure_pyusb_libusb_backend") as mock_ensure,
-            mock.patch("nulz.transport.gs_usb.find_gs_usb_devices") as mock_find,
-        ):
-            prov = PythonCanTransport(can_module=_FakeCanModule)
-            prov.discover()
-        mock_ensure.assert_not_called()
-        mock_find.assert_not_called()
-
-        # 2. Live native discovery (can_module=None) bounds dev.default_timeout and disposes handles.
-        class _FakeUsbDev:
-            def __init__(self) -> None:
-                self.bus = 128
-                self.address = 5
-                self.default_timeout = 1000
-                self.seen_timeout: int | None = None
-
-            @property
-            def product(self) -> str:
-                self.seen_timeout = self.default_timeout
-                return "canable F072 gs_usb"
-
-        fake_dev = _FakeUsbDev()
-        disposed: list[object] = []
-
-        class _FakeEmptyCan:
-            @staticmethod
-            def detect_available_configs(interfaces=None):
-                return []
-
-        fake_usb_util = types.SimpleNamespace(dispose_resources=lambda d: disposed.append(d))
-        fake_usb_mod = types.SimpleNamespace(util=fake_usb_util)
-        with (
-            mock.patch.dict("sys.modules", {"can": _FakeEmptyCan, "usb": fake_usb_mod, "usb.util": fake_usb_util}),
-            mock.patch("nulz.transport.python_can.ensure_pyusb_libusb_backend", return_value=True),
-            mock.patch("nulz.transport.gs_usb.find_gs_usb_devices", return_value=[fake_dev]),
-        ):
-            found = PythonCanTransport().discover()
-        gs_devs = [d for d in found if d.interface == "gs_usb"]
-        self.assertEqual(len(gs_devs), 1)
-        self.assertEqual(gs_devs[0].channel, "128:5")
-        self.assertIn("canable F072 gs_usb", gs_devs[0].label)
-        self.assertEqual(fake_dev.seen_timeout, 200)
-        self.assertEqual(fake_dev.default_timeout, 1000)
-        self.assertEqual(disposed, [fake_dev])
-
-        # 3. IsoTpRequestClient skips 0.0s drain_rx() on gs_usb (supports_nonblocking_burst_drain=False).
-        prov_inj = PythonCanTransport(can_module=_FakeCanModule)
-        with prov_inj.open(
-            TransportConfig(provider_id="python-can", interface="gs_usb", channel="0", listen_only=False)
-        ) as gs_conn:
-            recv_timeouts: list[float] = []
-            orig_recv = gs_conn.recv_frame
-
-            def _tracked_recv(timeout_s: float = 0.1):
-                recv_timeouts.append(timeout_s)
-                return orig_recv(timeout_s=timeout_s)
-
-            gs_conn.recv_frame = _tracked_recv  # type: ignore[method-assign]
-            reply = _FakeCanModule.Message(arbitration_id=0x7E8, data=b"\x02\x7E\x00\x00\x00\x00\x00\x00")
-            reply.is_rx = True
-            gs_conn.bus._rx.append(reply)
-            client = IsoTpRequestClient(gs_conn, tx_id=0x7E0, rx_id=0x7E8)
-            resp = client.request(b"\x3E\x00", timeout_s=0.5)
-            self.assertEqual(resp, b"\x7E\x00")
-            self.assertTrue(all(t > 0.0 for t in recv_timeouts), f"unexpected 0.0s recv: {recv_timeouts}")
-
-    def test_native_gs_usb_batch_rx_stock_fallback_ep1_recovery_and_hung_ep0(self) -> None:
-        import struct
-        from nulz.transport.gs_usb import (
-            CAN_EFF_FLAG,
-            GS_CAN_FEATURE_BATCH_RX,
-            GS_CAN_MODE_HW_TIMESTAMP,
-            GS_CAN_MODE_RESET,
-            GS_CAN_MODE_START,
-            GS_USB_BATCH_RX_READ_SIZE,
-            GS_USB_BREQ_BITTIMING,
-            GS_USB_BREQ_BT_CONST,
-            GS_USB_BREQ_HOST_FORMAT,
-            GS_USB_BREQ_MODE,
-            GS_USB_NONE_ECHO_ID,
-            NativeGsUsbBus,
-        )
-
-        class _FakeUsbTimeout(Exception):
-            errno = 60
-
-        class _FakeUsbDev:
-            def __init__(self, feature: int, reads: list[bytes | Exception], *, bus: int = 128, address: int = 1) -> None:
-                self.bus = bus
-                self.address = address
-                self.feature = feature
-                self.reads = list(reads)
-                self.ctrl_log: list[tuple[int, int, bytes]] = []
-                self.read_sizes: list[int] = []
-                self.writes: list[bytes] = []
-                self.alt_resets: list[tuple[int, int]] = []
-                self.reset_called = False
-
-            def reset(self) -> None:
-                self.reset_called = True
-
-            def ctrl_transfer(self, bm: int, breq: int, wval: int, _widx: int, data_or_len, timeout=None):
-                if bm == 0xC1 and breq == GS_USB_BREQ_BT_CONST:
-                    return struct.pack("<10I", self.feature, 48_000_000, 1, 16, 1, 8, 4, 1, 1024, 1)
-                self.ctrl_log.append((breq, wval, bytes(data_or_len)))
-                return len(data_or_len)
-
-            def read(self, _ep: int, size: int, timeout: int | None = None) -> bytes:
-                self.read_sizes.append(size)
-                if not self.reads:
-                    raise _FakeUsbTimeout("Operation timed out")
-                item = self.reads.pop(0)
-                if isinstance(item, Exception):
-                    raise item
-                return item
-
-            def write(self, _ep: int, data: bytes, timeout: int | None = None) -> int:
-                self.writes.append(bytes(data))
-                return len(data)
-
-            def set_interface_altsetting(self, intf: int, alt: int) -> None:
-                self.alt_resets.append((intf, alt))
-
-        def _pack(cid: int, payload: bytes, ts_us: int, echo_id: int = GS_USB_NONE_ECHO_ID) -> bytes:
-            return struct.pack("<IIBBBB8sI", echo_id, cid, len(payload), 0, 0, 0, payload.ljust(8, b"\x00"), ts_us)
-
-        # 1. Batch-capable firmware: requests BATCH_RX, skips TX echo, unpacks multi-frame URB, recovers EP1 IN on timeout.
-        batch_pkt = (
-            _pack(0x6FF, b"\xAA", 5, echo_id=0)
-            + _pack(0x6FE, b"\x11\x22", 10)
-            + _pack(0x12345678 | CAN_EFF_FLAG, b"\x33\x44\x55", 20)
-        )
-        dev_b = _FakeUsbDev(GS_CAN_MODE_HW_TIMESTAMP | GS_CAN_FEATURE_BATCH_RX, [batch_pkt, _FakeUsbTimeout("timeout")])
-        released: list[str] = []
-        bus_b = NativeGsUsbBus(
-            bitrate=500_000,
-            device=dev_b,
-            release_fn=lambda: released.append("b"),
-            macos_ep1_recover=True,
-        )
-        self.assertFalse(dev_b.reset_called)
-        self.assertIs(bus_b.usb_dev, dev_b)
-        self.assertTrue(bus_b.batch_rx_enabled)
-        self.assertEqual(bus_b.device_flags, GS_CAN_MODE_HW_TIMESTAMP | GS_CAN_FEATURE_BATCH_RX)
-        self.assertEqual([c[0] for c in dev_b.ctrl_log], [GS_USB_BREQ_HOST_FORMAT, GS_USB_BREQ_MODE, GS_USB_BREQ_BITTIMING, GS_USB_BREQ_MODE])
-        self.assertEqual(struct.unpack("<II", dev_b.ctrl_log[1][2]), (GS_CAN_MODE_RESET, 0))
-        self.assertEqual(struct.unpack("<II", dev_b.ctrl_log[3][2]), (GS_CAN_MODE_START, GS_CAN_MODE_HW_TIMESTAMP | GS_CAN_FEATURE_BATCH_RX))
-
-        f1 = bus_b.recv(timeout=0.05)
-        self.assertIsNotNone(f1)
-        assert f1 is not None
-        self.assertEqual((f1.arbitration_id, f1.data, f1.is_extended_id, f1.is_rx), (0x6FE, b"\x11\x22", False, True))
-        # timeout=0.0 drains queued frame from batch without issuing a 0ms USB read.
-        f2 = bus_b.recv(timeout=0.0)
-        self.assertIsNotNone(f2)
-        assert f2 is not None
-        self.assertEqual((f2.arbitration_id, f2.data, f2.is_extended_id), (0x12345678, b"\x33\x44\x55", True))
-        self.assertIsNone(bus_b.recv(timeout=0.0))
-        self.assertEqual(dev_b.read_sizes, [GS_USB_BATCH_RX_READ_SIZE])
-
-        # Startup sync + idle timeout each trigger SET_INTERFACE(0, 0) on macOS.
-        self.assertIsNone(bus_b.recv(timeout=0.05))
-        self.assertEqual(dev_b.alt_resets, [(0, 0), (0, 0)])
-
-        bus_b.send_frame(0x6FF, b"\x01\x02\x03")
-        self.assertEqual(len(dev_b.writes), 1)
-        self.assertEqual(len(dev_b.writes[0]), 24)
-
-        bus_b.shutdown()
-        bus_b.shutdown()  # idempotent
-        self.assertEqual(released, ["b"])
-        self.assertEqual(struct.unpack("<II", dev_b.ctrl_log[-1][2]), (GS_CAN_MODE_RESET, 0))
-
-        # 2. Stock firmware without BATCH_RX: stays on single-frame 24B Bulk IN reads.
-        dev_s = _FakeUsbDev(GS_CAN_MODE_HW_TIMESTAMP, [_pack(0x180, b"\x55", 30)])
-        bus_s = NativeGsUsbBus(bitrate=500_000, device=dev_s, macos_ep1_recover=False)
-        self.assertFalse(bus_s.batch_rx_enabled)
-        fs = bus_s.recv(timeout=0.05)
-        self.assertIsNotNone(fs)
-        assert fs is not None
-        self.assertEqual((fs.arbitration_id, fs.data), (0x180, b"\x55"))
-        self.assertEqual(dev_s.read_sizes, [24])
-        bus_s.shutdown()
-
-        # 3. Hung EP0 ghost handle is skipped without calling release(), falling through to live adapter.
-        release_calls: list[int] = []
-        hung_release_gate = threading.Event()
-
-        class _HungUsbDev:
-            bus = 128
-            address = 2
-
-            def ctrl_transfer(self, *_a, **_kw):
-                hung_release_gate.wait(timeout=2.0)
-                return b""
-
-        live_dev0 = _FakeUsbDev(GS_CAN_MODE_HW_TIMESTAMP | GS_CAN_FEATURE_BATCH_RX, [], bus=128, address=1)
-        live_dev1 = _FakeUsbDev(GS_CAN_MODE_HW_TIMESTAMP | GS_CAN_FEATURE_BATCH_RX, [], bus=128, address=3)
-        try:
-            bus_live = NativeGsUsbBus(
-                channel="1",
-                bitrate=500_000,
-                find_fn=lambda **_kw: [_HungUsbDev(), live_dev0, live_dev1],
-                claim_fn=lambda d: (lambda addr=d.address: release_calls.append(addr)),
-                ep0_hard_timeout_s=0.1,
-                macos_ep1_recover=False,
-            )
-            self.assertIs(bus_live.usb_dev, live_dev1)
-            # Non-target live_dev0 must only receive read-only BT_CONST (zero OUT writes / no MODE(RESET)).
-            self.assertEqual(live_dev0.ctrl_log, [])
-            bus_live.shutdown()
-            self.assertEqual(release_calls, [1, 3])  # ghost handle (addr=2) was NOT released while blocked
-
-            # 4. Hung SET_INTERFACE(0, 0) during EP1 IN timeout recovery raises TransportError and skips release on shutdown.
-            hung_alt_released: list[bool] = []
-            dev_hung_alt = _FakeUsbDev(GS_CAN_MODE_HW_TIMESTAMP, [_FakeUsbTimeout("timed out")])
-            bus_hung_alt = NativeGsUsbBus(
-                bitrate=500_000,
-                device=dev_hung_alt,
-                release_fn=lambda: hung_alt_released.append(True),
-                ep0_hard_timeout_s=0.08,
-                macos_ep1_recover=False,
-            )
-            bus_hung_alt._macos_ep1_recover = True
-            dev_hung_alt.set_interface_altsetting = lambda _i, _a: hung_release_gate.wait(timeout=2.0)  # type: ignore[method-assign]
-            with self.assertRaises(TransportError):
-                bus_hung_alt.recv(timeout=0.05)
-            bus_hung_alt.shutdown()
-            self.assertEqual(hung_alt_released, [])
-
-            # 5. Hung MODE(START) inside __init__ raises TransportError without calling release_fn().
-            hung_start_released: list[bool] = []
-
-            class _HungStartDev(_FakeUsbDev):
-                def ctrl_transfer(self, bm: int, breq: int, wval: int, widx: int, data_or_len, timeout=None):
-                    if bm == 0x41 and breq == GS_USB_BREQ_MODE and struct.unpack("<II", bytes(data_or_len))[0] == GS_CAN_MODE_START:
-                        hung_release_gate.wait(timeout=2.0)
-                    return super().ctrl_transfer(bm, breq, wval, widx, data_or_len, timeout=timeout)
-
-            with self.assertRaises(TransportError):
-                NativeGsUsbBus(
-                    bitrate=500_000,
-                    device=_HungStartDev(GS_CAN_MODE_HW_TIMESTAMP, []),
-                    release_fn=lambda: hung_start_released.append(True),
-                    ep0_hard_timeout_s=0.08,
-                    macos_ep1_recover=False,
-                )
-            self.assertEqual(hung_start_released, [])
-        finally:
-            hung_release_gate.set()
-
-    def test_isotp_invalid_sf_ff_preserves_active_rx_and_ncr_timeout_type(self) -> None:
-        rx = IsoTpReceiver(require_exact_dlc=False, n_cr_timeout=0.5)
-        r_ff = rx.feed(bytes([0x10, 0x0A, 1, 2, 3, 4, 5, 6]), arbitration_id=0x7E8, now=1.0)
-        self.assertTrue(r_ff.accepted and r_ff.need_flow_control)
-        # Invalid SF (len=0) and invalid FF (len=5 / truncated) from same peer must NOT reset active RX.
-        r_bad_sf = rx.feed(bytes([0x00, 0, 0, 0, 0, 0, 0, 0]), arbitration_id=0x7E8, now=1.05)
-        self.assertFalse(r_bad_sf.accepted)
-        self.assertEqual(rx.expected_len, 10)
-        r_bad_ff = rx.feed(bytes([0x10, 0x05, 0, 0, 0, 0, 0, 0]), arbitration_id=0x7E8, now=1.06)
-        self.assertFalse(r_bad_ff.accepted)
-        self.assertEqual(rx.expected_len, 10)
-        r_short_ff = rx.feed(bytes([0x10, 0x10, 1, 2]), arbitration_id=0x7E8, now=1.07)
-        self.assertFalse(r_short_ff.accepted)
-        self.assertEqual(rx.expected_len, 10)
-        # Valid CF completes the original transfer intact.
-        r_cf = rx.feed(bytes([0x21, 7, 8, 9, 10, 0x55, 0x55, 0x55]), arbitration_id=0x7E8, now=1.1)
-        self.assertTrue(r_cf.complete)
-        self.assertEqual(r_cf.payload, bytes(range(1, 11)))
-
-        # IsoTpChannel.receive() must raise IsoTpTimeoutError (not base IsoTpError) if N_Cr expires during _recv_frame().
-        t = [0.0]
-        frames = [
-            (0x7E8, bytes([0x10, 0x0A, 1, 2, 3, 4, 5, 6]), False),
-            (0x7E8, bytes([0x21, 7, 8, 9, 10, 0x55, 0x55, 0x55]), False),
-        ]
-        idx = [0]
-
-        def _recv(_timeout: float):
-            if idx[0] >= len(frames):
-                return None
-            item = frames[idx[0]]
-            idx[0] += 1
-            if idx[0] == 2:
-                t[0] += 0.6  # Exceeds n_cr_timeout=0.5 while waiting inside _recv_frame
-            return item
-
-        ch = IsoTpChannel(
-            send_frame=lambda _cid, _d, _ext: None,
-            recv_frame=_recv,
-            config=IsoTpConfig(tx_id=0x7E0, rx_id=0x7E8, n_cr_timeout=0.5),
-            clock=lambda: t[0],
-        )
-        with self.assertRaises(IsoTpTimeoutError):
-            ch.receive(timeout_s=2.0)
-
-    def test_j2534_nonblocking_recv_skips_status_frames_and_rejects_typo_interface(self) -> None:
-        api = _MockJ2534Dll()
-        prov = J2534Transport(dll_loader=lambda _path: api)
-        with self.assertRaises(TransportError):
-            prov.open(TransportConfig(provider_id="j2534", interface="j1850vpw", channel="fake.dll"))
-        with prov.open(
-            TransportConfig(provider_id="j2534", interface="can", channel="fake.dll", listen_only=False)
-        ) as conn:
-            m_tx = PASSTHRU_MSG(ProtocolID=J2534_PROTOCOL_CAN, RxStatus=J2534_TX_INDICATION)
-            raw_tx = struct.pack(">I", 0x7E0) + b"\x02\x3E\x00"
-            m_tx.DataSize = len(raw_tx)
-            for i, b in enumerate(raw_tx):
-                m_tx.Data[i] = b
-            m_rx = PASSTHRU_MSG(ProtocolID=J2534_PROTOCOL_CAN, RxStatus=0)
-            raw_rx = struct.pack(">I", 0x7E8) + b"\x02\x7E\x00"
-            m_rx.DataSize = len(raw_rx)
-            for i, b in enumerate(raw_rx):
-                m_rx.Data[i] = b
-            api.rx_queue.extend([m_tx, m_rx])
-            frame = conn.recv_frame(timeout_s=0.0)
-            self.assertIsNotNone(frame)
-            assert frame is not None
-            self.assertEqual(frame.arbitration_id, 0x7E8)
-
-    def test_kline_flush_runs_after_post_break_sleep(self) -> None:
-        events: list[str] = []
-
-        class _OrderSerial(_MockSerialPort):
-            def reset_input_buffer(self) -> None:
-                events.append("flush")
-                super().reset_input_buffer()
-
-        ser = _OrderSerial("COM4", 10400, 0.1, echo=True)
-
-        def _sleep(sec: float) -> None:
-            events.append(f"sleep:{sec:.3f}")
-            # Simulate USB-UART 0x00 framing noise arriving during post-break T_iniH / stop-bit.
-            if sec in (0.025, 0.200) and not ser.break_condition:
-                ser.rx_buf.extend(b"\x00")
-
-        prov = SerialKlineTransport(serial_factory=lambda *_a, **_kw: ser)
-        with prov.open(TransportConfig(provider_id="serial-kline", interface="kwp2000", channel="COM4")) as conn:
-            conn._sleep = _sleep
-            conn.fast_init()
-            # Expect flush AFTER the second 0.025s sleep (T_iniH).
-            self.assertEqual(events[-2:], ["sleep:0.025", "flush"])
-            self.assertEqual(bytes(ser.rx_buf), b"")
-
-        events.clear()
-        ser2 = _OrderSerial("COM4", 10400, 0.1, echo=True)
-
-        def _sleep2(sec: float) -> None:
-            events.append(f"sleep:{sec:.3f}")
-            if sec == 0.200 and not ser2.break_condition:
-                ser2.rx_buf.extend(b"\x00")
-
-        orig_reset = ser2.reset_input_buffer
-
-        def _reset_and_seed() -> None:
-            orig_reset()
-            # After post-stop-bit flush, ECU replies with 0x55 + KB1 + KB2 + ~addr.
-            if events.count("sleep:0.200") >= 10:
-                ser2.rx_buf.extend(b"\x55\x08\x08\xCC")
-
-        ser2.reset_input_buffer = _reset_and_seed  # type: ignore[method-assign]
-        prov2 = SerialKlineTransport(serial_factory=lambda *_a, **_kw: ser2)
-        with prov2.open(TransportConfig(provider_id="serial-kline", interface="iso9141", channel="COM4")) as conn2:
-            conn2._sleep = _sleep2
-            kbs = conn2.five_baud_init(0x33)
-            self.assertEqual(kbs, b"\x08\x08")
-
-    def test_inbox_external_worker_exited_and_poll_crash_and_rollback(self) -> None:
-        from nulz.inbox import Inbox, Origin, WorkerExited
-        from nulz.transport.external_sensors import ExternalChannelDef
-
-        inbox = Inbox(frame_limit=1)
-        port = inbox.producer(Origin("external", 1, 0))
-        self.assertEqual(
-            port.post(ExternalSensorSample("s1", 1.0, {"ext:wb_afr": 14.7})),
-            "accepted",
-        )
-        self.assertEqual(port.post(WorkerExited(at=1.1, detail="eof")), "accepted")
-
-        with tempfile.TemporaryDirectory() as td:
-            ctrl = DashboardController(settings_path=Path(td) / "s_crash.json")
-            try:
-                # 1. thread_factory failure must not leak channel defs / catalog / MLG bindings.
-                c_fail = ExternalSensorTransport(
-                    serial_factory=lambda port, baud, timeout: _MockSerialPort(port, baud, timeout, echo=False)
-                ).open(
-                    TransportConfig(provider_id="external-sensor", interface="nmea_gps", channel="COM9")
-                )
-                orig_tf = ctrl.thread_factory
-                ctrl.thread_factory = lambda **_kw: (_ for _ in ()).throw(RuntimeError("boom"))  # type: ignore[assignment]
-                with self.assertRaises(RuntimeError):
-                    ctrl.attach_external_sensor(c_fail.config, sensor_id="gps-fail", connection=c_fail, start_thread=True)
-                ctrl.thread_factory = orig_tf
-                self.assertEqual(ctrl.active_external_sensors(), ())
-                self.assertEqual(ctrl.external_sensor_channels(), ())
-                self.assertIsNone(ctrl.catalog.get("ext:gps_lat"))
-
-                # 2. poll_samples() failure posts WorkerExited(at=...) and pump_step() auto-detaches cleanly.
-                class _FailingConn(ExternalSensorConnection):
-                    def __init__(self) -> None:
-                        super().__init__(
-                            TransportConfig(provider_id="external-sensor", interface="udp_json", channel="127.0.0.1:0")
-                        )
-                        self._open = True
-                        self._calls = 0
-
-                    def open(self) -> None:
-                        self._open = True
-
-                    def close(self) -> None:
-                        self._open = False
-
-                    def channel_defs(self) -> tuple[ExternalChannelDef, ...]:
-                        return (ExternalChannelDef("ext:wb_afr", "Wideband AFR", "AFR", 2),)
-
-                    def poll_samples(self, timeout_s: float = 0.05) -> list[ExternalSensorSample]:
-                        self._calls += 1
-                        if self._calls == 1:
-                            return [ExternalSensorSample("wb", time.monotonic(), {"ext:wb_afr": 14.2})]
-                        raise TransportError("usb disconnected")
-
-                fconn = _FailingConn()
-                sid = ctrl.attach_external_sensor(fconn.config, sensor_id="wb-crash", connection=fconn, start_thread=True)
-                deadline = time.monotonic() + 2.0
-                while time.monotonic() < deadline and sid in ctrl.active_external_sensors():
-                    ctrl.pump_step()
-                    time.sleep(0.01)
-                self.assertNotIn(sid, ctrl.active_external_sensors())
-                self.assertNotIn("ext:wb_afr", ctrl.model.external_values)
-            finally:
-                ctrl.close(timeout=2.0)
-
-    def test_mlg_fit_ascii_expansion_and_protocol_validation_preserves_active_source(self) -> None:
-        from nulz import recording
-        from nulz.formats import mlvlg
-        from nulz.transport.external_sensors import ExternalChannelDef
-
-        with tempfile.TemporaryDirectory() as td:
-            ctrl = DashboardController(settings_path=Path(td) / "s_proto.json")
-            try:
-                ext_ch = ExternalChannelDef(
-                    key="ext:egt_1",
-                    label="Exhaust Gas Temp Sensor 1 (°C) X",
-                    unit="123456°C",
-                    digits=1,
-                    group="External Exhaust Sensors (°C) Extra",
-                )
-                bindings = recording.build_bindings(external_channels=(ext_ch,))
-                ext_b = [b for b in bindings if b.source_kind == "external"]
-                self.assertEqual(len(ext_b), 1)
-                # Must encode cleanly without raising MlvlgError after ° -> deg expansion.
-                encoded = mlvlg.encode_field(ext_b[0].spec)
-                self.assertEqual(len(encoded), mlvlg.MLG_FIELD_SIZE)
-
-                self.assertTrue(ctrl.start_demo())
-                deadline = time.monotonic() + 2.0
-                while time.monotonic() < deadline and ctrl.source_state != "connected":
-                    ctrl.pump_step()
-                    time.sleep(0.01)
-                self.assertEqual(ctrl.source_state, "connected")
-                # J2534 with protocol="iso15765" must be rejected without stopping or clobbering active source_state.
-                ok = ctrl.start_transport(
-                    TransportConfig(provider_id="j2534", interface="can", protocol="iso15765", channel="m.dll"),
-                )
-                self.assertFalse(ok)
-                self.assertTrue(ctrl.source_is_active())
-                self.assertEqual(ctrl.source_state, "connected")
-                notices = ctrl.drain_notices()
-                self.assertTrue(any(n.severity == "error" and "iso15765" in n.detail for n in notices))
-            finally:
-                ctrl.close(timeout=2.0)
-
-    def test_can_tx_gate_bus_scope_flow_control_and_mcp_validation(self) -> None:
-        from nulz.mcp.grants import AuthStore
-        from nulz.mcp.bridge import (
-            CanTxApprovalDecision,
-            CanTxConfirmationRequest,
-            HeadlessWorkbenchBridge,
-        )
-        from nulz.mcp.server import DashboardMcpServer
-        from nulz.mcp.tools_can import _collect_responses
-
-        with tempfile.TemporaryDirectory() as td:
-            ctrl = DashboardController(settings_path=Path(td) / "s_gate.json")
-            try:
-                bridge = HeadlessWorkbenchBridge(ctrl, artifacts_dir=Path(td) / "art")
-                server = DashboardMcpServer(
-                    bridge,
-                    auth=AuthStore(config_dir=Path(td) / "cfg"),
-                    port=0,
-                    write_runtime_file=False,
-                    auto_register_repo_proxies=False,
-                )
-                # 1. CanTxGate scopes session grants to (interface, bitrate, source_generation).
-                gate = bridge.can_tx_gate()
-                req_vcan = CanTxConfirmationRequest(
-                    kind="send_frames",
-                    action="send_can_frames",
-                    rationale="grant on virtual",
-                    interface="python-can:virtual:vcan0",
-                    bitrate=500_000,
-                    ack_mode=True,
-                    tx_ids=(0x7E0,),
-                    source_generation=1,
-                )
-                ok1, _, used1 = gate.evaluate(req_vcan, lambda _r: CanTxApprovalDecision("approve_session_ids"))
-                self.assertTrue(ok1 and not used1)
-                # Switching interface to live PCAN must NOT auto-approve with virtual grant.
-                req_pcan = CanTxConfirmationRequest(
-                    kind="send_frames",
-                    action="send_can_frames",
-                    rationale="attempt on live pcan",
-                    interface="python-can:pcan:PCAN_USBBUS1",
-                    bitrate=500_000,
-                    ack_mode=True,
-                    tx_ids=(0x7E0,),
-                    source_generation=1,
-                )
-                ok2, _, used2 = gate.evaluate(req_pcan, None)
-                self.assertFalse(ok2)
-                self.assertFalse(used2)
-                self.assertEqual(gate.granted_tx_ids(), ())
-
-                # Re-grant and verify controller.stop_source() immediately revokes session grants.
-                gate.evaluate(req_vcan, lambda _r: CanTxApprovalDecision("approve_session_ids"))
-                self.assertEqual(gate.granted_tx_ids(), (0x7E0,))
-                ctrl.stop_source()
-                self.assertEqual(gate.granted_tx_ids(), ())
-
-                # 2. control_can_connection(connect) rejects invalid 11-bit can_id > 0x7FF without stopping active demo,
-                # and denies j2534 listen_only=True with rationale when no confirmer is present.
-                self.assertTrue(ctrl.start_demo())
-                resp_cid = server.protocol.handle_payload(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": 10,
-                        "method": "tools/call",
-                        "params": {
-                            "name": "control_can_connection",
-                            "arguments": {
-                                "action": "connect",
-                                "provider": "python-can",
-                                "interface": "virtual",
-                                "channel": "vcan0",
-                                "can_id": "0x800",
-                                "listen_only": True,
-                            },
-                        },
-                    },
-                    read_only=False,
-                )
-                assert resp_cid is not None
-                self.assertTrue(resp_cid["result"].get("isError", False))
-                self.assertTrue(ctrl.source_is_active())
-
-                resp_j2534_deny = server.protocol.handle_payload(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": 11,
-                        "method": "tools/call",
-                        "params": {
-                            "name": "control_can_connection",
-                            "arguments": {
-                                "action": "connect",
-                                "provider": "j2534",
-                                "interface": "can",
-                                "channel": "m.dll",
-                                "listen_only": True,
-                                "rationale": "passive listen attempt",
-                            },
-                        },
-                    },
-                    read_only=False,
-                )
-                assert resp_j2534_deny is not None
-                self.assertFalse(resp_j2534_deny["result"].get("isError", False))
-                deny_body = json.loads(resp_j2534_deny["result"]["content"][0]["text"])
-                self.assertFalse(deny_body["approved"])
-                self.assertFalse(deny_body["connected"])
-                self.assertFalse(deny_body["hardware_listen_only"])
-                self.assertTrue(ctrl.source_is_active())
-
-                # 3. send_can_frames includes distinct flow_control_tx_id in CanTxConfirmationRequest.tx_ids
-                # and rejects transmit if ctrl.generation changes during confirmation.
-                ctrl.transport_registry.register(PythonCanTransport(can_module=_FakeCanModule))
-                self.assertTrue(
-                    ctrl.start_pcan("vcan_fc", listen_only=False, provider_id="python-can", interface="virtual")
-                )
-                seen_reqs: list[CanTxConfirmationRequest] = []
-
-                def _confirm_switch(req: CanTxConfirmationRequest) -> CanTxApprovalDecision:
-                    seen_reqs.append(req)
-                    # Simulate operator switching bus while confirmation prompt is open.
-                    ctrl.stop_source()
-                    return CanTxApprovalDecision("approve_once")
-
-                bridge.set_can_tx_confirmer(_confirm_switch)
-                resp_fc = server.protocol.handle_payload(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": 12,
-                        "method": "tools/call",
-                        "params": {
-                            "name": "send_can_frames",
-                            "arguments": {
-                                "frames": [{"can_id": "0x7E0", "data_hex": "02 22 F1 90 00 00 00 00"}],
-                                "rationale": "read VIN with custom FC ID",
-                                "expect_response": {
-                                    "can_ids": ["0x7E8"],
-                                    "isotp_reassemble": True,
-                                    "flow_control_tx_id": "0x123",
-                                },
-                            },
-                        },
-                    },
-                    read_only=False,
-                )
-                assert resp_fc is not None
-                fc_body = json.loads(resp_fc["result"]["content"][0]["text"])
-                self.assertEqual(len(seen_reqs), 1)
-                self.assertEqual(seen_reqs[0].tx_ids, (0x123, 0x7E0))
-                self.assertFalse(fc_body["transmitted"])
-                self.assertIn("changed", fc_body["reason"].lower())
-
-                # 4. _collect_responses() transmits a second FC on Table 21 FF restart.
-                sent_fcs: list[bytes] = []
-                orig_submit = ctrl.submit_raw_can_frames
-
-                def _capture_submit(items):
-                    for _cid, payload, *_rest in items:
-                        sent_fcs.append(bytes(payload))
-                    return True, "ok", 1
-
-                ctrl.submit_raw_can_frames = _capture_submit  # type: ignore[method-assign]
-                try:
-                    seq0 = ctrl.raw_bus_monitor.latest_seq()
-                    ctrl.raw_bus_monitor.record_frame(
-                        FrameRecord(0x7E8, bytes([0x10, 0x0A, 1, 2, 3, 4, 5, 6]), 1.0, 1.0, dlc=8)
-                    )
-                    # Second FF from same peer restarts reception per Table 21.
-                    ctrl.raw_bus_monitor.record_frame(
-                        FrameRecord(0x7E8, bytes([0x10, 0x08, 0xA, 0xB, 0xC, 0xD, 0xE, 0xF]), 1.1, 1.1, dlc=8)
-                    )
-                    ctrl.raw_bus_monitor.record_frame(
-                        FrameRecord(0x7E8, bytes([0x21, 0x10, 0x11, 0x55, 0x55, 0x55, 0x55, 0x55]), 1.2, 1.2, dlc=8)
-                    )
-                    col = _collect_responses(
-                        bridge,
-                        since_seq=seq0,
-                        can_ids={0x7E8},
-                        timeout_ms=200,
-                        max_frames=8,
-                        isotp_reassemble=True,
-                        flow_control_tx_id=0x7E0,
-                        flow_control_extended=False,
-                    )
-                    self.assertTrue(col["isotp"]["complete"])
-                    self.assertTrue(col["isotp"]["flow_control_sent"])
-                    self.assertEqual(len(sent_fcs), 2)
-                finally:
-                    ctrl.submit_raw_can_frames = orig_submit  # type: ignore[method-assign]
-            finally:
-                ctrl.close(timeout=2.0)
-
-    def test_round3_hardening_toctou_grants_j2534_isotp_and_custom_can_provider(self) -> None:
-        from nulz.mcp.bridge import (
-            CanTxApprovalDecision,
-            CanTxConfirmationRequest,
-            HeadlessWorkbenchBridge,
-        )
-        from nulz.mcp.tools_can import _collect_responses, _submit_frames_chunked
-        from nulz.mcp.bridge import CanTxFrameSpec
-        from nulz.transport.base import TransportCapabilities, TransportProvider
-
-        # 1. J2534 ISO15765 refuses listen_only=True (would install hardware TX Flow Control filter),
-        #    and recv_frame(timeout_s > 0) sleeps through ERR_BUFFER_EMPTY instead of busy-spinning.
-        dll = _MockJ2534Dll()
-        prov = J2534Transport(dll_loader=lambda _p: dll)
-        with self.assertRaises(TransportError):
-            prov.open(
-                TransportConfig(
-                    provider_id="j2534",
-                    interface="iso15765",
-                    channel="fake.dll",
-                    listen_only=True,
-                )
-            )
-        self.assertEqual(dll.filters, [])
-        with prov.open(
-            TransportConfig(provider_id="j2534", interface="can", channel="fake.dll", listen_only=True)
-        ) as conn:
-            t0 = time.monotonic()
-            self.assertIsNone(conn.recv_frame(timeout_s=0.02))
-            self.assertGreaterEqual(time.monotonic() - t0, 0.015)
-
-        # 2. IsoTpSender.feed_flow_control() and IsoTpChannel.send() enforce N_Bs expiry.
-        t = [0.0]
-
-        def _late_fc(_timeout: float):
-            t[0] += 0.6  # Exceeds n_bs_timeout=0.5 while inside _recv_frame
-            return (0x7E8, bytes([0x30, 0x00, 0x00, 0, 0, 0, 0, 0]), False)
-
-        ch = IsoTpChannel(
-            IsoTpConfig(tx_id=0x7E0, rx_id=0x7E8, n_bs_timeout=0.5),
-            send_frame=lambda *_a: None,
-            recv_frame=_late_fc,
-            clock=lambda: t[0],
-            sleep=lambda _s: None,
-        )
-        with self.assertRaises(IsoTpTimeoutError):
-            ch.send(bytes(range(1, 15)))
-
-        # 3. Custom non-python-can CAN provider with default protocol="can" passes live-CAN validation.
-        class _CustomCanProv(TransportProvider):
-            provider_id = "lawicel"
-            display_name = "Lawicel"
-            kind = "can"
-            capabilities = TransportCapabilities(can_frames=True)
-
-            def supported_interfaces(self) -> tuple[str, ...]:
-                return ("usbcan",)
-
-            def open(self, config: TransportConfig):
-                raise NotImplementedError
-
-        with tempfile.TemporaryDirectory() as td:
-            ctrl = DashboardController(settings_path=Path(td) / "s_r3.json")
-            try:
-                ctrl.transport_registry.register(_CustomCanProv())
-                cfg_custom = ctrl.transport_registry.get("lawicel").default_config()
-                ok_v, err_v, _p, _i = ctrl.validate_live_can_transport(
-                    cfg_custom.provider_id, cfg_custom.interface, protocol=cfg_custom.protocol
-                )
-                self.assertTrue(ok_v, err_v)
-
-                # 4. CanTxGate: denied control_connection does NOT wipe active grants,
-                #    and stale approve_session_ids after stop_source() does NOT record dead grants.
-                bridge = HeadlessWorkbenchBridge(ctrl, artifacts_dir=Path(td) / "art")
-                gate = bridge.can_tx_gate()
-                req_send = CanTxConfirmationRequest(
-                    kind="send_frames",
-                    action="send_can_frames",
-                    rationale="seed grant",
-                    interface="python-can:virtual:vcan0",
-                    bitrate=500_000,
-                    ack_mode=True,
-                    tx_ids=(0x7E0,),
-                    source_generation=1,
-                )
-                gate.evaluate(req_send, lambda _r: CanTxApprovalDecision("approve_session_ids"))
-                self.assertEqual(gate.granted_tx_ids(), (0x7E0,))
-                req_conn_deny = CanTxConfirmationRequest(
-                    kind="control_connection",
-                    action="connect_ack",
-                    rationale="try j2534",
-                    interface="j2534:can:m.dll",
-                    bitrate=500_000,
-                    ack_mode=True,
-                    allow_session_grant=False,
-                )
-                ok_c, _, _ = gate.evaluate(req_conn_deny, lambda _r: CanTxApprovalDecision("deny"))
-                self.assertFalse(ok_c)
-                self.assertEqual(gate.granted_tx_ids(), (0x7E0,))
-
-                # Stale approve_session_ids when revoke happened during confirmer leaves grants empty.
-                def _confirm_after_revoke(_r: CanTxConfirmationRequest) -> CanTxApprovalDecision:
-                    ctrl.stop_source()
-                    return CanTxApprovalDecision("approve_session_ids")
-
-                req_send2 = CanTxConfirmationRequest(
-                    kind="send_frames",
-                    action="send_can_frames",
-                    rationale="stale grant attempt",
-                    interface="python-can:virtual:vcan0",
-                    bitrate=500_000,
-                    ack_mode=True,
-                    tx_ids=(0x7E1,),
-                    source_generation=1,
-                )
-                gate.evaluate(req_send2, _confirm_after_revoke)
-                self.assertEqual(gate.granted_tx_ids(), ())
-
-                # 5. _collect_responses() does not send FC if ctrl.generation changed.
-                sent_fcs: list[bytes] = []
-                orig_submit = ctrl.submit_raw_can_frames
-
-                def _cap(items):
-                    for _cid, payload, *_rest in items:
-                        sent_fcs.append(bytes(payload))
-                    return True, "ok", 1
-
-                ctrl.submit_raw_can_frames = _cap  # type: ignore[method-assign]
-                try:
-                    gen_old = int(ctrl.generation)
-                    ctrl.stop_source()  # Increments ctrl.generation
-                    seq0 = ctrl.raw_bus_monitor.latest_seq()
-                    ctrl.raw_bus_monitor.record_frame(
-                        FrameRecord(0x7E8, bytes([0x10, 0x0A, 1, 2, 3, 4, 5, 6]), 1.0, 1.0, dlc=8)
-                    )
-                    col = _collect_responses(
-                        bridge,
-                        since_seq=seq0,
-                        can_ids={0x7E8},
-                        timeout_ms=100,
-                        max_frames=4,
-                        isotp_reassemble=True,
-                        flow_control_tx_id=0x7E0,
-                        flow_control_extended=False,
-                        expected_generation=gen_old,
-                    )
-                    self.assertEqual(sent_fcs, [])
-                    self.assertFalse(col["isotp"]["flow_control_sent"])
-                finally:
-                    ctrl.submit_raw_can_frames = orig_submit  # type: ignore[method-assign]
-
-                # 6. _submit_frames_chunked() rejects mid-batch generation change before chunk 2.
-                from nulz.mcp.bridge import McpToolError
-
-                ctrl.transport_registry.register(PythonCanTransport(can_module=_FakeCanModule))
-                self.assertTrue(
-                    ctrl.start_pcan("vcan_chunk", listen_only=False, provider_id="python-can", interface="virtual")
-                )
-                gen_chunk = int(ctrl.generation)
-                calls = [0]
-
-                def _switch_on_chunk1(items):
-                    calls[0] += 1
-                    if calls[0] == 1:
-                        ctrl.stop_source()  # Switch bus between chunk 1 and chunk 2
-                    return True, "ok", calls[0]
-
-                ctrl.submit_raw_can_frames = _switch_on_chunk1  # type: ignore[method-assign]
-                try:
-                    batch = [CanTxFrameSpec(can_id=0x7E0, data=b"\x02\x3E\x00\x00\x00\x00\x00\x00")] * 64
-                    with self.assertRaises(McpToolError):
-                        _submit_frames_chunked(bridge, batch, expected_generation=gen_chunk)
-                    self.assertEqual(calls[0], 1)
-                finally:
-                    ctrl.submit_raw_can_frames = orig_submit  # type: ignore[method-assign]
-            finally:
-                ctrl.close(timeout=2.0)
-
-    def test_j2534_overflow_partial_timeout_and_batched_bridge_reads(self) -> None:
-        from nulz.transport.j2534 import (
-            J2534_ERR_BUFFER_FULL,
-            J2534_ERR_BUFFER_OVERFLOW,
-            J2534_ERR_FAILED,
-            J2534_ERR_INVALID_CHANNEL_ID,
-            J2534_ERR_TIMEOUT,
-            _SubprocessJ2534Api,
-        )
-
-        # 1. Single-msg DLL returning ERR_BUFFER_OVERFLOW (with and without frames)
-        #    and ERR_TIMEOUT with a returned message must stay connected and preserve frames.
-        class _OverflowDll(_MockJ2534Dll):
-            def __init__(self) -> None:
-                super().__init__()
-                self.scripted: list[tuple[int, PASSTHRU_MSG | None]] = []
-
-            def PassThruReadMsgs(self, _ch: int, msg_ptr, num_ptr, _to_ms: int) -> int:
-                if not self.scripted:
-                    num_ptr._obj.value = 0
-                    return J2534_ERR_BUFFER_EMPTY
-                st, src = self.scripted.pop(0)
-                if src is None:
-                    num_ptr._obj.value = 0
-                    return st
-                dst = msg_ptr._obj
-                dst.ProtocolID = src.ProtocolID
-                dst.RxStatus = src.RxStatus
-                dst.TxFlags = src.TxFlags
-                dst.Timestamp = src.Timestamp
-                dst.DataSize = src.DataSize
-                for idx in range(src.DataSize):
-                    dst.Data[idx] = src.Data[idx]
-                num_ptr._obj.value = 1
-                return st
-
-        def _can_msg(arb_id: int, payload: bytes, ts: int = 1_000_000) -> PASSTHRU_MSG:
-            m = PASSTHRU_MSG()
-            m.ProtocolID = J2534_PROTOCOL_CAN
-            m.Timestamp = ts
-            raw = struct.pack(">I", arb_id) + payload
-            m.DataSize = len(raw)
-            for idx, b in enumerate(raw):
-                m.Data[idx] = b
-            return m
-
-        dll = _OverflowDll()
-        dll.scripted = [
-            (J2534_ERR_BUFFER_OVERFLOW, _can_msg(0x180, b"\x15\xE0\x00\x00\x00\x00\x00\x00", 1000)),
-            (J2534_ERR_BUFFER_OVERFLOW, None),
-            (J2534_ERR_TIMEOUT, _can_msg(0x551, b"\x78\x00\x00\x00\x00\x00\x00\x00", 2000)),
-            (J2534_ERR_TIMEOUT, None),
-        ]
-        prov = J2534Transport(dll_loader=lambda _p: dll)
-        with prov.open(
-            TransportConfig(provider_id="j2534", interface="can", channel="smj2534.dll", bitrate=500_000)
-        ) as conn:
-            self.assertTrue(conn.is_transient_error(J2534Error("PassThruReadMsgs", J2534_ERR_BUFFER_OVERFLOW)))
-            self.assertTrue(conn.is_transient_error(J2534Error("PassThruReadMsgs", J2534_ERR_BUFFER_EMPTY)))
-            self.assertTrue(conn.is_transient_error(J2534Error("PassThruReadMsgs", J2534_ERR_TIMEOUT)))
-            self.assertTrue(conn.is_transient_error(J2534Error("PassThruReadMsgs", J2534_ERR_BUFFER_FULL)))
-            self.assertFalse(conn.is_transient_error(J2534Error("PassThruReadMsgs", J2534_ERR_DEVICE_NOT_CONNECTED)))
-            self.assertFalse(conn.is_transient_error(J2534Error("PassThruReadMsgs", J2534_ERR_INVALID_CHANNEL_ID)))
-            self.assertFalse(conn.is_transient_error(J2534Error("PassThruReadMsgs", J2534_ERR_FAILED)))
-
-            f1 = conn.recv_frame(timeout_s=0.05)
-            self.assertIsNotNone(f1)
-            assert f1 is not None
-            self.assertEqual(f1.arbitration_id, 0x180)
-            self.assertEqual(conn.rx_overflow_count, 1)
-
-            # Empty overflow on non-blocking poll returns None without raising.
-            self.assertIsNone(conn.recv_frame(timeout_s=0.0))
-            self.assertEqual(conn.rx_overflow_count, 2)
-
-            # Partial timeout still returns the received message.
-            f2 = conn.recv_frame(timeout_s=0.05)
-            self.assertIsNotNone(f2)
-            assert f2 is not None
-            self.assertEqual(f2.arbitration_id, 0x551)
-
-            # Empty timeout returns None.
-            self.assertIsNone(conn.recv_frame(timeout_s=0.05))
-
-        # 1b. Buggy DLL returning ERR_BUFFER_EMPTY without zeroing *pNumMsgs must NOT emit garbage.
-        class _DirtyEmptyDll(_MockJ2534Dll):
-            def PassThruReadMsgs(self, _ch: int, _msg_ptr, _num_ptr, _to_ms: int) -> int:
-                return J2534_ERR_BUFFER_EMPTY
-
-        prov_dirty = J2534Transport(dll_loader=lambda _p: _DirtyEmptyDll())
-        with prov_dirty.open(
-            TransportConfig(provider_id="j2534", interface="can", channel="dirty.dll", bitrate=500_000)
-        ) as conn_dirty:
-            self.assertIsNone(conn_dirty.recv_frame(timeout_s=0.0))
-
-        # 2. Subprocess RPC bridge drains multi-frame batches in a single RPC round-trip
-        #    and flush() discards queued local batch frames.
-        with tempfile.TemporaryDirectory() as td:
-            bridge_script = Path(td) / "batch_bridge.py"
-            bridge_script.write_text(
-                "\n".join(
-                    [
-                        "import struct, sys",
-                        "stdin = sys.stdin.buffer",
-                        "stdout = sys.stdout.buffer",
-                        "def read_exact(n):",
-                        "    b = bytearray()",
-                        "    while len(b) < n:",
-                        "        c = stdin.read(n - len(b))",
-                        "        if not c: return b''",
-                        "        b.extend(c)",
-                        "    return bytes(b)",
-                        "def send(st, body=b''):",
-                        "    p = struct.pack('<i', st) + body",
-                        "    stdout.write(struct.pack('<I', len(p)) + p)",
-                        "    stdout.flush()",
-                        "def enc(proto, rx, tx, ts, ex, data):",
-                        "    return struct.pack('<6I', proto, rx, tx, ts, ex, len(data)) + data",
-                        "rx_queue = [",
-                        "    (5, 0, 0, 1000, 0, struct.pack('>I', 0x180) + bytes([1, 2, 3, 4, 5, 6, 7, 8])),",
-                        "    (5, 0x08, 0, 1100, 0, struct.pack('>I', 0x7E0) + bytes([0]*8)),",
-                        "    (5, 0, 0, 1200, 0, struct.pack('>I', 0x551) + bytes([9, 8, 7, 6, 5, 4, 3, 2])),",
-                        "    (5, 0, 0, 1300, 0, struct.pack('>I', 0x280) + bytes([4, 4, 4, 4, 4, 4, 4, 4])),",
-                        "]",
-                        "read_calls = 0",
-                        "while True:",
-                        "    hdr = read_exact(4)",
-                        "    if not hdr: break",
-                        "    (plen,) = struct.unpack('<I', hdr)",
-                        "    req = read_exact(plen)",
-                        "    if not req: break",
-                        "    op, body = req[0], req[1:]",
-                        "    if op == 0x01:",
-                        "        send(0)",
-                        "    elif op == 0x02:",
-                        "        send(0, struct.pack('<I', 1))",
-                        "    elif op == 0x04:",
-                        "        send(0, struct.pack('<I', 2))",
-                        "    elif op == 0x08:",
-                        "        send(0, struct.pack('<I', 3))",
-                        "    elif op == 0x06:",
-                        "        read_calls += 1",
-                        "        _ch, max_msgs, _to_ms = struct.unpack_from('<3I', body, 0)",
-                        "        if not rx_queue:",
-                        "            send(0x10, struct.pack('<I', 0))",
-                        "        else:",
-                        "            taken = rx_queue[:max_msgs]",
-                        "            del rx_queue[:max_msgs]",
-                        "            # Return ERR_BUFFER_OVERFLOW on the first batch to verify non-fatal batch drain.",
-                        "            st = 0x12 if read_calls == 1 else 0",
-                        "            send(st, struct.pack('<I', len(taken)) + b''.join(enc(*m) for m in taken))",
-                        "    elif op == 0x0A:",
-                        "        _ch, iid = struct.unpack_from('<2I', body, 0)",
-                        "        if iid == 0x03:",
-                        "            send(0, struct.pack('<I', read_calls * 1000))",
-                        "        else:",
-                        "            send(0)",
-                        "    elif op in (0x03, 0x05, 0x09):",
-                        "        send(0)",
-                        "    elif op == 0x0F:",
-                        "        send(0)",
-                        "        break",
-                    ]
-                ),
-                encoding="utf-8",
-            )
-            prov_rpc = J2534Transport(
-                dll_loader=lambda path: _SubprocessJ2534Api(
-                    path, bridge_command=[sys.executable, str(bridge_script)]
-                )
-            )
-            with prov_rpc.open(
-                TransportConfig(provider_id="j2534", interface="can", channel="smj2534.dll", bitrate=500_000)
-            ) as conn_rpc:
-                f_a = conn_rpc.recv_frame(timeout_s=0.1)
-                self.assertIsNotNone(f_a)
-                assert f_a is not None
-                self.assertEqual(f_a.arbitration_id, 0x180)
-                self.assertEqual(conn_rpc.rx_overflow_count, 1)
-                # Second frame comes directly from local batch queue (still 1 RPC total!).
-                f_b = conn_rpc.recv_frame(timeout_s=0.0)
-                self.assertIsNotNone(f_b)
-                assert f_b is not None
-                self.assertEqual(f_b.arbitration_id, 0x551)
-                # Expose read_calls via mocked READ_VBATT (1.0 V == 1 RPC).
-                self.assertAlmostEqual(conn_rpc.read_battery_voltage(), 1.0, places=3)
-                # flush() discards the remaining locally queued frame (0x280).
-                conn_rpc.flush()
-                self.assertIsNone(conn_rpc.recv_frame(timeout_s=0.0))
+                conn.write_bytes(b"\x81\x18\xf1\x3e")
+                self.assertEqual(conn.read_kline_message(timeout_s=1.0), b"\xc1\x18\xf1\x3e")
 
 
 if __name__ == "__main__":

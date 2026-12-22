@@ -79,11 +79,17 @@ class ChannelCatalogTest(unittest.TestCase):
         cat = ChannelCatalog(
             (
                 ChannelSpec("rpm", "Engine speed", "Engine", "RPM", 0, semantics=("engine_speed",)),
-                ChannelSpec("vss", "Vehicle speed", "Vehicle", "km/h", 1, semantics=("vehicle_speed",)),
+                ChannelSpec(
+                    "vss", "Vehicle speed", "Vehicle", "km/h", 1, semantics=("vehicle_speed",)
+                ),
             )
         )
-        self.assertEqual(cat.find_by_semantic("engine_speed").key, "rpm")
-        self.assertEqual(cat.find_by_semantic("VEHICLE_SPEED").key, "vss")
+        engine_spec = cat.find_by_semantic("engine_speed")
+        speed_spec = cat.find_by_semantic("VEHICLE_SPEED")
+        assert engine_spec is not None
+        assert speed_spec is not None
+        self.assertEqual(engine_spec.key, "rpm")
+        self.assertEqual(speed_spec.key, "vss")
         self.assertIsNone(cat.find_by_semantic("unknown_tag"))
 
     def test_bank_part_pairs_canonical_keys_and_labels(self):
@@ -126,12 +132,14 @@ class AlertRuleTest(unittest.TestCase):
         self.assertFalse(eval_alert_rule(AlertRule("engine_rpm", "!=", "4000"), "4000.0"))
 
     def test_wildcard_and_threshold_extraction(self):
-        rules = sanitize_alerts([
-            {"channel": "*", "op": "<", "value": "20"},
-            {"channel": "gps_status", "op": "==", "value": "NO FIX"},
-            {"channel": "bad", "op": "<", "value": "not-a-number"},
-            {"channel": "", "op": ">", "value": "10"},
-        ])
+        rules = sanitize_alerts(
+            [
+                {"channel": "*", "op": "<", "value": "20"},
+                {"channel": "gps_status", "op": "==", "value": "NO FIX"},
+                {"channel": "bad", "op": "<", "value": "not-a-number"},
+                {"channel": "", "op": ">", "value": "10"},
+            ]
+        )
         self.assertEqual(len(rules), 2)
         self.assertTrue(is_channel_alerted(rules, "battery_v", 12))
         self.assertFalse(is_channel_alerted(rules, "battery_v", 25))
@@ -178,9 +186,7 @@ class ColorAssignmentTest(unittest.TestCase):
         tab = TabSpec(id="t1", name="Empty", widgets=())
         significant = assign_workspace_colors([tab], self.catalog, color_mode="significant")
         self.assertNotEqual(significant.color_for("o2_b1"), "neutral")
-        self.assertNotEqual(
-            significant.color_for("o2_b1"), significant.color_for("o2_b2")
-        )
+        self.assertNotEqual(significant.color_for("o2_b1"), significant.color_for("o2_b2"))
         self.assertEqual(significant.color_for("gps_status"), "neutral")
 
         all_mode = assign_workspace_colors([tab], self.catalog, color_mode="all")

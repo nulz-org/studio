@@ -1,8 +1,8 @@
-"""Channel color management dialogs: ColorsDialog (workspace mode/overrides) and ColorPickerDialog."""
+"""Channel color management dialogs: ColorsDialog and ColorPickerDialog."""
 
 from __future__ import annotations
 
-from typing import Callable
+from typing import TYPE_CHECKING, cast
 
 from PySide6.QtCore import QRectF, QSize, Qt
 from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
@@ -31,7 +31,11 @@ from nulz.channels import (
     normalize_color_spec,
 )
 from nulz.qt_ui.theme import DARK_THEME, ThemeTokens
-from nulz.workspace import Workspace
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from nulz.workspace import Workspace
 
 PALETTE_PRESETS = ("neutral", *AUTO_TRACE_PALETTE)
 
@@ -42,7 +46,7 @@ def _swatch_icon(color: QColor, border: QColor, size: int = 12) -> QIcon:
     px = QPixmap(size * scale, size * scale)
     px.fill(Qt.GlobalColor.transparent)
     painter = QPainter(px)
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
     painter.setBrush(color)
     painter.setPen(QPen(border, 1.2))
     painter.drawRoundedRect(QRectF(1.0, 1.0, size * scale - 2.0, size * scale - 2.0), 4.0, 4.0)
@@ -54,7 +58,7 @@ def _swatch_icon(color: QColor, border: QColor, size: int = 12) -> QIcon:
 class ColorPickerDialog(QDialog):
     """Pick a palette preset token, custom hex color, or reset to Auto for one channel."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         *,
         channel_label: str,
@@ -100,7 +104,8 @@ class ColorPickerDialog(QDialog):
 
         hex_row = QHBoxLayout()
         hex_row.addWidget(QLabel("Custom Hex"))
-        self.hex_edit = QLineEdit(current_override if (current_override or "").startswith("#") else "")
+        initial_hex = current_override if (current_override or "").startswith("#") else ""
+        self.hex_edit = QLineEdit(initial_hex)
         self.hex_edit.setPlaceholderText("#429aff")
         hex_row.addWidget(self.hex_edit, 1)
         pick_btn = QPushButton("Pick...")
@@ -178,7 +183,14 @@ class ColorsDialog(QDialog):
 
         root = QVBoxLayout(self)
         root.setSpacing(8)
+        root.addLayout(self._build_top_bar())
+        root.addWidget(self._build_table(), 1)
+        root.addLayout(self._build_actions_row())
+        root.addWidget(self._build_dialog_buttons())
 
+        self._rebuild_table()
+
+    def _build_top_bar(self) -> QHBoxLayout:
         top = QHBoxLayout()
         top.addWidget(QLabel("Auto-assignment"))
         self.mode_combo = QComboBox()
@@ -207,21 +219,24 @@ class ColorsDialog(QDialog):
         self.search_edit.setPlaceholderText("Filter...")
         self.search_edit.textChanged.connect(self._rebuild_table)
         top.addWidget(self.search_edit, 1)
-        root.addLayout(top)
+        return top
 
+    def _build_table(self) -> QTableWidget:
         self.table = QTableWidget(0, 4, self)
         self.table.setHorizontalHeaderLabels(["Channel", "Group", "Color", "Source"])
-        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        hdr = self.table.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.table.verticalHeader().setVisible(False)
         self.table.itemDoubleClicked.connect(lambda _item: self._edit_selected())
-        root.addWidget(self.table, 1)
+        return self.table
 
+    def _build_actions_row(self) -> QHBoxLayout:
         actions_row = QHBoxLayout()
         edit_btn = QPushButton("Edit Color...")
         edit_btn.clicked.connect(self._edit_selected)
@@ -235,21 +250,20 @@ class ColorsDialog(QDialog):
         reset_all_btn.clicked.connect(self._reset_all)
         actions_row.addWidget(reset_all_btn)
         actions_row.addStretch(1)
-        root.addLayout(actions_row)
+        return actions_row
 
+    def _build_dialog_buttons(self) -> QDialogButtonBox:
         box = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Cancel | QDialogButtonBox.StandardButton.Ok,
             self,
         )
-        apply_btn = box.button(QDialogButtonBox.StandardButton.Ok)
+        apply_btn = cast("QPushButton | None", box.button(QDialogButtonBox.StandardButton.Ok))
         if apply_btn is not None:
             apply_btn.setText("Apply")
             apply_btn.setDefault(True)
             apply_btn.clicked.connect(self.accept)
         box.rejected.connect(self.reject)
-        root.addWidget(box)
-
-        self._rebuild_table()
+        return box
 
     def _on_mode_changed(self) -> None:
         self.color_mode = str(self.mode_combo.currentData())

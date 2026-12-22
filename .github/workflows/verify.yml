@@ -8,16 +8,16 @@ on:
 
 concurrency:
   group: verify-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' && github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
 
 jobs:
   checks:
-    name: Hygiene and lock checks
+    name: Hygiene, locks, and static analysis
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
         with:
@@ -26,9 +26,11 @@ jobs:
         with:
           version: "0.12.19"
           python-version: "3.11"
-          enable-cache: false
-      - name: Run repository hygiene gate
-        run: uv run --no-project python scripts/check_hygiene.py
+          enable-cache: true
+      - name: Sync locked environment
+        run: uv sync --frozen
+      - name: Run hygiene, file limits, and static analysis suite
+        run: make check
       - name: Verify hash-locked requirements
         run: uv run --no-project python nulz/package_locks.py --check
 
@@ -46,19 +48,14 @@ jobs:
           python-version: "3.11"
           enable-cache: true
       - name: Sync test environment
-        run: |
-          if [[ -f uv.lock ]]; then
-            uv sync --frozen
-          else
-            uv sync
-          fi
+        run: uv sync --frozen
       - name: Run unit tests
         env:
           PYTEST_ADDOPTS: -rs --durations=15 --durations-min=2.0
-        run: uv run pytest -q -n auto tests
+        run: uv run --frozen pytest -q -n auto tests
 
   tests-qt:
-    name: Qt offscreen tests and smoke check
+    name: Qt typecheck, offscreen tests, and smoke check
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -70,6 +67,8 @@ jobs:
           version: "0.12.19"
           python-version: "3.11"
           enable-cache: true
+      - name: Sync dev tools for Qt typecheck
+        run: uv sync --frozen
       - name: Install headless Qt system libraries
         run: |
           sudo apt-get update
@@ -81,7 +80,11 @@ jobs:
           uv pip install --no-config --python tmp/qt-test-env/bin/python \
             --require-hashes --no-deps --only-binary :all: \
             -r nulz/requirements-qt-test-linux.lock
-          uv pip install --no-config --python tmp/qt-test-env/bin/python pytest
+          uv pip install --no-config --python tmp/qt-test-env/bin/python "pytest>=8.3,<9"
+      - name: Typecheck Qt UI and Qt tests against locked PySide6 stubs
+        run: |
+          uv run --frozen ty check --python tmp/qt-test-env \
+            nulz/qt_ui qt_tests nulz/plugins/dbc_can/plugin.py nulz/plugins/starter_template/plugin.py
       - name: Run offscreen Qt tests and startup smoke check
         env:
           QT_QPA_PLATFORM: offscreen
@@ -106,17 +109,17 @@ jobs:
           python-version: "3.11"
           enable-cache: true
       - name: Sync test environment
-        run: |
-          if [[ -f uv.lock ]]; then
-            uv sync --frozen
-          else
-            uv sync
-          fi
+        run: uv sync --frozen
       - name: Compile 32-bit J2534 bridge executable
         run: |
-          uv run python nulz/transport/j2534_bridge/build.py --output tmp/nulz-j2534-x86.exe
+          uv run --frozen python nulz/transport/j2534_bridge/build.py --output tmp/nulz-j2534-x86.exe
           tmp/nulz-j2534-x86.exe --ping
       - name: Run transport and Windows packaging tests with live 32-bit bridge
         env:
           NULZ_J2534_BRIDGE_X86: ${{ github.workspace }}\tmp\nulz-j2534-x86.exe
-        run: uv run pytest -q tests/test_transport.py tests/test_package_windows.py
+        run: >-
+          uv run --frozen pytest -q
+          tests/test_transport.py
+          tests/test_transport_hardening.py
+          tests/test_transport_sensors.py
+          tests/test_package_windows.py

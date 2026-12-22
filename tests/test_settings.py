@@ -1,13 +1,11 @@
 import json
-from pathlib import Path
 import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
-from nulz import presets
-from nulz import settings
+from nulz import presets, settings
 from nulz.workspace import SessionPreset, TabSpec, WidgetSpec, Workspace
-
 
 CATALOG = ("rpm", "speed", "load", "gear", "stft_b1")
 DEFAULT_HERO = ("rpm", "speed", "load")
@@ -27,10 +25,7 @@ class DefaultPathTest(unittest.TestCase):
         )
         self.assertEqual(
             path,
-            Path(
-                "/Users/operator/Library/Application Support/"
-                "nulz/settings.json"
-            ),
+            Path("/Users/operator/Library/Application Support/nulz/settings.json"),
         )
 
     def test_windows_uses_the_roaming_profile(self):
@@ -135,8 +130,13 @@ class NormalizeTest(unittest.TestCase):
 
     def test_the_timer_bar_is_hidden_unless_stored_as_shown(self):
         self.assertFalse(settings.Settings().timer)
-        for stored, shown in ((True, True), (False, False), ("yes", False),
-                              (1, False), (None, False)):
+        for stored, shown in (
+            (True, True),
+            (False, False),
+            ("yes", False),
+            (1, False),
+            (None, False),
+        ):
             with self.subTest(stored=stored):
                 result = settings.normalize(
                     {"timer": stored},
@@ -155,8 +155,13 @@ class NormalizeTest(unittest.TestCase):
 
     def test_raw_trc_recording_is_off_unless_stored_as_on(self):
         self.assertFalse(settings.Settings().record_trc)
-        for stored, enabled in ((True, True), (False, False), ("yes", False),
-                                (1, False), (None, False)):
+        for stored, enabled in (
+            (True, True),
+            (False, False),
+            ("yes", False),
+            (1, False),
+            (None, False),
+        ):
             with self.subTest(stored=stored):
                 result = settings.normalize(
                     {"record_trc": stored},
@@ -343,6 +348,7 @@ class FileTest(unittest.TestCase):
         settings.save(path, chosen)
         reloaded = settings.load(path)
         self.assertIsNotNone(reloaded.workspace)
+        assert reloaded.workspace is not None
         self.assertTrue(reloaded.workspace.is_empty)
 
     def test_corrupt_workspace_inside_valid_settings_falls_back_cleanly(self):
@@ -377,13 +383,15 @@ class FileTest(unittest.TestCase):
         previous = settings.Settings("day", ("rpm",))
         settings.save(path, previous)
 
-        with mock.patch.object(
-            settings.os,
-            "replace",
-            side_effect=OSError("disk full"),
+        with (
+            mock.patch.object(
+                settings.os,
+                "replace",
+                side_effect=OSError("disk full"),
+            ),
+            self.assertRaises(OSError),
         ):
-            with self.assertRaises(OSError):
-                settings.save(path, settings.Settings("dark", ("gear",)))
+            settings.save(path, settings.Settings("dark", ("gear",)))
 
         self.assertEqual(load(path), previous)
         self.assertEqual(
@@ -517,12 +525,13 @@ class FileTest(unittest.TestCase):
 
     def test_enabled_plugins_and_plugin_settings_round_trip_and_strip_forbidden_keys(self):
         path = self.directory / "settings.json"
+        dbc_path = str(self.directory / "bus.dbc")
         saved = settings.Settings(
             enabled_plugins=("oem.subaru", "ext.dbc_can"),
             disabled_plugins=("ext.unused",),
             plugin_settings={
                 "oem.subaru": {"polling_mode": "fast", "sample_rate": 20},
-                "ext.dbc_can": {"dbc_files": ["/tmp/bus.dbc"]},
+                "ext.dbc_can": {"dbc_files": [dbc_path]},
             },
         )
         settings.save(path, saved)
@@ -535,10 +544,11 @@ class FileTest(unittest.TestCase):
         )
         self.assertEqual(
             loaded.plugin_settings["ext.dbc_can"],
-            {"dbc_files": ["/tmp/bus.dbc"]},
+            {"dbc_files": [dbc_path]},
         )
 
-        # Normalization drops core.workbench and forbidden CAN transport keys inside plugin_settings.
+        # Normalization drops core.workbench and forbidden CAN transport keys inside
+        # plugin_settings.
         normalized = settings.normalize(
             {
                 "enabled_plugins": ["core.workbench", "oem.subaru", "oem.subaru", "bad id!"],

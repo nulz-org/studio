@@ -2,13 +2,26 @@
 
 from __future__ import annotations
 
+import contextlib
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
 from PySide6.QtCore import QPoint, Qt
 from PySide6.QtWidgets import QApplication, QFrame, QLabel, QVBoxLayout, QWidget
 
 from nulz.qt_ui.theme import DARK_THEME, ThemeTokens, scaled_px
 
-_ACTIVE_POPOVER: HelpPopover | None = None
-_ACTIVE_ANCHOR_ID: int | None = None
+if TYPE_CHECKING:
+    from PySide6.QtGui import QCloseEvent
+
+
+@dataclass
+class _PopoverState:
+    popover: HelpPopover | None = None
+    anchor_id: int | None = None
+
+
+_STATE = _PopoverState()
 
 
 class HelpPopover(QFrame):
@@ -28,7 +41,7 @@ class HelpPopover(QFrame):
             | Qt.WindowType.NoDropShadowWindowHint,
         )
         self.setObjectName("RomHelpPopover")
-        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
 
         layout = QVBoxLayout(self)
         pad_x = scaled_px(10)
@@ -51,25 +64,21 @@ class HelpPopover(QFrame):
         )
         self.adjustSize()
 
-    def closeEvent(self, event) -> None:  # type: ignore[override]
-        global _ACTIVE_POPOVER, _ACTIVE_ANCHOR_ID
-        if _ACTIVE_POPOVER is self:
-            _ACTIVE_POPOVER = None
-            _ACTIVE_ANCHOR_ID = None
+    def closeEvent(self, event: QCloseEvent) -> None:
+        if _STATE.popover is self:
+            _STATE.popover = None
+            _STATE.anchor_id = None
         super().closeEvent(event)
 
 
 def hide_help_popover() -> None:
     """Close any currently open ROM help popover."""
-    global _ACTIVE_POPOVER, _ACTIVE_ANCHOR_ID
-    pop = _ACTIVE_POPOVER
-    _ACTIVE_POPOVER = None
-    _ACTIVE_ANCHOR_ID = None
+    pop = _STATE.popover
+    _STATE.popover = None
+    _STATE.anchor_id = None
     if pop is not None:
-        try:
+        with contextlib.suppress(RuntimeError):
             pop.close()
-        except RuntimeError:
-            pass
 
 
 def show_help_popover(
@@ -79,19 +88,16 @@ def show_help_popover(
     theme: ThemeTokens = DARK_THEME,
 ) -> HelpPopover | None:
     """Toggle/show a click-anchored help popover directly adjacent to ``anchor``."""
-    global _ACTIVE_POPOVER, _ACTIVE_ANCHOR_ID
     clean = (text or "").strip()
     if not clean:
         hide_help_popover()
         return None
     anchor_id = id(anchor)
-    if _ACTIVE_POPOVER is not None and _ACTIVE_ANCHOR_ID == anchor_id:
-        try:
-            if _ACTIVE_POPOVER.isVisible():
+    if _STATE.popover is not None and anchor_id == _STATE.anchor_id:
+        with contextlib.suppress(RuntimeError):
+            if _STATE.popover.isVisible():
                 hide_help_popover()
                 return None
-        except RuntimeError:
-            pass
     hide_help_popover()
 
     pop = HelpPopover(clean, theme=theme, parent=anchor.window())
@@ -105,13 +111,13 @@ def show_help_popover(
     x = below.x()
     y = below.y()
 
-    screen = anchor.screen() or QApplication.primaryScreen()
+    screens = QApplication.screens()
+    screen = anchor.screen() or (screens[0] if screens else None)
     if screen is not None:
         avail = screen.availableGeometry()
         if x + pop_w > avail.right() - 6:
             x = max(avail.left() + 6, avail.right() - pop_w - 6)
-        if x < avail.left() + 6:
-            x = avail.left() + 6
+        x = max(x, avail.left() + 6)
         if y + pop_h > avail.bottom() - 6:
             if above.y() >= avail.top() + 6:
                 y = above.y()
@@ -119,7 +125,7 @@ def show_help_popover(
                 y = max(avail.top() + 6, avail.bottom() - pop_h - 6)
 
     pop.move(x, y)
-    _ACTIVE_POPOVER = pop
-    _ACTIVE_ANCHOR_ID = anchor_id
+    _STATE.popover = pop
+    _STATE.anchor_id = anchor_id
     pop.show()
     return pop

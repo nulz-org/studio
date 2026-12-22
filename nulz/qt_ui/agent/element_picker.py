@@ -2,24 +2,30 @@
 
 from __future__ import annotations
 
+import sys
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QEvent, QObject, QPoint, Qt, Signal
+from PySide6.QtGui import QKeyEvent, QMouseEvent
 from PySide6.QtWidgets import QApplication, QFrame, QToolTip, QTreeWidget, QWidget
 
 from nulz.agent.types import UiAttachment, new_agent_id
 from nulz.qt_ui.card_base import WidgetCardBase
 from nulz.qt_ui.docks import ChannelCatalogDock
 from nulz.qt_ui.replay_bar import ReplayScrubber, ReplayTransportBar
-from nulz.qt_ui.rom.table_canvas import _RomTableCanvas
-from nulz.qt_ui.rom.tree_dock import RomCalibrationTreeDock
 
 if TYPE_CHECKING:
     from nulz.qt_ui.shell import DashboardMainWindow
 
 
+def _loaded_class(module_name: str, class_name: str) -> type | None:
+    mod = sys.modules.get(module_name)
+    cls = getattr(mod, class_name, None) if mod is not None else None
+    return cls if isinstance(cls, type) else None
+
+
 def build_rom_attachment(
-    window: DashboardMainWindow,
+    window: object,
     table_id: str,
     *,
     cells: list[tuple[int, int]] | None = None,
@@ -32,7 +38,7 @@ def build_rom_attachment(
         tbl = session.table(table_id)
     except KeyError:
         return None
-    if cells:
+    if cells is not None and len(cells) > 0:
         norm_cells = sorted({(int(r), int(c)) for r, c in cells})
         suffix = (
             f" [{norm_cells[0][0]},{norm_cells[0][1]}]"
@@ -66,12 +72,12 @@ def build_rom_attachment(
     )
 
 
-def build_channel_attachment(
-    window: DashboardMainWindow, channel_key: str
-) -> UiAttachment:
-    cat = window.controller.catalog
+def build_channel_attachment(window: object, channel_key: str) -> UiAttachment:
+    ctrl = getattr(window, "controller", None)
+    cat = getattr(ctrl, "catalog", None)
     spec = cat.get(channel_key) if cat is not None else None
     label = f"CH: {spec.label}" if spec is not None else f"CH: {channel_key}"
+    is_virtual = bool(spec.is_virtual) if spec is not None else channel_key.startswith("fx:")
     return UiAttachment(
         id=new_agent_id("att"),
         kind="channel",
@@ -81,7 +87,7 @@ def build_channel_attachment(
             "channel_key": channel_key,
             "label": spec.label if spec is not None else channel_key,
             "unit": spec.unit if spec is not None else "",
-            "is_virtual": bool(spec.is_virtual) if spec is not None else channel_key.startswith("fx:"),
+            "is_virtual": is_virtual,
         },
     )
 
@@ -114,8 +120,9 @@ def build_widget_attachment(card: WidgetCardBase) -> UiAttachment:
     )
 
 
-def build_replay_attachment(window: DashboardMainWindow) -> UiAttachment | None:
-    player = window.controller.player
+def build_replay_attachment(window: object) -> UiAttachment | None:
+    ctrl = getattr(window, "controller", None)
+    player = getattr(ctrl, "player", None)
     if player is None:
         return None
     if player.loop_in is not None or player.loop_out is not None:
@@ -148,6 +155,62 @@ def build_replay_attachment(window: DashboardMainWindow) -> UiAttachment | None:
     )
 
 
+def _tree_item_key_at(tree: QTreeWidget, global_pos: QPoint | None) -> str | None:
+    if global_pos is None:
+        return None
+    local = tree.viewport().mapFromGlobal(global_pos)
+    item = tree.itemAt(local)
+    if item is None:
+        return None
+    key = item.data(0, Qt.ItemDataRole.UserRole)
+    return key if isinstance(key, str) and key else None
+
+
+def _rom_attachment_for_widget(
+    cur: QWidget,
+    window: DashboardMainWindow,
+    global_pos: QPoint | None,
+) -> UiAttachment | None:
+    rom_canvas_cls = _loaded_class("nulz.qt_ui.rom.table_canvas", "_RomTableCanvas")
+    if rom_canvas_cls is not None and isinstance(cur, rom_canvas_cls):
+        tid = getattr(cur, "_table_id", "")
+        if isinstance(tid, str) and tid:
+            sel = getattr(cur, "selected_cells", None)
+            return build_rom_attachment(window, tid, cells=sel or None)
+    rom_tree_cls = _loaded_class("nulz.qt_ui.rom.tree_dock", "RomCalibrationTreeDock")
+    if rom_tree_cls is not None and isinstance(cur, rom_tree_cls):
+        tree = getattr(cur, "tree", None)
+        if isinstance(tree, QTreeWidget):
+            tid = _tree_item_key_at(tree, global_pos)
+            return build_rom_attachment(window, tid) if tid is not None else None
+    return None
+
+
+def _attachment_for_widget(
+    cur: QWidget,
+    window: DashboardMainWindow,
+    global_pos: QPoint | None,
+) -> UiAttachment | None:
+    att = _rom_attachment_for_widget(cur, window, global_pos)
+    if att is not None:
+        return att
+    if isinstance(cur, WidgetCardBase):
+        opts = cur.spec.options or {}
+        tid = opts.get("table_id")
+        if isinstance(tid, str) and tid:
+            rom_att = build_rom_attachment(window, tid)
+            if rom_att is not None:
+                return rom_att
+        return build_widget_attachment(cur)
+    if isinstance(cur, (ReplayScrubber, ReplayTransportBar)):
+        return build_replay_attachment(window)
+    if isinstance(cur, ChannelCatalogDock):
+        key = _tree_item_key_at(cur.tree, global_pos)
+        if key is not None:
+            return build_channel_attachment(window, key)
+    return None
+
+
 def resolve_widget_to_attachment(
     widget: QWidget | None,
     window: DashboardMainWindow,
@@ -159,44 +222,9 @@ def resolve_widget_to_attachment(
     while cur is not None:
         if cur.objectName() == "AgentChatDock":
             return None, None
-        if isinstance(cur, _RomTableCanvas):
-            tid = getattr(cur, "_table_id", "")
-            if tid:
-                sel = cur.selected_cells
-                return cur, build_rom_attachment(window, tid, cells=sel if sel else None)
-        if isinstance(cur, WidgetCardBase):
-            # If it's a ROM card, prefer rom_cells / rom_table when table_id is bound.
-            opts = cur.spec.options or {}
-            tid = opts.get("table_id")
-            if isinstance(tid, str) and tid:
-                att = build_rom_attachment(window, tid)
-                if att is not None:
-                    return cur, att
-            return cur, build_widget_attachment(cur)
-        if isinstance(cur, (ReplayScrubber, ReplayTransportBar)):
-            att = build_replay_attachment(window)
-            if att is not None:
-                return cur, att
-        if isinstance(cur, ChannelCatalogDock):
-            tree: QTreeWidget = cur.tree
-            if global_pos is not None:
-                local = tree.viewport().mapFromGlobal(global_pos)
-                item = tree.itemAt(local)
-                if item is not None:
-                    key = item.data(0, Qt.ItemDataRole.UserRole)
-                    if isinstance(key, str) and key:
-                        return cur, build_channel_attachment(window, key)
-        if isinstance(cur, RomCalibrationTreeDock):
-            tree = cur.tree
-            if global_pos is not None:
-                local = tree.viewport().mapFromGlobal(global_pos)
-                item = tree.itemAt(local)
-                if item is not None:
-                    tid = item.data(0, Qt.ItemDataRole.UserRole)
-                    if isinstance(tid, str) and tid:
-                        att = build_rom_attachment(window, tid)
-                        if att is not None:
-                            return cur, att
+        att = _attachment_for_widget(cur, window, global_pos)
+        if att is not None:
+            return cur, att
         cur = cur.parentWidget()
     return None, None
 
@@ -212,7 +240,7 @@ class ElementPickerController(QObject):
         self.window = window
         self._active = False
         self._highlight = QFrame(window)
-        self._highlight.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._highlight.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, on=True)
         self._highlight.setStyleSheet(
             "background: rgba(56, 189, 248, 35); border: 2px solid #38bdf8; border-radius: 3px;"
         )
@@ -226,7 +254,7 @@ class ElementPickerController(QObject):
         if self._active:
             return
         app = QApplication.instance()
-        if app is None:
+        if not isinstance(app, QApplication):
             return
         self._active = True
         app.installEventFilter(self)
@@ -238,39 +266,45 @@ class ElementPickerController(QObject):
         self._active = False
         self._highlight.hide()
         app = QApplication.instance()
-        if app is not None:
+        if isinstance(app, QApplication):
             app.removeEventFilter(self)
             app.restoreOverrideCursor()
         QToolTip.hideText()
         if emit_cancel:
             self.cancelled.emit()
 
-    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+    def eventFilter(self, _watched: QObject, event: QEvent) -> bool:
         if not self._active:
             return False
         etype = event.type()
-        if etype == QEvent.Type.KeyPress:
-            if getattr(event, "key", lambda: None)() == Qt.Key.Key_Escape:
-                self.stop(emit_cancel=True)
-                return True
-        if etype in (QEvent.Type.MouseMove, QEvent.Type.MouseButtonPress):
-            gpos = event.globalPosition().toPoint()  # type: ignore[attr-defined]
+        if (
+            etype == QEvent.Type.KeyPress
+            and isinstance(event, QKeyEvent)
+            and event.key() == Qt.Key.Key_Escape
+        ):
+            self.stop(emit_cancel=True)
+            return True
+        if etype in (QEvent.Type.MouseMove, QEvent.Type.MouseButtonPress) and isinstance(
+            event, QMouseEvent
+        ):
+            gpos = event.globalPosition().toPoint()
             target_w = QApplication.widgetAt(gpos)
-            resolved_w, att = resolve_widget_to_attachment(
-                target_w, self.window, global_pos=gpos
-            )
+            resolved_w, att = resolve_widget_to_attachment(target_w, self.window, global_pos=gpos)
             if etype == QEvent.Type.MouseMove:
                 if resolved_w is not None and att is not None:
                     tl = resolved_w.mapTo(self.window, QPoint(0, 0))
-                    self._highlight.setGeometry(tl.x(), tl.y(), resolved_w.width(), resolved_w.height())
+                    self._highlight.setGeometry(
+                        tl.x(), tl.y(), resolved_w.width(), resolved_w.height()
+                    )
                     self._highlight.show()
                     self._highlight.raise_()
-                    QToolTip.showText(gpos, f"Click to attach: {att.label} (Esc to cancel)", self.window)
+                    QToolTip.showText(
+                        gpos, f"Click to attach: {att.label} (Esc to cancel)", self.window
+                    )
                 else:
                     self._highlight.hide()
                 return False
-            # MouseButtonPress
-            btn = getattr(event, "button", lambda: None)()
+            btn = event.button()
             if btn == Qt.MouseButton.RightButton:
                 self.stop(emit_cancel=True)
                 return True

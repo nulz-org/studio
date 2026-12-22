@@ -7,19 +7,19 @@ import io
 import json
 import mimetypes
 import os
-from pathlib import Path
 import re
 import shutil
 import tarfile
 import tempfile
 import threading
 import time
+from contextlib import suppress
+from pathlib import Path
 from typing import Any
 
 from nulz import PRODUCT_SLUG, __version__
 from nulz.agent.types import (
     ChatMessage,
-    SessionAgreement,
     SessionMetadata,
     UiAttachment,
     new_agent_id,
@@ -35,19 +35,18 @@ def default_sessions_dir() -> Path:
     return default_config_dir() / "agent_sessions"
 
 
-def _atomic_write_json(path: Path, payload: Any) -> Path:
+def _atomic_write_json(path: Path, payload: object) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    tmp_path = Path(tmp_name)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, ensure_ascii=False, indent=2)
             fh.write("\n")
-        os.replace(tmp_name, path)
+        tmp_path.replace(path)
     except BaseException:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
+        with suppress(OSError):
+            tmp_path.unlink()
         raise
     return path
 
@@ -65,7 +64,6 @@ def _portable_message_dict(msg: ChatMessage) -> dict[str, Any]:
     for att in doc.get("attachments", ()):
         att_copy = dict(att)
         payload = dict(att_copy.get("payload") or {})
-        # Strip any host-local absolute file paths on export.
         for key in ("path", "file_path", "rom_path", "replay_path"):
             if key in payload and isinstance(payload[key], str):
                 payload[key] = Path(payload[key]).name
@@ -73,6 +71,53 @@ def _portable_message_dict(msg: ChatMessage) -> dict[str, Any]:
         cleaned_atts.append(att_copy)
     doc["attachments"] = cleaned_atts
     return doc
+
+
+def _validate_tar_members(
+    tar: tarfile.TarFile,
+    max_bytes: int,
+) -> list[tarfile.TarInfo]:
+    total_size = 0
+    valid_members: list[tarfile.TarInfo] = []
+    for member in tar.getmembers():
+        if member.issym() or member.islnk() or member.isdev():
+            raise ValueError(f"Unsafe archive entry type: {member.name!r}")
+        rel = Path(member.name)
+        if rel.is_absolute() or ".." in rel.parts:
+            raise ValueError(f"Path traversal rejected in archive: {member.name!r}")
+        if member.size < 0:
+            raise ValueError(f"Negative member size in archive: {member.name!r}")
+        total_size += member.size
+        if total_size > max_bytes:
+            raise ValueError(f"Archive unpacked size exceeds safety limit ({max_bytes} bytes).")
+        if member.isfile():
+            valid_members.append(member)
+    return valid_members
+
+
+def _read_session_archive(
+    archive: Path,
+    max_bytes: int,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, list[tuple[str, bytes]]]:
+    session_doc: dict[str, Any] | None = None
+    chat_doc: dict[str, Any] | None = None
+    assets_payloads: list[tuple[str, bytes]] = []
+    with tarfile.open(archive, mode="r:gz") as tar:
+        for member in _validate_tar_members(tar, max_bytes):
+            fh = tar.extractfile(member)
+            if fh is None:
+                continue
+            data = fh.read()
+            norm = member.name.lstrip("./")
+            if norm == "session.json":
+                session_doc = json.loads(data.decode("utf-8"))
+            elif norm == "chat.json":
+                chat_doc = json.loads(data.decode("utf-8"))
+            elif norm.startswith("assets/"):
+                fname = Path(norm).name
+                if fname:
+                    assets_payloads.append((fname, data))
+    return session_doc, chat_doc, assets_payloads
 
 
 class SessionStore:
@@ -120,7 +165,11 @@ class SessionStore:
         effort: str = "",
         session_id: str | None = None,
     ) -> SessionMetadata:
-        sid = _validate_session_id(session_id) if session_id else new_agent_id("sess")
+        sid = (
+            _validate_session_id(session_id)
+            if (session_id is not None and session_id)
+            else new_agent_id("sess")
+        )
         now = time.time()
         meta = SessionMetadata(
             id=sid,
@@ -161,11 +210,7 @@ class SessionStore:
                 return []
             doc = json.loads(chat_file.read_text(encoding="utf-8"))
             raw_msgs = doc.get("messages") if isinstance(doc, dict) else []
-            return [
-                ChatMessage.from_dict(item)
-                for item in raw_msgs
-                if isinstance(item, dict)
-            ]
+            return [ChatMessage.from_dict(item) for item in raw_msgs if isinstance(item, dict)]
 
     def save_messages(self, session_id: str, messages: list[ChatMessage]) -> None:
         with self._lock:
@@ -198,14 +243,12 @@ class SessionStore:
             )
             meta_file = sdir / "session.json"
             if meta_file.is_file():
-                try:
+                with suppress(OSError, ValueError):
                     meta = SessionMetadata.from_dict(
                         json.loads(meta_file.read_text(encoding="utf-8"))
                     )
                     meta.updated_at = time.time()
                     _atomic_write_json(meta_file, meta.to_dict())
-                except (OSError, ValueError):
-                    pass
             return messages
 
     def delete_session(self, session_id: str) -> bool:
@@ -232,30 +275,33 @@ class SessionStore:
                 suffix = ".bin"
         digest = hashlib.sha256(data).hexdigest()[:12]
         asset_id = f"asset-{digest}-{new_agent_id('a')[-6:]}{suffix}"
-        resolved_mime = mime_type or (mimetypes.guess_type(filename)[0] or "application/octet-stream")
+        resolved_mime = mime_type or (
+            mimetypes.guess_type(filename)[0] or "application/octet-stream"
+        )
         with self._lock:
             dst = self.assets_dir(session_id) / asset_id
             fd, tmp_name = tempfile.mkstemp(prefix=".asset.", dir=dst.parent)
+            tmp_path = Path(tmp_name)
             try:
                 with os.fdopen(fd, "wb") as fh:
                     fh.write(data)
-                os.replace(tmp_name, dst)
+                tmp_path.replace(dst)
             except BaseException:
-                try:
-                    os.unlink(tmp_name)
-                except OSError:
-                    pass
+                with suppress(OSError):
+                    tmp_path.unlink()
                 raise
         return asset_id, dst, resolved_mime, len(data)
 
     def store_asset_file(
-        self, session_id: str, src_path: Path, *, mime_type: str = ""
+        self,
+        session_id: str,
+        src_path: Path,
+        *,
+        mime_type: str = "",
     ) -> tuple[str, Path, str, int]:
         path = Path(src_path).expanduser().resolve()
         data = path.read_bytes()
-        return self.store_asset_bytes(
-            session_id, data, filename=path.name, mime_type=mime_type
-        )
+        return self.store_asset_bytes(session_id, data, filename=path.name, mime_type=mime_type)
 
     def resolve_asset_path(self, session_id: str, asset_id: str) -> Path | None:
         cleaned = Path(asset_id).name
@@ -269,12 +315,10 @@ class SessionStore:
             return None
         return candidate if candidate.is_file() else None
 
-    def find_attachment(
-        self, session_id: str, attachment_id: str
-    ) -> UiAttachment | None:
+    def find_attachment(self, session_id: str, attachment_id: str) -> UiAttachment | None:
         for msg in reversed(self.load_messages(session_id)):
             for att in msg.attachments:
-                if att.id == attachment_id or att.asset_id == attachment_id:
+                if attachment_id in {att.id, att.asset_id}:
                     return att
         return None
 
@@ -304,9 +348,7 @@ class SessionStore:
             )
             + "\n"
         ).encode("utf-8")
-        manifest_bytes = (
-            json.dumps(manifest, ensure_ascii=False, indent=2) + "\n"
-        ).encode("utf-8")
+        manifest_bytes = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
         def _add_bytes(tar: tarfile.TarFile, arcname: str, payload: bytes) -> None:
             info = tarfile.TarInfo(name=arcname)
@@ -317,8 +359,9 @@ class SessionStore:
         with self._lock:
             fd, tmp_name = tempfile.mkstemp(prefix=".export.", suffix=".tar.gz", dir=dest.parent)
             os.close(fd)
+            tmp_path = Path(tmp_name)
             try:
-                with tarfile.open(tmp_name, mode="w:gz") as tar:
+                with tarfile.open(tmp_path, mode="w:gz") as tar:
                     _add_bytes(tar, "manifest.json", manifest_bytes)
                     _add_bytes(tar, "session.json", session_bytes)
                     _add_bytes(tar, "chat.json", chat_bytes)
@@ -326,12 +369,10 @@ class SessionStore:
                         for asset in sorted(assets_root.iterdir()):
                             if asset.is_file() and not asset.is_symlink():
                                 tar.add(asset, arcname=f"assets/{asset.name}", recursive=False)
-                os.replace(tmp_name, dest)
+                tmp_path.replace(dest)
             except BaseException:
-                try:
-                    os.unlink(tmp_name)
-                except OSError:
-                    pass
+                with suppress(OSError):
+                    tmp_path.unlink()
                 raise
         return dest
 
@@ -347,49 +388,12 @@ class SessionStore:
             raise FileNotFoundError(f"Archive not found: {archive}")
 
         new_sid = new_agent_id("sess")
-        with tarfile.open(archive, mode="r:gz") as tar:
-            members = tar.getmembers()
-            total_size = 0
-            valid_members: list[tarfile.TarInfo] = []
-            for member in members:
-                if member.issym() or member.islnk() or member.isdev():
-                    raise ValueError(f"Unsafe archive entry type: {member.name!r}")
-                rel = Path(member.name)
-                if rel.is_absolute() or ".." in rel.parts:
-                    raise ValueError(f"Path traversal rejected in archive: {member.name!r}")
-                if member.size < 0:
-                    raise ValueError(f"Negative member size in archive: {member.name!r}")
-                total_size += member.size
-                if total_size > max_bytes:
-                    raise ValueError(
-                        f"Archive unpacked size exceeds safety limit ({max_bytes} bytes)."
-                    )
-                if member.isfile():
-                    valid_members.append(member)
-
-            session_doc: dict[str, Any] | None = None
-            chat_doc: dict[str, Any] | None = None
-            assets_payloads: list[tuple[str, bytes]] = []
-            for member in valid_members:
-                fh = tar.extractfile(member)
-                if fh is None:
-                    continue
-                data = fh.read()
-                norm = member.name.lstrip("./")
-                if norm == "session.json":
-                    session_doc = json.loads(data.decode("utf-8"))
-                elif norm == "chat.json":
-                    chat_doc = json.loads(data.decode("utf-8"))
-                elif norm.startswith("assets/"):
-                    fname = Path(norm).name
-                    if fname:
-                        assets_payloads.append((fname, data))
-
+        session_doc, chat_doc, assets_payloads = _read_session_archive(archive, max_bytes)
         if not isinstance(session_doc, dict):
             raise ValueError("Archive is missing a valid session.json.")
         meta = SessionMetadata.from_dict(session_doc)
         meta.id = new_sid
-        meta.thread_id = None  # Never reuse a foreign thread ID.
+        meta.thread_id = None
         meta.updated_at = time.time()
 
         messages = [

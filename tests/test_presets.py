@@ -72,9 +72,7 @@ class BuiltinPresetTest(unittest.TestCase):
                         )
 
         colors = assign_workspace_colors(self.ws.tabs, self.catalog)
-        self.assertNotEqual(
-            colors.color_for("engine_rpm"), colors.color_for("throttle_pct")
-        )
+        self.assertNotEqual(colors.color_for("engine_rpm"), colors.color_for("throttle_pct"))
 
     def test_default_virtuals_evaluate_on_live_demo_model(self):
         model = TelemetryModel()
@@ -130,6 +128,7 @@ assert settings.effective_workspace(settings.Settings()).tabs
 """
         result = subprocess.run(
             [sys.executable, "-c", code],
+            check=False,
             capture_output=True,
             text=True,
         )

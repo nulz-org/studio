@@ -2,20 +2,24 @@
 
 from __future__ import annotations
 
-from typing import Mapping
+from typing import TYPE_CHECKING
 
 from nulz.plugins.api import (
     PLUGIN_API_VERSION,
     DiagnosticsExtensionProvider,
     PluginManifest,
 )
-from nulz.plugins.host import PluginContext
 from nulz.protocols.ssm import SsmProtocol
 from nulz.road_dyno import VehicleDynoProfile, tire_diameter_mm_from_size
 from nulz.rom.checksums import (
     Subaru16BitChecksumProvider,
     Subaru32BitDensoChecksumProvider,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+    from nulz.plugins.host import PluginContext
 
 SUBARU_PLUGIN_ID = "subaru"
 SUBARU_PLUGIN_VERSION = "1.0.0"

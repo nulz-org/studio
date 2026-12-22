@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
+from typing import TYPE_CHECKING
+
+from PySide6.QtCore import QSignalBlocker, Qt
 from PySide6.QtWidgets import (
     QCheckBox,
     QDialog,
@@ -19,9 +21,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from nulz.agent.chat_agent import ChatAgent
-from nulz.agent.types import SessionAgreement
 from nulz.qt_ui.theme import DARK_THEME, ThemeTokens
+
+if TYPE_CHECKING:
+    from nulz.agent.chat_agent import ChatAgent
+    from nulz.agent.types import SessionAgreement
 
 
 class AgreementsDialog(QDialog):
@@ -60,7 +64,12 @@ class AgreementsDialog(QDialog):
         splitter = QSplitter(Qt.Orientation.Horizontal, self)
         root.addWidget(splitter, 1)
 
-        # Left column: list of agreements + Add / Delete
+        self._build_left_pane(splitter)
+        self._build_right_pane(splitter)
+        splitter.setSizes([240, 360])
+        self._reload_list()
+
+    def _build_left_pane(self, splitter: QSplitter) -> None:
         left = QWidget(splitter)
         left_lay = QVBoxLayout(left)
         left_lay.setContentsMargins(0, 0, 4, 0)
@@ -84,7 +93,7 @@ class AgreementsDialog(QDialog):
         left_btns.addStretch(1)
         left_lay.addLayout(left_btns)
 
-        # Right column: detail editor
+    def _build_right_pane(self, splitter: QSplitter) -> None:
         right = QWidget(splitter)
         right_lay = QVBoxLayout(right)
         right_lay.setContentsMargins(4, 0, 0, 0)
@@ -111,28 +120,23 @@ class AgreementsDialog(QDialog):
         self.save_btn = box.addButton("Save", QDialogButtonBox.ButtonRole.AcceptRole)
         self.save_btn.clicked.connect(self._on_save)
         self.close_btn = box.button(QDialogButtonBox.StandardButton.Close)
-        assert self.close_btn is not None
         box.rejected.connect(self.accept)
         right_lay.addWidget(box)
 
-        splitter.setSizes([240, 360])
-        self._reload_list()
-
     def _reload_list(self, select_id: str | None = None) -> None:
         self._agreements = self.agent.list_agreements(include_revoked=True)
-        self.list_widget.blockSignals(True)
-        self.list_widget.clear()
         target_row = -1
-        for idx, agr in enumerate(self._agreements):
-            prefix = "[active] " if agr.status == "active" else "[revoked] "
-            item = QListWidgetItem(f"{prefix}{agr.title}")
-            item.setData(Qt.ItemDataRole.UserRole, agr.id)
-            if agr.status != "active":
-                item.setForeground(Qt.GlobalColor.gray)
-            self.list_widget.addItem(item)
-            if select_id and agr.id == select_id:
-                target_row = idx
-        self.list_widget.blockSignals(False)
+        with QSignalBlocker(self.list_widget):
+            self.list_widget.clear()
+            for idx, agr in enumerate(self._agreements):
+                prefix = "[active] " if agr.status == "active" else "[revoked] "
+                item = QListWidgetItem(f"{prefix}{agr.title}")
+                item.setData(Qt.ItemDataRole.UserRole, agr.id)
+                if agr.status != "active":
+                    item.setForeground(Qt.GlobalColor.gray)
+                self.list_widget.addItem(item)
+                if select_id is not None and select_id != "" and agr.id == select_id:
+                    target_row = idx
 
         if target_row >= 0:
             self.list_widget.setCurrentRow(target_row)
@@ -153,17 +157,18 @@ class AgreementsDialog(QDialog):
 
     def _enter_new_mode(self) -> None:
         self._selected_id = None
-        self.list_widget.blockSignals(True)
-        self.list_widget.clearSelection()
-        self.list_widget.setCurrentRow(-1)
-        self.list_widget.blockSignals(False)
+        with QSignalBlocker(self.list_widget):
+            self.list_widget.clearSelection()
+            self.list_widget.setCurrentRow(-1)
         self.title_edit.clear()
         self.detail_edit.clear()
         self.active_check.setChecked(True)
         self.title_edit.setFocus()
         self._sync_buttons()
 
-    def _on_selection_changed(self, current: QListWidgetItem | None, _prev: QListWidgetItem | None) -> None:
+    def _on_selection_changed(
+        self, current: QListWidgetItem | None, _prev: QListWidgetItem | None
+    ) -> None:
         if current is None:
             return
         agr_id = current.data(Qt.ItemDataRole.UserRole)

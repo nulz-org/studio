@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-from typing import Iterable, Sequence
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Sequence
+    from pathlib import Path
 
 from nulz.formats.providers import builtin_log_format_providers
 from nulz.plugins.api import (
@@ -65,7 +68,7 @@ class BuiltinCorePlugin:
         ctx.register_rom_format(RomRaiderXmlProvider())
 
 
-def create_plugin_host(
+def create_plugin_host(  # noqa: PLR0913
     *,
     include_dbc: bool = True,
     include_flashers: bool = True,
@@ -93,15 +96,14 @@ def create_plugin_host(
     return host
 
 
-_DEFAULT_HOST: PluginHost | None = None
+_DEFAULT_HOST_SLOT: list[PluginHost] = []
 
 
 def default_plugin_host() -> PluginHost:
     """Return the process-wide default ``PluginHost`` initialized with built-in plugins."""
-    global _DEFAULT_HOST
-    if _DEFAULT_HOST is None:
-        _DEFAULT_HOST = create_plugin_host()
-    return _DEFAULT_HOST
+    if not _DEFAULT_HOST_SLOT:
+        _DEFAULT_HOST_SLOT.append(create_plugin_host())
+    return _DEFAULT_HOST_SLOT[0]
 
 
 __all__ = [

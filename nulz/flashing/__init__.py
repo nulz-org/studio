@@ -1,4 +1,4 @@
-"""Toolkit-free ECU flashing subsystem: contracts, fail-closed state machine, utilities, and simulator."""
+"""Toolkit-free ECU flashing subsystem: contracts, state machine, utilities, and simulator."""
 
 from nulz.flashing.engine import (
     FlashStateMachine,

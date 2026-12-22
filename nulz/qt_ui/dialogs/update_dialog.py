@@ -2,25 +2,24 @@
 
 from __future__ import annotations
 
+import contextlib
 import threading
-from typing import Any, Callable
+from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QObject, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QSignalBlocker, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices
-from PySide6.QtWidgets import (
-    QCheckBox,
-    QComboBox,
-    QDialog,
-    QHBoxLayout,
-    QLabel,
-    QProgressBar,
-    QPushButton,
-    QTextBrowser,
-    QVBoxLayout,
-    QWidget,
-)
+from PySide6.QtWidgets import QDialog, QWidget
 
 from nulz import PRODUCT_NAME
+from nulz.qt_ui.dialogs._update_dialog_ui import (
+    UpdateDialogWidgets,
+    _format_bytes,
+    _safe_emit,
+    _SafeNotesBrowser,
+    _UpdateWorkerSignals,
+    action_button_tooltip,
+    install_button_label,
+)
 from nulz.settings import (
     DEFAULT_UPDATE_CHANNEL,
     normalize_skipped_version,
@@ -45,45 +44,24 @@ from nulz.updater import (
     validate_https_url,
 )
 
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
-def _format_bytes(count: int) -> str:
-    if count <= 0:
-        return "0 B"
-    if count < 1024:
-        return f"{count} B"
-    if count < 1024 * 1024:
-        return f"{count / 1024.0:.1f} KB"
-    return f"{count / (1024.0 * 1024.0):.1f} MB"
+    from PySide6.QtGui import QCloseEvent
 
-
-def _safe_emit(signal: Any, *args: object) -> None:
-    """Emit a Qt signal from a worker thread, ignoring deletion during dialog shutdown."""
-    try:
-        signal.emit(*args)
-    except RuntimeError:
-        pass
-
-
-class _SafeNotesBrowser(QTextBrowser):
-    """Read-only release notes viewer that refuses to load external or local file resources."""
-
-    def loadResource(self, resource_type: int, name: QUrl):  # noqa: N802
-        return None
-
-
-class _UpdateWorkerSignals(QObject):
-    check_finished = Signal(int, object)
-    check_failed = Signal(int, str)
-    download_progress = Signal(int, object, object)
-    download_finished = Signal(int, object)
-    download_failed = Signal(int, str)
-    download_cancelled = Signal(int)
+__all__ = [
+    "UpdateDialog",
+    "_SafeNotesBrowser",
+    "_UpdateWorkerSignals",
+    "_format_bytes",
+    "_safe_emit",
+]
 
 
 class UpdateDialog(QDialog):
     """Interactive update check, release notes, verified download, and safe install dialog."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         *,
         auto_check_updates: bool = True,
@@ -95,7 +73,9 @@ class UpdateDialog(QDialog):
         safety_provider: Callable[[], InstallSafetyState] | None = None,
         on_save_preferences: Callable[[bool, str, str], None] | None = None,
         on_confirm_quit: Callable[[], bool] | None = None,
-        on_install_verified: Callable[[VerifiedDownload, InstallSafetyState], LaunchInstallResult] | None = None,
+        on_install_verified: (
+            Callable[[VerifiedDownload, InstallSafetyState], LaunchInstallResult] | None
+        ) = None,
         on_request_quit: Callable[[], None] | None = None,
         parent: QWidget | None = None,
     ) -> None:
@@ -105,7 +85,7 @@ class UpdateDialog(QDialog):
 
         self._client = client if client is not None else UpdateClient()
         self._safety_provider = (
-            safety_provider if safety_provider is not None else (lambda: InstallSafetyState())
+            safety_provider if safety_provider is not None else InstallSafetyState
         )
         self._on_save_preferences = on_save_preferences
         self._on_confirm_quit = on_confirm_quit
@@ -160,113 +140,37 @@ class UpdateDialog(QDialog):
         return self._verified_download
 
     def _build_ui(self) -> None:
-        root = QVBoxLayout(self)
-        root.setContentsMargins(14, 14, 14, 14)
-        root.setSpacing(10)
-
-        header_row = QHBoxLayout()
-        header_row.setSpacing(10)
-        self.version_label = QLabel(
-            f"<b>{PRODUCT_NAME}</b> &nbsp;Current: <code>v{self._client.current_version}</code>",
+        ui = UpdateDialogWidgets(
             self,
+            current_version=self._client.current_version,
+            channel=self._channel,
+            auto_check_updates=self._auto_check_updates,
         )
-        self.version_label.setTextFormat(Qt.TextFormat.RichText)
-        header_row.addWidget(self.version_label, 1)
+        self.version_label = ui.version_label
+        self.channel_combo = ui.channel_combo
+        self.auto_check_box = ui.auto_check_box
+        self.status_label = ui.status_label
+        self.safety_banner = ui.safety_banner
+        self.notes_browser = ui.notes_browser
+        self.asset_label = ui.asset_label
+        self.progress_bar = ui.progress_bar
+        self.progress_detail = ui.progress_detail
+        self.check_btn = ui.check_btn
+        self.open_page_btn = ui.open_page_btn
+        self.skip_btn = ui.skip_btn
+        self.later_btn = ui.later_btn
+        self.cancel_dl_btn = ui.cancel_dl_btn
+        self.action_btn = ui.action_btn
 
-        ch_lbl = QLabel("Channel:", self)
-        self.channel_combo = QComboBox(self)
-        self.channel_combo.addItem("Stable", "stable")
-        self.channel_combo.addItem("Pre-release", "prerelease")
-        idx = self.channel_combo.findData(self._channel)
-        self.channel_combo.setCurrentIndex(max(0, idx))
         self.channel_combo.currentIndexChanged.connect(self._on_channel_changed)
-        header_row.addWidget(ch_lbl)
-        header_row.addWidget(self.channel_combo)
-        root.addLayout(header_row)
-
-        self.auto_check_box = QCheckBox(
-            "Check for updates automatically",
-            self,
-        )
-        self.auto_check_box.setChecked(self._auto_check_updates)
         self.auto_check_box.toggled.connect(self._on_auto_check_toggled)
-        root.addWidget(self.auto_check_box)
-
-        self.status_label = QLabel("Ready to check for updates.", self)
-        self.status_label.setTextFormat(Qt.TextFormat.PlainText)
-        self.status_label.setWordWrap(True)
-        root.addWidget(self.status_label)
-
-        self.safety_banner = QLabel("", self)
-        self.safety_banner.setTextFormat(Qt.TextFormat.PlainText)
-        self.safety_banner.setWordWrap(True)
-        self.safety_banner.setProperty("role", "error")
-        self.safety_banner.hide()
-        root.addWidget(self.safety_banner)
-
-        self.notes_browser = _SafeNotesBrowser(self)
-        self.notes_browser.setReadOnly(True)
-        self.notes_browser.setOpenExternalLinks(False)
-        self.notes_browser.setOpenLinks(False)
-        self.notes_browser.setMinimumHeight(180)
         self.notes_browser.anchorClicked.connect(self._on_anchor_clicked)
-        self.notes_browser.hide()
-        root.addWidget(self.notes_browser, 1)
-
-        self.asset_label = QLabel("", self)
-        self.asset_label.setTextFormat(Qt.TextFormat.PlainText)
-        self.asset_label.setProperty("role", "muted")
-        self.asset_label.setWordWrap(True)
-        self.asset_label.hide()
-        root.addWidget(self.asset_label)
-
-        self.progress_bar = QProgressBar(self)
-        self.progress_bar.setRange(0, 100)
-        self.progress_bar.setValue(0)
-        self.progress_bar.hide()
-        root.addWidget(self.progress_bar)
-
-        self.progress_detail = QLabel("", self)
-        self.progress_detail.setTextFormat(Qt.TextFormat.PlainText)
-        self.progress_detail.setProperty("role", "muted")
-        self.progress_detail.setWordWrap(True)
-        self.progress_detail.hide()
-        root.addWidget(self.progress_detail)
-
-        btn_row = QHBoxLayout()
-        btn_row.setSpacing(8)
-        self.check_btn = QPushButton("Check Again", self)
         self.check_btn.clicked.connect(self.start_check)
-        btn_row.addWidget(self.check_btn)
-
-        self.open_page_btn = QPushButton("Release Page", self)
         self.open_page_btn.clicked.connect(self._open_release_page)
-        self.open_page_btn.hide()
-        btn_row.addWidget(self.open_page_btn)
-
-        btn_row.addStretch(1)
-
-        self.skip_btn = QPushButton("Skip Version", self)
         self.skip_btn.clicked.connect(self._on_skip_version)
-        self.skip_btn.hide()
-        btn_row.addWidget(self.skip_btn)
-
-        self.later_btn = QPushButton("Close", self)
         self.later_btn.clicked.connect(self.reject)
-        btn_row.addWidget(self.later_btn)
-
-        self.cancel_dl_btn = QPushButton("Cancel Download", self)
         self.cancel_dl_btn.clicked.connect(self.cancel_active_operation)
-        self.cancel_dl_btn.hide()
-        btn_row.addWidget(self.cancel_dl_btn)
-
-        self.action_btn = QPushButton("Download && Update", self)
-        self.action_btn.setProperty("accent", "true")
         self.action_btn.clicked.connect(self._on_primary_action)
-        self.action_btn.hide()
-        btn_row.addWidget(self.action_btn)
-
-        root.addLayout(btn_row)
 
     def _persist_preferences(self) -> None:
         self.preferences_modified = True
@@ -277,18 +181,15 @@ class UpdateDialog(QDialog):
                 self._skipped_version,
             )
 
-    def _on_auto_check_toggled(self, checked: bool) -> None:
+    def _on_auto_check_toggled(self, checked: bool) -> None:  # noqa: FBT001
         self._auto_check_updates = bool(checked)
         self._persist_preferences()
 
     def _on_channel_changed(self) -> None:
         if self._downloading or self._installing:
             prev_idx = self.channel_combo.findData(self._channel)
-            self.channel_combo.blockSignals(True)
-            try:
+            with QSignalBlocker(self.channel_combo):
                 self.channel_combo.setCurrentIndex(max(0, prev_idx))
-            finally:
-                self.channel_combo.blockSignals(False)
             return
         new_ch = normalize_update_channel(self.channel_combo.currentData())
         if new_ch == self._channel:
@@ -371,7 +272,7 @@ class UpdateDialog(QDialog):
                 )
             except UpdateCancelledError:
                 return
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 if not cancel_ev.is_set():
                     _safe_emit(signals.check_failed, seq, str(exc))
                 return
@@ -448,7 +349,7 @@ class UpdateDialog(QDialog):
             if changelog:
                 try:
                     self.notes_browser.setMarkdown(changelog)
-                except Exception:
+                except Exception:  # noqa: BLE001
                     self.notes_browser.setPlainText(changelog)
                 self.notes_browser.show()
             else:
@@ -497,6 +398,38 @@ class UpdateDialog(QDialog):
         else:
             self.start_download(auto_install=True)
 
+    def _download_worker(
+        self,
+        release: ReleaseInfo,
+        seq: int,
+        cancel_ev: threading.Event,
+    ) -> None:
+        signals = self._signals
+
+        def _on_progress(done: int, total: int) -> None:
+            if not cancel_ev.is_set():
+                _safe_emit(signals.download_progress, seq, int(done), int(total))
+
+        try:
+            verified = self._client.download_and_verify(
+                release,
+                on_progress=_on_progress,
+                cancel_event=cancel_ev,
+            )
+        except UpdateCancelledError:
+            _safe_emit(signals.download_cancelled, seq)
+            return
+        except Exception as exc:  # noqa: BLE001
+            if cancel_ev.is_set():
+                _safe_emit(signals.download_cancelled, seq)
+            else:
+                _safe_emit(signals.download_failed, seq, str(exc))
+            return
+        if cancel_ev.is_set():
+            _safe_emit(signals.download_cancelled, seq)
+        else:
+            _safe_emit(signals.download_finished, seq, verified)
+
     def start_download(self, *, auto_install: bool = True) -> None:
         if self._checking or self._downloading or self._installing:
             return
@@ -522,42 +455,25 @@ class UpdateDialog(QDialog):
         self._sync_ui_state()
         self._sync_dialog_size()
 
-        signals = self._signals
-
-        def _on_progress(done: int, total: int) -> None:
-            if not cancel_ev.is_set():
-                _safe_emit(signals.download_progress, seq, int(done), int(total))
-
-        def _worker() -> None:
-            try:
-                verified = self._client.download_and_verify(
-                    release,
-                    on_progress=_on_progress,
-                    cancel_event=cancel_ev,
-                )
-            except UpdateCancelledError:
-                _safe_emit(signals.download_cancelled, seq)
-                return
-            except Exception as exc:
-                if cancel_ev.is_set():
-                    _safe_emit(signals.download_cancelled, seq)
-                else:
-                    _safe_emit(signals.download_failed, seq, str(exc))
-                return
-            if cancel_ev.is_set():
-                _safe_emit(signals.download_cancelled, seq)
-            else:
-                _safe_emit(signals.download_finished, seq, verified)
-
-        threading.Thread(target=_worker, name="nulz-update-download", daemon=True).start()
+        threading.Thread(
+            target=self._download_worker,
+            args=(release, seq, cancel_ev),
+            name="nulz-update-download",
+            daemon=True,
+        ).start()
 
     def _on_download_progress(self, seq: int, done: object, total: object) -> None:
-        if self._closed or seq != self._op_seq or not self._downloading or self._cancel_event.is_set():
+        if (
+            self._closed
+            or seq != self._op_seq
+            or not self._downloading
+            or self._cancel_event.is_set()
+        ):
             return
         done_i = int(done) if isinstance(done, int) else 0
         total_i = int(total) if isinstance(total, int) else 0
         if total_i > 0:
-            pct = max(0, min(100, int((done_i * 100) // total_i)))
+            pct = max(0, min(100, (done_i * 100) // total_i))
             self.progress_bar.setRange(0, 100)
             self.progress_bar.setValue(pct)
             self.progress_detail.setText(
@@ -621,13 +537,70 @@ class UpdateDialog(QDialog):
         self._sync_ui_state()
         self._sync_dialog_size()
 
+    def _install_status_text(self, download: VerifiedDownload) -> str:
+        if download.path.suffix.lower() == ".dmg":
+            return f"Opening v{download.release.version} disk image..."
+        if not self._client.is_packaged:
+            return f"Opening downloaded v{download.release.version} package..."
+        return (
+            f"Installing v{download.release.version}... "
+            f"{PRODUCT_NAME} will close to finish updating."
+        )
+
+    def _run_install_sequence(
+        self,
+        download: VerifiedDownload,
+        safety: InstallSafetyState,
+        btn_name: str,
+    ) -> LaunchInstallResult | None:
+        if self._on_install_verified is not None:
+            requires_quit = self._client.is_packaged and download.path.suffix.lower() != ".dmg"
+            if requires_quit and self._on_confirm_quit is not None and not self._on_confirm_quit():
+                self.progress_detail.setText(
+                    f"Update installation cancelled. Click {btn_name} when ready."
+                )
+                return None
+            return self._on_install_verified(download, self._safety_provider())
+
+        prepared = prepare_verified_update(
+            download,
+            safety=safety,
+            packaged=self._client.is_packaged,
+        )
+        executed = False
+        try:
+            if (
+                prepared.should_quit
+                and self._on_confirm_quit is not None
+                and not self._on_confirm_quit()
+            ):
+                self.progress_detail.setText(
+                    f"Update installation cancelled. Click {btn_name} when ready."
+                )
+                return None
+            # Re-check safety immediately before spawning after any confirmation dialog.
+            outcome = execute_prepared_update(prepared, safety=self._safety_provider())
+            executed = True
+        finally:
+            if not executed:
+                prepared.cleanup()
+        return outcome
+
+    def _finish_install_ui(self, *, should_quit: bool) -> None:
+        self._installing = False
+        if not self._closed:
+            if not should_quit:
+                self.progress_bar.setRange(0, 100)
+                self.progress_bar.hide()
+            self._sync_ui_state()
+            self._sync_dialog_size()
+
     def _launch_verified_download(self) -> None:
         download = self._verified_download
         if download is None or self._installing:
             return
         safety = self._safety_provider()
-        blockers = check_install_safety(safety)
-        if blockers:
+        if check_install_safety(safety):
             self._sync_ui_state()
             return
 
@@ -635,50 +608,18 @@ class UpdateDialog(QDialog):
         self._sync_ui_state()
         self.progress_bar.setRange(0, 0)
         self.progress_bar.show()
-        if download.path.suffix.lower() == ".dmg":
-            self.progress_detail.setText(f"Opening v{download.release.version} disk image...")
-        elif not self._client.is_packaged:
-            self.progress_detail.setText(f"Opening downloaded v{download.release.version} package...")
-        else:
-            self.progress_detail.setText(
-                f"Installing v{download.release.version}... {PRODUCT_NAME} will close to finish updating."
-            )
+        self.progress_detail.setText(self._install_status_text(download))
         self.progress_detail.show()
         self._sync_dialog_size()
         self.repaint()
 
         btn_name = self._install_button_label().replace("&&", "&")
+        should_quit = False
         outcome: LaunchInstallResult | None = None
         try:
-            if self._on_install_verified is not None:
-                requires_quit = self._client.is_packaged and download.path.suffix.lower() != ".dmg"
-                if requires_quit and self._on_confirm_quit is not None:
-                    if not self._on_confirm_quit():
-                        self.progress_detail.setText(
-                            f"Update installation cancelled. Click {btn_name} when ready."
-                        )
-                        return
-                outcome = self._on_install_verified(download, self._safety_provider())
-            else:
-                prepared = prepare_verified_update(
-                    download,
-                    safety=safety,
-                    packaged=self._client.is_packaged,
-                )
-                executed = False
-                try:
-                    if prepared.should_quit and self._on_confirm_quit is not None:
-                        if not self._on_confirm_quit():
-                            self.progress_detail.setText(
-                                f"Update installation cancelled. Click {btn_name} when ready."
-                            )
-                            return
-                    # Re-check safety immediately before spawning after any confirmation dialog.
-                    outcome = execute_prepared_update(prepared, safety=self._safety_provider())
-                    executed = True
-                finally:
-                    if not executed:
-                        prepared.cleanup()
+            outcome = self._run_install_sequence(download, safety, btn_name)
+            if outcome is not None:
+                should_quit = bool(outcome.should_quit)
         except (ChecksumError, UnsafeInstallError, UpdateError, OSError) as exc:
             prefix = "Install blocked" if isinstance(exc, UnsafeInstallError) else "Update failed"
             self.progress_detail.setText(f"{prefix}: {exc}")
@@ -687,14 +628,10 @@ class UpdateDialog(QDialog):
                 self._verified_download = None
             return
         finally:
-            self._installing = False
-            if not self._closed:
-                if outcome is None or not outcome.should_quit:
-                    self.progress_bar.setRange(0, 100)
-                    self.progress_bar.hide()
-                self._sync_ui_state()
-                self._sync_dialog_size()
+            self._finish_install_ui(should_quit=should_quit)
 
+        if outcome is None:
+            return
         self.progress_detail.setText(outcome.message)
         self.progress_detail.show()
         self._sync_dialog_size()
@@ -705,38 +642,29 @@ class UpdateDialog(QDialog):
                 self._on_request_quit()
 
     def _install_button_label(self) -> str:
-        if self._verified_download is None:
-            return "Download && Update"
-        if self._verified_download.path.suffix.lower() == ".dmg":
-            return "Open Disk Image"
-        if not self._client.is_packaged:
-            return "Show Downloaded Package"
-        return "Install && Restart"
+        return install_button_label(
+            self._verified_download,
+            is_packaged=self._client.is_packaged,
+        )
 
-    def _action_button_tooltip(self, release: ReleaseInfo | None, blockers: tuple[str, ...]) -> str:
-        if self._installing:
-            return "Preparing the verified update..."
-        if self._verified_download is not None:
-            if blockers:
-                return "Stop active sessions to finish installing the update."
-            if self._verified_download.path.suffix.lower() == ".dmg":
-                return "Open the verified disk image."
-            if not self._client.is_packaged:
-                return "Reveal the verified update package."
-            return "Install the downloaded update and restart the application."
-        if release is None or release.platform_asset is None:
-            return ""
-        if blockers:
-            return f"Download v{release.version} now; installation will wait until active sessions stop."
-        if release.platform_asset.name.lower().endswith(".dmg"):
-            return f"Download, verify, and open the v{release.version} disk image."
-        if not self._client.is_packaged:
-            return f"Download, verify, and reveal the v{release.version} package."
-        return f"Download, verify, and install v{release.version}."
+    def _action_button_tooltip(
+        self,
+        release: ReleaseInfo | None,
+        blockers: tuple[str, ...],
+    ) -> str:
+        return action_button_tooltip(
+            installing=self._installing,
+            verified_download=self._verified_download,
+            release=release,
+            blockers=blockers,
+            is_packaged=self._client.is_packaged,
+        )
 
     def _sync_ui_state(self) -> None:
         rel = self._result.latest if self._result is not None else None
-        has_update = bool(self._result is not None and self._result.update_available and rel is not None)
+        has_update = bool(
+            self._result is not None and self._result.update_available and rel is not None
+        )
         already_skipped = bool(self._result is not None and self._result.skipped)
         can_download = bool(has_update and rel is not None and rel.is_installable)
 
@@ -754,7 +682,9 @@ class UpdateDialog(QDialog):
         self.check_btn.setEnabled(not busy)
         self.channel_combo.setEnabled(not self._downloading and not self._installing)
 
-        self.open_page_btn.setVisible(bool(not self._checking and has_update and rel is not None and rel.html_url))
+        self.open_page_btn.setVisible(
+            bool(not self._checking and has_update and rel is not None and rel.html_url)
+        )
         self.open_page_btn.setEnabled(not self._installing)
         self.skip_btn.setVisible(has_update and not already_skipped and not busy)
         self.later_btn.setText("Remind Later" if has_update else "Close")
@@ -764,7 +694,9 @@ class UpdateDialog(QDialog):
         if self._downloading:
             self.action_btn.hide()
         elif self._verified_download is not None:
-            self.action_btn.setText("Updating..." if self._installing else self._install_button_label())
+            self.action_btn.setText(
+                "Updating..." if self._installing else self._install_button_label()
+            )
             self.action_btn.setToolTip(self._action_button_tooltip(rel, blockers))
             self.action_btn.setEnabled((not blockers) and (not self._installing))
             self.action_btn.show()
@@ -791,10 +723,8 @@ class UpdateDialog(QDialog):
             self._signals.download_failed,
             self._signals.download_cancelled,
         ):
-            try:
+            with contextlib.suppress(RuntimeError, TypeError):
                 sig.disconnect()
-            except (RuntimeError, TypeError):
-                pass
 
     def reject(self) -> None:
         if self._downloading:
@@ -809,7 +739,7 @@ class UpdateDialog(QDialog):
         self._cleanup()
         super().accept()
 
-    def closeEvent(self, event) -> None:
+    def closeEvent(self, event: QCloseEvent) -> None:
         if self._downloading:
             self.cancel_active_operation()
             event.ignore()

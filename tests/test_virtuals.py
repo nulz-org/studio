@@ -44,6 +44,7 @@ class FormulaParserAndSecurityTest(unittest.TestCase):
                 compiled = compile_formula(formula, self.catalog)
                 result = evaluate_compiled(compiled, values.get)
                 self.assertIsNotNone(result)
+                assert result is not None
                 self.assertAlmostEqual(result, expected, places=6)
 
     def test_unsafe_ast_constructs_and_bad_syntax_are_rejected(self):
@@ -71,9 +72,8 @@ class FormulaParserAndSecurityTest(unittest.TestCase):
             "1" + " + 1" * 300,
         )
         for bad in unsafe_formulas:
-            with self.subTest(formula=bad):
-                with self.assertRaises(FormulaError):
-                    compile_formula(bad, self.catalog)
+            with self.subTest(formula=bad), self.assertRaises(FormulaError):
+                compile_formula(bad, self.catalog)
 
     def test_edge_math_returns_none_safely(self):
         values = {"stft_pct": 2.0, "ltft_pct": 0.0, "coolant_temp_c": -10.0}
@@ -113,8 +113,11 @@ class VirtualEngineTest(unittest.TestCase):
 
         values = {"stft_pct": 3.0, "ltft_pct": 1.0}
         all_out = engine.evaluate_all(values.get)
-        self.assertAlmostEqual(all_out["fx:trim_avg"], 2.0, places=6)
-        self.assertAlmostEqual(all_out["fx:stft_pct_share"], 150.0, places=6)
+        trim_avg = all_out["fx:trim_avg"]
+        stft_share = all_out["fx:stft_pct_share"]
+        assert trim_avg is not None and stft_share is not None
+        self.assertAlmostEqual(trim_avg, 2.0, places=6)
+        self.assertAlmostEqual(stft_share, 150.0, places=6)
 
         # Direct self-cycle.
         self_cyc = engine.validate_candidate("trim_avg + 1", self_key="fx:trim_avg")
@@ -149,8 +152,10 @@ class VirtualEngineTest(unittest.TestCase):
         )
         engine = VirtualEngine(self.catalog, params)
         row = {"stft_pct": 5.0, "ltft_pct": 10.0}
+        margin = engine.evaluate("fx:trim_margin", row.get)
+        assert margin is not None
         self.assertAlmostEqual(
-            engine.evaluate("fx:trim_margin", row.get),
+            margin,
             85.0,
             places=6,
         )
@@ -185,8 +190,8 @@ class VirtualEngineTest(unittest.TestCase):
         )
 
     def test_evaluate_column_slice_vector_and_infinity_sanitization(self):
-        from array import array
         import math
+        from array import array
 
         params = (
             VirtualParam("vp-avg", "Trim AVG", "(stft + ltft) / 2", alias="trim_avg"),

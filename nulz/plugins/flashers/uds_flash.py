@@ -7,11 +7,11 @@ loopback test transports) via ``IsoTpRequestClient``.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import hashlib
 import struct
 import time
-from typing import Any, Callable, Sequence
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
 
 from nulz.flashing.types import FlashCapabilities, FlashEcuIdentity
 from nulz.plugins.api import (
@@ -19,10 +19,14 @@ from nulz.plugins.api import (
     FlashResult,
     PluginManifest,
 )
-from nulz.plugins.host import PluginContext
 from nulz.protocols.base import IsoTpRequestClient, ProtocolError
 from nulz.transport.base import TransportConnection
-from nulz.transport.isotp import IsoTpError, IsoTpTimeoutError
+from nulz.transport.isotp import IsoTpTimeoutError
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
+
+    from nulz.plugins.host import PluginContext
 
 UDS_FLASH_PLUGIN_ID = "uds_flash"
 UDS_FLASH_PROVIDER_ID = "j2534.uds"
@@ -110,18 +114,21 @@ class UdsFlashConfig:
         for name, cid in (("tx_id", self.tx_id), ("rx_id", self.rx_id)):
             if not (0 <= int(cid) <= max_id):
                 raise ValueError(
-                    f"UdsFlashConfig.{name} out of range (0..0x{max_id:X}, ext={self.is_extended_id}): {cid!r}"
+                    f"UdsFlashConfig.{name} out of range "
+                    f"(0..0x{max_id:X}, ext={self.is_extended_id}): {cid!r}"
                 )
         if int(self.tx_id) == int(self.rx_id):
-            raise ValueError(f"UdsFlashConfig tx_id and rx_id must differ (both {int(self.tx_id):#x})")
+            raise ValueError(
+                f"UdsFlashConfig tx_id and rx_id must differ (both {int(self.tx_id):#x})"
+            )
 
 
 class UdsFlashProvider:
     """Generic ISO 14229-1 UDS (``0x27``/``0x34``/``0x36``/``0x37``) flasher foundation."""
 
-    provider_id = UDS_FLASH_PROVIDER_ID
-    display_name = "Generic J2534 / ISO 14229 UDS Flasher"
-    supported_ecus = ("ISO14229-UDS", "J2534-ISO15765")
+    provider_id: str = UDS_FLASH_PROVIDER_ID
+    display_name: str = "Generic J2534 / ISO 14229 UDS Flasher"
+    supported_ecus: tuple[str, ...] = ("ISO14229-UDS", "J2534-ISO15765")
 
     def __init__(
         self,
@@ -149,11 +156,16 @@ class UdsFlashProvider:
             notes=(
                 "Target-qualified UDS 0x27/0x34/0x36/0x37 programming enabled."
                 if self.config.hardware_qualified
-                else "Generic UDS foundation; target-specific qualification required for live write."
+                else (
+                    "Generic UDS foundation; target-specific qualification required for live write."
+                )
             ),
         )
 
-    def _client(self, connection: Any) -> IsoTpRequestClient:
+    def _client(
+        self,
+        connection: Any,  # noqa: ANN401
+    ) -> IsoTpRequestClient:
         want_tx = int(self.config.tx_id)
         want_rx = int(self.config.rx_id)
         want_ext = bool(self.config.is_extended_id)
@@ -163,7 +175,9 @@ class UdsFlashProvider:
             cur_ext = bool(getattr(connection, "is_extended_id", False))
             if cur_tx == want_tx and cur_rx == want_rx and cur_ext == want_ext:
                 return connection
-            inner = getattr(connection, "connection", None) or getattr(connection, "_connection", None)
+            inner = getattr(connection, "connection", None) or getattr(
+                connection, "_connection", None
+            )
             if isinstance(inner, TransportConnection):
                 return IsoTpRequestClient(
                     inner,
@@ -174,12 +188,13 @@ class UdsFlashProvider:
                     sleep=self._sleep,
                 )
             raise ProtocolError(
-                f"IsoTpRequestClient is bound to 0x{cur_tx or 0:X}/0x{cur_rx or 0:X} (ext={cur_ext}), "
-                f"cannot route to 0x{want_tx:X}/0x{want_rx:X} (ext={want_ext})"
+                f"IsoTpRequestClient is bound to 0x{cur_tx or 0:X}/0x{cur_rx or 0:X} "
+                f"(ext={cur_ext}), cannot route to 0x{want_tx:X}/0x{want_rx:X} (ext={want_ext})"
             )
         if not isinstance(connection, TransportConnection):
             raise ProtocolError(
-                f"UDS flasher requires a TransportConnection or IsoTpRequestClient, got {type(connection).__name__}"
+                "UDS flasher requires a TransportConnection or IsoTpRequestClient, "
+                f"got {type(connection).__name__}"
             )
         return IsoTpRequestClient(
             connection,
@@ -235,13 +250,16 @@ class UdsFlashProvider:
                 bytes((UDS_SID_READ_DID,)) + did_bytes,
                 timeout_s=self.config.timeout_s,
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             return "", str(exc)
         if len(resp) >= 3 and resp[0] == (UDS_SID_READ_DID + 0x40) and resp[1:3] == did_bytes:
             return resp[3:].decode("ascii", errors="ignore").strip("\x00 "), ""
         return "", f"unexpected 0x22 response for DID 0x{did:04X}: {resp.hex()}"
 
-    def read_battery_voltage(self, connection: Any) -> float | None:
+    def read_battery_voltage(
+        self,
+        connection: Any,  # noqa: ANN401
+    ) -> float | None:
         targets: list[Any] = [connection]
         for attr in ("connection", "_connection"):
             inner = getattr(connection, attr, None)
@@ -258,7 +276,10 @@ class UdsFlashProvider:
                 return float(val)
         return None
 
-    def identify_ecu(self, connection: Any) -> FlashEcuIdentity:
+    def identify_ecu(
+        self,
+        connection: Any,  # noqa: ANN401
+    ) -> FlashEcuIdentity:
         client = self._client(connection)
         sw, sw_err = self._read_did_ascii(client, UDS_DID_ECU_SW_VER)
         part, part_err = self._read_did_ascii(client, UDS_DID_PART_NUM)
@@ -269,7 +290,7 @@ class UdsFlashProvider:
         vbatt: float | None = None
         try:
             vbatt = self.read_battery_voltage(connection)
-        except Exception:
+        except Exception:  # noqa: BLE001
             vbatt = None
         extra: dict[str, str] = {}
         if vin:
@@ -288,7 +309,7 @@ class UdsFlashProvider:
 
     def read_rom(
         self,
-        connection: Any,
+        connection: Any,  # noqa: ANN401
         *,
         on_progress: Callable[[int, int], None] | None = None,
     ) -> bytes:
@@ -304,7 +325,7 @@ class UdsFlashProvider:
         _addr_len, size_len = _decode_alfid(self.config.read_alfid)
         max_len_for_alfid = min(UDS_ISOTP_MAX_TRANSFER_DATA, (1 << (8 * size_len)) - 1)
         chunk_sz = max(1, min(max_len_for_alfid, int(self.config.read_chunk_size)))
-        # Pre-validate ALFID address/length bounds before entering diagnostic session or 0x27 unlock.
+        # Pre-validate ALFID address/length bounds before entering session or 0x27 unlock.
         _encode_addr_len(self.config.read_alfid, base, min(chunk_sz, total))
         _encode_addr_len(self.config.read_alfid, base + total - 1, 1)
 
@@ -326,53 +347,49 @@ class UdsFlashProvider:
             chunk = resp[1:]
             if len(chunk) != nbytes:
                 raise ProtocolError(
-                    f"UDS 0x23 short read at 0x{base + off:08X}: expected {nbytes}, got {len(chunk)}"
+                    f"UDS 0x23 short read at 0x{base + off:08X}: "
+                    f"expected {nbytes}, got {len(chunk)}"
                 )
             out.extend(chunk)
             if on_progress is not None:
                 on_progress(len(out), total)
         return bytes(out)
 
-    def _download_region(
+    def _erase_region(
         self,
         client: IsoTpRequestClient,
         address: int,
-        payload: bytes,
-        *,
-        progress_offset: int,
-        progress_total: int,
-        on_progress: Callable[[int, int], None] | None = None,
+        encoded_addr_len: bytes,
     ) -> None:
-        encoded_addr_len = _encode_addr_len(self.config.address_len_format, address, len(payload))
-        if self.config.erase_routine_id is not None:
-            rid = self.config.erase_routine_id & 0xFFFF
-            rid_bytes = struct.pack(">H", rid)
-            alfid_prefix = (
-                bytes((self.config.address_len_format & 0xFF,))
-                if self.config.erase_include_alfid
-                else b""
+        if self.config.erase_routine_id is None:
+            return
+        rid = self.config.erase_routine_id & 0xFFFF
+        rid_bytes = struct.pack(">H", rid)
+        alfid_prefix = (
+            bytes((self.config.address_len_format & 0xFF,))
+            if self.config.erase_include_alfid
+            else b""
+        )
+        erase_req = (
+            bytes((UDS_SID_ROUTINE_CONTROL, 0x01)) + rid_bytes + alfid_prefix + encoded_addr_len
+        )
+        erase_resp = client.request(erase_req, timeout_s=self.config.timeout_s)
+        if (
+            len(erase_resp) < 4
+            or erase_resp[0] != (UDS_SID_ROUTINE_CONTROL + 0x40)
+            or erase_resp[1] != 0x01
+            or erase_resp[2:4] != rid_bytes
+            or (len(erase_resp) >= 5 and erase_resp[4] != (self.config.erase_ok_status & 0xFF))
+        ):
+            raise ProtocolError(
+                f"UDS 0x31 EraseMemory rejected at 0x{address:08X}: {erase_resp.hex()}"
             )
-            erase_req = (
-                bytes((UDS_SID_ROUTINE_CONTROL, 0x01))
-                + rid_bytes
-                + alfid_prefix
-                + encoded_addr_len
-            )
-            erase_resp = client.request(erase_req, timeout_s=self.config.timeout_s)
-            if (
-                len(erase_resp) < 4
-                or erase_resp[0] != (UDS_SID_ROUTINE_CONTROL + 0x40)
-                or erase_resp[1] != 0x01
-                or erase_resp[2:4] != rid_bytes
-                or (
-                    len(erase_resp) >= 5
-                    and erase_resp[4] != (self.config.erase_ok_status & 0xFF)
-                )
-            ):
-                raise ProtocolError(
-                    f"UDS 0x31 EraseMemory rejected at 0x{address:08X}: {erase_resp.hex()}"
-                )
 
+    def _request_download_max_block(
+        self,
+        client: IsoTpRequestClient,
+        encoded_addr_len: bytes,
+    ) -> int:
         dl_req = (
             bytes(
                 (
@@ -391,7 +408,8 @@ class UdsFlashProvider:
         len_fmt = (dl_resp[1] >> 4) & 0x0F
         if len_fmt == 0 or len(dl_resp) < 2 + len_fmt:
             raise ProtocolError(
-                f"UDS 0x74 RequestDownload response has invalid lengthFormatIdentifier: {dl_resp.hex()}"
+                "UDS 0x74 RequestDownload response has invalid "
+                f"lengthFormatIdentifier: {dl_resp.hex()}"
             )
         ecu_max = int.from_bytes(dl_resp[2 : 2 + len_fmt], "big")
         if ecu_max <= 2:
@@ -405,8 +423,23 @@ class UdsFlashProvider:
         )
         if max_block <= 0:
             raise ProtocolError(
-                f"invalid transfer chunk size (config={self.config.transfer_chunk_size}, ecu_max={ecu_max})"
+                "invalid transfer chunk size "
+                f"(config={self.config.transfer_chunk_size}, ecu_max={ecu_max})"
             )
+        return max_block
+
+    def _download_region(
+        self,
+        client: IsoTpRequestClient,
+        address: int,
+        payload: bytes,
+        progress_range: tuple[int, int],
+        on_progress: Callable[[int, int], None] | None = None,
+    ) -> None:
+        progress_offset, progress_total = progress_range
+        encoded_addr_len = _encode_addr_len(self.config.address_len_format, address, len(payload))
+        self._erase_region(client, address, encoded_addr_len)
+        max_block = self._request_download_max_block(client, encoded_addr_len)
 
         # ISO 14229-1 Table 404: BSC starts at 0x01 and wraps 0xFF -> 0x00 -> 0x01.
         # Active 0x36 traffic refreshes S3Server; never inject 0x3E 0x80 mid-transfer.
@@ -417,7 +450,11 @@ class UdsFlashProvider:
                 bytes((UDS_SID_TRANSFER_DATA, bsc)) + chunk,
                 timeout_s=self.config.timeout_s,
             )
-            if len(td_resp) < 2 or td_resp[0] != (UDS_SID_TRANSFER_DATA + 0x40) or td_resp[1] != bsc:
+            if (
+                len(td_resp) < 2
+                or td_resp[0] != (UDS_SID_TRANSFER_DATA + 0x40)
+                or td_resp[1] != bsc
+            ):
                 raise ProtocolError(
                     f"UDS 0x36 TransferData rejected at block {bsc}: {td_resp.hex()}"
                 )
@@ -429,51 +466,46 @@ class UdsFlashProvider:
         if not exit_resp or exit_resp[0] != (UDS_SID_TRANSFER_EXIT + 0x40):
             raise ProtocolError(f"UDS 0x37 RequestTransferExit rejected: {exit_resp.hex()}")
 
-    def write_blocks(
+    def _validate_write_inputs(
         self,
-        connection: Any,
         image: bytes,
         blocks: Sequence[int],
         *,
-        confirmed: bool = False,
-        on_progress: Callable[[int, int], None] | None = None,
-    ) -> FlashResult:
-        """Program selected blocks via UDS ``0x10 0x02`` -> ``0x27`` -> ``0x34``/``0x36``/``0x37``."""
+        confirmed: bool,
+    ) -> tuple[tuple[int, ...] | None, FlashResult | None]:
+        error_detail: str | None = None
         if not confirmed:
-            return FlashResult(ok=False, detail="UDS write rejected: confirmed=True required")
-        if not self.config.hardware_qualified:
-            return FlashResult(
-                ok=False,
-                detail="UDS write blocked: target hardware qualification is not enabled",
+            error_detail = "UDS write rejected: confirmed=True required"
+        elif not self.config.hardware_qualified:
+            error_detail = "UDS write blocked: target hardware qualification is not enabled"
+        elif not image:
+            error_detail = "UDS write rejected: image is empty"
+        elif int(self.config.block_size) <= 0:
+            error_detail = f"UDS write rejected: invalid block_size={self.config.block_size}"
+        elif int(self.config.transfer_chunk_size) <= 0:
+            error_detail = (
+                f"UDS write rejected: invalid transfer_chunk_size={self.config.transfer_chunk_size}"
             )
-        if not image:
-            return FlashResult(ok=False, detail="UDS write rejected: image is empty")
-        if int(self.config.block_size) <= 0:
-            return FlashResult(
-                ok=False,
-                detail=f"UDS write rejected: invalid block_size={self.config.block_size}",
-            )
-        if int(self.config.transfer_chunk_size) <= 0:
-            return FlashResult(
-                ok=False,
-                detail=f"UDS write rejected: invalid transfer_chunk_size={self.config.transfer_chunk_size}",
-            )
-        if self.config.rom_size > 0 and len(image) != self.config.rom_size:
-            return FlashResult(
-                ok=False,
-                detail=f"image size {len(image)} != configured ROM size {self.config.rom_size}",
-            )
+        elif self.config.rom_size > 0 and len(image) != self.config.rom_size:
+            error_detail = f"image size {len(image)} != configured ROM size {self.config.rom_size}"
+        if error_detail is not None:
+            return None, FlashResult(ok=False, detail=error_detail)
+        return self._validate_write_blocks(len(image), blocks)
+
+    def _validate_write_blocks(
+        self,
+        total: int,
+        blocks: Sequence[int],
+    ) -> tuple[tuple[int, ...] | None, FlashResult | None]:
         block_size = int(self.config.block_size)
-        total = len(image)
         block_list = tuple(sorted({int(b) for b in blocks}))
         if not block_list:
-            return FlashResult(ok=False, detail="UDS write rejected: block list is empty")
+            return None, FlashResult(ok=False, detail="UDS write rejected: block list is empty")
         if any(b < 0 or (b * block_size) >= total for b in block_list):
-            return FlashResult(
+            return None, FlashResult(
                 ok=False,
                 detail=f"UDS write rejected: out-of-range block index in {block_list!r}",
             )
-        # Validate ALFID address/length encoding for EVERY planned block before erasing anything.
         for blk in block_list:
             start = blk * block_size
             end = min(total, start + block_size)
@@ -484,29 +516,17 @@ class UdsFlashProvider:
                     end - start,
                 )
             except ProtocolError as exc:
-                return FlashResult(
+                return None, FlashResult(
                     ok=False,
                     detail=f"UDS write rejected before erase (block {blk}): {exc}",
                 )
+        return block_list, None
 
-        client = self._client(connection)
-        self._enter_session(client, 0x02)
-        self._security_unlock(client)
-
-        written = 0
-        for blk in block_list:
-            start = blk * block_size
-            end = min(total, start + block_size)
-            self._download_region(
-                client,
-                self.config.base_address + start,
-                image[start:end],
-                progress_offset=start,
-                progress_total=total,
-                on_progress=on_progress,
-            )
-            written += end - start
-
+    def _run_post_write_checks(
+        self,
+        client: IsoTpRequestClient,
+        written: int,
+    ) -> FlashResult | None:
         if self.config.check_memory_routine_id is not None:
             rid = self.config.check_memory_routine_id & 0xFFFF
             rid_bytes = struct.pack(">H", rid)
@@ -528,31 +548,75 @@ class UdsFlashProvider:
                 )
 
         if self.config.reset_after_write:
-            try:
-                rst_resp = client.request(
-                    bytes((UDS_SID_ECU_RESET, 0x01)), timeout_s=self.config.timeout_s
-                )
-            except (IsoTpTimeoutError, TimeoutError):
-                # Some UDS bootloaders reset immediately without sending 0x51 0x01.
+            return self._run_post_write_reset(client, written)
+        return None
+
+    def _run_post_write_reset(
+        self,
+        client: IsoTpRequestClient,
+        written: int,
+    ) -> FlashResult | None:
+        try:
+            rst_resp: bytes | None = client.request(
+                bytes((UDS_SID_ECU_RESET, 0x01)), timeout_s=self.config.timeout_s
+            )
+        except (IsoTpTimeoutError, TimeoutError):
+            # Some UDS bootloaders reset immediately without sending 0x51 0x01.
+            rst_resp = None
+        except ProtocolError as exc:
+            # IsoTpRequestClient wraps IsoTpTimeoutError inside ProtocolError.__cause__.
+            if isinstance(exc.__cause__, (IsoTpTimeoutError, TimeoutError)):
                 rst_resp = None
-            except ProtocolError as exc:
-                # IsoTpRequestClient wraps IsoTpTimeoutError inside ProtocolError.__cause__.
-                if isinstance(exc.__cause__, (IsoTpTimeoutError, TimeoutError)):
-                    rst_resp = None
-                else:
-                    raise
-            if rst_resp is not None and (
-                len(rst_resp) < 2
-                or rst_resp[0] != (UDS_SID_ECU_RESET + 0x40)
-                or rst_resp[1] != 0x01
-            ):
-                return FlashResult(
-                    ok=False,
-                    bytes_transferred=written,
-                    detail=f"UDS 0x11 HardReset rejected: {rst_resp.hex()}",
-                )
-            if self.config.post_reset_delay_s > 0:
-                self._sleep(self.config.post_reset_delay_s)
+            else:
+                raise
+        if rst_resp is not None and (
+            len(rst_resp) < 2 or rst_resp[0] != (UDS_SID_ECU_RESET + 0x40) or rst_resp[1] != 0x01
+        ):
+            return FlashResult(
+                ok=False,
+                bytes_transferred=written,
+                detail=f"UDS 0x11 HardReset rejected: {rst_resp.hex()}",
+            )
+        if self.config.post_reset_delay_s > 0:
+            self._sleep(self.config.post_reset_delay_s)
+        return None
+
+    def write_blocks(
+        self,
+        connection: Any,  # noqa: ANN401
+        image: bytes,
+        blocks: Sequence[int],
+        *,
+        confirmed: bool = False,
+        on_progress: Callable[[int, int], None] | None = None,
+    ) -> FlashResult:
+        """Program selected blocks via UDS 0x10 0x02 -> 0x27 -> 0x34/0x36/0x37."""
+        block_list, err = self._validate_write_inputs(image, blocks, confirmed=confirmed)
+        if err is not None or block_list is None:
+            return err if err is not None else FlashResult(ok=False, detail="UDS write rejected")
+
+        block_size = int(self.config.block_size)
+        total = len(image)
+        client = self._client(connection)
+        self._enter_session(client, 0x02)
+        self._security_unlock(client)
+
+        written = 0
+        for blk in block_list:
+            start = blk * block_size
+            end = min(total, start + block_size)
+            self._download_region(
+                client,
+                self.config.base_address + start,
+                image[start:end],
+                (start, total),
+                on_progress=on_progress,
+            )
+            written += end - start
+
+        post_err = self._run_post_write_checks(client, written)
+        if post_err is not None:
+            return post_err
 
         return FlashResult(
             ok=True,
@@ -563,7 +627,7 @@ class UdsFlashProvider:
 
     def write_rom(
         self,
-        connection: Any,
+        connection: Any,  # noqa: ANN401
         image: bytes,
         *,
         confirmed: bool = False,
@@ -585,7 +649,7 @@ class UdsFlashProvider:
 
     def recover_ecu(
         self,
-        connection: Any,
+        connection: Any,  # noqa: ANN401
         backup_image: bytes,
         *,
         confirmed: bool = False,
@@ -600,7 +664,7 @@ class UdsFlashProvider:
 
     def verify_rom(
         self,
-        connection: Any,
+        connection: Any,  # noqa: ANN401
         image: bytes,
         *,
         on_progress: Callable[[int, int], None] | None = None,

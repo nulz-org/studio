@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Callable
+from typing import TYPE_CHECKING
 
 from PySide6.QtWidgets import (
     QComboBox,
@@ -12,7 +12,6 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QInputDialog,
     QLabel,
-    QPushButton,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -21,6 +20,9 @@ from PySide6.QtWidgets import (
 
 from nulz.controller import DashboardController, format_replay_time
 from nulz.events import EVENT_KINDS, EventRecord
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 class EventsDialog(QDialog):
@@ -63,10 +65,11 @@ class EventsDialog(QDialog):
 
         self.table = QTableWidget(0, 4, self)
         self.table.setHorizontalHeaderLabels(["Time", "Type", "Label", "Source"])
-        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-        self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        hdr = self.table.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
@@ -127,9 +130,7 @@ class EventsDialog(QDialog):
     def refresh(self) -> None:
         chosen = self.filter_combo.currentText()
         all_events = self.controller.events()
-        self._visible_events = [
-            ev for ev in all_events if chosen == "All" or ev.kind == chosen
-        ]
+        self._visible_events = [ev for ev in all_events if chosen in {"All", ev.kind}]
         self.table.setRowCount(len(self._visible_events))
         for row, ev in enumerate(self._visible_events):
             self.table.setItem(row, 0, QTableWidgetItem(format_replay_time(ev.time)))

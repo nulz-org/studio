@@ -4,19 +4,16 @@ from __future__ import annotations
 
 from nulz.virtuals import VirtualParam
 from nulz.workspace import (
+    WORKSPACE_VERSION,
     SessionPreset,
     TabSpec,
     WidgetSpec,
     Workspace,
-    WORKSPACE_VERSION,
 )
-
 
 BUILTIN_PRESET_ID = "starter-telemetry"
 BUILTIN_PRESET_NAME = "Starter Telemetry"
-BUILTIN_PRESET_DESCRIPTION = (
-    "Universal two-tab engine telemetry layout: Overview and Performance."
-)
+BUILTIN_PRESET_DESCRIPTION = "Universal two-tab engine telemetry layout: Overview and Performance."
 
 
 def default_virtuals() -> tuple[VirtualParam, ...]:
@@ -53,16 +50,13 @@ def default_virtuals() -> tuple[VirtualParam, ...]:
 
 
 def _w(
-    widget_id: str,
-    widget_type: str,
-    title: str,
+    identity: tuple[str, str, str],
     ids: tuple[str, ...] | list[str],
-    x: int,
-    y: int,
-    w: int,
-    h: int,
-    options: dict | None = None,
+    rect: tuple[int, int, int, int],
+    options: dict[str, object] | None = None,
 ) -> WidgetSpec:
+    widget_id, widget_type, title = identity
+    x, y, w, h = rect
     return WidgetSpec(
         id=widget_id,
         type=widget_type,
@@ -72,28 +66,53 @@ def _w(
         y=y,
         w=w,
         h=h,
-        options=dict(options or {}),
+        options=dict(options) if options is not None else {},
     )
 
 
 def _starter_hero(prefix: str) -> tuple[WidgetSpec, ...]:
     """Top 7-instrument strip spanning 28 columns x 3 rows."""
     return (
-        _w(f"{prefix}-rpm", "scale", "ENGINE SPEED", ("engine_rpm",), 0, 0, 4, 3, {"face": "scale"}),
-        _w(f"{prefix}-vss", "instrument", "VEHICLE SPEED", ("vehicle_speed_kmh",), 4, 0, 4, 3, {"face": "history"}),
-        _w(f"{prefix}-tps", "instrument", "THROTTLE", ("throttle_pct",), 8, 0, 4, 3, {"face": "history"}),
-        _w(f"{prefix}-load", "instrument", "ENGINE LOAD", ("engine_load_pct",), 12, 0, 4, 3, {"face": "history"}),
-        _w(f"{prefix}-ign", "instrument", "IGNITION TIMING", ("ignition_timing_deg",), 16, 0, 4, 3, {"face": "history"}),
-        _w(f"{prefix}-afr", "instrument", "AFR", ("afr",), 20, 0, 4, 3, {"face": "history"}),
         _w(
-            f"{prefix}-ect",
-            "instrument",
-            "COOLANT",
+            (f"{prefix}-rpm", "scale", "ENGINE SPEED"),
+            ("engine_rpm",),
+            (0, 0, 4, 3),
+            {"face": "scale"},
+        ),
+        _w(
+            (f"{prefix}-vss", "instrument", "VEHICLE SPEED"),
+            ("vehicle_speed_kmh",),
+            (4, 0, 4, 3),
+            {"face": "history"},
+        ),
+        _w(
+            (f"{prefix}-tps", "instrument", "THROTTLE"),
+            ("throttle_pct",),
+            (8, 0, 4, 3),
+            {"face": "history"},
+        ),
+        _w(
+            (f"{prefix}-load", "instrument", "ENGINE LOAD"),
+            ("engine_load_pct",),
+            (12, 0, 4, 3),
+            {"face": "history"},
+        ),
+        _w(
+            (f"{prefix}-ign", "instrument", "IGNITION TIMING"),
+            ("ignition_timing_deg",),
+            (16, 0, 4, 3),
+            {"face": "history"},
+        ),
+        _w(
+            (f"{prefix}-afr", "instrument", "AFR"),
+            ("afr",),
+            (20, 0, 4, 3),
+            {"face": "history"},
+        ),
+        _w(
+            (f"{prefix}-ect", "instrument", "COOLANT"),
             ("coolant_temp_c",),
-            24,
-            0,
-            4,
-            3,
+            (24, 0, 4, 3),
             {
                 "face": "history",
                 "alerts": [{"channel": "coolant_temp_c", "op": ">", "value": "100"}],
@@ -106,14 +125,9 @@ def _overview_tab() -> TabSpec:
     widgets = (
         *_starter_hero("ovr"),
         _w(
-            "ovr-main-plot",
-            "plot",
-            "Engine telemetry",
+            ("ovr-main-plot", "plot", "Engine telemetry"),
             ("engine_rpm", "throttle_pct", "engine_load_pct", "afr"),
-            0,
-            3,
-            19,
-            9,
+            (0, 3, 19, 9),
             {
                 "panes": [
                     ["engine_rpm", "throttle_pct"],
@@ -122,9 +136,7 @@ def _overview_tab() -> TabSpec:
             },
         ),
         _w(
-            "ovr-fuel-table",
-            "table",
-            "Air & Fuel",
+            ("ovr-fuel-table", "table", "Air & Fuel"),
             (
                 "afr",
                 "fx:lambda_eq",
@@ -134,16 +146,11 @@ def _overview_tab() -> TabSpec:
                 "manifold_kpa",
                 "fx:manifold_gauge_kpa",
             ),
-            19,
-            3,
-            9,
-            9,
+            (19, 3, 9, 9),
             {},
         ),
         _w(
-            "ovr-engine-table",
-            "table",
-            "Engine & Ignition",
+            ("ovr-engine-table", "table", "Engine & Ignition"),
             (
                 "engine_rpm",
                 "vehicle_speed_kmh",
@@ -151,26 +158,18 @@ def _overview_tab() -> TabSpec:
                 "engine_load_pct",
                 "ignition_timing_deg",
             ),
-            0,
-            12,
-            14,
-            9,
+            (0, 12, 14, 9),
             {},
         ),
         _w(
-            "ovr-temps-table",
-            "table",
-            "Temperatures & Supply",
+            ("ovr-temps-table", "table", "Temperatures & Supply"),
             (
                 "coolant_temp_c",
                 "intake_air_temp_c",
                 "oil_temp_c",
                 "battery_v",
             ),
-            14,
-            12,
-            14,
-            9,
+            (14, 12, 14, 9),
             {
                 "alerts": [
                     {"channel": "coolant_temp_c", "op": ">", "value": "100"},
@@ -186,14 +185,9 @@ def _performance_tab() -> TabSpec:
     widgets = (
         *_starter_hero("perf"),
         _w(
-            "perf-pull-plot",
-            "plot",
-            "Pull trace",
+            ("perf-pull-plot", "plot", "Pull trace"),
             ("engine_rpm", "vehicle_speed_kmh", "ignition_timing_deg", "manifold_kpa"),
-            0,
-            3,
-            18,
-            9,
+            (0, 3, 18, 9),
             {
                 "panes": [
                     ["engine_rpm", "vehicle_speed_kmh"],
@@ -202,25 +196,15 @@ def _performance_tab() -> TabSpec:
             },
         ),
         _w(
-            "perf-timers",
-            "timers",
-            "Accel timers",
+            ("perf-timers", "timers", "Accel timers"),
             ("vehicle_speed_kmh",),
-            18,
-            3,
-            10,
-            5,
+            (18, 3, 10, 5),
             {"ranges": [{"from": 0.0, "to": 100.0}, {"from": 100.0, "to": 200.0}]},
         ),
         _w(
-            "perf-trims-bars",
-            "bars",
-            "Fuel trims",
+            ("perf-trims-bars", "bars", "Fuel trims"),
             ("stft_pct", "ltft_pct", "fx:total_trim_pct"),
-            18,
-            8,
-            10,
-            4,
+            (18, 8, 10, 4),
             {"orientation": "horizontal", "scaleMode": "auto"},
         ),
     )

@@ -1,19 +1,19 @@
 from __future__ import annotations
 
-from array import array
 import argparse
 import contextlib
 import io
-from pathlib import Path
 import tempfile
 import threading
 import unittest
+from array import array
+from pathlib import Path
 from unittest import mock
 
 from nulz import channels, excerpt, model, recording, replay, sources, virtuals
-from nulz.formats import mlvlg, trc as peak_trc_audit
+from nulz.formats import mlvlg
+from nulz.formats import trc as peak_trc_audit
 from nulz.replay import ReplayError, ReplayPlayer
-
 
 PEAK_TRC = """;$FILEVERSION=1.1
 ;$STARTTIME=46250.0
@@ -68,6 +68,7 @@ class LoadTimelineTest(unittest.TestCase):
             path = Path(directory) / "capture.trc"
             path.write_bytes(content)
             timeline = replay.load_timeline(path)
+            assert isinstance(timeline, replay.FrameTimeline)
             self.assertEqual(list(timeline.ids), [0x180, 0x123, 0x280, 0])
             output = Path(directory) / "excerpt.trc"
             saved = excerpt.save_excerpt(timeline, 0.0, 0.0128, output)
@@ -83,7 +84,9 @@ class LoadTimelineTest(unittest.TestCase):
             path.write_bytes(content.encode("ascii"))
             with self.assertWarns(peak_trc_audit.IncompleteTailWarning):
                 timeline = replay.load_timeline(path)
+            assert isinstance(timeline, replay.FrameTimeline)
             self.assertEqual(list(timeline.ids), [0x180, 0x123, 0x280, 0])
+            assert isinstance(timeline.incomplete_tail, peak_trc_audit.IncompleteTail)
             self.assertEqual(timeline.incomplete_tail.line_number, 9)
             output = Path(directory) / "excerpt.trc"
             saved = excerpt.save_excerpt(timeline, 0.0, 1.0, output)
@@ -94,8 +97,7 @@ class LoadTimelineTest(unittest.TestCase):
     def test_candump_times_start_at_the_first_line(self):
         timeline = self.load(
             "capture.log",
-            "(12.500000) can0 280#0801020304050607\n"
-            "(12.600000) can0 180#0000000000100000\n",
+            "(12.500000) can0 280#0801020304050607\n(12.600000) can0 180#0000000000100000\n",
         )
         self.assertEqual(timeline.kind, "candump")
         self.assertEqual(list(timeline.ids), [0x280, 0x180])
@@ -160,7 +162,9 @@ class RecordingReplayTest(unittest.TestCase):
                 snap = generator.next_snapshot(timestamp=elapsed, received_monotonic=elapsed)
                 source.ingest_snapshot(snap)
                 recorder.append(source, elapsed)
-                recorded.append((elapsed, source.value("engine_rpm"), source.value("vehicle_speed_kmh")))
+                recorded.append(
+                    (elapsed, source.value("engine_rpm"), source.value("vehicle_speed_kmh"))
+                )
             summary = recorder.close()
             timeline = replay.load_timeline(output)
 
@@ -171,12 +175,16 @@ class RecordingReplayTest(unittest.TestCase):
         # Replay every record into a fresh model and verify the final recorded values match.
         target = model.TelemetryModel()
         for index in range(len(timeline)):
-            ok = target.ingest_snapshot(timeline.item(index, 10.0), now=10.0)
+            item = timeline.item(index, 10.0)
+            assert isinstance(item, model.SnapshotRecord)
+            ok = target.ingest_snapshot(item, now=10.0)
             self.assertTrue(ok)
         self.assertEqual(target.stats(10.0).completed_groups, summary.records)
         self.assertAlmostEqual(target.value("engine_rpm"), recorded[-1][1], places=2)
         self.assertAlmostEqual(target.value("vehicle_speed_kmh"), recorded[-1][2], places=2)
-        self.assertAlmostEqual(target.value("coolant_temp_c"), source.value("coolant_temp_c"), places=2)
+        self.assertAlmostEqual(
+            target.value("coolant_temp_c"), source.value("coolant_temp_c"), places=2
+        )
 
     def test_custom_mlg_field_names_replay_cleanly(self):
         specs = (
@@ -193,6 +201,7 @@ class RecordingReplayTest(unittest.TestCase):
             timeline = replay.load_timeline(output)
 
         record = timeline.item(0, 10.0)
+        assert isinstance(record, model.SnapshotRecord)
         self.assertAlmostEqual(record.values["stft_pct"], 4.25, places=4)
         self.assertTrue(any(abs(v - 2.5) < 1e-4 for v in record.values.values()))
 
@@ -207,9 +216,7 @@ def write_pair(directory):
     source = model.TelemetryModel()
     catalog = channels.ChannelCatalog.default()
     mlg = Path(directory) / "drive.mlg"
-    recorder = recording.TelemetryMlgRecorder(
-        mlg, 1_776_000_000, channels=tuple(catalog)
-    )
+    recorder = recording.TelemetryMlgRecorder(mlg, 1_776_000_000, channels=tuple(catalog))
     for elapsed in PAIR_ELAPSED:
         snap = generator.next_snapshot(timestamp=elapsed, received_monotonic=elapsed)
         source.ingest_snapshot(snap)
@@ -238,17 +245,19 @@ class ExcerptCommandTest(unittest.TestCase):
         return status, output.getvalue(), errors.getvalue()
 
     def test_excerpt_moves_the_dashboard_unix_anchor(self):
-        self.trc.write_text(self.trc.read_text().replace(
-            ";$FILEVERSION=1.1\n", ";$FILEVERSION=1.1\n; Unix start seconds: 1700000000.123456789\n"
-        ))
+        self.trc.write_text(
+            self.trc.read_text().replace(
+                ";$FILEVERSION=1.1\n",
+                ";$FILEVERSION=1.1\n; Unix start seconds: 1700000000.123456789\n",
+            )
+        )
         out = self.directory / "unix.trc"
         status, _output, _errors = self.run_main(self.trc, "0.25", "0.75", "-o", out)
         self.assertEqual(status, 0)
         self.assertIn("; Unix start seconds: 1700000000.373456789", out.read_text())
 
     def test_replay_times_parse_as_seconds_minutes_or_hours(self):
-        for text, seconds in (("12.5", 12.5), ("1:02.5", 62.5), ("1:00:00", 3600.0),
-                              ("90", 90.0)):
+        for text, seconds in (("12.5", 12.5), ("1:02.5", 62.5), ("1:00:00", 3600.0), ("90", 90.0)):
             with self.subTest(text=text):
                 self.assertEqual(excerpt.parse_time(text), seconds)
         for text in ("", "-1", "1:60", "1:2:3:4", "nan", "a:00"):
@@ -265,7 +274,7 @@ class ExcerptCommandTest(unittest.TestCase):
         kept = [elapsed - 0.25 for elapsed in PAIR_ELAPSED if 0.25 <= elapsed <= 0.75]
         self.assertEqual(len(mlg_tl), len(kept))
         self.assertEqual(len(trc_tl), len(kept))
-        for mlg_time, trc_time, expected in zip(mlg_tl.times, trc_tl.times, kept):
+        for mlg_time, trc_time, expected in zip(mlg_tl.times, trc_tl.times, kept, strict=True):
             self.assertAlmostEqual(mlg_time, expected, places=5)
             self.assertAlmostEqual(trc_time, expected, places=5)
         text = (out / "drive_0.2-0.8s.trc").read_text(encoding="ascii")
@@ -313,8 +322,10 @@ class ExcerptCommandTest(unittest.TestCase):
         status, _output, errors = self.run_main(broken, "0", "1")
         self.assertEqual(status, 1)
         self.assertIn("unsupported TRC row", errors)
-        self.assertEqual(sorted(path.name for path in self.directory.iterdir()),
-                         ["broken.trc", "drive.mlg", "drive.trc"])
+        self.assertEqual(
+            sorted(path.name for path in self.directory.iterdir()),
+            ["broken.trc", "drive.mlg", "drive.trc"],
+        )
 
     def test_arguments_need_an_ordered_region_and_distinct_sources(self):
         for args in ((self.trc, "2", "1"), (self.trc, self.trc, "0", "1")):
@@ -342,6 +353,7 @@ class CheckpointTest(unittest.TestCase):
                 for restored_run, full_run in zip(
                     restored.acceleration.runs,
                     full.acceleration.runs,
+                    strict=True,
                 ):
                     self.assertEqual(restored_run.state, full_run.state)
                     self.assertEqual(restored_run.last, full_run.last)
@@ -350,6 +362,7 @@ class CheckpointTest(unittest.TestCase):
                         full_run.started_at,
                     )
         run = timeline.drive_at(len(timeline)).acceleration.run("0-100")
+        assert run.last is not None
         self.assertAlmostEqual(run.last.seconds, 9.0 - 1.02, places=2)
 
 
@@ -391,7 +404,7 @@ class ReplayPlayerTest(unittest.TestCase):
         player.set_loop_in()
         self.assertEqual(player.region(), (2.0, 4.0))
         player.play(0.0)
-        first, last, ended = player.advance(5.0)
+        _first, last, ended = player.advance(5.0)
         self.assertTrue(ended)
         self.assertEqual(player.position, 4.0)
         self.assertEqual(self.timeline.times[last - 1], 4.0)
@@ -461,9 +474,7 @@ class ReplayProgressAndCachingTest(unittest.TestCase):
             path.write_text(PEAK_TRC, encoding="ascii")
 
             emitted = []
-            replay.load_replay(
-                path, emitted.append, emit_progress=True
-            )
+            replay.load_replay(path, emitted.append, emit_progress=True)
             progress_events = [e for e in emitted if isinstance(e, replay.ReplayProgress)]
             loaded_events = [e for e in emitted if isinstance(e, replay.ReplayLoaded)]
             self.assertGreaterEqual(len(progress_events), 2)
@@ -474,9 +485,7 @@ class ReplayProgressAndCachingTest(unittest.TestCase):
             stop = threading.Event()
             stop.set()
             cancelled = []
-            replay.load_replay(
-                path, cancelled.append, stop, emit_progress=True
-            )
+            replay.load_replay(path, cancelled.append, stop, emit_progress=True)
             self.assertEqual(len(cancelled), 1)
             self.assertIsInstance(cancelled[0], sources.SourceStatus)
             self.assertEqual(cancelled[0].state, "stopped")
@@ -491,13 +500,20 @@ class ReplayProgressAndCachingTest(unittest.TestCase):
 
         ve1 = virtuals.VirtualEngine(
             base_cat,
-            (virtuals.VirtualParam(id="vp-sum", name="Sum", alias="sum_ab", formula="stft_pct + ltft_pct"),),
+            (
+                virtuals.VirtualParam(
+                    id="vp-sum", name="Sum", alias="sum_ab", formula="stft_pct + ltft_pct"
+                ),
+            ),
         )
         win1 = rs.query(["fx:sum_ab"], 0.0, 5.99, virtual_engine=ve1)
-        self.assertAlmostEqual(win1.series["fx:sum_ab"][0], 12.0, places=4)
+        val1 = win1.series["fx:sum_ab"][0]
+        assert val1 is not None
+        self.assertAlmostEqual(val1, 12.0, places=4)
         self.assertIn(("fx:sum_ab", 0), rs._fx_page_cache)
         st1 = rs.stats(["fx:sum_ab"], 0.0, 5.99, virtual_engine=ve1)["fx:sum_ab"]
         self.assertEqual(st1.count, 600)
+        assert st1.minimum is not None
         self.assertAlmostEqual(st1.minimum, 12.0, places=3)
 
         # Anchored decimation cache returns consistent bounded peaks and invalidates on new engine.
@@ -507,12 +523,20 @@ class ReplayProgressAndCachingTest(unittest.TestCase):
 
         ve2 = virtuals.VirtualEngine(
             base_cat,
-            (virtuals.VirtualParam(id="vp-sum", name="Sum", alias="sum_ab", formula="stft_pct - ltft_pct"),),
+            (
+                virtuals.VirtualParam(
+                    id="vp-sum", name="Sum", alias="sum_ab", formula="stft_pct - ltft_pct"
+                ),
+            ),
         )
         win2 = rs.query(["fx:sum_ab"], 0.0, 5.99, virtual_engine=ve2)
-        self.assertAlmostEqual(win2.series["fx:sum_ab"][0], 8.0, places=4)
-        dec_t2, dec_v2 = rs.decimate_anchored("fx:sum_ab", 0.0, 5.99, 64, virtual_engine=ve2)
-        self.assertAlmostEqual(dec_v2[0], 8.0, places=3)
+        val2 = win2.series["fx:sum_ab"][0]
+        assert val2 is not None
+        self.assertAlmostEqual(val2, 8.0, places=4)
+        _dec_t2, dec_v2 = rs.decimate_anchored("fx:sum_ab", 0.0, 5.99, 64, virtual_engine=ve2)
+        dec_first = dec_v2[0]
+        assert dec_first is not None
+        self.assertAlmostEqual(dec_first, 8.0, places=3)
 
     def test_single_pass_mlg_loader_rejects_corrupted_crc(self):
         generator = model.DemoGenerator()
@@ -550,8 +574,12 @@ class ReplayProgressAndCachingTest(unittest.TestCase):
         self.assertEqual(w1.t_end, 30.0)
         self.assertEqual(len(w1.times), len(w1.values))
         # The dip stays anchored near t=20s rather than drifting to an index midpoint.
-        min_idx = min(range(len(w1.values)), key=lambda i: w1.values[i] if w1.values[i] is not None else 0.0)
-        self.assertAlmostEqual(w1.values[min_idx], -3.0, places=3)
+        min_idx = min(
+            range(len(w1.values)), key=lambda i: w1.values[i] if w1.values[i] is not None else 0.0
+        )
+        min_val = w1.values[min_idx]
+        assert min_val is not None
+        self.assertAlmostEqual(min_val, -3.0, places=3)
         self.assertGreater(w1.times[min_idx], 19.0)
         self.assertLess(w1.times[min_idx], 21.0)
 
@@ -562,14 +590,19 @@ class ReplayProgressAndCachingTest(unittest.TestCase):
             store.append(t, {"retard": -3.0 if 19.8 <= t <= 20.2 else 0.0})
         sw = store.sparkline_windows(("retard",), 0.0, 30.0, max_points=64)["retard"]
         self.assertIsInstance(sw, SparklineData)
-        s_min_idx = min(range(len(sw.values)), key=lambda i: sw.values[i] if sw.values[i] is not None else 0.0)
-        self.assertAlmostEqual(sw.values[s_min_idx], -3.0, places=3)
+        s_min_idx = min(
+            range(len(sw.values)), key=lambda i: sw.values[i] if sw.values[i] is not None else 0.0
+        )
+        s_min_val = sw.values[s_min_idx]
+        assert s_min_val is not None
+        self.assertAlmostEqual(s_min_val, -3.0, places=3)
         self.assertGreater(sw.times[s_min_idx], 19.0)
         self.assertLess(sw.times[s_min_idx], 21.0)
 
     def test_paged_decimate_anchored_matches_full_file_bins_across_page_boundary(self):
-        from bisect import bisect_left, bisect_right
         import math
+        from bisect import bisect_left, bisect_right
+
         from nulz.events import _snap_bin_dt, decimate_minmax_by_bin
 
         # Span multiple 512-bin pages (bin_dt=0.05 -> 25.6s/page, 80s = 4 pages).

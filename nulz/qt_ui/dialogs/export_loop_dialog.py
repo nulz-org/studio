@@ -55,43 +55,8 @@ class ExportLoopDialog(QDialog):
         )
         range_lbl.setStyleSheet("font-weight: 600;")
         root.addWidget(range_lbl)
-
-        fmt_box = QGroupBox("Output Format", self)
-        fmt_layout = QVBoxLayout(fmt_box)
-        self.csv_radio = QRadioButton(
-            "CSV (.csv) - Decoded signals + active virtual (fx) parameters"
-        )
-        mlg_ok = self._source_kind == "MLG"
-        trc_ok = self._source_kind == "TRC"
-        self.mlg_radio = QRadioButton(
-            "MLG (.mlg) - Binary MegaLogViewer recording with in-range markers"
-            if mlg_ok
-            else f"MLG (.mlg) - Unavailable for {self._source_kind} source (requires .mlg recording)"
-        )
-        self.trc_radio = QRadioButton(
-            "TRC (.trc) - Raw PCAN-View CAN frames + sidecar markers"
-            if trc_ok
-            else f"TRC (.trc) - Unavailable for {self._source_kind} source (requires raw .trc recording)"
-        )
-        self.mlg_radio.setEnabled(mlg_ok)
-        self.trc_radio.setEnabled(trc_ok)
-        if not mlg_ok:
-            self.mlg_radio.setToolTip("MLG export preserves binary MLG blocks and is only available when replaying an .mlg recording.")
-        if not trc_ok:
-            self.trc_radio.setToolTip("TRC export requires raw CAN frames, which are not stored inside decoded .mlg recordings.")
-        self.csv_radio.setChecked(True)
-        for radio in (self.csv_radio, self.mlg_radio, self.trc_radio):
-            radio.toggled.connect(self._update_default_path)
-            fmt_layout.addWidget(radio)
-        root.addWidget(fmt_box)
-
-        dest_row = QHBoxLayout()
-        self.path_edit = QLineEdit()
-        dest_row.addWidget(self.path_edit, 1)
-        browse_btn = QPushButton("Browse...")
-        browse_btn.clicked.connect(self._browse)
-        dest_row.addWidget(browse_btn)
-        root.addLayout(dest_row)
+        root.addWidget(self._build_format_box())
+        root.addLayout(self._build_dest_row())
 
         self.error_label = QLabel("")
         self.error_label.setProperty("role", "error")
@@ -107,6 +72,56 @@ class ExportLoopDialog(QDialog):
 
         self._update_default_path()
 
+    def _build_format_box(self) -> QGroupBox:
+        fmt_box = QGroupBox("Output Format", self)
+        fmt_layout = QVBoxLayout(fmt_box)
+        self.csv_radio = QRadioButton(
+            "CSV (.csv) - Decoded signals + active virtual (fx) parameters"
+        )
+        mlg_ok = self._source_kind == "MLG"
+        trc_ok = self._source_kind == "TRC"
+        self.mlg_radio = QRadioButton(
+            "MLG (.mlg) - Binary MegaLogViewer recording with in-range markers"
+            if mlg_ok
+            else (
+                f"MLG (.mlg) - Unavailable for {self._source_kind} source (requires .mlg recording)"
+            )
+        )
+        self.trc_radio = QRadioButton(
+            "TRC (.trc) - Raw PCAN-View CAN frames + sidecar markers"
+            if trc_ok
+            else (
+                f"TRC (.trc) - Unavailable for {self._source_kind} source "
+                "(requires raw .trc recording)"
+            )
+        )
+        self.mlg_radio.setEnabled(mlg_ok)
+        self.trc_radio.setEnabled(trc_ok)
+        if not mlg_ok:
+            self.mlg_radio.setToolTip(
+                "MLG export preserves binary MLG blocks and is only available "
+                "when replaying an .mlg recording."
+            )
+        if not trc_ok:
+            self.trc_radio.setToolTip(
+                "TRC export requires raw CAN frames, which are not stored inside "
+                "decoded .mlg recordings."
+            )
+        self.csv_radio.setChecked(True)
+        for radio in (self.csv_radio, self.mlg_radio, self.trc_radio):
+            radio.toggled.connect(self._update_default_path)
+            fmt_layout.addWidget(radio)
+        return fmt_box
+
+    def _build_dest_row(self) -> QHBoxLayout:
+        dest_row = QHBoxLayout()
+        self.path_edit = QLineEdit()
+        dest_row.addWidget(self.path_edit, 1)
+        browse_btn = QPushButton("Browse...")
+        browse_btn.clicked.connect(self._browse)
+        dest_row.addWidget(browse_btn)
+        return dest_row
+
     def selected_suffix(self) -> str:
         if self.mlg_radio.isChecked():
             return ".mlg"
@@ -119,7 +134,11 @@ class ExportLoopDialog(QDialog):
         name = Path(
             replay_excerpt.default_name(self._source_path, self._start, self._stop)
         ).with_suffix(suffix)
-        base_dir = Path(self._default_dir) if self._default_dir and Path(self._default_dir).exists() else self._source_path.parent
+        base_dir = (
+            Path(self._default_dir)
+            if self._default_dir and Path(self._default_dir).exists()
+            else self._source_path.parent
+        )
         self.path_edit.setText(str(base_dir / name.name))
 
     def _browse(self) -> None:

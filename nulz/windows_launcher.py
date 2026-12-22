@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Windows GUI startup supervisor for pythonw.exe launches.
 
 Runs nulz as a child process with stdout and stderr captured to
@@ -10,14 +9,18 @@ Runs nulz as a child process with stdout and stderr captured to
 from __future__ import annotations
 
 import ctypes
-from datetime import datetime, timezone
 import os
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Protocol
 
 from nulz import PRODUCT_NAME, PRODUCT_SLUG, __version__
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 STARTUP_LOG_ENV = "NULZ_STARTUP_LOG"
 DEFAULT_LOG_NAME = "startup.log"
@@ -25,6 +28,11 @@ MB_OK = 0x00000000
 MB_ICONERROR = 0x00000010
 MAX_DIALOG_TAIL_LINES = 12
 MAX_DIALOG_CHARS = 1200
+
+
+class _RunResult(Protocol):
+    @property
+    def returncode(self) -> int: ...
 
 
 def resolve_startup_log(cwd: Path | None = None) -> Path:
@@ -40,11 +48,12 @@ def resolve_startup_log(cwd: Path | None = None) -> Path:
         candidate.parent.mkdir(parents=True, exist_ok=True)
         with candidate.open("a", encoding="utf-8"):
             pass
-        return candidate
     except OSError:
         fallback = Path(tempfile.gettempdir()) / f"{PRODUCT_SLUG}-{DEFAULT_LOG_NAME}"
         fallback.parent.mkdir(parents=True, exist_ok=True)
         return fallback
+    else:
+        return candidate
 
 
 def child_command(argv: list[str], *, executable: str | None = None) -> list[str]:
@@ -81,10 +90,7 @@ def build_failure_message(
 ) -> str:
     """Build a concise user-facing startup failure message."""
     if returncode is not None:
-        header = (
-            f"{PRODUCT_NAME} v{__version__} exited with code "
-            f"{format_exit_code(returncode)}."
-        )
+        header = f"{PRODUCT_NAME} v{__version__} exited with code {format_exit_code(returncode)}."
     else:
         header = f"{PRODUCT_NAME} v{__version__} could not start."
     parts = [header]
@@ -112,20 +118,20 @@ def run_supervised(
     *,
     cwd: Path | None = None,
     executable: str | None = None,
-    runner=subprocess.run,
-    dialog=show_error_dialog,
+    runner: Callable[..., _RunResult] = subprocess.run,
+    dialog: Callable[[str, str], None] = show_error_dialog,
 ) -> int:
     """Run the nulz child process and surface any failure visibly."""
     log_path = resolve_startup_log(cwd=cwd)
     command = child_command(argv, executable=executable)
-    timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    timestamp = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
     try:
         with log_path.open("w", encoding="utf-8", errors="replace") as stream:
             stream.write(f"[{timestamp}] {PRODUCT_NAME} v{__version__}\n")
             stream.write(f"command: {' '.join(command)}\n")
             stream.flush()
-            run_kwargs = {
+            run_kwargs: dict[str, Any] = {
                 "stdout": stream,
                 "stderr": subprocess.STDOUT,
                 "text": True,
@@ -138,9 +144,7 @@ def run_supervised(
             completed = runner(command, **run_kwargs)
             returncode = int(completed.returncode)
             if returncode != 0:
-                stream.write(
-                    f"\nexit_code: {format_exit_code(returncode)}\n"
-                )
+                stream.write(f"\nexit_code: {format_exit_code(returncode)}\n")
     except OSError as exc:
         try:
             with log_path.open("a", encoding="utf-8", errors="replace") as stream:

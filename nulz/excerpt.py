@@ -35,26 +35,31 @@ from __future__ import annotations
 
 import argparse
 import csv
-from dataclasses import dataclass
-from datetime import datetime, timedelta
-from decimal import Decimal, InvalidOperation
 import math
 import os
-from pathlib import Path
 import re
 import struct
 import sys
 import tempfile
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, BinaryIO, Protocol, TextIO, cast
 
 from nulz import channels as dashboard_channels
 from nulz import csv_log
 from nulz import events as dashboard_events
+from nulz import replay as dashboard_replay
 from nulz import virtuals as dashboard_virtuals
+from nulz.formats import mlvlg
+from nulz.formats import trc as peak_trc_audit
 from nulz.replay import ReplayError, parse_candump_line
-from nulz.formats import mlvlg, trc as peak_trc_audit
 
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
-OLE_AUTOMATION_EPOCH = datetime(1899, 12, 30)
+OLE_AUTOMATION_EPOCH = datetime(1899, 12, 30, tzinfo=UTC)
 MS_PER_DAY = Decimal(86_400_000)
 # PCAN-View writes $STARTTIME with ten decimals, about 9 us.
 START_DAYS_DECIMALS = 10
@@ -85,6 +90,14 @@ class ExcerptError(ValueError):
     """Raised when an excerpt cannot be written."""
 
 
+class _ExcerptSource(Protocol):
+    @property
+    def path(self) -> Path: ...
+
+    @property
+    def kind(self) -> str: ...
+
+
 @dataclass(frozen=True)
 class Excerpt:
     """A written excerpt: its path, record count, and replay duration."""
@@ -103,51 +116,49 @@ class SourceFile:
     incomplete_tail: peak_trc_audit.IncompleteTail | None = None
 
 
-def source_file(path):
+def source_file(path: str | Path) -> SourceFile:
     """The source of an excerpt without loading it for replay.
 
     A TRC is read once in full, which validates it as the replay does and
     finds a cut last row.
     """
-    path = Path(path)
-    kind = _reader_kind(path)
+    resolved = Path(path)
+    kind = _reader_kind(resolved)
     tail = None
     if kind == "TRC":
         try:
-            records = peak_trc_audit.iter_records(path)
+            records = peak_trc_audit.iter_records(resolved)
             for _record in records:
                 pass
         except peak_trc_audit.TraceError as error:
             raise ExcerptError(str(error)) from error
         tail = records.incomplete_tail
-    elif not path.is_file():
-        raise ExcerptError(f"{path} is not a file")
-    return SourceFile(path, kind, tail)
+    elif not resolved.is_file():
+        raise ExcerptError(f"{resolved} is not a file")
+    return SourceFile(resolved, kind, tail)
 
 
-def default_name(path, start, stop):
+def default_name(path: str | Path, start: float, stop: float) -> str:
     """File name of an excerpt: the source stem and the region in seconds."""
-    path = Path(path)
-    return f"{path.stem}_{start:.1f}-{stop:.1f}s{path.suffix}"
+    resolved = Path(path)
+    return f"{resolved.stem}_{start:.1f}-{stop:.1f}s{resolved.suffix}"
 
 
-def with_source_suffix(path, source):
+def with_source_suffix(path: str | Path, source: str | Path) -> Path:
     """The chosen path, with the source suffix added when it selects another reader."""
-    path = Path(path)
-    source = Path(source)
-    if _reader_kind(path) == _reader_kind(source):
-        return path
-    return path.with_name(path.name + source.suffix)
+    target = Path(path)
+    src = Path(source)
+    if _reader_kind(target) == _reader_kind(src):
+        return target
+    return target.with_name(target.name + src.suffix)
 
 
-def _reader_kind(path):
+def _reader_kind(path: str | Path) -> str:
     suffix = Path(path).suffix.lower()
-    return {".trc": "TRC", ".mlg": "MLG", ".csv": "CSV", ".tsv": "CSV"}.get(
-        suffix, "candump"
-    )
+    return {".trc": "TRC", ".mlg": "MLG", ".csv": "CSV", ".tsv": "CSV"}.get(suffix, "candump")
 
 
-def _trace_start_text(days):
+def _trace_start_text(days: Decimal) -> str:
     """PCAN-View text of an OLE Automation date, to 100 us."""
     ticks = int((days * MS_PER_DAY * 10).to_integral_value())
     moment = OLE_AUTOMATION_EPOCH + timedelta(microseconds=ticks * 100)
@@ -157,9 +168,16 @@ def _trace_start_text(days):
     )
 
 
-def _shift_trace_header(lines, shift_ms, note):
+def _decimal_places(value: Decimal, minimum: int) -> int:
+    exponent = value.as_tuple().exponent
+    if isinstance(exponent, int):
+        return max(-exponent, minimum)
+    return minimum
+
+
+def _shift_trace_header(lines: list[str], shift_ms: Decimal, note: str) -> list[str]:
     """Move the trace start forward by shift_ms and add the source note."""
-    days = None
+    days: Decimal | None = None
     for line in lines:
         match = TRC_START_DAYS.match(line)
         if match is not None:
@@ -169,48 +187,66 @@ def _shift_trace_header(lines, shift_ms, note):
                 days = None
             break
     ending = "\r\n" if lines and lines[0].endswith("\r\n") else "\n"
-    shifted = []
+    shifted: list[str] = []
     position = len(lines)
     for line in lines:
+        out_line = line
         start_days = TRC_START_DAYS.match(line)
         start_text = TRC_START_TEXT.match(line)
         unix_start = TRC_UNIX_START.match(line)
         if unix_start is not None:
             epoch = Decimal(unix_start["value"].strip())
-            decimals = max(-epoch.as_tuple().exponent, 9)
+            decimals = _decimal_places(epoch, 9)
             moved = epoch + shift_ms / 1000
-            line = f"{unix_start['prefix']}{moved:.{decimals}f}{unix_start['end']}"
+            out_line = f"{unix_start['prefix']}{moved:.{decimals}f}{unix_start['end']}"
         elif days is not None and start_days is not None:
-            exponent = days.as_tuple().exponent
-            decimals = max(-exponent, START_DAYS_DECIMALS)
+            decimals = _decimal_places(days, START_DAYS_DECIMALS)
             moved = days + shift_ms / MS_PER_DAY
-            line = f"{start_days['prefix']}{moved:.{decimals}f}{start_days['end']}"
+            out_line = f"{start_days['prefix']}{moved:.{decimals}f}{start_days['end']}"
         elif days is not None and start_text is not None:
             moved = days + shift_ms / MS_PER_DAY
-            line = (
-                f"{start_text['prefix']}{_trace_start_text(moved)}"
-                f"{start_text['end']}"
-            )
-        shifted.append(line)
-        if TRC_GENERATOR.match(line):
+            out_line = f"{start_text['prefix']}{_trace_start_text(moved)}{start_text['end']}"
+        shifted.append(out_line)
+        if TRC_GENERATOR.match(out_line):
             position = len(shifted)
     shifted.insert(position, f";   {note}{ending}")
     return shifted
 
 
-def _write_trc(timeline, start, stop, stream, origin=None):
-    header = []
-    records = []
-    first = last = None
+def _format_trc_record(
+    index: int,
+    match: re.Match[str],
+    offset: Decimal,
+    base: Decimal,
+) -> str:
+    shifted = offset - base
+    # Keep the decimals of the source offset when the origin adds only trailing zeros.
+    kept = shifted.quantize(offset)
+    if kept == shifted:
+        shifted = kept
+    return f"{index:>{len(match['number'])}}){shifted:>{len(match['offset'])}}{match['rest']}"
+
+
+def _write_trc(
+    timeline: _ExcerptSource,
+    start: float,
+    stop: float,
+    stream: TextIO,
+    origin: float | None = None,
+) -> tuple[int, float]:
+    header: list[str] = []
+    records: list[str] = []
+    first: Decimal | None = None
+    last: Decimal | None = None
+    base: Decimal | None = None
     in_records = False
     # Latin-1 maps every byte to one character, so header comments in the
     # code page of the capturing PC pass through unchanged. Rows end at "\n"
     # only, as the TRC reader splits them, so line numbers agree with it.
-    tail = timeline.incomplete_tail
+    tail = getattr(timeline, "incomplete_tail", None)
     with timeline.path.open("r", encoding=TRC_ENCODING, newline="\n") as source:
         for line_number, line in enumerate(source, start=1):
             if tail is not None and line_number == tail.line_number:
-                # The cut last row that the replay excluded.
                 break
             match = TRC_RECORD.match(line)
             if match is None:
@@ -224,21 +260,12 @@ def _write_trc(timeline, start, stop, stream, origin=None):
                 continue
             if time > stop:
                 break
-            if first is None:
+            if first is None or base is None:
                 first = offset
                 base = first if origin is None else Decimal(str(origin)) * 1000
             last = offset
-            shifted = offset - base
-            # Keep the decimals of the source offset when the origin adds
-            # only trailing zeros.
-            kept = shifted.quantize(offset)
-            if kept == shifted:
-                shifted = kept
-            records.append(
-                f"{len(records) + 1:>{len(match['number'])}})"
-                f"{shifted:>{len(match['offset'])}}{match['rest']}"
-            )
-    if not records:
+            records.append(_format_trc_record(len(records) + 1, match, offset, base))
+    if not records or first is None or last is None or base is None:
         return 0, 0.0
     name = timeline.path.name.encode("ascii", "replace").decode("ascii")
     note = f"Excerpt of {name}: source offsets {first}..{last} ms"
@@ -249,11 +276,19 @@ def _write_trc(timeline, start, stop, stream, origin=None):
     return len(records), float(last - base) / 1000.0
 
 
-def _write_candump(timeline, start, stop, stream, origin=None):
+def _write_candump(
+    timeline: _ExcerptSource,
+    start: float,
+    stop: float,
+    stream: TextIO,
+    origin: float | None = None,
+) -> tuple[int, float]:
+    del origin
     kept = 0
-    first = None
+    first: float | None = None
     last = 0.0
-    first_kept = last_kept = None
+    first_kept: float | None = None
+    last_kept: float | None = None
     with timeline.path.open("r", encoding="utf-8", newline="") as source:
         for line in source:
             parsed = parse_candump_line(line)
@@ -273,73 +308,91 @@ def _write_candump(timeline, start, stop, stream, origin=None):
             last_kept = last
             stream.write(line)
             kept += 1
-    if not kept:
+    if not kept or first_kept is None or last_kept is None:
         return 0, 0.0
     return kept, last_kept - first_kept
 
 
-def _write_mlg(timeline, start, stop, stream, origin=None):
-    path = timeline.path
-    mlvlg.validate_mlg(path)
+def _mlg_field_layout(path: Path) -> tuple[int, list[tuple[int, int]]]:
     fields = mlvlg.read_fields(path)
-    offsets = {}
+    offsets: dict[str, tuple[int, int, int]] = {}
     position = 0
     for field in fields:
-        offsets.setdefault(field.name, (position, field))
-        position += field.data_size
-    if "Elapsed" not in offsets or offsets["Elapsed"][1].field_type != mlvlg.MLG_F32:
+        data_size = int(field.data_size)
+        field_type = int(field.field_type)
+        offsets.setdefault(field.name, (position, data_size, field_type))
+        position += data_size
+    if "Elapsed" not in offsets or offsets["Elapsed"][2] != mlvlg.MLG_F32:
         raise ExcerptError(f"{path.name} has no F32 Elapsed channel")
     elapsed_offset = offsets["Elapsed"][0]
     time_bytes = [
-        (offsets[name][0], offsets[name][0] + offsets[name][1].data_size)
+        (offsets[name][0], offsets[name][0] + offsets[name][1])
         for name in TIME_FIELDS
         if name in offsets
     ]
+    return elapsed_offset, time_bytes
 
-    def without_time(payload):
-        value = bytearray(payload)
-        for low, high in time_bytes:
-            value[low:high] = bytes(high - low)
-        return bytes(value)
 
+def _mask_mlg_time_fields(payload: bytes, time_bytes: list[tuple[int, int]]) -> bytes:
+    value = bytearray(payload)
+    for low, high in time_bytes:
+        value[low:high] = bytes(high - low)
+    return bytes(value)
+
+
+def _mlg_marker_time(
+    marker_ticks: int,
+    last_time: float | None,
+    last_ticks: int | None,
+) -> float:
+    if last_time is None or last_ticks is None:
+        return marker_ticks / mlvlg.TIMESTAMP_TICKS_PER_SECOND
+    delta_ticks = (marker_ticks - last_ticks) & 0xFFFF
+    return last_time + delta_ticks / mlvlg.TIMESTAMP_TICKS_PER_SECOND
+
+
+def _write_mlg(
+    timeline: _ExcerptSource,
+    start: float,
+    stop: float,
+    stream: BinaryIO,
+    origin: float | None = None,
+) -> tuple[int, float, float]:
+    path = timeline.path
+    mlvlg.validate_mlg(path)
+    elapsed_offset, time_bytes = _mlg_field_layout(path)
     data = path.read_bytes()
     header = MLG_HEADER.unpack_from(data)
     start_timestamp, data_begin, record_length = header[2], header[4], header[5]
-    blocks = []
+    blocks: list[bytes] = []
     data_count = 0
-    previous = None
-    last_time = None
-    last_ticks = None
-    first = last = None
+    previous: bytes | None = None
+    last_time: float | None = None
+    last_ticks: int | None = None
+    first: float | None = None
+    last: float | None = None
     base = 0.0
     offset = data_begin
+    marker_block_size = 4 + mlvlg.MLG_MARKER_MESSAGE_SIZE
     while offset < len(data):
         if data[offset] != 0:
             _counter, marker_ticks, message = mlvlg.decode_marker_block(
-                data[offset : offset + 4 + mlvlg.MLG_MARKER_MESSAGE_SIZE]
+                data[offset : offset + marker_block_size]
             )
-            offset += 4 + mlvlg.MLG_MARKER_MESSAGE_SIZE
-            if last_time is None or last_ticks is None:
-                marker_time = marker_ticks / mlvlg.TIMESTAMP_TICKS_PER_SECOND
-            else:
-                delta_ticks = (marker_ticks - last_ticks) & 0xFFFF
-                marker_time = last_time + delta_ticks / mlvlg.TIMESTAMP_TICKS_PER_SECOND
+            offset += marker_block_size
+            marker_time = _mlg_marker_time(marker_ticks, last_time, last_ticks)
             if first is not None and start <= marker_time <= stop:
                 blocks.append(
-                    mlvlg.encode_marker_block(
-                        message, len(blocks), max(0.0, marker_time - base)
-                    )
+                    mlvlg.encode_marker_block(message, len(blocks), max(0.0, marker_time - base))
                 )
             continue
-        data_ticks = struct.unpack_from(">H", data, offset + 2)[0]
-        payload = data[offset + 4:offset + 4 + record_length]
+        last_ticks = int(struct.unpack_from(">H", data, offset + 2)[0])
+        payload = data[offset + 4 : offset + 4 + record_length]
         offset += 4 + record_length + 1
         time = float(struct.unpack_from(">f", payload, elapsed_offset)[0])
-        if last_time is not None and time < last_time:
-            time = last_time
-        last_time = time
-        last_ticks = data_ticks
-        masked = without_time(payload)
+        last_time = time if last_time is None else max(last_time, time)
+        time = last_time
+        masked = _mask_mlg_time_fields(payload, time_bytes)
         bridge = masked == previous
         previous = masked
         if time < start or (bridge and first is None):
@@ -352,83 +405,23 @@ def _write_mlg(timeline, start, stop, stream, origin=None):
         last = time
         moved = bytearray(payload)
         struct.pack_into(">f", moved, elapsed_offset, time - base)
-        blocks.append(
-            mlvlg.encode_payload_block(bytes(moved), len(blocks), time - base)
-        )
+        blocks.append(mlvlg.encode_payload_block(bytes(moved), len(blocks), time - base))
         data_count += 1
-    if not data_count:
+    if not data_count or last is None:
         return 0, 0.0, 0.0
     moved_header = bytearray(data[:data_begin])
-    struct.pack_into(
-        ">I",
-        moved_header,
-        MLG_TIMESTAMP_OFFSET,
-        start_timestamp + math.floor(base),
-    )
+    struct.pack_into(">I", moved_header, MLG_TIMESTAMP_OFFSET, start_timestamp + math.floor(base))
     stream.write(bytes(moved_header))
     stream.write(b"".join(blocks))
     return data_count, last - base, base
 
 
-def _write_csv(
-    timeline,
-    start,
-    stop,
-    stream,
-    origin=None,
+def _csv_headers_and_digits(
+    all_keys: list[str],
+    eff_catalog: dashboard_channels.ChannelCatalog | None,
     *,
-    virtuals=(),
-    catalog=None,
-    output_suffix: str = ".csv",
-):
-    del origin
-    source_tl = timeline
-    series = getattr(source_tl, "series", None)
-    if series is None:
-        from nulz import replay as dashboard_replay
-
-        loaded = dashboard_replay.load_timeline(
-            source_tl.path,
-            catalog=catalog,
-        )
-        source_tl = loaded
-        series = loaded.series
-    if series is None or not len(series):
-        return 0, 0.0, 0.0, source_tl
-
-    base_catalog = (
-        catalog
-        if catalog is not None
-        else dashboard_channels.ChannelCatalog.default()
-    )
-    extra_defs = getattr(source_tl, "channel_defs", ())
-    if extra_defs:
-        base_catalog = base_catalog.with_protocol_channels(extra_defs)
-    lp_aliases = getattr(source_tl, "logparam_to_key", None)
-    if lp_aliases:
-        base_catalog = base_catalog.with_logparam_aliases(lp_aliases)
-    engine = (
-        dashboard_virtuals.VirtualEngine(base_catalog, virtuals)
-        if base_catalog is not None and virtuals
-        else None
-    )
-    eff_catalog = engine.catalog if engine is not None else base_catalog
-
-    base_keys = list(series.channel_keys)
-    virtual_keys = [
-        item.key
-        for item in virtuals
-        if getattr(item, "key", None) and item.key not in base_keys
-    ]
-    all_keys = [*base_keys, *virtual_keys]
-    window = series.query(all_keys, start, stop, virtual_engine=engine)
-    if not window.times:
-        return 0, 0.0, 0.0, source_tl
-
-    # CSV replay always shifts time_s so row 0 starts at 0.0s; anchor both CSV
-    # rows and exported sidecar markers to window.times[0] so they stay aligned.
-    base = float(window.times[0])
-    source_is_csv = getattr(source_tl, "kind", "") == "CSV"
+    source_is_csv: bool,
+) -> tuple[list[str], dict[str, int]]:
     headers = ["time_s"]
     used_names = {"time_s"}
     digits_by_key: dict[str, int] = {}
@@ -442,18 +435,80 @@ def _write_csv(
             label = key
         used_names.add(label)
         headers.append(label)
+    return headers, digits_by_key
 
+
+def _csv_delimiter(source_tl: _ExcerptSource, output_suffix: str) -> str:
     out_ext = (output_suffix or ".csv").lower()
     if out_ext == ".tsv":
-        delim = "\t"
-    elif source_is_csv and getattr(source_tl, "delimiter", ",") in (",", ";"):
-        delim = getattr(source_tl, "delimiter", ",")
-    else:
-        delim = ","
+        return "\t"
+    source_is_csv = getattr(source_tl, "kind", "") == "CSV"
+    source_delim = getattr(source_tl, "delimiter", ",")
+    if source_is_csv and isinstance(source_delim, str) and source_delim in (",", ";"):
+        return source_delim
+    return ","
+
+
+@dataclass(frozen=True)
+class _CsvExportOptions:
+    virtuals: Sequence[dashboard_virtuals.VirtualParam] = ()
+    catalog: dashboard_channels.ChannelCatalog | None = None
+    output_suffix: str = ".csv"
+
+
+def _write_csv(
+    timeline: _ExcerptSource,
+    bounds: tuple[float, float],
+    stream: TextIO,
+    options: _CsvExportOptions,
+) -> tuple[int, float, float, _ExcerptSource]:
+    start, stop = bounds
+    source_tl: _ExcerptSource = timeline
+    series = getattr(source_tl, "series", None)
+    if series is None:
+        loaded = dashboard_replay.load_timeline(source_tl.path, catalog=options.catalog)
+        source_tl = loaded
+        series = loaded.series
+    if series is None or not len(series):
+        return 0, 0.0, 0.0, source_tl
+
+    base_catalog = (
+        options.catalog
+        if options.catalog is not None
+        else dashboard_channels.ChannelCatalog.default()
+    )
+    extra_defs = getattr(source_tl, "channel_defs", ())
+    if extra_defs:
+        base_catalog = base_catalog.with_protocol_channels(extra_defs)
+    lp_aliases = getattr(source_tl, "logparam_to_key", None)
+    if lp_aliases:
+        base_catalog = base_catalog.with_logparam_aliases(lp_aliases)
+    engine = (
+        dashboard_virtuals.VirtualEngine(base_catalog, options.virtuals)
+        if options.virtuals
+        else None
+    )
+    eff_catalog = engine.catalog if engine is not None else base_catalog
+
+    base_keys = list(series.channel_keys)
+    virtual_keys = [item.key for item in options.virtuals if item.key and item.key not in base_keys]
+    all_keys = [*base_keys, *virtual_keys]
+    window = series.query(all_keys, start, stop, virtual_engine=cast("Any", engine))
+    if not window.times:
+        return 0, 0.0, 0.0, source_tl
+
+    # CSV replay always shifts time_s so row 0 starts at 0.0s; anchor both CSV
+    # rows and exported sidecar markers to window.times[0] so they stay aligned.
+    base = float(window.times[0])
+    source_is_csv = getattr(source_tl, "kind", "") == "CSV"
+    headers, digits_by_key = _csv_headers_and_digits(
+        all_keys, eff_catalog, source_is_csv=source_is_csv
+    )
+    delim = _csv_delimiter(source_tl, options.output_suffix)
     writer = csv.writer(stream, delimiter=delim, lineterminator="\n")
     writer.writerow(headers)
     for row_index, t in enumerate(window.times):
-        row = [f"{max(0.0, t - base):.4f}"]
+        row = [f"{max(0.0, float(t) - base):.4f}"]
         for key in all_keys:
             val = window.series[key][row_index]
             if val is None or not math.isfinite(val):
@@ -462,31 +517,21 @@ def _write_csv(
                 digits = digits_by_key[key]
                 row.append(f"{val:.0f}" if digits == 0 else f"{val:.{digits}f}")
         writer.writerow(row)
-    return len(window.times), window.times[-1] - base, base, source_tl
+    return len(window.times), float(window.times[-1]) - base, base, source_tl
 
 
-def _export_sidecar_if_present(
-    timeline,
-    start,
-    stop,
-    base,
-    output: Path,
-    *,
-    target_is_csv: bool = False,
-) -> None:
-    source_markers = getattr(timeline, "sidecar_markers", None)
-    source_renames = getattr(timeline, "sidecar_renames", None)
-    if source_markers is None and source_renames is None:
-        source_markers, source_renames = dashboard_events.load_sidecar(timeline.path)
-    kept_markers = []
-    for item in (source_markers or ()):
+def _shift_marker_records(
+    markers: Sequence[dashboard_events.EventRecord],
+    bounds: tuple[float, float],
+    base: float,
+    renames: dict[str, str],
+) -> list[dashboard_events.EventRecord]:
+    start, stop = bounds
+    kept: list[dashboard_events.EventRecord] = []
+    for item in markers:
         if start <= item.time <= stop:
-            label = (
-                source_renames.get(item.rename_key, item.label)
-                if source_renames
-                else item.label
-            )
-            kept_markers.append(
+            label = renames.get(item.rename_key, item.label) if renames else item.label
+            kept.append(
                 dashboard_events.EventRecord(
                     time=max(0.0, item.time - base),
                     kind="Manual",
@@ -495,37 +540,40 @@ def _export_sidecar_if_present(
                     original_label=label,
                 )
             )
+    return kept
+
+
+def _export_sidecar_if_present(
+    timeline: _ExcerptSource,
+    bounds: tuple[float, float],
+    base: float,
+    output: Path,
+    *,
+    target_is_csv: bool = False,
+) -> None:
+    start, stop = bounds
+    source_markers = getattr(timeline, "sidecar_markers", None)
+    source_renames = getattr(timeline, "sidecar_renames", None)
+    if source_markers is None and source_renames is None:
+        source_markers, source_renames = dashboard_events.load_sidecar(timeline.path)
+    renames: dict[str, str] = dict(source_renames) if source_renames is not None else {}
+    kept_markers = _shift_marker_records(source_markers or (), bounds, base, renames)
     kept_renames: dict[str, str] = {}
-    mlg_markers = getattr(timeline, "mlg_markers", ())
+    mlg_markers = getattr(timeline, "mlg_markers", ()) or ()
     if target_is_csv:
-        for item in mlg_markers or ():
-            if start <= item.time <= stop:
-                label = (
-                    source_renames.get(item.rename_key, item.label)
-                    if source_renames
-                    else item.label
-                )
-                kept_markers.append(
-                    dashboard_events.EventRecord(
-                        time=max(0.0, item.time - base),
-                        kind="Manual",
-                        label=label,
-                        source="sidecar",
-                        original_label=label,
-                    )
-                )
+        kept_markers.extend(_shift_marker_records(mlg_markers, bounds, base, renames))
         kept_markers.sort(key=lambda item: item.time)
-    elif source_renames and mlg_markers:
+    elif renames and mlg_markers:
         for item in mlg_markers:
-            if start <= item.time <= stop and item.rename_key in source_renames:
+            if start <= item.time <= stop and item.rename_key in renames:
                 orig = item.original_label if item.original_label is not None else item.label
                 shifted_key = dashboard_events.marker_key(max(0.0, item.time - base), orig)
-                kept_renames[shifted_key] = source_renames[item.rename_key]
+                kept_renames[shifted_key] = renames[item.rename_key]
     if kept_markers or kept_renames:
         dashboard_events.save_sidecar(output, kept_markers, kept_renames)
 
 
-def _validate(kind, path):
+def _validate(kind: str, path: Path) -> None:
     if kind == "TRC":
         for _record in peak_trc_audit.iter_records(path):
             pass
@@ -533,17 +581,63 @@ def _validate(kind, path):
         mlvlg.validate_mlg(path)
 
 
-def save_excerpt(
-    timeline,
-    start,
-    stop,
-    output,
-    force=False,
-    origin=None,
+@dataclass(frozen=True)
+class _PayloadRequest:
+    bounds: tuple[float, float]
+    is_csv: bool
+    origin: float | None
+    csv_options: _CsvExportOptions
+
+
+def _write_excerpt_payload(
+    timeline: _ExcerptSource,
+    descriptor: int,
+    request: _PayloadRequest,
+) -> tuple[int, float, float, _ExcerptSource]:
+    start, stop = request.bounds
+    base_shift = start if request.origin is None else float(request.origin)
+    sidecar_source: _ExcerptSource = timeline
+    if (not request.is_csv) and timeline.kind == "MLG":
+        with os.fdopen(descriptor, "wb") as binary_stream:
+            records, duration, base_shift = _write_mlg(
+                timeline, start, stop, binary_stream, request.origin
+            )
+        return records, duration, base_shift, sidecar_source
+
+    encoding = TRC_ENCODING if (not request.is_csv and timeline.kind == "TRC") else "utf-8"
+    with os.fdopen(descriptor, "w", encoding=encoding, newline="") as text_stream:
+        if request.is_csv:
+            return _write_csv(timeline, request.bounds, text_stream, request.csv_options)
+        if timeline.kind == "TRC":
+            records, duration = _write_trc(timeline, start, stop, text_stream, request.origin)
+        else:
+            records, duration = _write_candump(timeline, start, stop, text_stream, request.origin)
+    if request.origin is None:
+        index_at = getattr(timeline, "index_at", None)
+        times_seq = getattr(timeline, "times", None)
+        if callable(index_at) and isinstance(times_seq, (list, tuple)):
+            idx = index_at(start)
+            if isinstance(idx, int) and idx < len(times_seq):
+                base_shift = float(times_seq[idx])
+    return records, duration, base_shift, sidecar_source
+
+
+def _ensure_records(records: int) -> None:
+    if not records:
+        raise ExcerptError("the region holds no records")
+
+
+def save_excerpt(  # noqa: PLR0913, PLR0917
+    timeline: _ExcerptSource,
+    start: float,
+    stop: float,
+    output: str | Path,
+    force: bool = False,  # noqa: FBT001, FBT002
+    origin: float | None = None,
     *,
-    virtuals=(),
-    catalog=None,
-):
+    virtuals: Sequence[dashboard_virtuals.VirtualParam] = (),
+    catalog: dashboard_channels.ChannelCatalog | None = None,
+) -> Excerpt:
     """Write the records of the replay time region start..stop to output.
 
     Supports preserving the source format (MLG, TRC, candump) or exporting a
@@ -552,74 +646,47 @@ def save_excerpt(
     """
     if origin is not None and origin > start:
         raise ExcerptError("the origin lies after the region start")
-    output = Path(output)
+    target = Path(output)
     source = timeline.path
-    if output.resolve() == source.resolve():
+    if target.resolve() == source.resolve():
         raise ExcerptError("an excerpt cannot replace its source")
-    is_csv = output.suffix.lower() in (".csv", ".tsv")
-    if not is_csv and _reader_kind(output) != timeline.kind:
+    is_csv = target.suffix.lower() in (".csv", ".tsv")
+    if not is_csv and _reader_kind(target) != timeline.kind:
         raise ExcerptError(
-            f"{output.name} would not be read as {timeline.kind}; "
-            f"keep the {source.suffix} suffix"
+            f"{target.name} would not be read as {timeline.kind}; keep the {source.suffix} suffix"
         )
-    if output.exists() and not force:
-        raise ExcerptError(f"{output.name} already exists")
-    writers = {"TRC": _write_trc, "candump": _write_candump, "MLG": _write_mlg}
-    binary = (not is_csv) and timeline.kind == "MLG"
-    output.parent.mkdir(parents=True, exist_ok=True)
+    if target.exists() and not force:
+        raise ExcerptError(f"{target.name} already exists")
+    target.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary_name = tempfile.mkstemp(
-        prefix=f".{output.name}.",
+        prefix=f".{target.name}.",
         suffix=".tmp",
-        dir=output.parent,
+        dir=target.parent,
     )
     temporary = Path(temporary_name)
-    base_shift = start if origin is None else float(origin)
-    sidecar_source = timeline
+    request = _PayloadRequest(
+        bounds=(start, stop),
+        is_csv=is_csv,
+        origin=origin,
+        csv_options=_CsvExportOptions(
+            virtuals=virtuals,
+            catalog=catalog,
+            output_suffix=target.suffix.lower(),
+        ),
+    )
     try:
-        if binary:
-            stream = os.fdopen(descriptor, "wb")
-        else:
-            encoding = (
-                TRC_ENCODING
-                if (not is_csv and timeline.kind == "TRC")
-                else "utf-8"
-            )
-            stream = os.fdopen(descriptor, "w", encoding=encoding, newline="")
-        with stream:
-            if is_csv:
-                records, duration, base_shift, sidecar_source = _write_csv(
-                    timeline,
-                    start,
-                    stop,
-                    stream,
-                    origin,
-                    virtuals=virtuals,
-                    catalog=catalog,
-                    output_suffix=output.suffix.lower(),
-                )
-            elif timeline.kind == "MLG":
-                records, duration, base_shift = _write_mlg(
-                    timeline, start, stop, stream, origin
-                )
-            else:
-                records, duration = writers[timeline.kind](
-                    timeline, start, stop, stream, origin
-                )
-                if origin is None and hasattr(timeline, "times") and hasattr(timeline, "index_at"):
-                    idx = timeline.index_at(start)
-                    if idx < len(timeline.times):
-                        base_shift = float(timeline.times[idx])
-        if not records:
-            raise ExcerptError("the region holds no records")
+        records, duration, base_shift, sidecar_source = _write_excerpt_payload(
+            timeline, descriptor, request
+        )
+        _ensure_records(records)
         if not is_csv:
             _validate(timeline.kind, temporary)
-        os.replace(temporary, output)
+        temporary.replace(target)
         _export_sidecar_if_present(
             sidecar_source,
-            start,
-            stop,
+            (start, stop),
             base_shift,
-            output,
+            target,
             target_is_csv=is_csv,
         )
     except (
@@ -636,19 +703,22 @@ def save_excerpt(
     except BaseException:
         temporary.unlink(missing_ok=True)
         raise
-    return Excerpt(output, records, duration)
+    return Excerpt(target, records, duration)
 
 
-def parse_time(text):
+def parse_time(text: str) -> float:
     """Replay seconds from `s`, `m:ss`, or `h:mm:ss`, each with a fraction."""
     parts = text.split(":")
+    values: list[float]
     try:
         values = [float(part) for part in parts]
     except ValueError:
         values = []
-    if not 1 <= len(values) <= 3 or any(
-        not math.isfinite(value) or value < 0 for value in values
-    ) or any(value >= 60 for value in values[1:]):
+    if (
+        not 1 <= len(values) <= 3
+        or any(not math.isfinite(value) or value < 0 for value in values)
+        or any(value >= 60 for value in values[1:])
+    ):
         raise argparse.ArgumentTypeError(f"invalid replay time {text!r}")
     seconds = 0.0
     for value in values:
@@ -656,7 +726,7 @@ def parse_time(text):
     return seconds
 
 
-def main(argv=None):
+def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m nulz.excerpt",
         description="Cut the replay time region START..STOP out of TRC, MLG, "
@@ -664,24 +734,27 @@ def main(argv=None):
         "of one dashboard recording stay paired.",
     )
     parser.add_argument("sources", nargs="+", type=Path, metavar="SRC")
-    parser.add_argument("start", type=parse_time, metavar="START",
-                        help="replay time: seconds, m:ss, or h:mm:ss")
+    parser.add_argument(
+        "start",
+        type=parse_time,
+        metavar="START",
+        help="replay time: seconds, m:ss, or h:mm:ss",
+    )
     parser.add_argument("stop", type=parse_time, metavar="STOP")
     parser.add_argument(
-        "-o", "--output", type=Path,
+        "-o",
+        "--output",
+        type=Path,
         help="output file of one source, or output directory; by default "
         "SRC_START-STOPs beside each source",
     )
-    parser.add_argument("--force", action="store_true",
-                        help="replace existing outputs")
+    parser.add_argument("--force", action="store_true", help="replace existing outputs")
     args = parser.parse_args(argv)
     if args.stop <= args.start:
         parser.error("STOP must lie after START")
-    if len(set(path.resolve() for path in args.sources)) != len(args.sources):
+    if len({path.resolve() for path in args.sources}) != len(args.sources):
         parser.error("a source is named twice")
-    directory = args.output is not None and (
-        len(args.sources) > 1 or args.output.is_dir()
-    )
+    directory = args.output is not None and (len(args.sources) > 1 or args.output.is_dir())
     failed = False
     for path in args.sources:
         name = default_name(path, args.start, args.stop)
@@ -693,15 +766,20 @@ def main(argv=None):
             output = args.output
         try:
             saved = save_excerpt(
-                source_file(path), args.start, args.stop, output,
-                force=args.force, origin=args.start,
+                source_file(path),
+                args.start,
+                args.stop,
+                output,
+                force=args.force,
+                origin=args.start,
             )
         except ExcerptError as error:
-            print(f"{path}: not saved: {error}", file=sys.stderr)
+            sys.stderr.write(f"{path}: not saved: {error}\n")
             failed = True
             continue
-        print(f"{saved.output}: {saved.records} records, "
-              f"{saved.duration:.3f} s from {path.name}")
+        sys.stdout.write(
+            f"{saved.output}: {saved.records} records, {saved.duration:.3f} s from {path.name}\n"
+        )
     return 1 if failed else 0
 
 

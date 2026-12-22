@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import importlib
-import os
 import signal
 import sys
+from typing import TYPE_CHECKING
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import QApplication
@@ -19,6 +20,9 @@ from nulz.qt_ui.icons import render_app_icon
 from nulz.qt_ui.rom import install_rom_plugin
 from nulz.qt_ui.shell import DashboardMainWindow
 
+if TYPE_CHECKING:
+    from types import FrameType, TracebackType
+
 LOG = dashboard_log.logger()
 CLOSE_SIGNALS = (signal.SIGINT, signal.SIGTERM)
 
@@ -27,7 +31,7 @@ def _install_close_signals(app: QApplication, window: DashboardMainWindow) -> QT
     """Poll Python signal delivery from the Qt event loop so SIGINT/SIGTERM close cleanly."""
     requested = {"close": False}
 
-    def _handler(_signum, _frame) -> None:
+    def _handler(_signum: int, _frame: FrameType | None) -> None:
         requested["close"] = True
 
     for signum in CLOSE_SIGNALS:
@@ -51,45 +55,70 @@ def _set_windows_app_user_model_id() -> None:
     """Bind the Windows taskbar identity so Windows never falls back to the stock Python icon."""
     if sys.platform != "win32":
         return
-    try:
+    with contextlib.suppress(AttributeError, OSError):
         shell32 = getattr(getattr(ctypes, "windll", None), "shell32", None)
         if shell32 is not None:
             shell32.SetCurrentProcessExplicitAppUserModelID(BUNDLE_IDENTIFIER)
-    except Exception:
-        pass
+
+
+def _acquire_application() -> tuple[QApplication, bool]:
+    existing = QApplication.instance()
+    if isinstance(existing, QApplication):
+        return existing, False
+    with contextlib.suppress(AttributeError, RuntimeError):
+        QApplication.setHighDpiScaleFactorRoundingPolicy(
+            Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
+        )
+    return QApplication([sys.argv[0]]), True
+
+
+def _run_smoke_test(
+    app: QApplication,
+    window: DashboardMainWindow,
+    unhandled_failed: dict[str, bool],
+) -> int:
+    # Verify dynamically so frozen PyInstaller bundles fail smoke test
+    # if plugin-facing SDK modules are omitted from hiddenimports.
+    for mod_name in (
+        "nulz.sdk",
+        "nulz.telemetry",
+        "nulz.protocols.uds",
+        "nulz.transport.isotp",
+    ):
+        importlib.import_module(mod_name)
+    window.hide()
+    QTimer.singleShot(1500, app.quit)
+    app.exec()
+    completed = window.completed_groups()
+    window.shutdown()
+    return dashboard_cli.evaluate_smoke_result(
+        unhandled_failed=unhandled_failed["value"],
+        completed_groups=completed,
+    )
 
 
 def launch_qt(plan: dashboard_cli.LaunchDashboard) -> int:
     """Start the PySide6 workbench window for ``plan`` and return its exit code."""
     _set_windows_app_user_model_id()
-    app = QApplication.instance()
-    owns_app = app is None
-    if app is None:
-        try:
-            QApplication.setHighDpiScaleFactorRoundingPolicy(
-                Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
-            )
-        except Exception:
-            pass
-        app = QApplication([sys.argv[0]])
+    app, owns_app = _acquire_application()
     app.setApplicationName(PRODUCT_NAME)
     app.setApplicationDisplayName(PRODUCT_NAME)
     app.setApplicationVersion(__version__)
-    try:
+    with contextlib.suppress(RuntimeError):
         app.setWindowIcon(render_app_icon())
-    except Exception:
-        pass
 
     platform_name = app.platformName()
-    if plan.expect_qpa and platform_name != plan.expect_qpa:
-        raise SystemExit(
-            f"expected Qt QPA platform {plan.expect_qpa!r}, got {platform_name!r}"
-        )
+    if plan.expect_qpa is not None and plan.expect_qpa not in {"", platform_name}:
+        raise SystemExit(f"expected Qt QPA platform {plan.expect_qpa!r}, got {platform_name!r}")
 
     unhandled_failed = {"value": False}
     previous_excepthook = sys.excepthook
 
-    def _excepthook(exc_type, exc_value, exc_tb) -> None:
+    def _excepthook(
+        exc_type: type[BaseException],
+        exc_value: BaseException,
+        exc_tb: TracebackType | None,
+    ) -> None:
         unhandled_failed["value"] = True
         LOG.error("unhandled Qt exception", exc_info=(exc_type, exc_value, exc_tb))
         previous_excepthook(exc_type, exc_value, exc_tb)
@@ -114,24 +143,7 @@ def launch_qt(plan: dashboard_cli.LaunchDashboard) -> int:
 
     try:
         if plan.smoke_test:
-            # Verify dynamically so frozen PyInstaller bundles fail smoke test
-            # if plugin-facing SDK modules are omitted from hiddenimports.
-            for mod_name in (
-                "nulz.sdk",
-                "nulz.telemetry",
-                "nulz.protocols.uds",
-                "nulz.transport.isotp",
-            ):
-                importlib.import_module(mod_name)
-            window.hide()
-            QTimer.singleShot(1500, app.quit)
-            app.exec()
-            completed = window.completed_groups()
-            window.shutdown()
-            return dashboard_cli.evaluate_smoke_result(
-                unhandled_failed=unhandled_failed["value"],
-                completed_groups=completed,
-            )
+            return _run_smoke_test(app, window, unhandled_failed)
         window.show()
         code = app.exec()
         window.shutdown()

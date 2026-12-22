@@ -66,6 +66,17 @@ class ToolPermissionCard(QFrame):
             root.addWidget(lbl)
             self.args_label = lbl
 
+        self._add_action_rows(root, is_mcp=is_mcp, server_name=server_name, tool_name=tool_name)
+        self.set_theme(theme)
+
+    def _add_action_rows(
+        self,
+        root: QVBoxLayout,
+        *,
+        is_mcp: bool,
+        server_name: str,
+        tool_name: str,
+    ) -> None:
         # Two tidy button rows so all 4 choices fit comfortably inside a 320px dock.
         row1 = QHBoxLayout()
         row1.setContentsMargins(0, 2, 0, 0)
@@ -107,8 +118,6 @@ class ToolPermissionCard(QFrame):
         row2.addWidget(self.allow_all_btn, 1)
         root.addLayout(row2)
 
-        self.set_theme(theme)
-
     def set_theme(self, theme: ThemeTokens) -> None:
         self._theme = theme
         self.setStyleSheet(
@@ -126,7 +135,7 @@ class ToolPermissionCard(QFrame):
             self.args_label.setStyleSheet(
                 f"font-family: {MONO_CSS}; font-size: 10px; color: {theme.soft}; "
                 f"background: {theme.cell}; border: 1px solid {theme.thin}; "
-                f"border-radius: 4px; padding: 4px 6px;"
+                "border-radius: 4px; padding: 4px 6px;"
             )
         accent_bg = "#1d3d5a" if theme.is_dark else "#dbeafe"
         accent_border = "#3b82f6" if theme.is_dark else "#2563eb"

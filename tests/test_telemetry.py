@@ -2,16 +2,16 @@
 
 from __future__ import annotations
 
-import math
 import unittest
+from typing import Any
 
-from nulz.channels import ChannelCatalog, ChannelSpec
+from nulz.channels import ChannelCatalog
 from nulz.plugins.dbc_can.parser import parse_dbc_text
 from nulz.plugins.host import PluginHost
 from nulz.sdk import (
+    TELEMETRY_DEF_SCHEMA,
     BitmaskCodec,
     ChannelDef,
-    DerivedEngine,
     DynamicBinding,
     DynamicSignalCatalog,
     DynamicSignalDef,
@@ -24,7 +24,6 @@ from nulz.sdk import (
     Lut1DCodec,
     PackedCodec,
     PluginManifest,
-    TELEMETRY_DEF_SCHEMA,
     TelemetryDefError,
     TelemetryFrameDecoder,
     channel_def_to_spec,
@@ -42,51 +41,80 @@ from nulz.sdk import (
 
 class BitExtractionAndCodecTest(unittest.TestCase):
     def test_extract_bits_byte_aligned_msb0_lsb0_and_dbc_motorola(self):
-        # 0x180 style frame: rpm_raw=5600 (700 RPM), 12-bit a=0x123, 12-bit b=0x456, 10-bit app=0x200
+        # 0x180 style frame: rpm_raw=5600 (700 RPM), 12-bit a/b, 10-bit app=0x200.
         # bytes 0..1: 0x15E0 (5600)
         # bytes 2..4: a=0x123, b=0x456 -> 0x12, 0x34, 0x56
         # bytes 5..6: app=0x200 (512 -> 64.0%) -> 0x80, 0x00
         payload = bytes([0x15, 0xE0, 0x12, 0x34, 0x56, 0x80, 0x00, 0x00])
         self.assertEqual(extract_bits(payload, offset=0, width=2, byte_order="big"), 5600)
         self.assertEqual(
-            extract_bits(payload, bit_offset=16, bit_length=12, byte_order="big", bit_numbering="msb0"),
+            extract_bits(
+                payload, bit_offset=16, bit_length=12, byte_order="big", bit_numbering="msb0"
+            ),
             0x123,
         )
         self.assertEqual(
-            extract_bits(payload, bit_offset=28, bit_length=12, byte_order="big", bit_numbering="msb0"),
+            extract_bits(
+                payload, bit_offset=28, bit_length=12, byte_order="big", bit_numbering="msb0"
+            ),
             0x456,
         )
         self.assertEqual(
-            extract_bits(payload, bit_offset=40, bit_length=10, byte_order="big", bit_numbering="msb0"),
+            extract_bits(
+                payload, bit_offset=40, bit_length=10, byte_order="big", bit_numbering="msb0"
+            ),
             0x200,
         )
         # Signed little-endian s16 (0x002 steering angle = -125 -> -12.5 deg)
         s16 = (-125).to_bytes(2, "little", signed=True)
-        self.assertEqual(extract_bits(s16, offset=0, width=2, byte_order="little", signed=True), -125)
         self.assertEqual(
-            extract_bits(s16, bit_offset=0, bit_length=16, byte_order="little", bit_numbering="lsb0", signed=True),
+            extract_bits(s16, offset=0, width=2, byte_order="little", signed=True), -125
+        )
+        self.assertEqual(
+            extract_bits(
+                s16,
+                bit_offset=0,
+                bit_length=16,
+                byte_order="little",
+                bit_numbering="lsb0",
+                signed=True,
+            ),
             -125,
         )
         # Out of bounds returns None
         self.assertIsNone(extract_bits(payload[:4], offset=4, width=2))
-        self.assertIsNone(extract_bits(payload[:4], bit_offset=32, bit_length=8, bit_numbering="msb0"))
+        self.assertIsNone(
+            extract_bits(payload[:4], bit_offset=32, bit_length=8, bit_numbering="msb0")
+        )
 
     def test_all_value_codecs_and_roundtrip_serialization(self):
-        lin = LinearCodec(factor=0.125, offset=0.0, invalid_raw=frozenset({0xFFFF}), valid_range=(0, 65534))
-        self.assertAlmostEqual(lin.decode(5600), 700.0)
+        lin = LinearCodec(
+            factor=0.125, offset=0.0, invalid_raw=frozenset({0xFFFF}), valid_range=(0, 65534)
+        )
+        lin_val = lin.decode(5600)
+        assert isinstance(lin_val, float)
+        self.assertAlmostEqual(lin_val, 700.0)
         self.assertIsNone(lin.decode(0xFFFF))
         self.assertEqual(codec_from_dict(codec_to_dict(lin)), lin)
 
         expr = ExprCodec(expr="110 - raw", invalid_raw=frozenset({255}))
-        self.assertAlmostEqual(expr.decode(95), 15.0)
+        expr_val = expr.decode(95)
+        assert isinstance(expr_val, float)
+        self.assertAlmostEqual(expr_val, 15.0)
         self.assertIsNone(expr.decode(255))
         with self.assertRaises(ValueError):
             ExprCodec(expr="__import__('os').system('echo')")
 
         lut = Lut1DCodec(points=((0.0, -40.0), (100.0, 20.0), (200.0, 120.0)), clamp=True)
-        self.assertAlmostEqual(lut.decode(50), -10.0)
-        self.assertAlmostEqual(lut.decode(150), 70.0)
-        self.assertAlmostEqual(lut.decode(250), 120.0)
+        lut_50 = lut.decode(50)
+        lut_150 = lut.decode(150)
+        lut_250 = lut.decode(250)
+        assert (
+            isinstance(lut_50, float) and isinstance(lut_150, float) and isinstance(lut_250, float)
+        )
+        self.assertAlmostEqual(lut_50, -10.0)
+        self.assertAlmostEqual(lut_150, 70.0)
+        self.assertAlmostEqual(lut_250, 120.0)
         self.assertEqual(codec_from_dict(codec_to_dict(lut)), lut)
 
         # Enum accepts both mapping and list-of-dicts JSON format
@@ -122,7 +150,7 @@ class BitExtractionAndCodecTest(unittest.TestCase):
 
 
 class TelemetryDefMultiPlatformTest(unittest.TestCase):
-    def _sample_oem_doc(self) -> dict:
+    def _sample_oem_doc(self) -> dict[str, Any]:
         return {
             "schema": TELEMETRY_DEF_SCHEMA,
             "id": "oem.can_stream.v3_test",
@@ -154,7 +182,12 @@ class TelemetryDefMultiPlatformTest(unittest.TestCase):
                             "width": 2,
                             "signed": False,
                             "codec": {"kind": "linear", "factor": 0.00390625, "offset": -100.0},
-                            "channel": {"label": "STFT B1", "group": "Fuel trims", "unit": "%", "semantics": ["stft_b1"]},
+                            "channel": {
+                                "label": "STFT B1",
+                                "group": "Fuel trims",
+                                "unit": "%",
+                                "semantics": ["stft_b1"],
+                            },
                         },
                         {
                             "key": "ltft_b1",
@@ -162,7 +195,12 @@ class TelemetryDefMultiPlatformTest(unittest.TestCase):
                             "width": 2,
                             "signed": False,
                             "codec": {"kind": "linear", "factor": 0.00390625, "offset": -100.0},
-                            "channel": {"label": "LTFT B1", "group": "Fuel trims", "unit": "%", "semantics": ["ltft_b1"]},
+                            "channel": {
+                                "label": "LTFT B1",
+                                "group": "Fuel trims",
+                                "unit": "%",
+                                "semantics": ["ltft_b1"],
+                            },
                         },
                         {
                             "key": "af_state_factor",
@@ -170,7 +208,11 @@ class TelemetryDefMultiPlatformTest(unittest.TestCase):
                             "width": 2,
                             "signed": False,
                             "codec": {"kind": "linear", "factor": 0.0078125, "offset": 0.0},
-                            "channel": {"label": "AF state factor", "group": "Air and fuel", "unit": ""},
+                            "channel": {
+                                "label": "AF state factor",
+                                "group": "Air and fuel",
+                                "unit": "",
+                            },
                         },
                         {
                             "key": "measured_afr_b1",
@@ -178,7 +220,12 @@ class TelemetryDefMultiPlatformTest(unittest.TestCase):
                             "width": 2,
                             "signed": False,
                             "codec": {"kind": "linear", "factor": 0.01, "offset": 0.0},
-                            "channel": {"label": "Measured AFR B1", "group": "Air and fuel", "unit": "AFR", "semantics": ["afr_b1"]},
+                            "channel": {
+                                "label": "Measured AFR B1",
+                                "group": "Air and fuel",
+                                "unit": "AFR",
+                                "semantics": ["afr_b1"],
+                            },
                         },
                     ],
                 },
@@ -190,8 +237,20 @@ class TelemetryDefMultiPlatformTest(unittest.TestCase):
                     "rate_div": 8,
                     "phase": 7,
                     "signals": [
-                        {"key": "protocol_version", "offset": 0, "width": 1, "signed": False, "channel": {"label": "Protocol version"}},
-                        {"key": "schema_crc16", "offset": 2, "width": 2, "signed": False, "channel": {"label": "Schema CRC16"}},
+                        {
+                            "key": "protocol_version",
+                            "offset": 0,
+                            "width": 1,
+                            "signed": False,
+                            "channel": {"label": "Protocol version"},
+                        },
+                        {
+                            "key": "schema_crc16",
+                            "offset": 2,
+                            "width": 2,
+                            "signed": False,
+                            "channel": {"label": "Schema CRC16"},
+                        },
                     ],
                 },
                 {
@@ -205,8 +264,19 @@ class TelemetryDefMultiPlatformTest(unittest.TestCase):
                             "offset": 0,
                             "width": 2,
                             "signed": False,
-                            "codec": {"kind": "linear", "factor": 0.125, "offset": 0.0, "invalid_raw": [65535]},
-                            "channel": {"label": "Engine speed", "group": "Engine", "unit": "RPM", "digits": 0, "semantics": ["engine_speed"]},
+                            "codec": {
+                                "kind": "linear",
+                                "factor": 0.125,
+                                "offset": 0.0,
+                                "invalid_raw": [65535],
+                            },
+                            "channel": {
+                                "label": "Engine speed",
+                                "group": "Engine",
+                                "unit": "RPM",
+                                "digits": 0,
+                                "semantics": ["engine_speed"],
+                            },
                         },
                         {
                             "key": "can_actual_torque",
@@ -215,7 +285,12 @@ class TelemetryDefMultiPlatformTest(unittest.TestCase):
                             "byte_order": "big",
                             "bit_numbering": "msb0",
                             "signed": False,
-                            "codec": {"kind": "linear", "factor": 1.0, "offset": 0.0, "invalid_raw": [4095]},
+                            "codec": {
+                                "kind": "linear",
+                                "factor": 1.0,
+                                "offset": 0.0,
+                                "invalid_raw": [4095],
+                            },
                             "channel": {"label": "CAN actual torque", "group": "Torque"},
                         },
                         {
@@ -242,8 +317,18 @@ class TelemetryDefMultiPlatformTest(unittest.TestCase):
                             "offset": 4,
                             "width": 2,
                             "signed": False,
-                            "codec": {"kind": "linear", "factor": 0.01, "offset": 0.0, "invalid_raw": [65535]},
-                            "channel": {"label": "Vehicle speed", "group": "Vehicle", "unit": "km/h", "semantics": ["vehicle_speed"]},
+                            "codec": {
+                                "kind": "linear",
+                                "factor": 0.01,
+                                "offset": 0.0,
+                                "invalid_raw": [65535],
+                            },
+                            "channel": {
+                                "label": "Vehicle speed",
+                                "group": "Vehicle",
+                                "unit": "km/h",
+                                "semantics": ["vehicle_speed"],
+                            },
                         }
                     ],
                 },
@@ -258,8 +343,16 @@ class TelemetryDefMultiPlatformTest(unittest.TestCase):
                             "offset": 0,
                             "width": 1,
                             "signed": False,
-                            "codec": {"kind": "enum", "values": {"8": "P", "32": "D", "128": "M1"}, "default": "TRANSITION"},
-                            "channel": {"label": "Selector", "group": "Transmission", "kind": "enum"},
+                            "codec": {
+                                "kind": "enum",
+                                "values": {"8": "P", "32": "D", "128": "M1"},
+                                "default": "TRANSITION",
+                            },
+                            "channel": {
+                                "label": "Selector",
+                                "group": "Transmission",
+                                "kind": "enum",
+                            },
                         }
                     ],
                 },
@@ -285,22 +378,40 @@ class TelemetryDefMultiPlatformTest(unittest.TestCase):
                 {
                     "key": "total_fuel_trim_b1_pct",
                     "formula": "stft_b1 + ltft_b1",
-                    "channel": {"label": "Total fuel trim B1", "group": "Fuel trims", "unit": "%", "semantics": ["total_fuel_trim_b1"]},
+                    "channel": {
+                        "label": "Total fuel trim B1",
+                        "group": "Fuel trims",
+                        "unit": "%",
+                        "semantics": ["total_fuel_trim_b1"],
+                    },
                 },
                 {
                     "key": "target_afr",
                     "formula": "if(af_state_factor > 0.1, 14.7 / af_state_factor, null)",
-                    "channel": {"label": "Target AFR", "group": "Air and fuel", "unit": "AFR", "semantics": ["target_afr"]},
+                    "channel": {
+                        "label": "Target AFR",
+                        "group": "Air and fuel",
+                        "unit": "AFR",
+                        "semantics": ["target_afr"],
+                    },
                 },
                 {
                     "key": "lambda_error_b1_pct",
-                    "formula": "if(target_afr > 1.0, (measured_afr_b1 - target_afr) / target_afr * 100.0, null)",
+                    "formula": (
+                        "if(target_afr > 1.0, "
+                        "(measured_afr_b1 - target_afr) / target_afr * 100.0, null)"
+                    ),
                     "channel": {"label": "Lambda error B1", "group": "Air and fuel", "unit": "%"},
                 },
                 {
                     "key": "longitudinal_g",
                     "formula": "ema(deriv(vehicle_speed_kmh, 0.25) / 3.6 / 9.80665, 0.2)",
-                    "channel": {"label": "Longitudinal G", "group": "Vehicle dynamics", "unit": "g", "semantics": ["longitudinal_g"]},
+                    "channel": {
+                        "label": "Longitudinal G",
+                        "group": "Vehicle dynamics",
+                        "unit": "g",
+                        "semantics": ["longitudinal_g"],
+                    },
                 },
             ],
         }
@@ -312,7 +423,9 @@ class TelemetryDefMultiPlatformTest(unittest.TestCase):
 
         # Adding derived channels, variants, or modifying stock_bus must not alter wire CRC
         doc2 = self._sample_oem_doc()
-        doc2["derived"].append({"key": "rpm_k", "formula": "rpm / 1000.0", "channel": {"label": "kRPM"}})
+        doc2["derived"].append(
+            {"key": "rpm_k", "formula": "rpm / 1000.0", "channel": {"label": "kRPM"}}
+        )
         doc2["frames"][2]["signals"][0]["channel"]["description"] = "Updated text"
         tdef2 = load_telemetry_def(doc2)
         self.assertEqual(compute_wire_crc16(tdef2), crc1)
@@ -343,10 +456,16 @@ class TelemetryDefMultiPlatformTest(unittest.TestCase):
         self.assertTrue(dec.schema_verified)
         self.assertEqual(dec.reported_identity, (3, crc))
 
-        # Nominal STFT/LTFT raw = 0x6400 (25600 * 0.00390625 - 100 = 0.0%), af_state=128 (1.0), afr=14.70
-        f0 = (25600).to_bytes(2, "big") + (25600).to_bytes(2, "big") + (128).to_bytes(2, "big") + (1470).to_bytes(2, "big")
+        # Nominal STFT/LTFT raw = 0x6400 (0.0%), af_state=128 (1.0), afr=14.70.
+        f0 = (
+            (25600).to_bytes(2, "big")
+            + (25600).to_bytes(2, "big")
+            + (128).to_bytes(2, "big")
+            + (1470).to_bytes(2, "big")
+        )
         out = dec.decode_frame(0x6F0, f0, timestamp=0.10)
         self.assertIsNotNone(out)
+        assert out is not None
         self.assertAlmostEqual(out["stft_b1"], 0.0, places=6)
         self.assertAlmostEqual(out["ltft_b1"], 0.0, places=6)
         self.assertAlmostEqual(out["total_fuel_trim_b1_pct"], 0.0, places=6)
@@ -356,27 +475,34 @@ class TelemetryDefMultiPlatformTest(unittest.TestCase):
         # Stock 0x180 with 700 RPM, invalid torque 0x0FFF -> None, APP 64.0%
         f180 = bytes([0x15, 0xE0, 0xFF, 0xF0, 0x00, 0x80, 0x00, 0x00])
         out180 = dec.decode_frame(0x180, f180, timestamp=0.11)
+        assert out180 is not None
         self.assertAlmostEqual(out180["rpm"], 700.0)
         self.assertIsNone(out180["can_actual_torque"])
         self.assertAlmostEqual(out180["app_180_pct"], 64.0)
 
-        # Stateful longitudinal_g via deriv() + ema(): constant +3.6 km/h per 0.1 s = +10 m/s^2 ~= +1.0197 g
+        # Stateful longitudinal_g via deriv() + ema(): +3.6 km/h per 0.1 s = +10 m/s^2 (~1.02 g).
         expected_g = 10.0 / 9.80665
         last_g = None
         for step in range(1, 20):
             t = step * 0.1
-            vss_raw = int(round((step * 3.6) * 100))
+            vss_raw = round((step * 3.6) * 100)
             f280 = bytes(4) + vss_raw.to_bytes(2, "big")
             res = dec.decode_frame(0x280, f280, timestamp=t)
-            if "longitudinal_g" in res:
+            if res is not None and "longitudinal_g" in res:
                 last_g = res["longitudinal_g"]
         self.assertIsNotNone(last_g)
+        assert isinstance(last_g, float)
         self.assertAlmostEqual(last_g, expected_g, delta=0.05)
 
         # Variant resolution for 7AT exposes M6/M7
-        dec_7at = TelemetryFrameDecoder(locked, variant_context={"ecu_family": "family_b", "transmission": "7AT"})
-        self.assertEqual(dec_7at.decode_frame(0x421, bytes([168]))["gear"], "M6")
-        self.assertEqual(dec.decode_frame(0x421, bytes([168]))["gear"], "TRANSITION")
+        dec_7at = TelemetryFrameDecoder(
+            locked, variant_context={"ecu_family": "family_b", "transmission": "7AT"}
+        )
+        out_7at = dec_7at.decode_frame(0x421, bytes([168]))
+        out_base = dec.decode_frame(0x421, bytes([168]))
+        assert out_7at is not None and out_base is not None
+        self.assertEqual(out_7at["gear"], "M6")
+        self.assertEqual(out_base["gear"], "TRANSITION")
 
     def test_standalone_dbc_to_telemetry_def_parity_and_mux(self):
         dbc_text = """
@@ -396,6 +522,7 @@ BO_ 768 CHASSIS_MOT: 8 ABS
         p_mux0 = bytes([0x00, 0x40, 0x1F, 0, 0, 0, 0, 0])
         dbc_vals0, _ = db.decode_frame(0x400, p_mux0, is_extended_id=True)
         dec_vals0 = dec.decode_frame(0x400, p_mux0, is_extended_id=True)
+        assert dec_vals0 is not None
         self.assertEqual(dec_vals0, dbc_vals0)
         self.assertAlmostEqual(dec_vals0["dbc:ecu_ext.enginerpm"], 4000.0)
         self.assertNotIn("dbc:ecu_ext.coolanttemp", dec_vals0)
@@ -404,6 +531,7 @@ BO_ 768 CHASSIS_MOT: 8 ABS
         p_mux1 = bytes([0x01, 120, 0, 0, 0, 0, 0, 0])
         dbc_vals1, _ = db.decode_frame(0x400, p_mux1, is_extended_id=True)
         dec_vals1 = dec.decode_frame(0x400, p_mux1, is_extended_id=True)
+        assert dec_vals1 is not None
         self.assertEqual(dec_vals1, dbc_vals1)
         self.assertAlmostEqual(dec_vals1["dbc:ecu_ext.coolanttemp"], 80.0)
 
@@ -411,6 +539,7 @@ BO_ 768 CHASSIS_MOT: 8 ABS
         p_mot = (-150).to_bytes(2, "big", signed=True) + bytes(6)
         dbc_mot, _ = db.decode_frame(0x300, p_mot)
         dec_mot = dec.decode_frame(0x300, p_mot)
+        assert dec_mot is not None
         self.assertEqual(dec_mot, dbc_mot)
         self.assertAlmostEqual(dec_mot["dbc:chassis_mot.yawrate"], -15.0)
 
@@ -424,17 +553,34 @@ class DynamicWatchLayer2Test(unittest.TestCase):
                 "rom_ids": ["ECU_A"],
                 "signals": [
                     {
-                        "channel": {"key": "lc_phase", "label": "LC Phase", "group": "Launch", "kind": "enum"},
-                        "codec": {"kind": "enum", "values": {"0": "IDLE", "1": "ACTIVE", "2": "COOLDOWN"}},
+                        "channel": {
+                            "key": "lc_phase",
+                            "label": "LC Phase",
+                            "group": "Launch",
+                            "kind": "enum",
+                        },
+                        "codec": {
+                            "kind": "enum",
+                            "values": {"0": "IDLE", "1": "ACTIVE", "2": "COOLDOWN"},
+                        },
                         "binding": {"kind": "ram", "address": "0xFFFF5D40", "width": 1},
                     },
                     {
-                        "channel": {"key": "lc_target_rpm", "label": "LC Target RPM", "group": "Launch", "unit": "RPM"},
+                        "channel": {
+                            "key": "lc_target_rpm",
+                            "label": "LC Target RPM",
+                            "group": "Launch",
+                            "unit": "RPM",
+                        },
                         "codec": {"kind": "linear", "factor": 12.5, "offset": 0.0},
                         "binding": {"kind": "ram", "address": "0xFFFF5D54", "width": 2},
                     },
                     {
-                        "channel": {"key": "event_counter", "label": "Event counter", "group": "Launch"},
+                        "channel": {
+                            "key": "event_counter",
+                            "label": "Event counter",
+                            "group": "Launch",
+                        },
                         "codec": {"kind": "linear", "factor": 1.0, "offset": 0.0},
                         "binding": {"kind": "ram", "address": "0xFFFF6108", "width": 4},
                     },
@@ -459,6 +605,7 @@ class DynamicWatchLayer2Test(unittest.TestCase):
         # 4 + 2 + 1 = 7 bytes -> fits in 1 single 97.66 Hz group
         self.assertEqual(len(plan.groups), 1)
         self.assertEqual(plan.bytes_used, 7)
+        assert plan.estimated_rate_hz is not None
         self.assertAlmostEqual(plan.estimated_rate_hz, 97.65625, places=3)
 
         # Decode packed group payload through ValueCodec (engineering values, not raw ints)
@@ -466,7 +613,9 @@ class DynamicWatchLayer2Test(unittest.TestCase):
         raw_payload = (42).to_bytes(4, "big") + (320).to_bytes(2, "big") + bytes([1])
         decoded = decode_watch_group_payload(plan.groups[0], raw_payload)
         self.assertEqual(decoded["watch:event_counter"], 42.0)
-        self.assertAlmostEqual(decoded["watch:lc_target_rpm"], 4000.0)
+        lc_rpm = decoded["watch:lc_target_rpm"]
+        assert isinstance(lc_rpm, float)
+        self.assertAlmostEqual(lc_rpm, 4000.0)
         self.assertEqual(decoded["watch:lc_phase"], "ACTIVE")
 
         # Unaligned RAM address rejected
@@ -494,7 +643,9 @@ class DynamicWatchLayer2Test(unittest.TestCase):
 
             def apply(self, connection, plan: DynamicWatchPlan) -> DynamicWatchStatus:
                 del connection
-                return DynamicWatchStatus(active=True, generation=plan.generation, group_count=len(plan.groups))
+                return DynamicWatchStatus(
+                    active=True, generation=plan.generation, group_count=len(plan.groups)
+                )
 
             def clear(self, connection) -> DynamicWatchStatus:
                 del connection
@@ -577,7 +728,12 @@ class AdversarialRegressionTest(unittest.TestCase):
                             "key": "af_state",
                             "offset": 0,
                             "width": 2,
-                            "codec": {"kind": "linear", "factor": 0.01, "offset": 0.0, "invalid_raw": [65535]},
+                            "codec": {
+                                "kind": "linear",
+                                "factor": 0.01,
+                                "offset": 0.0,
+                                "invalid_raw": [65535],
+                            },
                             "channel": {"label": "AF State"},
                         },
                         {
@@ -605,7 +761,9 @@ class AdversarialRegressionTest(unittest.TestCase):
                 },
                 {
                     "key": "lambda_err",
-                    "formula": "if(target_afr > 1.0, (afr - target_afr) / target_afr * 100.0, null)",
+                    "formula": (
+                        "if(target_afr > 1.0, (afr - target_afr) / target_afr * 100.0, null)"
+                    ),
                     "channel": {"label": "Lambda Err"},
                 },
                 {
@@ -621,17 +779,20 @@ class AdversarialRegressionTest(unittest.TestCase):
         # Sample at t=0.0 MUST seed deriv() history (not treated as falsy!)
         p0 = (100).to_bytes(2, "big") + (1470).to_bytes(2, "big") + (0).to_bytes(2, "big")
         out0 = dec.decode_frame(0x100, p0, timestamp=0.0)
+        assert out0 is not None
         self.assertAlmostEqual(out0["target_afr"], 14.7, places=4)
         self.assertAlmostEqual(out0["lambda_err"], 0.0, places=4)
 
         # Sample at t=0.1 computes deriv from t=0.0 -> 10.0 km/h / 0.1 s = 100.0
         p1 = (100).to_bytes(2, "big") + (1470).to_bytes(2, "big") + (100).to_bytes(2, "big")
         out1 = dec.decode_frame(0x100, p1, timestamp=0.1)
+        assert out1 is not None
         self.assertAlmostEqual(out1["dvss"], 100.0, places=3)
 
-        # Transition af_state -> 0.0 must clear target_afr AND downstream lambda_err (no stale 14.7!)
+        # Transition af_state -> 0.0 must clear target_afr and downstream lambda_err.
         p2 = (0).to_bytes(2, "big") + (1470).to_bytes(2, "big") + (100).to_bytes(2, "big")
         out2 = dec.decode_frame(0x100, p2, timestamp=0.2)
+        assert out2 is not None
         self.assertIn("target_afr", out2)
         self.assertIsNone(out2["target_afr"])
         self.assertIn("lambda_err", out2)
@@ -641,6 +802,7 @@ class AdversarialRegressionTest(unittest.TestCase):
         dec.decode_frame(0x100, p1, timestamp=0.3)
         p3 = (0xFFFF).to_bytes(2, "big") + (1470).to_bytes(2, "big") + (100).to_bytes(2, "big")
         out3 = dec.decode_frame(0x100, p3, timestamp=0.4)
+        assert out3 is not None
         self.assertIsNone(out3["af_state"])
         self.assertIsNone(out3["target_afr"])
         self.assertIsNone(out3["lambda_err"])
@@ -649,7 +811,10 @@ class AdversarialRegressionTest(unittest.TestCase):
         # Semantic priority sorting in ChannelCatalog
         ch_stock = channel_def_to_spec(
             ChannelDef(
-                key="stock_rpm", label="Stock RPM", semantics=("engine_speed",), semantic_priority=100
+                key="stock_rpm",
+                label="Stock RPM",
+                semantics=("engine_speed",),
+                semantic_priority=100,
             )
         )
         ch_ecu = channel_def_to_spec(
@@ -658,11 +823,14 @@ class AdversarialRegressionTest(unittest.TestCase):
             )
         )
         cat = ChannelCatalog((ch_stock, ch_ecu))
-        self.assertEqual(cat.find_by_semantic("engine_speed").key, "ecu_rpm")
+        sem = cat.find_by_semantic("engine_speed")
+        assert sem is not None
+        self.assertEqual(sem.key, "ecu_rpm")
         self.assertEqual([c.key for c in cat.by_semantic("engine_speed")], ["ecu_rpm", "stock_rpm"])
 
-        # VirtualEngine rejects stateful deriv()/ema() (no timestamp axis), while DerivedEngine allows them
+        # VirtualEngine rejects stateful deriv()/ema(); DerivedEngine allows them.
         from nulz.virtuals import FormulaError, VirtualEngine, VirtualParam, compile_formula
+
         with self.assertRaises(FormulaError):
             compile_formula("deriv(ecu_rpm, 0.2)", cat)
         ve = VirtualEngine(cat, [VirtualParam(id="vp-1", name="Bad", formula="ema(ecu_rpm, 0.2)")])
@@ -670,13 +838,16 @@ class AdversarialRegressionTest(unittest.TestCase):
 
         # extract_bits rejects contradictory bit_numbering / byte_order and mixed byte+bit args
         with self.assertRaises(ValueError):
-            extract_bits(b"\x01\x02", bit_offset=0, bit_length=16, byte_order="little", bit_numbering="msb0")
+            extract_bits(
+                b"\x01\x02", bit_offset=0, bit_length=16, byte_order="little", bit_numbering="msb0"
+            )
         with self.assertRaises(ValueError):
             extract_bits(b"\x01\x02", offset=0, width=2, bit_offset=0, bit_length=16)
 
-        # PackedCodec returns None when field is invalid_raw and no flags are set; rejects out-of-range bits
+        # PackedCodec returns None on invalid_raw with no flags and rejects out-of-range bits.
         packed = PackedCodec(
-            low=0, high=3,
+            low=0,
+            high=3,
             field_codec=LinearCodec(invalid_raw=frozenset({0xF})),
             bits=((7, "READY"),),
         )

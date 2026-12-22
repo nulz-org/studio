@@ -6,9 +6,12 @@ Usable across all CAN and J2534 transport backends, ECU identity probes in
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import time
-from typing import Callable, Sequence
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 ISOTP_PCI_SF = 0x0
@@ -147,9 +150,7 @@ def encode_single_frame(
     """Encode a 1..7-byte payload as an ISO-TP Single Frame (SF)."""
     raw = bytes(payload)
     if not (1 <= len(raw) <= 7):
-        raise IsoTpError(
-            f"ISO-TP Single Frame requires 1..7 payload bytes, got {len(raw)}"
-        )
+        raise IsoTpError(f"ISO-TP Single Frame requires 1..7 payload bytes, got {len(raw)}")
     frame = bytes([(ISOTP_PCI_SF << 4) | len(raw)]) + raw
     return _apply_padding(frame, pad_byte, pad_length)
 
@@ -167,9 +168,7 @@ def segment_payload(
     if total == 0:
         raise IsoTpError("ISO-TP payload cannot be empty")
     if total > max_payload:
-        raise IsoTpError(
-            f"ISO-TP payload length {total} exceeds max_payload {max_payload}"
-        )
+        raise IsoTpError(f"ISO-TP payload length {total} exceeds max_payload {max_payload}")
     if total <= 7:
         return (encode_single_frame(raw, pad_byte=pad_byte, pad_length=pad_length),)
 
@@ -199,7 +198,7 @@ def segment_payload(
 class IsoTpReceiver:
     """Stateful ISO-TP (ISO 15765-2) Single-Frame and Multi-Frame receiver."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         *,
         block_size: int = 0,
@@ -255,146 +254,90 @@ class IsoTpReceiver:
             pad_length=self.pad_length,
         )
 
-    def feed(
-        self,
-        data: bytes,
-        *,
-        arbitration_id: int | None = None,
-        now: float | None = None,
-    ) -> IsoTpRxResult:
-        """Process one incoming CAN payload."""
-        if self.complete or self.error is not None:
-            return IsoTpRxResult(
-                accepted=False,
-                complete=self.complete,
-                payload=bytes(self.payload) if self.complete else None,
-                error=self.error,
-                expected_len=self.expected_len,
-                source_id=self.source_id,
-            )
-        if not data:
+    def _feed_sf(self, raw: bytes, arbitration_id: int | None, ts: float) -> IsoTpRxResult:
+        sf_len = raw[0] & 0x0F
+        if sf_len == 0 or sf_len > 7 or sf_len > len(raw) - 1:
             return IsoTpRxResult(accepted=False, complete=False)
-        raw = bytes(data)
-        ts = time.monotonic() if now is None else float(now)
+        if self.expected_len is not None:
+            # ISO 15765-2 Table 21: valid SF from same peer aborts active RX.
+            self.reset()
+        self.source_id = arbitration_id
+        self.expected_len = sf_len
+        self.payload.extend(raw[1 : 1 + sf_len])
+        self.complete = True
+        self._last_rx_at = ts
+        return IsoTpRxResult(
+            accepted=True,
+            complete=True,
+            payload=bytes(self.payload),
+            expected_len=sf_len,
+            source_id=self.source_id,
+        )
 
-        # Ignore unrelated CAN IDs while a multi-frame transfer is in progress
-        # BEFORE enforcing DLC/timeout checks so foreign traffic cannot abort RX.
-        if (
-            self.expected_len is not None
-            and self.source_id is not None
-            and arbitration_id is not None
-            and arbitration_id != self.source_id
-        ):
+    def _feed_ff(self, raw: bytes, arbitration_id: int | None, ts: float) -> IsoTpRxResult:
+        if len(raw) < 8:
+            # ISO 15765-2 Table 14: ignore truncated/non-ISO-TP FF when DLC is not enforced.
             return IsoTpRxResult(accepted=False, complete=False)
-
-        if self.require_exact_dlc and len(raw) != 8:
-            self.error = f"invalid ISO-TP CAN frame length: {len(raw)} (expected 8)"
-            return IsoTpRxResult(accepted=False, complete=False, error=self.error)
-
-        pci = (raw[0] >> 4) & 0x0F
+        ff_len = ((raw[0] & 0x0F) << 8) | raw[1]
+        data_start = 2
+        if ff_len == 0:
+            # 32-bit escaped First Frame length.
+            ff_len = int.from_bytes(raw[2:6], "big")
+            data_start = 6
+            if ff_len <= 4095:
+                return IsoTpRxResult(accepted=False, complete=False)
+        elif ff_len < 8:
+            return IsoTpRxResult(accepted=False, complete=False)
 
         if self.expected_len is not None:
-            if self.check_timeout(ts) is not None:
-                return IsoTpRxResult(
-                    accepted=False,
-                    complete=False,
-                    error=self.error,
-                    expected_len=self.expected_len,
-                    source_id=self.source_id,
-                )
+            # ISO 15765-2 Table 21: valid FF from same peer aborts active RX.
+            self.reset()
 
-        if pci == ISOTP_PCI_SF:
-            sf_len = raw[0] & 0x0F
-            if sf_len == 0 or sf_len > 7 or sf_len > len(raw) - 1:
-                return IsoTpRxResult(accepted=False, complete=False)
-            if self.expected_len is not None:
-                # ISO 15765-2 Table 21: valid SF from same peer aborts active RX.
-                self.reset()
-            self.source_id = arbitration_id
-            self.expected_len = sf_len
-            self.payload.extend(raw[1 : 1 + sf_len])
-            self.complete = True
-            self._last_rx_at = ts
-            return IsoTpRxResult(
-                accepted=True,
-                complete=True,
-                payload=bytes(self.payload),
-                expected_len=sf_len,
-                source_id=self.source_id,
-            )
-
-        if pci == ISOTP_PCI_FF:
-            if len(raw) < 8:
-                # ISO 15765-2 Table 14: ignore truncated/non-ISO-TP FF when DLC is not enforced.
-                return IsoTpRxResult(accepted=False, complete=False)
-            ff_len = ((raw[0] & 0x0F) << 8) | raw[1]
-            data_start = 2
-            if ff_len == 0:
-                # 32-bit escaped First Frame length.
-                ff_len = int.from_bytes(raw[2:6], "big")
-                data_start = 6
-                if ff_len <= 4095:
-                    return IsoTpRxResult(accepted=False, complete=False)
-            elif ff_len < 8:
-                return IsoTpRxResult(accepted=False, complete=False)
-
-            if self.expected_len is not None:
-                # ISO 15765-2 Table 21: valid FF from same peer aborts active RX.
-                self.reset()
-
-            if ff_len > self.max_payload:
-                self.source_id = arbitration_id
-                self.expected_len = ff_len
-                self.error = (
-                    f"ISO-TP payload length {ff_len} exceeds max_payload {self.max_payload}"
-                )
-                return IsoTpRxResult(
-                    accepted=True,
-                    complete=False,
-                    need_flow_control=True,
-                    flow_control_frame=self.make_flow_control(status=ISOTP_FS_OVERFLOW),
-                    error=self.error,
-                    expected_len=ff_len,
-                    source_id=self.source_id,
-                )
-
+        if ff_len > self.max_payload:
             self.source_id = arbitration_id
             self.expected_len = ff_len
-            self.payload.extend(raw[data_start:])
-            self.next_seq = 1
-            self._block_counter = 0
-            self._last_rx_at = ts
-            if len(self.payload) >= ff_len:
-                del self.payload[ff_len:]
-                self.complete = True
-                return IsoTpRxResult(
-                    accepted=True,
-                    complete=True,
-                    payload=bytes(self.payload),
-                    expected_len=ff_len,
-                    source_id=self.source_id,
-                )
+            self.error = f"ISO-TP payload length {ff_len} exceeds max_payload {self.max_payload}"
             return IsoTpRxResult(
                 accepted=True,
                 complete=False,
                 need_flow_control=True,
-                flow_control_frame=self.make_flow_control(status=ISOTP_FS_CTS),
+                flow_control_frame=self.make_flow_control(status=ISOTP_FS_OVERFLOW),
+                error=self.error,
                 expected_len=ff_len,
                 source_id=self.source_id,
             )
 
+        self.source_id = arbitration_id
+        self.expected_len = ff_len
+        self.payload.extend(raw[data_start:])
+        self.next_seq = 1
+        self._block_counter = 0
+        self._last_rx_at = ts
+        if len(self.payload) >= ff_len:
+            del self.payload[ff_len:]
+            self.complete = True
+            return IsoTpRxResult(
+                accepted=True,
+                complete=True,
+                payload=bytes(self.payload),
+                expected_len=ff_len,
+                source_id=self.source_id,
+            )
+        return IsoTpRxResult(
+            accepted=True,
+            complete=False,
+            need_flow_control=True,
+            flow_control_frame=self.make_flow_control(status=ISOTP_FS_CTS),
+            expected_len=ff_len,
+            source_id=self.source_id,
+        )
+
+    def _feed_cf(self, raw: bytes, ts: float) -> IsoTpRxResult:
         if self.expected_len is None:
-            # Ignore unrelated CF/FC while idle.
             return IsoTpRxResult(accepted=False, complete=False)
-
-        if pci != ISOTP_PCI_CF:
-            return IsoTpRxResult(accepted=False, complete=False)
-
         seq = raw[0] & 0x0F
         if seq != self.next_seq:
-            self.error = (
-                f"ISO-TP sequence mismatch: expected 0x{self.next_seq:X}, got 0x{seq:X}"
-            )
+            self.error = f"ISO-TP sequence mismatch: expected 0x{self.next_seq:X}, got 0x{seq:X}"
             return IsoTpRxResult(
                 accepted=True,
                 complete=False,
@@ -451,11 +394,68 @@ class IsoTpReceiver:
             source_id=self.source_id,
         )
 
+    def _dispatch_pci(self, raw: bytes, arbitration_id: int | None, ts: float) -> IsoTpRxResult:
+        pci = (raw[0] >> 4) & 0x0F
+        if pci == ISOTP_PCI_SF:
+            return self._feed_sf(raw, arbitration_id, ts)
+        if pci == ISOTP_PCI_FF:
+            return self._feed_ff(raw, arbitration_id, ts)
+        if pci == ISOTP_PCI_CF and self.expected_len is not None:
+            return self._feed_cf(raw, ts)
+        return IsoTpRxResult(accepted=False, complete=False)
+
+    def feed(
+        self,
+        data: bytes,
+        *,
+        arbitration_id: int | None = None,
+        now: float | None = None,
+    ) -> IsoTpRxResult:
+        """Process one incoming CAN payload."""
+        if self.complete or self.error is not None:
+            return IsoTpRxResult(
+                accepted=False,
+                complete=self.complete,
+                payload=bytes(self.payload) if self.complete else None,
+                error=self.error,
+                expected_len=self.expected_len,
+                source_id=self.source_id,
+            )
+        if not data:
+            return IsoTpRxResult(accepted=False, complete=False)
+        raw = bytes(data)
+        ts = time.monotonic() if now is None else float(now)
+
+        # Ignore unrelated CAN IDs while a multi-frame transfer is in progress
+        # BEFORE enforcing DLC/timeout checks so foreign traffic cannot abort RX.
+        if (
+            self.expected_len is not None
+            and self.source_id is not None
+            and arbitration_id is not None
+            and arbitration_id != self.source_id
+        ):
+            return IsoTpRxResult(accepted=False, complete=False)
+
+        if self.require_exact_dlc and len(raw) != 8:
+            self.error = f"invalid ISO-TP CAN frame length: {len(raw)} (expected 8)"
+            return IsoTpRxResult(accepted=False, complete=False, error=self.error)
+
+        if self.expected_len is not None and self.check_timeout(ts) is not None:
+            return IsoTpRxResult(
+                accepted=False,
+                complete=False,
+                error=self.error,
+                expected_len=self.expected_len,
+                source_id=self.source_id,
+            )
+
+        return self._dispatch_pci(raw, arbitration_id, ts)
+
 
 class IsoTpSender:
     """Stateful ISO-TP (ISO 15765-2) segmented transmitter with Flow Control pacing."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         payload: bytes,
         *,
@@ -485,6 +485,13 @@ class IsoTpSender:
     @property
     def waiting_for_fc(self) -> bool:
         return self._waiting_fc and not self.complete and self.error is None
+
+    def has_more_frames(self) -> bool:
+        return not self.complete
+
+    @property
+    def fc_deadline(self) -> float | None:
+        return self._fc_deadline
 
     @property
     def st_min_s(self) -> float:
@@ -595,20 +602,20 @@ class IsoTpChannel:
             max_payload=cfg.max_payload,
             max_wft=cfg.max_wft,
         )
-        while not sender.complete:
+        while sender.has_more_frames():
             if sender.error is not None:
                 raise IsoTpError(sender.error)
             now = self._clock()
             frame = sender.next_frame(now=now)
             if frame is not None:
                 self._send_frame(cfg.tx_id, frame, cfg.is_extended_id)
-                if not sender.complete and not sender.waiting_for_fc and sender.st_min_s > 0.0:
+                if sender.has_more_frames() and not sender.waiting_for_fc and sender.st_min_s > 0.0:
                     self._sleep(sender.st_min_s)
                 continue
             err = sender.check_timeout(now=now)
             if err is not None:
                 raise IsoTpTimeoutError(err)
-            remaining = max(0.001, min(0.05, (sender._fc_deadline or now) - now))
+            remaining = max(0.001, min(0.05, (sender.fc_deadline or now) - now))
             incoming = self._recv_frame(remaining)
             if incoming is None:
                 continue

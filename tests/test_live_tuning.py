@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
+import tempfile
+import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-import tempfile
-import threading
-import unittest
+from typing import Any, cast
 from unittest import mock
 
 from nulz import controller as dashboard_controller
-from nulz import model, settings as dashboard_settings, sources
+from nulz import model, sdk, sources
+from nulz import settings as dashboard_settings
 from nulz.inbox import Inbox, WorkerExited
 from nulz.model import FrameRecord
 from nulz.plugins import (
@@ -37,11 +38,9 @@ from nulz.rom import (
     RomLiveTracker,
     RomSession,
     Transaction,
-    TransactionListener,
     XmlChecksumDef,
 )
 from nulz.rom.defs import parse_definition_pack_document
-from nulz import sdk
 
 
 class _FakeClock:
@@ -60,7 +59,8 @@ class _FakeClock:
     def wall_time(self) -> float:
         return self._wall_time
 
-    def strftime(self, _fmt: str) -> str:
+    def strftime(self, fmt: str) -> str:
+        del fmt
         return "2026-12-20_12-00-00"
 
 
@@ -74,8 +74,8 @@ class _AliveWorker:
         return self._alive
 
 
-def _sample_pack_dict(*, include_rom_defaults_only: bool = False) -> dict:
-    rom_lt: dict
+def _sample_pack_dict(*, include_rom_defaults_only: bool = False) -> dict[str, Any]:
+    rom_lt: dict[str, Any]
     if include_rom_defaults_only:
         rom_lt = {
             "allowed_windows": [[0x0100, 0x0300]],
@@ -275,7 +275,7 @@ class _StubLiveManager:
         self._res = (LiveResourceUsage("RAM Pool", 0, 2048, "B"),)
         self._status = LiveTuningStatus(resources=self._res)
         self._listeners: list[LiveTuningStateListener] = []
-        self.telemetry_context: dict = {}
+        self.telemetry_context: dict[str, Any] = {}
 
     @property
     def armed(self) -> bool:
@@ -316,7 +316,9 @@ class _StubLiveManager:
         return self._status
 
     def revert_all(self) -> LiveTuningStatus:
-        self._status = LiveTuningStatus(armed=self._status.armed, connected=True, resources=self._res)
+        self._status = LiveTuningStatus(
+            armed=self._status.armed, connected=True, resources=self._res
+        )
         return self._status
 
     def readback_verify_all(self) -> tuple[bool, list[str]]:
@@ -359,7 +361,7 @@ class _MatchingLiveTuningProvider:
 
     def supports_rom(self, rom_def: RomDefinition) -> bool:
         lt = getattr(rom_def, "live_tuning", None)
-        return lt is not None and lt.protocol == "generic_ramtune_v1"
+        return bool(lt is not None and lt.protocol == "generic_ramtune_v1")
 
     def create_manager(self, session: RomSession, controller, **kwargs) -> _StubLiveManager:
         del controller, kwargs
@@ -372,11 +374,10 @@ class _OtherLiveTuningProvider:
 
     def supports_rom(self, rom_def: RomDefinition) -> bool:
         lt = getattr(rom_def, "live_tuning", None)
-        return lt is not None and lt.protocol == "other_protocol_v2"
+        return bool(lt is not None and lt.protocol == "other_protocol_v2")
 
     def create_manager(self, session: RomSession, controller, **kwargs):
         del session, controller, kwargs
-        return None
 
 
 class _LegacyLiveTuningProvider:
@@ -394,7 +395,6 @@ class _BrokenLiveTuningProvider:
 
     def create_manager(self, session, controller, **kwargs):
         del session, controller, kwargs
-        return None
 
 
 class _LiveTuningPlugin:
@@ -481,9 +481,7 @@ class LiveTuningMetadataAndContractsTest(unittest.TestCase):
         self.assertEqual(default_tbl_meta.mode, "flash_only")
         self.assertFalse(default_tbl_meta.is_live_tunable)
 
-        pack = parse_definition_pack_document(
-            _sample_pack_dict(include_rom_defaults_only=True)
-        )
+        pack = parse_definition_pack_document(_sample_pack_dict(include_rom_defaults_only=True))
         rom = pack.by_id("SYNTH_LT01")
         assert rom is not None and rom.live_tuning is not None
         self.assertEqual(rom.live_tuning.protocol, "")
@@ -649,7 +647,7 @@ class LiveTuningPluginContractTest(unittest.TestCase):
             (
                 _MatchingLiveTuningProvider(),
                 _OtherLiveTuningProvider(),
-                _LegacyLiveTuningProvider(),  # type: ignore[arg-type]
+                cast("Any", _LegacyLiveTuningProvider()),
                 _BrokenLiveTuningProvider(),
             )
         )
@@ -678,7 +676,9 @@ class LiveTuningPluginContractTest(unittest.TestCase):
 
 
 class ControllerLiveTuningHooksTest(unittest.TestCase):
-    def _make_controller(self) -> tuple[dashboard_controller.DashboardController, _FakeClock, list[str]]:
+    def _make_controller(
+        self,
+    ) -> tuple[dashboard_controller.DashboardController, _FakeClock, list[str]]:
         clock = _FakeClock()
         control_statuses: list[str] = []
         ctrl = dashboard_controller.DashboardController(
@@ -732,7 +732,7 @@ class ControllerLiveTuningHooksTest(unittest.TestCase):
         ts = clock.advance(0.001)
         other_frame = FrameRecord(
             arbitration_id=0x5A1,
-            data=b"\xAA" * 8,
+            data=b"\xaa" * 8,
             timestamp=ts,
             received_monotonic=ts,
         )
@@ -760,20 +760,25 @@ class ControllerLiveTuningHooksTest(unittest.TestCase):
         ts = clock.advance(0.001)
         direct_frame = FrameRecord(
             arbitration_id=0x5A0,
-            data=b"\xDE\xAD\xBE\xEF\x01\x02\x03\x04",
+            data=b"\xde\xad\xbe\xef\x01\x02\x03\x04",
             timestamp=ts,
             received_monotonic=ts,
         )
         port(direct_frame)
         ctrl.pump_step()
         self.assertEqual(len(filtered_rx), 301)
-        self.assertEqual(filtered_rx[-1], (0x5A0, b"\xDE\xAD\xBE\xEF\x01\x02\x03\x04"))
+        self.assertEqual(filtered_rx[-1], (0x5A0, b"\xde\xad\xbe\xef\x01\x02\x03\x04"))
 
         # Unsubscribe removes callbacks cleanly.
-        ctrl.remove_can_rx_listener(filtered_rx.append)  # non-registered noop
-        cb = lambda arb, data: filtered_rx.append((arb, data))
-        ctrl.add_can_rx_listener(0x5A0, cb)
-        ctrl.remove_can_rx_listener(cb)
+        def _noop_cb(arb: int, data: bytes) -> None:
+            del arb, data
+
+        def _cb(arb: int, data: bytes) -> None:
+            filtered_rx.append((arb, data))
+
+        ctrl.remove_can_rx_listener(_noop_cb)  # non-registered noop
+        ctrl.add_can_rx_listener(0x5A0, _cb)
+        ctrl.remove_can_rx_listener(_cb)
 
         # stop_source clears any un-pumped capture dedup entries.
         pending_frame = FrameRecord(
@@ -808,7 +813,7 @@ class ControllerLiveTuningHooksTest(unittest.TestCase):
         mailbox = sources.ControlMailbox(capacity=8)
         ctrl.control_requests = mailbox
         ctrl.control_active = False
-        ctrl.worker = _AliveWorker(True)
+        ctrl.worker = cast("Any", _AliveWorker(True))
         self.assertFalse(ctrl.send_can_frame(0x500, payload))
 
         # Demo rejected.
@@ -823,11 +828,11 @@ class ControllerLiveTuningHooksTest(unittest.TestCase):
         ctrl.player = None
 
         # Dead worker rejected.
-        ctrl.worker = _AliveWorker(False)
+        ctrl.worker = cast("Any", _AliveWorker(False))
         self.assertFalse(ctrl.send_can_frame(0x500, payload))
 
         # Active ACK session succeeds for standard and extended frames.
-        ctrl.worker = _AliveWorker(True)
+        ctrl.worker = cast("Any", _AliveWorker(True))
         self.assertTrue(ctrl.send_can_frame(0x500, payload))
         self.assertTrue(
             ctrl.send_can_frame(0x18DAF110, payload, command="custom_cmd", is_extended_id=True)
@@ -878,13 +883,13 @@ class ControllerLiveTuningHooksTest(unittest.TestCase):
         # Stopping a demo session emits nothing.
         ctrl.demo_source = True
         ctrl.source_state = "connected"
-        ctrl.worker = _AliveWorker(True)
+        ctrl.worker = cast("Any", _AliveWorker(True))
         ctrl.stop_source()
         self.assertEqual(events, [])
 
         # Stopping an active live CAN session emits "disconnected".
         ctrl.source_state = "connected"
-        ctrl.worker = _AliveWorker(True)
+        ctrl.worker = cast("Any", _AliveWorker(True))
         ctrl.stop_source()
         self.assertEqual(events, ["disconnected"])
 
@@ -962,6 +967,7 @@ class ControllerLiveTuningHooksTest(unittest.TestCase):
         ctrl.plugin_host.can_decoders.register(decoder)
         ctrl.sync_workspace_runtime()
 
+        assert ctrl.catalog is not None
         slot_spec = ctrl.catalog.find_by_semantic("active_map_slot")
         self.assertIsNotNone(slot_spec)
         assert slot_spec is not None
@@ -974,8 +980,9 @@ class ControllerLiveTuningHooksTest(unittest.TestCase):
         self.assertEqual(vss_spec.key, "vehicle_speed_kmh")
 
         # Also verify non-TelemetryDef CanFrameDecoderProvider using channel_defs()
-        # publishes into ChannelCatalog, feeds VirtualEngine (fx:), and removes cleanly on unregister.
+        # publishes into ChannelCatalog, feeds VirtualEngine (fx:), and unregisters cleanly.
         from dataclasses import replace as dc_replace
+
         from nulz.protocols.base import ProtocolParameter
         from nulz.virtuals import VirtualParam
         from nulz.workspace import Workspace
@@ -1025,6 +1032,8 @@ class ControllerLiveTuningHooksTest(unittest.TestCase):
         ctrl.settings = dc_replace(ctrl.settings, workspace=ws)
         ctrl.sync_workspace_runtime()
 
+        assert ctrl.catalog is not None
+        assert ctrl.virtual_engine is not None
         ch_a = ctrl.catalog.get("custom_maf_a")
         self.assertIsNotNone(ch_a)
         assert ch_a is not None
@@ -1037,6 +1046,7 @@ class ControllerLiveTuningHooksTest(unittest.TestCase):
 
         ctrl.plugin_host.can_decoders.unregister("test.hook_decoder")
         ctrl.sync_workspace_runtime()
+        assert ctrl.catalog is not None
         self.assertIsNone(ctrl.catalog.get("custom_maf_a"))
 
     def test_tracker_refreshes_on_catalog_update_and_applies_affine_scale_expr(
@@ -1062,13 +1072,13 @@ class ControllerLiveTuningHooksTest(unittest.TestCase):
         class _FakeCtrl:
             def __init__(self, cat: ChannelCatalog) -> None:
                 self.catalog = cat
-                self._listeners: list = []
+                self._listeners: list[Any] = []
 
-            def add_snapshot_listener(self, cb) -> None:
-                self._listeners.append(cb)
+            def add_snapshot_listener(self, listener) -> None:
+                self._listeners.append(listener)
 
-            def remove_snapshot_listener(self, cb) -> None:
-                self._listeners.remove(cb)
+            def remove_snapshot_listener(self, listener) -> None:
+                self._listeners.remove(listener)
 
         fake_ctrl = _FakeCtrl(ChannelCatalog.default())
         tracker = RomLiveTracker(sess)
@@ -1102,9 +1112,10 @@ class ControllerLiveTuningHooksTest(unittest.TestCase):
     def test_catalog_semantic_priority_and_plugin_logparams_for_can_decoders(
         self,
     ) -> None:
+        from nulz_telemetry import ChannelDef
+
         from nulz.channels import ChannelCatalog, ChannelSpec
         from nulz.controller import DashboardController
-        from nulz_telemetry import ChannelDef
 
         # Merging a semantic with priority > 100 onto a universal channel without
         # semantics must keep the incoming priority rather than clamping to 100.
@@ -1144,6 +1155,7 @@ class ControllerLiveTuningHooksTest(unittest.TestCase):
 
         class _EnumChannelDefDecoder:
             decoder_id = "test.enum_channel_def"
+            display_name = "Test Enum ChannelDef"
             priority = 40
 
             def channel_defs(self):
@@ -1158,13 +1170,22 @@ class ControllerLiveTuningHooksTest(unittest.TestCase):
                     ),
                 )
 
-            def decode_frame(self, *_a, **_kw):
+            def decode_frame(
+                self,
+                can_id: int,
+                data: bytes,
+                *,
+                is_extended_id: bool = False,
+                timestamp: float = 0.0,
+            ) -> dict[str, Any] | None:
+                del can_id, data, is_extended_id, timestamp
                 return None
 
         ctrl.plugin_host.can_decoders.register(_EnumChannelDefDecoder())
         ctrl.plugin_host.logparam_aliases.register("P999", "ecu_mode_state")
         ctrl.sync_workspace_runtime()
 
+        assert ctrl.catalog is not None
         enum_spec = ctrl.catalog.get("ecu_mode_state")
         self.assertIsNotNone(enum_spec)
         assert enum_spec is not None
@@ -1197,13 +1218,13 @@ class ControllerLiveTuningHooksTest(unittest.TestCase):
         class _FakeCtrl:
             def __init__(self, cat: ChannelCatalog) -> None:
                 self.catalog = cat
-                self._listeners: list = []
+                self._listeners: list[Any] = []
 
-            def add_snapshot_listener(self, cb) -> None:
-                self._listeners.append(cb)
+            def add_snapshot_listener(self, listener) -> None:
+                self._listeners.append(listener)
 
-            def remove_snapshot_listener(self, cb) -> None:
-                self._listeners.remove(cb)
+            def remove_snapshot_listener(self, listener) -> None:
+                self._listeners.remove(listener)
 
         cat = ChannelCatalog.default().with_channels(
             (
@@ -1272,12 +1293,8 @@ class ControllerLiveTuningHooksTest(unittest.TestCase):
         self.assertFalse(
             LiveTuningTableMeta(live_tunable=False, mode="ram_overlay").is_live_tunable
         )
-        self.assertFalse(
-            LiveTuningTableMeta(live_tunable=True, mode="flash_only").is_live_tunable
-        )
-        self.assertTrue(
-            LiveTuningTableMeta(live_tunable=True, mode="ram_overlay").is_live_tunable
-        )
+        self.assertFalse(LiveTuningTableMeta(live_tunable=True, mode="flash_only").is_live_tunable)
+        self.assertTrue(LiveTuningTableMeta(live_tunable=True, mode="ram_overlay").is_live_tunable)
         self.assertIn("dynamic_watch", _CAPABILITY_OWNED_KEYS)
 
 
