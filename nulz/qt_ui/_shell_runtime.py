@@ -214,8 +214,13 @@ class _ShellRuntimeMixin:
         if self.closed:
             return
         result = self.controller.pump_step(PumpBudget())
+        has_error_notice = False
         for notice in result.notices:
             self.toasts.push(notice.detail)
+            if notice.severity == "error":
+                has_error_notice = True
+        if has_error_notice:
+            self.play_cue("error")
         if result.more_work:
             QTimer.singleShot(0, self._pump_tick)
 
@@ -421,6 +426,13 @@ class _ShellRuntimeMixin:
         if src_html != self._last_src_badge_html:
             self._last_src_badge_html = src_html
             self.source_badge.setText(src_html)
+        err_tip = (
+            self.controller.source_detail
+            if (not connected and self.controller.source_state == "error")
+            else ""
+        )
+        if self.source_badge.toolTip() != err_tip:
+            self.source_badge.setToolTip(err_tip)
 
     def _sync_replay_bar(
         self: DashboardMainWindow,

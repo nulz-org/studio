@@ -352,6 +352,20 @@ def refresh_kline_baud_controls(dlg: FlashDialog, prov: FlashProvider | None) ->
     dlg.kline_baud_combo.setVisible(True)
 
 
+def _format_adapter_summary_channel(tid: str, ch: str, friendly: str) -> str:
+    if tid == "sm2":
+        from nulz.transport.sm2_defs import format_sm2_channel_label  # noqa: PLC0415
+
+        return friendly or format_sm2_channel_label(ch)
+    if friendly and ch not in friendly and not ch.lower().endswith(".dll"):
+        return f"{friendly} ({ch})"
+    if friendly:
+        return friendly
+    if ch.lower().endswith(".dll"):
+        return ch.replace("\\", "/").rsplit("/", 1)[-1]
+    return ch
+
+
 def refresh_connection_summary(dlg: FlashDialog) -> None:
     prov = dlg.selected_provider()
     if prov is None:
@@ -374,15 +388,7 @@ def refresh_connection_summary(dlg: FlashDialog) -> None:
         tid = dlg._transport_provider or "unconfigured"  # noqa: SLF001
         ch = dlg._channel.strip()  # noqa: SLF001
         if ch:
-            friendly = dlg._channel_label.strip()  # noqa: SLF001
-            if friendly and ch not in friendly and not ch.lower().endswith(".dll"):
-                ch_txt = f"{friendly} ({ch})"
-            elif friendly:
-                ch_txt = friendly
-            elif ch.lower().endswith(".dll"):
-                ch_txt = ch.replace("\\", "/").rsplit("/", 1)[-1]
-            else:
-                ch_txt = ch
+            ch_txt = _format_adapter_summary_channel(tid, ch, dlg._channel_label.strip())  # noqa: SLF001
             adapter_desc = f"{tid} · {ch_txt}"
         else:
             adapter_desc = tid

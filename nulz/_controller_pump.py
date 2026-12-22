@@ -505,6 +505,12 @@ class _ControllerPumpMixin(_ControllerHost):
                 self._disconnect_emitted_gen = -1
             open_at = event.at if event.at is not None else current
             self.model.clock = FrameClock(open_at)
+        if event.state == "error" and event.detail:
+            self._emit_notice(
+                kind="source",
+                severity="error",
+                detail=event.detail,
+            )
         if event.state in {"stopped", "error"}:
             self.replay_loading = None
             stop_recording_fn()

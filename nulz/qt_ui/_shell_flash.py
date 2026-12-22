@@ -198,7 +198,7 @@ class _ShellFlashMixin:
             self.notify_desktop(
                 title,
                 body,
-                enabled=True,
+                enabled=bool(self.controller.settings.agent.desktop_notifications),
                 only_when_inactive=True,
                 is_surface_visible=True,
                 on_click=self._reveal_active_flash_dialog,

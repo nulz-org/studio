@@ -6,7 +6,6 @@ import contextlib
 import hashlib
 import inspect
 import threading
-import time
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
@@ -43,7 +42,6 @@ def _begin_direct_worker_state(
     dlg._pending_op_seq = seq  # noqa: SLF001
     dlg._pending_result = None  # noqa: SLF001
     dlg._pending_done = False  # noqa: SLF001
-    dlg._op_started_at = time.monotonic()  # noqa: SLF001
     dlg._transfer_state = None  # noqa: SLF001
     dlg._transfer_started_at = 0.0  # noqa: SLF001
     dlg._transfer_start_bytes = 0  # noqa: SLF001

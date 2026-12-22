@@ -44,6 +44,8 @@ PROTOCOL_DISPLAY_LABELS: dict[str, str] = {
 }
 
 _KLINE_INTERFACES: frozenset[str] = frozenset({"iso9141", "iso14230", "kline"})
+_CAN_KNOWN_RATES: frozenset[int] = frozenset(v for _, v in CAN_BITRATE_OPTIONS)
+_KLINE_KNOWN_RATES: frozenset[int] = frozenset(v for _, v in KLINE_BAUDRATE_OPTIONS)
 _CORE_CONN_OPTION_KEYS: frozenset[str] = frozenset({"interface", "channel", "bitrate"})
 
 
@@ -162,18 +164,21 @@ def sync_bitrate_options_ui(
     options = KLINE_BAUDRATE_OPTIONS if kline else CAN_BITRATE_OPTIONS
     default_rate = 10_400 if kline else DEFAULT_BITRATE
 
-    cur_rate: int | None = preferred_bitrate
-    if cur_rate is None:
+    if preferred_bitrate is not None and preferred_bitrate > 0:
+        target_rate = preferred_bitrate
+    else:
         try:
-            cur_rate = dlg._parse_bitrate()  # noqa: SLF001
+            cur_rate: int | None = dlg._parse_bitrate()  # noqa: SLF001
         except ValueError:
             cur_rate = None
-
-    if cur_rate is not None:
-        rate_matches_mode = (cur_rate < 100_000) if kline else (cur_rate >= 50_000)
-        target_rate = cur_rate if rate_matches_mode else default_rate
-    else:
-        target_rate = default_rate
+        if cur_rate is not None:
+            if kline:
+                rate_matches_mode = cur_rate not in _CAN_KNOWN_RATES and cur_rate < 125_000
+            else:
+                rate_matches_mode = cur_rate not in _KLINE_KNOWN_RATES and cur_rate >= 62_500
+            target_rate = cur_rate if rate_matches_mode else default_rate
+        else:
+            target_rate = default_rate
 
     with QSignalBlocker(dlg.bitrate_combo):
         dlg.bitrate_combo.clear()

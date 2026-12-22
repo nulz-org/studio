@@ -40,8 +40,9 @@ def on_progress_threadsafe(dlg: FlashDialog, prog: FlashProgress) -> None:
         block_changed = prog.block_index is not None and (
             last is None or last[2] != prog.block_index
         )
+        last_vbat = last[3] if last is not None else None
         vbat_changed = prog.battery_voltage is not None and (
-            last is None or last[3] is None or abs(prog.battery_voltage - last[3]) >= 0.01
+            last_vbat is None or abs(prog.battery_voltage - last_vbat) >= 0.01
         )
         if (
             last is not None
@@ -52,7 +53,8 @@ def on_progress_threadsafe(dlg: FlashDialog, prog: FlashProgress) -> None:
             and (now - last[1]) < 0.04
         ):
             return
-        dlg._last_progress_emit = (prog.state, now, prog.block_index, prog.battery_voltage)  # noqa: SLF001
+        next_vbat = prog.battery_voltage if prog.battery_voltage is not None else last_vbat
+        dlg._last_progress_emit = (prog.state, now, prog.block_index, next_vbat)  # noqa: SLF001
     dlg._emit_safe(dlg._signals.progress, prog)  # noqa: SLF001
 
 
@@ -68,7 +70,6 @@ def begin_worker_op(
     dlg._pending_op_seq = seq  # noqa: SLF001
     dlg._pending_result = None  # noqa: SLF001
     dlg._pending_done = False  # noqa: SLF001
-    dlg._op_started_at = time.monotonic()  # noqa: SLF001
     dlg._transfer_state = None  # noqa: SLF001
     dlg._transfer_started_at = 0.0  # noqa: SLF001
     dlg._transfer_start_bytes = 0  # noqa: SLF001
