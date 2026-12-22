@@ -102,7 +102,10 @@ class QtWorkbenchSettingsAndUpdateTest(unittest.TestCase):
                 self.assertEqual(dlg.channel_combo.currentText(), "")
                 self.assertFalse(dlg.browse_dll_btn.isHidden())
                 self.assertEqual(dlg._selected_interface_id(), "can")
-                self.assertEqual(dlg.interface_combo.currentText(), "CAN (Raw CAN / Live)")
+                self.assertEqual(
+                    dlg.interface_combo.currentText(), "CAN (Live / Diagnostics / Flash)"
+                )
+                self.assertGreaterEqual(dlg.interface_combo.findData("iso15765"), 0)
                 self.assertGreaterEqual(dlg.interface_combo.findData("iso14230"), 0)
                 self.assertFalse(dlg.interface_combo.isEditable())
                 # Empty J2534 channel is rejected cleanly without substituting PCAN_USBBUS1.

@@ -214,12 +214,15 @@ class _ShellRuntimeMixin:
         if self.closed:
             return
         result = self.controller.pump_step(PumpBudget())
-        has_error_notice = False
+        has_other_error_notice = False
         for notice in result.notices:
+            if notice.kind == "source" and notice.severity == "error":
+                self._show_connection_error_toast(notice.detail)
+                continue
             self.toasts.push(notice.detail)
             if notice.severity == "error":
-                has_error_notice = True
-        if has_error_notice:
+                has_other_error_notice = True
+        if has_other_error_notice:
             self.play_cue("error")
         if result.more_work:
             QTimer.singleShot(0, self._pump_tick)
@@ -426,6 +429,8 @@ class _ShellRuntimeMixin:
         if src_html != self._last_src_badge_html:
             self._last_src_badge_html = src_html
             self.source_badge.setText(src_html)
+        if connected:
+            self._dismiss_connection_error_toast()
         err_tip = (
             self.controller.source_detail
             if (not connected and self.controller.source_state == "error")

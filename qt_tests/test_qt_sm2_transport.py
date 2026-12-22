@@ -362,10 +362,12 @@ def test_settings_dialog_preserves_kline_baud_switching_j2534_to_sm2() -> None:
         assert dlg._parse_bitrate() == 57_600
 
         # Switching to CAN shows uppercase protocol label with description and CAN bitrates only.
+        # SM2 hides ISO 15765 in Settings (flashers request hardware ISO-TP automatically).
+        assert dlg.interface_combo.findData("iso15765") < 0
         idx_can = dlg.interface_combo.findData("can")
         assert idx_can >= 0
         dlg.interface_combo.setCurrentIndex(idx_can)
-        assert dlg.interface_combo.currentText() == "CAN (Raw CAN / Live)"
+        assert dlg.interface_combo.currentText() == "CAN (Live / Diagnostics / Flash)"
         assert dlg._parse_bitrate() == 500_000
         can_rates = [dlg.bitrate_combo.itemData(i) for i in range(dlg.bitrate_combo.count())]
         assert 500_000 in can_rates
@@ -391,7 +393,7 @@ def test_settings_dialog_preserves_kline_baud_switching_j2534_to_sm2() -> None:
     finally:
         dlg_custom_br.close()
 
-    # Opening Settings directly with a raw USB bus:addr channel renders a human-readable SM2 label.
+    # Opening Settings with legacy sm2/iso15765 + raw bus:addr migrates cleanly to CAN + label.
     dlg_raw = SettingsDialog(
         theme="dark",
         channel="128:1",
@@ -404,13 +406,14 @@ def test_settings_dialog_preserves_kline_baud_switching_j2534_to_sm2() -> None:
         transport_registry=reg,
     )
     try:
-        assert dlg_raw.interface_combo.currentText() == "ISO 15765 (CAN ISO-TP)"
+        assert dlg_raw.interface_combo.findData("iso15765") < 0
+        assert dlg_raw.interface_combo.currentText() == "CAN (Live / Diagnostics / Flash)"
         assert dlg_raw.channel_combo.currentText() == "Scanmatik 2 / 2 Pro (USB 128:1)"
         dlg_raw._on_apply()
         assert dlg_raw.result_value is not None
         assert dlg_raw.result_value.channel == "128:1"
         assert dlg_raw.result_value.channel_label == "Scanmatik 2 / 2 Pro (USB 128:1)"
-        assert dlg_raw.result_value.interface == "iso15765"
+        assert dlg_raw.result_value.interface == "can"
     finally:
         dlg_raw.close()
 
@@ -624,7 +627,9 @@ def test_live_connect_auto_uses_can_for_sm2_iso15765_and_surfaces_errors() -> No
     from nulz.qt_ui._shell_sessions import _ShellSessionsMixin
 
     started_calls: list[dict[str, object]] = []
-    toasts: list[str] = []
+    toasts: list[tuple[str, dict[str, object]]] = []
+    dismissed: list[str] = []
+    opened_sections: list[str] = []
     cues: list[str] = []
 
     class _FakeCtrl:
@@ -645,7 +650,14 @@ def test_live_connect_auto_uses_can_for_sm2_iso15765_and_surfaces_errors() -> No
             self._ack = True
             self._transport_options: dict[str, object] = {"can_pins": "6/14"}
             self.controller = _FakeCtrl(ok=ok, detail=detail)
-            self.toasts = types.SimpleNamespace(push=toasts.append)
+            self.toasts = types.SimpleNamespace(
+                push=lambda msg, **kw: toasts.append((msg, kw)),
+                dismiss=dismissed.append,
+            )
+
+        def open_settings_dialog(self, *, section: str | int | None = None) -> bool:
+            opened_sections.append(str(section))
+            return True
 
         def play_cue(self, cue: str) -> None:
             cues.append(cue)
@@ -655,10 +667,11 @@ def test_live_connect_auto_uses_can_for_sm2_iso15765_and_surfaces_errors() -> No
     assert win_sm2._start_live_transport() is True
     assert started_calls[-1]["interface"] == "can"
     assert started_calls[-1]["provider_id"] == "sm2"
+    assert dismissed == ["connection_error"]
     assert toasts == []
     assert cues == []
 
-    # 2. Failed live connect (e.g. K-Line selected) surfaces a toast and error cue.
+    # 2. Failed live connect surfaces a persistent toast with "Settings..." action and error cue.
     win_kline: Any = _FakeWin(
         "sm2",
         "iso14230",
@@ -668,8 +681,15 @@ def test_live_connect_auto_uses_can_for_sm2_iso15765_and_surfaces_errors() -> No
     assert win_kline._start_live_transport() is False
     assert started_calls[-1]["interface"] == "iso14230"
     assert len(toasts) == 1
-    assert "Connection failed:" in toasts[0]
-    assert "iso14230" in toasts[0]
+    msg, kw = toasts[0]
+    assert "Connection failed:" in msg
+    assert "iso14230" in msg
+    assert kw["persistent"] is True
+    assert kw["toast_key"] == "connection_error"
+    assert kw["action_label"] == "Settings..."
+    assert callable(kw["on_action"])
+    kw["on_action"]()
+    assert opened_sections == ["connection"]
     assert cues == ["error"]
 
     # 3. Async SourceStatus("error", ...) in controller pump emits an error notice.

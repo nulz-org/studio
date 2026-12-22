@@ -36,8 +36,8 @@ BITRATE_OPTIONS: tuple[tuple[str, int], ...] = (
 )
 
 PROTOCOL_DISPLAY_LABELS: dict[str, str] = {
-    "can": "CAN (Raw CAN / Live)",
-    "iso15765": "ISO 15765 (CAN ISO-TP)",
+    "can": "CAN (Live / Diagnostics / Flash)",
+    "iso15765": "ISO 15765 (Force HW ISO-TP)",
     "iso9141": "ISO 9141 (K-Line 5-baud)",
     "iso14230": "ISO 14230 (KWP2000 K-Line)",
     "kline": "K-LINE (Serial K-Line)",
