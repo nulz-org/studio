@@ -19,6 +19,7 @@ from nulz import (
     PRODUCT_SLUG,
 )
 from nulz import logfile as dashboard_log
+from nulz.version import SemVer, parse_semver
 
 LOG = dashboard_log.logger()
 
@@ -56,11 +57,6 @@ CHECKSUM_FILENAMES: frozenset[str] = frozenset({"sha256sums.txt", "sha256sums"})
 HEADLESS_QPA_PLATFORMS: frozenset[str] = frozenset({"offscreen", "minimal", "vnc"})
 
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
-_SEMVER_RE = re.compile(
-    r"^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
-    r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
-    r"(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$"
-)
 _SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 
@@ -82,97 +78,6 @@ class UpdateCancelledError(UpdateError):
 
 class UnsafeInstallError(UpdateError):
     """Raised when an active recording, flashing, or live session blocks installation."""
-
-
-@dataclass(frozen=True)
-class SemVer:
-    """Strict SemVer 2.0.0 version representation with total ordering."""
-
-    major: int
-    minor: int
-    patch: int
-    prerelease: tuple[str, ...] = ()
-    build: str = ""
-
-    @property
-    def is_prerelease(self) -> bool:
-        return bool(self.prerelease)
-
-    @property
-    def canonical(self) -> str:
-        base = f"{self.major}.{self.minor}.{self.patch}"
-        if self.prerelease:
-            return f"{base}-{'.'.join(self.prerelease)}"
-        return base
-
-    def __str__(self) -> str:
-        return self.canonical
-
-    def _cmp_key(self) -> tuple[int, int, int, int, tuple[tuple[int, int, str], ...]]:
-        # SemVer 2.0.0 section 11: stable release has higher precedence than any pre-release;
-        # numeric identifiers have lower precedence than non-numeric identifiers.
-        if not self.prerelease:
-            return (self.major, self.minor, self.patch, 1, ())
-        pre_key: list[tuple[int, int, str]] = []
-        for ident in self.prerelease:
-            if ident.isdigit():
-                pre_key.append((0, int(ident), ""))
-            else:
-                pre_key.append((1, 0, ident))
-        return (self.major, self.minor, self.patch, 0, tuple(pre_key))
-
-    def __eq__(self, other: object) -> bool:
-        if not isinstance(other, SemVer):
-            return NotImplemented
-        return self._cmp_key() == other._cmp_key()
-
-    def __lt__(self, other: object) -> bool:
-        if not isinstance(other, SemVer):
-            return NotImplemented
-        return self._cmp_key() < other._cmp_key()
-
-    def __le__(self, other: object) -> bool:
-        if not isinstance(other, SemVer):
-            return NotImplemented
-        return self._cmp_key() <= other._cmp_key()
-
-    def __gt__(self, other: object) -> bool:
-        if not isinstance(other, SemVer):
-            return NotImplemented
-        return self._cmp_key() > other._cmp_key()
-
-    def __ge__(self, other: object) -> bool:
-        if not isinstance(other, SemVer):
-            return NotImplemented
-        return self._cmp_key() >= other._cmp_key()
-
-    def __hash__(self) -> int:
-        return hash(self._cmp_key())
-
-
-def parse_semver(raw: str) -> SemVer:
-    """Parse a SemVer 2.0.0 string (with optional leading ``v``)."""
-    if not isinstance(raw, str):
-        raise ValueError(f"version must be a string, got {type(raw).__name__}")
-    cleaned = raw.strip()
-    match = _SEMVER_RE.fullmatch(cleaned)
-    if match is None:
-        raise ValueError(f"invalid SemVer version: {raw!r}")
-    major = int(match.group(1))
-    minor = int(match.group(2))
-    patch = int(match.group(3))
-    pre_raw = match.group(4) or ""
-    build = match.group(5) or ""
-    pre_parts: tuple[str, ...] = ()
-    if pre_raw:
-        parts = tuple(str(seg) for seg in pre_raw.split("."))
-        for ident in parts:
-            if ident.isdigit() and len(ident) > 1 and ident.startswith("0"):
-                raise ValueError(
-                    f"invalid SemVer prerelease numeric identifier with leading zero: {raw!r}"
-                )
-        pre_parts = parts
-    return SemVer(major=major, minor=minor, patch=patch, prerelease=pre_parts, build=build)
 
 
 def is_newer_version(remote: str, current: str) -> bool:
