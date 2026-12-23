@@ -6,6 +6,8 @@ import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from nulz import PRODUCT_NAME, PRODUCT_SLUG
+from nulz import logfile as dashboard_log
 from nulz import settings as dashboard_settings
 from nulz.channels import assign_workspace_colors
 from nulz.qt_ui.dialogs import (
@@ -63,10 +65,14 @@ class _ShellDialogsMixin:
             except RuntimeError:
                 self._active_flash_dialog = None
 
+        prev_log_level = self.controller.settings.log_level
+        new_log_level = dashboard_settings.normalize_log_level(res.log_level)
+
         # Persist display/recording preferences and adapter settings (never Vprog or demo).
         self.controller.store_settings(
             theme=res.theme,
             logs_dir=res.logs_dir,
+            log_level=new_log_level,
             show_fps_overlay=res.show_fps_overlay,
             record_trc=res.record_trc,
             ui_rate=res.ui_rate,
@@ -91,6 +97,7 @@ class _ShellDialogsMixin:
                 options=dict(res.transport_options),
             ),
         )
+        self._apply_log_level(prev_log_level, new_log_level)
         self._apply_toolbar_button_style(res.toolbar_button_style)
         self.dock_host.set_hover_open(res.dock_hover_open)
         self._reconcile_available_update()
@@ -116,6 +123,23 @@ class _ShellDialogsMixin:
             f"Settings updated \u00b7 {res.theme.title()} {scale_pct}% "
             f"\u00b7 {self._format_channel_display()}"
         )
+
+    def _apply_log_level(
+        self: DashboardMainWindow,
+        prev_level: str,
+        new_level: str,
+    ) -> None:
+        old_val = dashboard_log.resolve_level(prev_level)
+        new_val = dashboard_log.resolve_level(new_level)
+        if new_val == old_val:
+            return
+        log = dashboard_log.logger()
+        if new_val > old_val:
+            log.info("application log level set to %s", new_level.upper())
+            dashboard_log.set_level(new_level)
+        else:
+            dashboard_log.set_level(new_level)
+            log.info("application log level set to %s", new_level.upper())
 
     def _reconnect_after_settings_change(
         self: DashboardMainWindow,
@@ -186,6 +210,12 @@ class _ShellDialogsMixin:
         dlg = SettingsDialog(
             theme=self.controller.settings.theme,
             logs_dir=self.controller.settings.logs_dir,
+            log_level=self.controller.settings.log_level,
+            app_logs_dir=dashboard_log.log_directory(
+                PRODUCT_NAME,
+                PRODUCT_SLUG,
+                log_file=self.plan.log_file,
+            ),
             show_fps_overlay=self.controller.settings.show_fps_overlay,
             channel=self._channel,
             channel_label=self._cached_channel_display_label(),

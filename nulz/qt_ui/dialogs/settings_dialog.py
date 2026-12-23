@@ -1,10 +1,11 @@
-"""System-Settings style dialog: Appearance, Connection, Recording, and Updates."""
+"""System-Settings style dialog: Appearance, Connection, Recording, Updates, and Advanced."""
 
 from __future__ import annotations
 
 import logging
 import os
 import sys
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from PySide6.QtCore import QSignalBlocker, Qt
@@ -26,6 +27,7 @@ from PySide6.QtWidgets import (
 from nulz.model import DEFAULT_BITRATE
 from nulz.qt_ui.dialogs._settings_dialog_pages import (
     BITRATE_OPTIONS,
+    LOG_LEVEL_OPTIONS,
     SOUND_SCHEME_OPTIONS,
     TOOLBAR_STYLE_OPTIONS,
     UI_SCALE_OPTIONS,
@@ -34,6 +36,7 @@ from nulz.qt_ui.dialogs._settings_dialog_pages import (
     SettingsDialogResult,
     SoundOverridesDialog,
     _display_label_for_device,
+    build_advanced_page,
     build_appearance_page,
     build_connection_page,
     build_recording_page,
@@ -41,15 +44,20 @@ from nulz.qt_ui.dialogs._settings_dialog_pages import (
     collect_provider_options,
     format_interface_label,
     make_sm2_channel_device,
+    open_directory_in_file_manager,
+    repopulate_discovered_channels,
+    resolve_app_logs_dir,
     sync_bitrate_options_ui,
     sync_connection_mode_ui,
     sync_provider_options_ui,
 )
 from nulz.settings import (
+    DEFAULT_LOG_LEVEL,
     DEFAULT_TOOLBAR_BUTTON_STYLE,
     DEFAULT_UI_RATE,
     DEFAULT_UPDATE_CHANNEL,
     default_logs_dir,
+    normalize_log_level,
     normalize_skipped_version,
     normalize_sound_overrides,
     normalize_sound_scheme,
@@ -77,6 +85,7 @@ logger = logging.getLogger(__name__)
 
 __all__ = [
     "BITRATE_OPTIONS",
+    "LOG_LEVEL_OPTIONS",
     "SOUND_SCHEME_OPTIONS",
     "TOOLBAR_STYLE_OPTIONS",
     "UI_SCALE_OPTIONS",
@@ -119,7 +128,11 @@ class SettingsDialog(QDialog):
     auto_connect_check: QCheckBox
     logs_dir_edit: QLineEdit
     browse_logs_btn: QPushButton
+    open_recordings_dir_btn: QPushButton
     trc_check: QCheckBox
+    log_level_combo: QComboBox
+    app_logs_dir_edit: QLineEdit
+    open_app_logs_btn: QPushButton
     update_channel_combo: QComboBox
     check_updates_now_btn: QPushButton
     auto_update_check: QCheckBox
@@ -132,6 +145,8 @@ class SettingsDialog(QDialog):
         *,
         theme: str,
         logs_dir: str = "",
+        log_level: str = DEFAULT_LOG_LEVEL,
+        app_logs_dir: str | Path | None = None,
         show_fps_overlay: bool = False,
         channel: str,
         channel_label: str = "",
@@ -178,6 +193,7 @@ class SettingsDialog(QDialog):
         self._audio_player = audio_player
         self._sound_overrides: dict[str, str] = normalize_sound_overrides(sound_overrides or {})
         self._skipped_version: str = normalize_skipped_version(skipped_version)
+        self._app_logs_dir: Path = resolve_app_logs_dir(app_logs_dir)
         self._on_check_updates = on_check_updates
         self._transport_registry = transport_registry or default_transport_registry()
         self._discovered_devices: list[DiscoveredDevice] = []
@@ -231,7 +247,7 @@ class SettingsDialog(QDialog):
         )
         self._sync_connection_mode_ui()
         sync_provider_options_ui(self, initial_options=transport_options)
-        self._add_page(
+        self._rec_tab_index = self._add_page(
             build_recording_page(self, logs_dir=logs_dir, record_trc=record_trc),
             "Recording",
             "recording",
@@ -245,6 +261,15 @@ class SettingsDialog(QDialog):
             ),
             "Updates",
             "updates",
+        )
+        self._adv_tab_index = self._add_page(
+            build_advanced_page(
+                self,
+                log_level=log_level,
+                app_logs_dir=self._app_logs_dir,
+            ),
+            "Advanced",
+            "advanced",
         )
 
         self._mount_plugin_sections(plugin_sections)
@@ -371,6 +396,18 @@ class SettingsDialog(QDialog):
         chosen = QFileDialog.getExistingDirectory(self, "Select Recordings Folder", start)
         if chosen:
             self.logs_dir_edit.setText(chosen)
+
+    def _open_recordings_dir(self) -> bool:
+        raw = self.logs_dir_edit.text().strip()
+        target = Path(raw) if raw else default_logs_dir()
+        return open_directory_in_file_manager(self, target, section_idx=self._rec_tab_index)
+
+    def _open_app_logs_dir(self) -> bool:
+        return open_directory_in_file_manager(
+            self,
+            self._app_logs_dir,
+            section_idx=self._adv_tab_index,
+        )
 
     def _selected_theme(self) -> str:
         return "day" if self.day_radio.isChecked() else "dark"
@@ -517,38 +554,6 @@ class SettingsDialog(QDialog):
         self._sync_connection_mode_ui()
         sync_provider_options_ui(self)
 
-    def _repopulate_discovered_channels(
-        self,
-        pid: str,
-        found: list[DiscoveredDevice],
-    ) -> None:
-        cur_text = self.channel_combo.currentText().strip()
-        cur_data = self._current_channel_item_data()
-        cur_channel = cur_data.channel if isinstance(cur_data, DiscoveredDevice) else cur_text
-        stale_pcan = pid != "python-can" and cur_channel.upper().startswith("PCAN_USBBUS")
-        preserved_data = cur_data if isinstance(cur_data, DiscoveredDevice) else None
-        with QSignalBlocker(self.channel_combo):
-            self.channel_combo.clear()
-            for dev in found:
-                self.channel_combo.addItem(_display_label_for_device(dev), dev)
-                idx = self.channel_combo.count() - 1
-                tip = (
-                    f"{dev.label}\n{dev.channel}"
-                    if dev.channel and dev.channel not in dev.label
-                    else dev.label
-                )
-                self.channel_combo.setItemData(idx, tip, role=3)
-            matched_idx = next((i for i, d in enumerate(found) if d.channel == cur_channel), -1)
-            if matched_idx >= 0:
-                self.channel_combo.setCurrentIndex(matched_idx)
-            elif found:
-                if cur_text and not stale_pcan:
-                    self.channel_combo.addItem(cur_text, preserved_data)
-                self.channel_combo.setCurrentIndex(0)
-            elif cur_text and not stale_pcan:
-                self.channel_combo.addItem(cur_text, preserved_data)
-                self.channel_combo.setCurrentText(cur_text)
-
     def scan_adapters(self) -> list[DiscoveredDevice]:
         """Discover adapters for the currently selected TransportProvider and populate channels."""
         pid = self._selected_provider_id()
@@ -568,7 +573,7 @@ class SettingsDialog(QDialog):
                 QApplication.restoreOverrideCursor()
 
         self._discovered_devices = found
-        self._repopulate_discovered_channels(pid, found)
+        repopulate_discovered_channels(self, pid, found)
         if self.channel_combo.currentIndex() >= 0:
             self._on_discovered_channel_selected(self.channel_combo.currentIndex())
         if found:
@@ -758,6 +763,7 @@ class SettingsDialog(QDialog):
             dock_hover_open=self.dock_hover_check.isChecked(),
             channel_label=(channel_label if provider_id in {"gs_usb", "j2534", "sm2"} else ""),
             transport_options=collect_provider_options(self),
+            log_level=normalize_log_level(self.log_level_combo.currentData()),
         )
         self._committed = True
         self.accept()

@@ -45,6 +45,9 @@ UPDATE_CHANNELS: tuple[str, ...] = ("stable", "prerelease")
 DEFAULT_UPDATE_CHANNEL = "stable"
 TOOLBAR_BUTTON_STYLES: tuple[str, ...] = ("icon_text", "icon_only")
 DEFAULT_TOOLBAR_BUTTON_STYLE = "icon_text"
+LOG_LEVELS: tuple[str, ...] = ("debug", "info", "warning", "error")
+LOG_LEVEL_ALIASES: dict[str, str] = {"warn": "warning"}
+DEFAULT_LOG_LEVEL = "info"
 HERO_LIMIT = 12
 FILE_NAME = "settings.json"
 DEFAULT_DOCK_WIDTHS: dict[str, int] = {"channels": 244}
@@ -247,6 +250,7 @@ class Settings:
     window_state: str = ""
     window_geometry: str = ""
     dock_hover_open: bool = False
+    log_level: str = DEFAULT_LOG_LEVEL
 
 
 def normalize_ui_scale(raw: object) -> float:
@@ -283,6 +287,16 @@ def normalize_toolbar_button_style(raw: object) -> str:
         if cleaned in TOOLBAR_BUTTON_STYLES:
             return cleaned
     return DEFAULT_TOOLBAR_BUTTON_STYLE
+
+
+def normalize_log_level(raw: object) -> str:
+    """Normalize application log level to one of ('debug', 'info', 'warning', 'error')."""
+    if isinstance(raw, str):
+        cleaned = raw.strip().lower()
+        mapped = LOG_LEVEL_ALIASES.get(cleaned, cleaned)
+        if mapped in LOG_LEVELS:
+            return mapped
+    return DEFAULT_LOG_LEVEL
 
 
 def normalize_dock_layout_state(raw: object) -> str:

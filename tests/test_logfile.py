@@ -67,11 +67,12 @@ class LogFileTest(unittest.TestCase):
         self.addCleanup(self.restore, hooks)
 
     def close(self):
-        log = logfile.logger()
-        for handler in tuple(log.handlers):
-            log.removeHandler(handler)
-            handler.close()
-        log.addHandler(logging.NullHandler())
+        logfile.set_level(logging.INFO)
+        for log in (logfile.logger(), logfile.flasher_logger()):
+            for handler in tuple(log.handlers):
+                log.removeHandler(handler)
+                handler.close()
+            log.addHandler(logging.NullHandler())
 
     def restore(self, hooks):
         sys.excepthook, threading.excepthook = hooks
@@ -217,6 +218,67 @@ class LogFileTest(unittest.TestCase):
                 flog.removeHandler(handler)
                 handler.close()
             flog.addHandler(logging.NullHandler())
+
+    def test_set_level_updates_main_and_child_loggers_while_keeping_flasher_info(self):
+        flash_path = self.path.with_name(logfile.FLASHER_FILE_NAME)
+        main_log = logfile.configure(self.path)
+        flog = logfile.configure_flasher(flash_path)
+        child_log = logging.getLogger(f"{logfile.LOGGER_NAME}.transport.probe")
+
+        main_log.debug("hidden at info")
+        child_log.debug("child hidden at info")
+        self.assertEqual(self.path.read_text(encoding="utf-8"), "")
+
+        self.assertEqual(logfile.set_level("debug"), logging.DEBUG)
+        self.assertEqual(logfile.current_level(), logging.DEBUG)
+        self.assertEqual(logfile.flasher_logger().level, logging.DEBUG)
+        # Re-fetching logger() must keep DEBUG instead of resetting to INFO.
+        logfile.logger().debug("visible main debug")
+        child_log.debug("visible child debug")
+        logfile.flasher_logger().debug("visible flash debug")
+        text = self.path.read_text(encoding="utf-8")
+        self.assertIn("DEBUG visible main debug", text)
+        self.assertIn("DEBUG visible child debug", text)
+        self.assertIn("DEBUG visible flash debug", flash_path.read_text(encoding="utf-8"))
+
+        self.assertEqual(logfile.set_level("error"), logging.ERROR)
+        logfile.logger().warning("filtered warning")
+        logfile.logger().error("visible error")
+        # Flasher audit entries stay at INFO even when main log is ERROR.
+        logfile.flasher_logger().info("flash audit step")
+        text_after = self.path.read_text(encoding="utf-8")
+        self.assertNotIn("filtered warning", text_after)
+        self.assertIn("ERROR visible error", text_after)
+        self.assertIn("INFO flash audit step", flash_path.read_text(encoding="utf-8"))
+        self.assertIs(flog, logfile.flasher_logger())
+
+    def test_log_directory_prefers_explicit_then_active_then_default(self):
+        explicit = Path("/custom/diag/app.log")
+        self.assertEqual(
+            logfile.log_directory("nulz studio", "nulz", log_file=explicit),
+            Path("/custom/diag"),
+        )
+        logfile.configure(self.path)
+        self.assertEqual(
+            logfile.log_directory("nulz studio", "nulz"),
+            self.path.parent,
+        )
+        # Explicit platform/environ queries must still resolve that platform's default.
+        self.assertEqual(
+            logfile.log_directory(
+                "nulz studio",
+                "nulz",
+                platform="win32",
+                environ={"HOME": "/home/op", "APPDATA": "/profile/Roaming"},
+            ),
+            Path("/profile/Roaming/nulz studio"),
+        )
+        # Closing active file handlers immediately clears active log directory detection.
+        self.close()
+        self.assertEqual(
+            logfile.log_directory("nulz studio", "nulz"),
+            logfile.default_path("nulz studio", "nulz").parent,
+        )
 
 
 if __name__ == "__main__":
