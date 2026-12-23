@@ -5,11 +5,13 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import logging
 import tempfile
 import threading
 import time
 import unittest
 import urllib.error
+from dataclasses import replace
 from email.message import Message
 from pathlib import Path
 from typing import Any, cast
@@ -18,7 +20,7 @@ from unittest import mock
 from PySide6.QtCore import Qt, QUrl
 from PySide6.QtGui import QDesktopServices, QTextDocument
 
-from nulz import GITHUB_REPO, PRODUCT_SLUG, cli, model, settings, updater
+from nulz import GITHUB_REPO, PRODUCT_SLUG, cli, logfile, model, settings, updater
 from nulz.inbox import Origin
 from nulz.mcp.bridge import CanTxApprovalDecision, CanTxConfirmationRequest
 from nulz.qt_ui.agent.qt_bridge import QtWorkbenchBridge
@@ -1142,6 +1144,131 @@ class QtWorkbenchSettingsAndUpdateTest(unittest.TestCase):
             finally:
                 win4.shutdown()
                 win4.deleteLater()
+                self.app.processEvents()
+
+    def test_settings_dialog_log_level_and_open_logs_folder(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings_path = root / "settings.json"
+            app_logs_dir = root / "app-logs"
+            rec_logs_dir = root / "recordings"
+            settings.save(
+                settings_path,
+                settings.Settings(logs_dir=str(rec_logs_dir), log_level="warning"),
+            )
+            plan = make_plan(settings_path)
+            win = DashboardMainWindow(plan)
+            try:
+                self.assertEqual(win.controller.settings.log_level, "warning")
+                # Constructing the window under --no-log-file does not mutate global logger state.
+                self.assertEqual(logfile.current_level(), logging.INFO)
+
+                dlg = SettingsDialog(
+                    theme="dark",
+                    logs_dir=str(rec_logs_dir),
+                    log_level=win.controller.settings.log_level,
+                    app_logs_dir=app_logs_dir,
+                    channel="PCAN_USBBUS1",
+                    ack=True,
+                    demo=False,
+                    record_trc=False,
+                    initial_section="advanced",
+                    parent=win,
+                )
+                self.assertEqual(dlg.nav_list.currentRow(), dlg._adv_tab_index)
+                self.assertEqual(dlg.log_level_combo.currentData(), "warning")
+                self.assertTrue(dlg.app_logs_dir_edit.isReadOnly())
+                self.assertEqual(dlg.app_logs_dir_edit.text(), str(app_logs_dir))
+
+                opened: list[str] = []
+
+                def _fake_open(url: QUrl) -> bool:
+                    opened.append(url.toLocalFile())
+                    return True
+
+                with mock.patch.object(QDesktopServices, "openUrl", _fake_open):
+                    dlg.open_app_logs_btn.click()
+                    dlg.open_recordings_dir_btn.click()
+                self.assertTrue(app_logs_dir.is_dir())
+                self.assertTrue(rec_logs_dir.is_dir())
+                self.assertEqual(
+                    [Path(p).resolve() for p in opened],
+                    [app_logs_dir.resolve(), rec_logs_dir.resolve()],
+                )
+                self.assertTrue(dlg.error_label.isHidden())
+
+                # Invalid or file-backed recordings paths report an inline error and never openUrl.
+                blocking_file = root / "not-a-directory.txt"
+                blocking_file.write_text("x", encoding="utf-8")
+                with mock.patch.object(
+                    QDesktopServices,
+                    "openUrl",
+                    side_effect=AssertionError("openUrl must not run for invalid folder paths"),
+                ):
+                    for bad_target in ("bad\x00path", str(blocking_file)):
+                        dlg.logs_dir_edit.setText(bad_target)
+                        dlg.open_recordings_dir_btn.click()
+                        self.assertEqual(dlg.nav_list.currentRow(), dlg._rec_tab_index)
+                        self.assertFalse(dlg.error_label.isHidden())
+                dlg.logs_dir_edit.setText(str(rec_logs_dir))
+
+                dlg.select_section(0)
+                with mock.patch.object(QDesktopServices, "openUrl", return_value=False):
+                    dlg.open_app_logs_btn.click()
+                self.assertEqual(dlg.nav_list.currentRow(), dlg._adv_tab_index)
+                self.assertFalse(dlg.error_label.isHidden())
+                self.assertIn(str(app_logs_dir.resolve()), dlg.error_label.text())
+
+                debug_idx = dlg.log_level_combo.findData("debug")
+                self.assertGreaterEqual(debug_idx, 0)
+                dlg.log_level_combo.setCurrentIndex(debug_idx)
+                dlg._on_apply()
+                self.assertIsNotNone(dlg.result_value)
+                assert dlg.result_value is not None
+                self.assertEqual(dlg.result_value.log_level, "debug")
+
+                prev_conn = (
+                    win._transport_provider,
+                    win._effective_live_interface(),
+                    win._channel,
+                    win._bitrate,
+                    win._ack,
+                    tuple(sorted(win._transport_options.items())),
+                )
+                diag_log = app_logs_dir / logfile.FILE_NAME
+                logfile.configure(diag_log, level="warning")
+                win._apply_settings_result(
+                    dlg.result_value,
+                    prev_demo=win._demo,
+                    prev_conn=prev_conn,
+                )
+                self.assertEqual(win.controller.settings.log_level, "debug")
+                self.assertEqual(logfile.current_level(), logging.DEBUG)
+                self.assertIn(
+                    "INFO application log level set to DEBUG",
+                    diag_log.read_text(encoding="utf-8"),
+                )
+
+                # Raising threshold (DEBUG -> ERROR) logs the transition before silencing INFO.
+                err_res = replace(dlg.result_value, log_level="error")
+                win._apply_settings_result(err_res, prev_demo=win._demo, prev_conn=prev_conn)
+                self.assertEqual(logfile.current_level(), logging.ERROR)
+                self.assertIn(
+                    "INFO application log level set to ERROR",
+                    diag_log.read_text(encoding="utf-8"),
+                )
+
+                self.assertTrue(win.controller.flush_settings())
+                self.assertEqual(settings.load(settings_path).log_level, "error")
+            finally:
+                logfile.set_level(logging.INFO)
+                for log in (logfile.logger(), logfile.flasher_logger()):
+                    for handler in tuple(log.handlers):
+                        log.removeHandler(handler)
+                        handler.close()
+                    log.addHandler(logging.NullHandler())
+                win.shutdown()
+                win.deleteLater()
                 self.app.processEvents()
 
 

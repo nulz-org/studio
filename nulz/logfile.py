@@ -40,11 +40,43 @@ FLASHER_MAX_BYTES = 2 * 1024 * 1024
 FLASHER_BACKUP_COUNT = 5
 FORMAT = "%(asctime)s %(levelname)s %(message)s"
 TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
+_LEVEL_BY_NAME: dict[str, int] = {
+    "debug": logging.DEBUG,
+    "info": logging.INFO,
+    "warning": logging.WARNING,
+    "error": logging.ERROR,
+}
 
 
 @dataclass
 class UnhandledErrors:
     failed: bool = False
+
+
+def resolve_level(level: str | int | None) -> int:
+    """Resolve a configured level name or stdlib logging int to a logging level."""
+    if isinstance(level, int) and not isinstance(level, bool):
+        return level if level in _LEVEL_BY_NAME.values() else logging.INFO
+    name = dashboard_settings.normalize_log_level(level)
+    return _LEVEL_BY_NAME[name]
+
+
+def current_level() -> int:
+    """Return the active stdlib logging level for the dashboard logger."""
+    return logger().level
+
+
+def set_level(level: str | int) -> int:
+    """Apply ``level`` immediately to the dashboard logger (and flasher when more verbose).
+
+    The dedicated ECU flasher audit logger never rises above ``INFO`` so flash
+    session transcripts remain recorded even when the main log is set to
+    ``WARNING`` or ``ERROR``.
+    """
+    resolved = resolve_level(level)
+    logger().setLevel(resolved)
+    flasher_logger()
+    return resolved
 
 
 def logger() -> logging.Logger:
@@ -53,7 +85,8 @@ def logger() -> logging.Logger:
     log.propagate = False
     if not log.handlers:
         log.addHandler(logging.NullHandler())
-    log.setLevel(logging.INFO)
+    if log.level == logging.NOTSET:
+        log.setLevel(logging.INFO)
     return log
 
 
@@ -63,7 +96,9 @@ def flasher_logger() -> logging.Logger:
     log.propagate = False
     if not log.handlers:
         log.addHandler(logging.NullHandler())
-    log.setLevel(logging.INFO)
+    target = min(current_level(), logging.INFO)
+    if log.level != target:
+        log.setLevel(target)
     return log
 
 
@@ -99,6 +134,39 @@ def flasher_default_path(
     ).with_name(FLASHER_FILE_NAME)
 
 
+def _active_log_path() -> Path | None:
+    log = logging.getLogger(LOGGER_NAME)
+    for handler in tuple(log.handlers):
+        if isinstance(handler, logging.FileHandler) and not type(handler).__module__.startswith(
+            "_pytest."
+        ):
+            return Path(handler.baseFilename)
+    return None
+
+
+def log_directory(
+    product_name: str,
+    product_slug: str,
+    *,
+    log_file: Path | None = None,
+    platform: str | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> Path:
+    """Return the directory storing application diagnostic logs (``nulz.log``, ``flasher.log``)."""
+    if log_file is not None:
+        return Path(log_file).parent
+    if platform is None and environ is None:
+        active = _active_log_path()
+        if active is not None:
+            return active.parent
+    return default_path(
+        product_name,
+        product_slug,
+        platform=platform,
+        environ=environ,
+    ).parent
+
+
 def _configure_rotating(
     log: logging.Logger,
     path: str | Path,
@@ -110,7 +178,7 @@ def _configure_rotating(
     for handler in tuple(log.handlers):
         log.removeHandler(handler)
         handler.close()
-    target = Path(path)
+    target = Path(path).expanduser()
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
         handler = RotatingFileHandler(
@@ -133,6 +201,7 @@ def configure(
     *,
     max_bytes: int = MAX_BYTES,
     backup_count: int = BACKUP_COUNT,
+    level: str | int | None = None,
 ) -> logging.Logger:
     """Send the dashboard log to a rotating file at path.
 
@@ -140,6 +209,8 @@ def configure(
     the run, because the log is a diagnostic and not a function of the
     dashboard.
     """
+    if level is not None:
+        set_level(level)
     return _configure_rotating(
         logger(),
         path,

@@ -314,6 +314,40 @@ def sync_connection_mode_ui(dlg: SettingsDialog) -> None:
         dlg.conn_capability_label.hide()
 
 
+def repopulate_discovered_channels(
+    dlg: SettingsDialog,
+    pid: str,
+    found: list[DiscoveredDevice],
+) -> None:
+    """Populate the channel combo box with discovered devices while keeping valid user entries."""
+    cur_text = dlg.channel_combo.currentText().strip()
+    cur_data = dlg._current_channel_item_data()  # noqa: SLF001
+    cur_channel = cur_data.channel if isinstance(cur_data, DiscoveredDevice) else cur_text
+    stale_pcan = pid != "python-can" and cur_channel.upper().startswith("PCAN_USBBUS")
+    preserved_data = cur_data if isinstance(cur_data, DiscoveredDevice) else None
+    with QSignalBlocker(dlg.channel_combo):
+        dlg.channel_combo.clear()
+        for dev in found:
+            dlg.channel_combo.addItem(_display_label_for_device(dev), dev)
+            idx = dlg.channel_combo.count() - 1
+            tip = (
+                f"{dev.label}\n{dev.channel}"
+                if dev.channel and dev.channel not in dev.label
+                else dev.label
+            )
+            dlg.channel_combo.setItemData(idx, tip, role=3)
+        matched_idx = next((i for i, d in enumerate(found) if d.channel == cur_channel), -1)
+        if matched_idx >= 0:
+            dlg.channel_combo.setCurrentIndex(matched_idx)
+        elif found:
+            if cur_text and not stale_pcan:
+                dlg.channel_combo.addItem(cur_text, preserved_data)
+            dlg.channel_combo.setCurrentIndex(0)
+        elif cur_text and not stale_pcan:
+            dlg.channel_combo.addItem(cur_text, preserved_data)
+            dlg.channel_combo.setCurrentText(cur_text)
+
+
 def collect_provider_options(dlg: SettingsDialog) -> dict[str, Any]:
     """Read current provider-specific option values."""
     out: dict[str, Any] = {}

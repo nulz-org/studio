@@ -721,7 +721,7 @@ class QtWorkbenchShellTest(unittest.TestCase):
                     # macOS QCocoaMenuBar duplicates ApplicationSpecificRole items if recreated.
                     self.assertIs(win._menu_actions["app.check_updates"], upd_action_before)
 
-                # 2. SettingsDialog splits into 4 sidebar sections and wraps validation errors.
+                # 2. SettingsDialog splits into 5 sidebar sections and wraps validation errors.
                 sdlg = SettingsDialog(
                     theme="dark",
                     channel="PCAN_USBBUS1",
@@ -737,7 +737,8 @@ class QtWorkbenchShellTest(unittest.TestCase):
                         assert item is not None
                         sec_labels.append(item.text())
                     self.assertEqual(
-                        sec_labels, ["Appearance", "Connection", "Recording", "Updates"]
+                        sec_labels,
+                        ["Appearance", "Connection", "Recording", "Updates", "Advanced"],
                     )
                     self.assertTrue(sdlg.error_label.wordWrap())
                     sdlg.select_section(0)

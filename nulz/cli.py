@@ -123,7 +123,7 @@ class CliServices(Protocol):
     def check_pcan_driver(self) -> None: ...
     def run_mcp_stdio(self, config_dir: Path | None) -> int: ...
     def recover(self, source: Path, output: Path) -> RecoverySummary: ...
-    def configure_log(self, path: Path) -> None: ...
+    def configure_log(self, path: Path, *, level: str | None = None) -> None: ...
     def write_stdout(self, text: str) -> None: ...
 
 
@@ -141,8 +141,8 @@ class DefaultCliServices:
     def recover(self, source: Path, output: Path) -> RecoverySummary:
         return recover_recording(source, output)
 
-    def configure_log(self, path: Path) -> None:
-        dashboard_log.configure(path)
+    def configure_log(self, path: Path, *, level: str | None = None) -> None:
+        dashboard_log.configure(path, level=level)
         dashboard_log.configure_flasher(path.with_name(dashboard_log.FLASHER_FILE_NAME))
 
     def write_stdout(self, text: str) -> None:
@@ -435,7 +435,13 @@ def run_plan(
         except RuntimeError as error:
             raise SystemExit(str(error)) from error
     if plan.log_file is not None:
-        active_services.configure_log(plan.log_file)
+        if isinstance(plan, LaunchDashboard) and plan.settings is not None:
+            active_services.configure_log(
+                plan.log_file,
+                level=dashboard_settings.read_log_level(plan.settings),
+            )
+        else:
+            active_services.configure_log(plan.log_file)
     if isinstance(plan, RecoverRecording):
         try:
             recovered = active_services.recover(plan.source, plan.output)

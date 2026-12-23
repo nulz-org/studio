@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
+from PySide6.QtCore import QUrl
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -20,6 +23,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from nulz import PRODUCT_NAME, PRODUCT_SLUG
+from nulz import logfile as dashboard_log
 from nulz.audio import (
     CUE_LABELS,
     AudioCuePlayer,
@@ -37,16 +42,19 @@ from nulz.qt_ui.dialogs._settings_dialog_conn import (
     format_interface_label,
     init_channel_combo,
     make_sm2_channel_device,
+    repopulate_discovered_channels,
     sync_bitrate_options_ui,
     sync_connection_mode_ui,
     sync_provider_options_ui,
 )
 from nulz.qt_ui.theme import configure_form_layout
 from nulz.settings import (
+    DEFAULT_LOG_LEVEL,
     DEFAULT_TOOLBAR_BUTTON_STYLE,
     DEFAULT_UI_RATE,
     DEFAULT_UPDATE_CHANNEL,
     default_logs_dir,
+    normalize_log_level,
     normalize_sound_scheme,
     normalize_toolbar_button_style,
     normalize_update_channel,
@@ -86,6 +94,13 @@ TOOLBAR_STYLE_OPTIONS: tuple[tuple[str, str], ...] = (
     ("Icons Only", "icon_only"),
 )
 
+LOG_LEVEL_OPTIONS: tuple[tuple[str, str], ...] = (
+    ("Debug (Verbose)", "debug"),
+    ("Info (Default)", "info"),
+    ("Warning", "warning"),
+    ("Error", "error"),
+)
+
 
 @dataclass(frozen=True)
 class SettingsDialogResult:
@@ -114,6 +129,7 @@ class SettingsDialogResult:
     dock_hover_open: bool = False
     channel_label: str = ""
     transport_options: dict[str, Any] = field(default_factory=dict)
+    log_level: str = DEFAULT_LOG_LEVEL
 
 
 class SoundOverridesDialog(QDialog):
@@ -534,6 +550,43 @@ def build_connection_page(  # noqa: PLR0913
     return conn_tab
 
 
+def resolve_app_logs_dir(app_logs_dir: str | Path | None) -> Path:
+    """Resolve the display directory for diagnostic logs, anchoring relative paths to cwd."""
+    text = str(app_logs_dir).strip() if app_logs_dir is not None else ""
+    raw = (
+        Path(text) if text else dashboard_log.log_directory(PRODUCT_NAME, PRODUCT_SLUG)
+    ).expanduser()
+    return raw if raw.is_absolute() else (Path.cwd() / raw)
+
+
+def open_directory_in_file_manager(
+    dlg: SettingsDialog,
+    target: Path,
+    *,
+    section_idx: int,
+) -> bool:
+    """Ensure ``target`` exists and open it in the system file manager."""
+    resolved = target
+    try:
+        resolved = target.expanduser().resolve()
+        if not resolved.is_dir():
+            resolved.mkdir(parents=True, exist_ok=True)
+    except (OSError, RuntimeError, ValueError) as exc:
+        dlg._show_section_error(  # noqa: SLF001
+            section_idx,
+            f"Cannot access folder {resolved}: {exc}",
+        )
+        return False
+    if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(resolved))):
+        dlg._show_section_error(  # noqa: SLF001
+            section_idx,
+            f"Could not open folder in file manager: {resolved}",
+        )
+        return False
+    dlg.error_label.hide()
+    return True
+
+
 def build_recording_page(
     dlg: SettingsDialog,
     *,
@@ -544,7 +597,7 @@ def build_recording_page(
     rec_outer = QVBoxLayout(rec_tab)
     rec_outer.setContentsMargins(6, 4, 6, 4)
     rec_outer.setSpacing(10)
-    rec_outer.addWidget(make_section_header("Recording & Logs", rec_tab))
+    rec_outer.addWidget(make_section_header("Telemetry Recording", rec_tab))
     rec_form = configure_form_layout(QFormLayout(), spacing=9)
     dir_row = QHBoxLayout()
     dir_row.setContentsMargins(0, 0, 0, 0)
@@ -556,7 +609,13 @@ def build_recording_page(
     dlg.browse_logs_btn = QPushButton("Browse...", rec_tab)
     dlg.browse_logs_btn.clicked.connect(dlg._browse_logs_dir)  # noqa: SLF001
     dir_row.addWidget(dlg.browse_logs_btn)
-    rec_form.addRow("Logs folder:", dir_row)
+    dlg.open_recordings_dir_btn = QPushButton("Open", rec_tab)
+    dlg.open_recordings_dir_btn.setToolTip(
+        "Open telemetry recordings folder in the system file manager"
+    )
+    dlg.open_recordings_dir_btn.clicked.connect(dlg._open_recordings_dir)  # noqa: SLF001
+    dir_row.addWidget(dlg.open_recordings_dir_btn)
+    rec_form.addRow("Recordings folder:", dir_row)
 
     dlg.trc_check = QCheckBox("TRC \u00b7 pair raw PCAN CAN trace on record", rec_tab)
     dlg.trc_check.setChecked(bool(record_trc))
@@ -564,6 +623,57 @@ def build_recording_page(
     rec_outer.addLayout(rec_form)
     rec_outer.addStretch(1)
     return rec_tab
+
+
+def build_advanced_page(
+    dlg: SettingsDialog,
+    *,
+    log_level: str,
+    app_logs_dir: Path,
+) -> QWidget:
+    adv_tab = QWidget(dlg.pages_stack)
+    adv_layout = QVBoxLayout(adv_tab)
+    adv_layout.setContentsMargins(6, 4, 6, 4)
+    adv_layout.setSpacing(10)
+    adv_layout.addWidget(make_section_header("Advanced & Logging", adv_tab))
+    app_log_hint = QLabel(
+        f"Diagnostic logs ({dashboard_log.FILE_NAME} and {dashboard_log.FLASHER_FILE_NAME}). "
+        "Log level changes apply without restarting.",
+        adv_tab,
+    )
+    app_log_hint.setProperty("role", "muted")
+    app_log_hint.setWordWrap(True)
+    adv_layout.addWidget(app_log_hint)
+
+    app_log_form = configure_form_layout(QFormLayout(), spacing=9)
+    dlg.log_level_combo = QComboBox(adv_tab)
+    norm_level = normalize_log_level(log_level)
+    lvl_idx = 0
+    for idx, (lbl, val) in enumerate(LOG_LEVEL_OPTIONS):
+        dlg.log_level_combo.addItem(lbl, val)
+        if val == norm_level:
+            lvl_idx = idx
+    dlg.log_level_combo.setCurrentIndex(lvl_idx)
+    app_log_form.addRow("Log level:", dlg.log_level_combo)
+
+    app_dir_row = QHBoxLayout()
+    app_dir_row.setContentsMargins(0, 0, 0, 0)
+    app_dir_row.setSpacing(6)
+    dlg.app_logs_dir_edit = QLineEdit(str(app_logs_dir), adv_tab)
+    dlg.app_logs_dir_edit.setReadOnly(True)
+    dlg.app_logs_dir_edit.setCursorPosition(0)
+    app_dir_row.addWidget(dlg.app_logs_dir_edit, 1)
+    dlg.open_app_logs_btn = QPushButton("Open Logs Folder", adv_tab)
+    dlg.open_app_logs_btn.setToolTip(
+        f"Open the application diagnostic logs folder "
+        f"({dashboard_log.FILE_NAME}, {dashboard_log.FLASHER_FILE_NAME})"
+    )
+    dlg.open_app_logs_btn.clicked.connect(dlg._open_app_logs_dir)  # noqa: SLF001
+    app_dir_row.addWidget(dlg.open_app_logs_btn)
+    app_log_form.addRow("Log folder:", app_dir_row)
+    adv_layout.addLayout(app_log_form)
+    adv_layout.addStretch(1)
+    return adv_tab
 
 
 def build_updates_page(
@@ -624,6 +734,7 @@ __all__ = [
     "BITRATE_OPTIONS",
     "CAN_BITRATE_OPTIONS",
     "KLINE_BAUDRATE_OPTIONS",
+    "LOG_LEVEL_OPTIONS",
     "PROTOCOL_DISPLAY_LABELS",
     "SOUND_SCHEME_OPTIONS",
     "TOOLBAR_STYLE_OPTIONS",
@@ -633,6 +744,7 @@ __all__ = [
     "SettingsDialogResult",
     "SoundOverridesDialog",
     "_display_label_for_device",
+    "build_advanced_page",
     "build_appearance_page",
     "build_connection_page",
     "build_recording_page",
@@ -640,6 +752,9 @@ __all__ = [
     "collect_provider_options",
     "format_interface_label",
     "make_sm2_channel_device",
+    "open_directory_in_file_manager",
+    "repopulate_discovered_channels",
+    "resolve_app_logs_dir",
     "sync_bitrate_options_ui",
     "sync_connection_mode_ui",
     "sync_provider_options_ui",

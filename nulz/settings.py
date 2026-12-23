@@ -24,6 +24,7 @@ from nulz._settings_normalize import (
     CLI_TOOL_POLICIES,
     CLI_TOOL_POLICY_ALIASES,
     DEFAULT_DOCK_WIDTHS,
+    DEFAULT_LOG_LEVEL,
     DEFAULT_MCP_PORT,
     DEFAULT_THEME,
     DEFAULT_TOOLBAR_BUTTON_STYLE,
@@ -33,6 +34,8 @@ from nulz._settings_normalize import (
     FORBIDDEN_PERSISTED_KEYS,
     HERO_LIMIT,
     LAST_DIR_KEYS,
+    LOG_LEVEL_ALIASES,
+    LOG_LEVELS,
     MAX_DEFINITION_SOURCES,
     MCP_SCOPES,
     ROM_EDIT_POLICIES,
@@ -59,6 +62,7 @@ from nulz._settings_normalize import (
     normalize_enabled_plugins,
     normalize_hero,
     normalize_last_dirs,
+    normalize_log_level,
     normalize_path_str,
     normalize_plugin_dirs,
     normalize_plugin_settings,
@@ -292,7 +296,21 @@ def normalize(  # noqa: PLR0913
         window_state=normalize_dock_layout_state(doc.get("window_state")),
         window_geometry=normalize_dock_layout_state(doc.get("window_geometry")),
         dock_hover_open=doc.get("dock_hover_open") is True,
+        log_level=normalize_log_level(doc.get("log_level")),
     )
+
+
+def read_log_level(path: str | Path | None) -> str:
+    """Read only the persisted ``log_level`` from ``path`` without decoding full settings."""
+    if path is None:
+        return DEFAULT_LOG_LEVEL
+    try:
+        document = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return DEFAULT_LOG_LEVEL
+    if not isinstance(document, dict):
+        return DEFAULT_LOG_LEVEL
+    return normalize_log_level(document.get("log_level"))
 
 
 def load(  # noqa: PLR0913
@@ -401,6 +419,7 @@ def to_document(settings: Settings) -> dict[str, Any]:
         "window_state": normalize_dock_layout_state(settings.window_state),
         "window_geometry": normalize_dock_layout_state(settings.window_geometry),
         "dock_hover_open": bool(settings.dock_hover_open),
+        "log_level": normalize_log_level(settings.log_level),
     }
 
 
@@ -432,6 +451,7 @@ __all__ = [
     "CLI_TOOL_POLICIES",
     "CLI_TOOL_POLICY_ALIASES",
     "DEFAULT_DOCK_WIDTHS",
+    "DEFAULT_LOG_LEVEL",
     "DEFAULT_MCP_PORT",
     "DEFAULT_THEME",
     "DEFAULT_TOOLBAR_BUTTON_STYLE",
@@ -441,6 +461,8 @@ __all__ = [
     "FORBIDDEN_PERSISTED_KEYS",
     "HERO_LIMIT",
     "LAST_DIR_KEYS",
+    "LOG_LEVELS",
+    "LOG_LEVEL_ALIASES",
     "MAX_DEFINITION_SOURCES",
     "MAX_PRESETS",
     "MCP_SCOPES",
@@ -478,6 +500,7 @@ __all__ = [
     "normalize_enabled_plugins",
     "normalize_hero",
     "normalize_last_dirs",
+    "normalize_log_level",
     "normalize_path_str",
     "normalize_plugin_dirs",
     "normalize_plugin_settings",
@@ -491,6 +514,7 @@ __all__ = [
     "normalize_ui_scale",
     "normalize_update_channel",
     "normalize_workspace",
+    "read_log_level",
     "save",
     "to_document",
 ]

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import logging
 import subprocess
 import sys
 import tempfile
@@ -11,7 +12,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from nulz import __version__, cli
+from nulz import __version__, cli, logfile, settings
 from nulz.formats import mlvlg
 
 
@@ -149,6 +150,46 @@ class CliParseAndDispatchTest(unittest.TestCase):
         services.check_pcan_driver.assert_called_once_with()
         services.configure_log.assert_not_called()
         launch.assert_not_called()
+
+    def test_run_plan_configures_persisted_log_level_before_launch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            settings_path = root / "settings.json"
+            log_path = root / "logs" / logfile.FILE_NAME
+            settings.save(settings_path, settings.Settings(log_level="debug"))
+            plan = cli.parse_cli(
+                [
+                    "--settings",
+                    str(settings_path),
+                    "--log-file",
+                    str(log_path),
+                ],
+                platform="linux",
+            )
+            assert isinstance(plan, cli.LaunchDashboard)
+
+            services = mock.Mock()
+            launch = mock.Mock(return_value=0)
+            self.assertEqual(cli.run_plan(plan, launch=launch, services=services), 0)
+            services.configure_log.assert_called_once_with(log_path, level="debug")
+            launch.assert_called_once_with(plan)
+
+            # Verify DefaultCliServices applies DEBUG before launch() executes.
+            def _launch_and_log(_plan: cli.LaunchDashboard) -> int:
+                logfile.logger().debug("early startup debug entry")
+                return 0
+
+            try:
+                self.assertEqual(cli.run_plan(plan, launch=_launch_and_log), 0)
+                self.assertEqual(logfile.current_level(), logging.DEBUG)
+                self.assertIn("DEBUG early startup debug entry", log_path.read_text("utf-8"))
+            finally:
+                logfile.set_level(logging.INFO)
+                for log in (logfile.logger(), logfile.flasher_logger()):
+                    for handler in tuple(log.handlers):
+                        log.removeHandler(handler)
+                        handler.close()
+                    log.addHandler(logging.NullHandler())
 
     def test_recovery_plan_recovers_without_calling_gui_launch(self):
         with tempfile.TemporaryDirectory() as directory:

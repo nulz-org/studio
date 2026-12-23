@@ -365,6 +365,7 @@ def _handle_get_dashboard_state(bridge: WorkbenchBridge, args: dict[str, Any]) -
                 "record_trc": ctrl.settings.record_trc,
                 "show_fps_overlay": ctrl.settings.show_fps_overlay,
                 "logs_dir": ctrl.settings.logs_dir,
+                "log_level": ctrl.settings.log_level,
             }
         return base
 

@@ -589,6 +589,28 @@ class FileTest(unittest.TestCase):
             {"ok_flag": True, "nested": {"safe": "yes"}},
         )
 
+    def test_log_level_normalization_round_trip_and_fast_reader(self):
+        self.assertEqual(settings.Settings().log_level, "info")
+        self.assertEqual(settings.normalize_log_level("DEBUG"), "debug")
+        self.assertEqual(settings.normalize_log_level(" warn "), "warning")
+        self.assertEqual(settings.normalize_log_level("Error"), "error")
+        self.assertEqual(settings.normalize_log_level("trace"), "info")
+        self.assertEqual(settings.normalize_log_level(123), "info")
+
+        path = self.directory / "settings.json"
+        self.assertEqual(settings.read_log_level(path), "info")
+        for level in ("debug", "info", "warning", "error"):
+            settings.save(path, settings.Settings(log_level=level))
+            self.assertEqual(settings.read_log_level(path), level)
+            loaded = settings.load(path)
+            self.assertEqual(loaded.log_level, level)
+            self.assertEqual(settings.to_document(loaded)["log_level"], level)
+
+        path.write_text("{broken json", encoding="utf-8")
+        self.assertEqual(settings.read_log_level(path), "info")
+        path.write_text("[]", encoding="utf-8")
+        self.assertEqual(settings.read_log_level(path), "info")
+
 
 if __name__ == "__main__":
     unittest.main()
