@@ -44,10 +44,8 @@ class _ShellDialogsMixin:
         self._transport_interface = res.interface
         self._transport_options = dict(res.transport_options)
         self._channel = res.channel
-        if res.channel_label:
-            if res.provider_id in {"j2534", "sm2"}:
-                self._set_channel_display_label(res.provider_id, res.channel, res.channel_label)
-            self._set_channel_display_label(res.interface, res.channel, res.channel_label)
+        if res.channel_label and res.provider_id in {"j2534", "sm2", "gs_usb"}:
+            self._set_channel_display_label(res.provider_id, res.channel, res.channel_label)
         self._bitrate = res.bitrate
         self._ack = res.ack
         self._demo = res.demo

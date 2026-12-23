@@ -33,8 +33,12 @@ from nulz.transport.external_sensors import (
 )
 from nulz.transport.gs_usb import (
     GsUsbCapability,
+    GsUsbConnection,
     GsUsbFrame,
+    GsUsbTransport,
     NativeGsUsbBus,
+    format_gs_usb_label,
+    resolve_gs_usb_channel_display_name,
 )
 from nulz.transport.isotp import (
     DEFAULT_ISOTP_MAX_PAYLOAD,
@@ -124,6 +128,7 @@ def default_transport_registry() -> TransportRegistry:
     return TransportRegistry(
         (
             PythonCanTransport(),
+            GsUsbTransport(),
             Sm2Transport(),
             J2534Transport(),
             SerialKlineTransport(),
@@ -188,7 +193,9 @@ __all__ = [
     "ExternalSensorSample",
     "ExternalSensorTransport",
     "GsUsbCapability",
+    "GsUsbConnection",
     "GsUsbFrame",
+    "GsUsbTransport",
     "InnovateMtsParser",
     "IsoTpChannel",
     "IsoTpConfig",
@@ -225,12 +232,14 @@ __all__ = [
     "encode_flow_control",
     "encode_single_frame",
     "find_j2534_bridge_x86",
+    "format_gs_usb_label",
     "format_sm2_channel_label",
     "is_transient_pcan_error",
     "parse_flow_control",
     "parse_st_min",
     "read_pe_bitness",
     "reset_pcan_channel",
+    "resolve_gs_usb_channel_display_name",
     "sanitize_external_key",
     "segment_payload",
 ]

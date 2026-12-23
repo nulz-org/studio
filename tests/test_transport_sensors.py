@@ -594,12 +594,23 @@ class ExternalSensorsAndTimelineMergeTests(unittest.TestCase):
             finally:
                 ctrl.close(timeout=2.0)
 
-    def test_python_can_skips_tx_echo_is_rx_false(self) -> None:
-        prov = PythonCanTransport(can_module=_FakeCanModule)
-        with prov.open(
-            TransportConfig(
-                provider_id="python-can", interface="gs_usb", channel="0", listen_only=False
-            )
+    def test_python_can_and_gs_usb_skip_tx_echo_is_rx_false(self) -> None:
+        from nulz.transport import GsUsbTransport
+
+        class _FakeGsBus:
+            def __init__(self, **_kwargs: Any) -> None:
+                self.rx: list[Any] = []
+
+            def recv(self, timeout: float | None = None) -> Any:
+                del timeout
+                return self.rx.pop(0) if self.rx else None
+
+            def shutdown(self) -> None:
+                pass
+
+        gs_prov = GsUsbTransport(bus_factory=_FakeGsBus)
+        with gs_prov.open(
+            TransportConfig(provider_id="gs_usb", interface="can", channel="0", listen_only=False)
         ) as conn:
             echo = _FakeCanModule.Message(
                 arbitration_id=0x7E0, data=b"\x02\x3e\x00\x00\x00\x00\x00\x00"
@@ -609,17 +620,32 @@ class ExternalSensorsAndTimelineMergeTests(unittest.TestCase):
                 arbitration_id=0x7E8, data=b"\x02\x7e\x00\x00\x00\x00\x00\x00"
             )
             reply.is_rx = True
-            conn.bus._rx.extend([echo, reply])
+            conn.bus.rx.extend([echo, reply])
             frame = conn.recv_frame(timeout_s=0.0)
             self.assertIsNotNone(frame)
             assert frame is not None
             self.assertEqual(frame.arbitration_id, 0x7E8)
             self.assertFalse(conn.supports_nonblocking_burst_drain)
+
+        prov = PythonCanTransport(can_module=_FakeCanModule)
         with prov.open(
             TransportConfig(
                 provider_id="python-can", interface="pcan", channel="PCAN_USBBUS1", listen_only=True
             )
         ) as pcan_conn:
+            echo = _FakeCanModule.Message(
+                arbitration_id=0x7E0, data=b"\x02\x3e\x00\x00\x00\x00\x00\x00"
+            )
+            echo.is_rx = False
+            reply = _FakeCanModule.Message(
+                arbitration_id=0x7E8, data=b"\x02\x7e\x00\x00\x00\x00\x00\x00"
+            )
+            reply.is_rx = True
+            pcan_conn.bus._rx.extend([echo, reply])
+            pcan_frame = pcan_conn.recv_frame(timeout_s=0.0)
+            self.assertIsNotNone(pcan_frame)
+            assert pcan_frame is not None
+            self.assertEqual(pcan_frame.arbitration_id, 0x7E8)
             self.assertTrue(pcan_conn.supports_nonblocking_burst_drain)
 
     def test_inbox_external_worker_exited_and_poll_crash_and_rollback(self) -> None:

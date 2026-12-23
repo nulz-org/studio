@@ -67,13 +67,11 @@ def is_kline_mode(provider_id: str, iface: str) -> bool:
 
 def _display_label_for_device(dev: DiscoveredDevice) -> str:
     """Return the user-facing combo label for a discovered adapter."""
-    iface = (dev.interface or "").strip().lower()
     pid = (dev.provider_id or "").strip().lower()
-    if iface == "gs_usb":
+    if pid == "gs_usb":
         raw = str(dev.label or "").strip()
-        prefix = f"{dev.interface}: "
-        if raw.lower().startswith(prefix.lower()):
-            raw = raw[len(prefix) :].strip()
+        if raw.lower().startswith("gs_usb: "):
+            raw = raw[8:].strip()
         if raw:
             return raw
     if pid == "j2534":
@@ -132,7 +130,7 @@ def init_channel_combo(
         dlg.channel_combo.setItemData(idx_init, channel, role=3)
         dlg.channel_combo.setCurrentIndex(idx_init)
         return
-    friendly_ch = channel_label.strip() if (init_iface == "gs_usb" or init_prov == "j2534") else ""
+    friendly_ch = channel_label.strip() if init_prov in {"gs_usb", "j2534"} else ""
     if channel and friendly_ch and friendly_ch != channel:
         lbl_prefix = "J2534" if init_prov == "j2534" else "gs_usb"
         init_dev = DiscoveredDevice(
@@ -287,7 +285,7 @@ def sync_connection_mode_ui(dlg: SettingsDialog) -> None:
     if le is not None:
         if pid == "j2534":
             le.setPlaceholderText(r"e.g. C:\Program Files (x86)\Scanmatik\smj2534.dll")
-        elif pid == "sm2":
+        elif pid in {"sm2", "gs_usb"}:
             le.setPlaceholderText("e.g. 0 or 20:5 (USB bus:addr)")
         elif pid == "serial-kline":
             le.setPlaceholderText("e.g. COM4 or /dev/ttyUSB0")

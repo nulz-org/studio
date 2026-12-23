@@ -639,8 +639,8 @@ class QtWorkbenchDiagnosticsTest(unittest.TestCase):
                     transport_registry=win.plugin_host.transports,
                     protocol_registry=win.plugin_host.protocols,
                     diagnostics_registry=win.plugin_host.diagnostics,
-                    default_transport_provider="python-can",
-                    default_interface="gs_usb",
+                    default_transport_provider="gs_usb",
+                    default_interface="can",
                     default_channel="128:3",
                     default_bitrate=500000,
                     connection_factory=_make_conn,
@@ -732,8 +732,8 @@ class QtWorkbenchDiagnosticsTest(unittest.TestCase):
                     )
                     dlg.session_combo.setCurrentIndex(ecm_idx)
                     dlg.sync_connection_settings(
-                        provider_id="python-can",
-                        interface="gs_usb",
+                        provider_id="gs_usb",
+                        interface="can",
                         channel="128:4",
                         bitrate=500000,
                     )
@@ -860,14 +860,14 @@ class QtWorkbenchDiagnosticsTest(unittest.TestCase):
                         gate.set()
                         dlg_defer.deleteLater()
 
-                    # With empty channel on python-can, CAN targets omit [requires CAN] tag.
+                    # With empty channel on gs_usb, CAN targets omit [requires CAN] tag.
                     dlg_empty = DtcManagerDialog(
                         win.controller,
                         transport_registry=win.plugin_host.transports,
                         protocol_registry=win.plugin_host.protocols,
                         diagnostics_registry=win.plugin_host.diagnostics,
-                        default_transport_provider="python-can",
-                        default_interface="gs_usb",
+                        default_transport_provider="gs_usb",
+                        default_interface="can",
                         default_channel="",
                         default_bitrate=500000,
                         parent=win,

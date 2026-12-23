@@ -154,14 +154,14 @@ class DashboardMainWindow(
             self._transport_provider = getattr(plan, "transport", "python-can") or "python-can"
         self._transport_interface: str = (
             "can"
-            if self._transport_provider in {"j2534", "sm2"}
+            if self._transport_provider in {"j2534", "sm2", "gs_usb"}
             else ("kline" if self._transport_provider == "serial-kline" else "pcan")
         )
         self._transport_options: dict[str, Any] = {}
         self._channel: str = (
             plan.channel
             if (channel_explicit or self._transport_provider == "python-can")
-            else ("0" if self._transport_provider == "sm2" else "")
+            else ("0" if self._transport_provider in {"sm2", "gs_usb"} else "")
         )
         if saved_conn.provider_id and saved_conn.provider_id != self._transport_provider:
             return
@@ -173,13 +173,9 @@ class DashboardMainWindow(
             )
         if not channel_explicit and saved_conn.channel:
             self._channel = saved_conn.channel
-            if saved_conn.channel_label:
-                if self._transport_provider in {"j2534", "sm2"}:
-                    self._set_channel_display_label(
-                        self._transport_provider, self._channel, saved_conn.channel_label
-                    )
+            if saved_conn.channel_label and self._transport_provider in {"j2534", "sm2", "gs_usb"}:
                 self._set_channel_display_label(
-                    self._transport_interface, self._channel, saved_conn.channel_label
+                    self._transport_provider, self._channel, saved_conn.channel_label
                 )
         if not bitrate_explicit and saved_conn.bitrate > 0:
             self._bitrate = int(saved_conn.bitrate)

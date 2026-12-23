@@ -508,6 +508,8 @@ class SettingsDialog(QDialog):
                 self.channel_combo.addItem(friendly, sm2_dev)
                 self.channel_combo.setItemData(0, "0", role=3)
                 self.channel_combo.setCurrentIndex(0)
+            elif pid == "gs_usb":
+                self.channel_combo.setCurrentText("0")
             else:
                 self.channel_combo.setCurrentText("")
         sync_bitrate_options_ui(self)
@@ -587,7 +589,7 @@ class SettingsDialog(QDialog):
         pid = self._selected_provider_id()
         if dev.provider_id != pid:
             return
-        if pid in {"j2534", "sm2"} and self._selected_interface_id():
+        if pid in {"j2534", "sm2", "gs_usb"} and self._selected_interface_id():
             self._sync_connection_mode_ui()
             return
         try:
@@ -643,6 +645,16 @@ class SettingsDialog(QDialog):
         if focus_widget is not None:
             focus_widget.setFocus()
 
+    @staticmethod
+    def _default_channel_for(provider_id: str, interface: str) -> tuple[str, str]:
+        if provider_id == "python-can":
+            return _INTERFACE_DEFAULT_CHANNELS.get(interface, ""), ""
+        if provider_id == "sm2":
+            return "0", format_sm2_channel_label("0")
+        if provider_id == "gs_usb":
+            return "0", ""
+        return "", ""
+
     def _validate_connection_inputs(self) -> tuple[str, str, str, str, int] | None:
         try:
             bitrate = self._parse_bitrate()
@@ -677,11 +689,7 @@ class SettingsDialog(QDialog):
             channel = self.channel_combo.currentText().strip()
             channel_label = format_sm2_channel_label(channel) if provider_id == "sm2" else ""
         if not channel:
-            if provider_id == "python-can":
-                channel = _INTERFACE_DEFAULT_CHANNELS.get(interface, "")
-            elif provider_id == "sm2":
-                channel = "0"
-                channel_label = format_sm2_channel_label(channel)
+            channel, channel_label = self._default_channel_for(provider_id, interface)
             if not channel and not self.demo_check.isChecked():
                 self._show_section_error(
                     self._conn_tab_index,
@@ -748,9 +756,7 @@ class SettingsDialog(QDialog):
                 self.toolbar_style_combo.currentData()
             ),
             dock_hover_open=self.dock_hover_check.isChecked(),
-            channel_label=(
-                channel_label if (interface == "gs_usb" or provider_id in {"j2534", "sm2"}) else ""
-            ),
+            channel_label=(channel_label if provider_id in {"gs_usb", "j2534", "sm2"} else ""),
             transport_options=collect_provider_options(self),
         )
         self._committed = True

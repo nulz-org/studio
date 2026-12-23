@@ -168,7 +168,7 @@ def build_parser(
     parser.add_argument(
         "--transport",
         default=None,
-        help="transport provider ID (e.g. python-can, sm2, j2534, serial-kline)",
+        help="transport provider ID (e.g. python-can, gs_usb, sm2, j2534, serial-kline)",
     )
     parser.add_argument(
         "--protocol",

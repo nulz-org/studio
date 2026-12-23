@@ -820,7 +820,7 @@ class FlashingSubsystemTests(unittest.TestCase):
         self.assertIsNotNone(host.flash_providers.get(UDS_FLASH_PROVIDER_ID))
         self.assertEqual(
             provider_capabilities(UdsFlashProvider()).supported_transports,
-            ("j2534", "sm2", "python-can"),
+            ("j2534", "sm2", "gs_usb", "python-can"),
         )
 
         # Size chosen so 4-byte chunks produce 260 0x36 transfers (0xFE->0xFF->0x00->0x01).

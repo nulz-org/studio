@@ -369,9 +369,10 @@ def test_flash_dialog_post_write_baseline_labels_settings_gs_usb_and_flasher_log
     dlg = FlashDialog(
         reg,
         connection_factory=lambda _prov: object(),
+        default_transport_provider="gs_usb",
         default_channel="128:5",
         default_channel_label="canable F072 gs_usb (128:5)",
-        default_interface="gs_usb",
+        default_interface="can",
     )
     try:
         dlg.select_provider(CAPABLE_PROVIDER_ID)
@@ -419,15 +420,15 @@ def test_flash_dialog_post_write_baseline_labels_settings_gs_usb_and_flasher_log
 
         # 5. SettingsDialog shows friendly gs_usb label while committing technical channel "128:5".
         class _FakeGsUsbProvider(TransportProvider):
-            provider_id = "python-can"
-            display_name = "python-can"
-            capabilities = TransportCapabilities(can_frames=True)
+            provider_id = "gs_usb"
+            display_name = "gs_usb / candleLight (Native USB)"
+            capabilities = TransportCapabilities(can_frames=True, isotp_native=True)
 
             def live_can_interfaces(self):
-                return ("pcan", "gs_usb")
+                return ("can",)
 
             def supported_interfaces(self):
-                return ("pcan", "gs_usb")
+                return ("can",)
 
             def is_available(self):
                 return (True, "ok")
@@ -435,8 +436,8 @@ def test_flash_dialog_post_write_baseline_labels_settings_gs_usb_and_flasher_log
             def discover(self):
                 return [
                     DiscoveredDevice(
-                        provider_id="python-can",
-                        interface="gs_usb",
+                        provider_id="gs_usb",
+                        interface="can",
                         channel="128:5",
                         label="gs_usb: canable F072 gs_usb (128:5)",
                         protocol_hint="can",
@@ -456,8 +457,8 @@ def test_flash_dialog_post_write_baseline_labels_settings_gs_usb_and_flasher_log
             ack=True,
             demo=False,
             record_trc=False,
-            provider_id="python-can",
-            interface="gs_usb",
+            provider_id="gs_usb",
+            interface="can",
             transport_registry=treg,
         )
         try:

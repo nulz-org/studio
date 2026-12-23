@@ -138,6 +138,16 @@ def _build_transport_config(
                 session_opts if (tid == "sm2" and tid == dlg._transport_provider) else {}  # noqa: SLF001
             ),
         )
+    if tid == "gs_usb":
+        return TransportConfig(
+            provider_id="gs_usb",
+            channel=ch,
+            interface="can",
+            protocol="can",
+            bitrate=can_bitrate,
+            listen_only=False,
+            options=(session_opts if tid == dlg._transport_provider else {}),  # noqa: SLF001
+        )
     iface = dlg._transport_interface if tid == dlg._transport_provider else ""  # noqa: SLF001
     if tid == "python-can":
         ch_u = ch.upper()

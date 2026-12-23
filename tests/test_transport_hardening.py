@@ -21,6 +21,7 @@ from nulz.transport import (
     J2534_PROTOCOL_CAN,
     J2534_TX_INDICATION,
     PASSTHRU_MSG,
+    GsUsbTransport,
     IsoTpChannel,
     IsoTpConfig,
     IsoTpReceiver,
@@ -44,17 +45,13 @@ class TransportHardeningTests(unittest.TestCase):
 
         from nulz.protocols.base import IsoTpRequestClient
 
-        # 1. Injected can_module must NOT touch host pyusb discovery or patch global libusb1.
-        with (
-            mock.patch("nulz.transport.python_can.ensure_pyusb_libusb_backend") as mock_ensure,
-            mock.patch("nulz.transport.gs_usb.find_gs_usb_devices") as mock_find,
-        ):
+        # 1. PythonCanTransport must NOT touch host pyusb gs_usb discovery.
+        with mock.patch("nulz.transport.gs_usb.find_gs_usb_devices") as mock_find:
             prov = PythonCanTransport(can_module=_FakeCanModule)
             prov.discover()
-        mock_ensure.assert_not_called()
         mock_find.assert_not_called()
 
-        # 2. Live native discovery (can_module=None) bounds default_timeout and disposes handles.
+        # 2. GsUsbTransport discovery bounds default_timeout and disposes handles.
         class _FakeUsbDev:
             def __init__(self) -> None:
                 self.bus = 128
@@ -70,36 +67,44 @@ class TransportHardeningTests(unittest.TestCase):
         fake_dev = _FakeUsbDev()
         disposed: list[object] = []
 
-        class _FakeEmptyCan:
-            @staticmethod
-            def detect_available_configs(interfaces=None):
-                return []
-
         fake_usb_util = types.SimpleNamespace(dispose_resources=disposed.append)
         fake_usb_mod = types.SimpleNamespace(util=fake_usb_util)
         with (
             mock.patch.dict(
                 "sys.modules",
-                {"can": _FakeEmptyCan, "usb": fake_usb_mod, "usb.util": fake_usb_util},
+                {"usb": fake_usb_mod, "usb.util": fake_usb_util},
             ),
-            mock.patch("nulz.transport.python_can.ensure_pyusb_libusb_backend", return_value=True),
             mock.patch("nulz.transport.gs_usb.find_gs_usb_devices", return_value=[fake_dev]),
         ):
-            found = PythonCanTransport().discover()
-        gs_devs = [d for d in found if d.interface == "gs_usb"]
-        self.assertEqual(len(gs_devs), 1)
-        self.assertEqual(gs_devs[0].channel, "128:5")
-        self.assertIn("canable F072 gs_usb", gs_devs[0].label)
+            found = GsUsbTransport().discover()
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0].provider_id, "gs_usb")
+        self.assertEqual(found[0].interface, "can")
+        self.assertEqual(found[0].channel, "128:5")
+        self.assertIn("canable F072 gs_usb", found[0].label)
         self.assertEqual(fake_dev.seen_timeout, 200)
         self.assertEqual(fake_dev.default_timeout, 1000)
         self.assertEqual(disposed, [fake_dev])
 
         # 3. IsoTpRequestClient skips 0.0s drain_rx() on gs_usb (no nonblocking burst drain).
-        prov_inj = PythonCanTransport(can_module=_FakeCanModule)
-        with prov_inj.open(
-            TransportConfig(
-                provider_id="python-can", interface="gs_usb", channel="0", listen_only=False
-            )
+        class _FakeNativeBus:
+            def __init__(self, **_kwargs: Any) -> None:
+                self.rx: list[Any] = []
+                self.tx: list[tuple[int, bytes]] = []
+
+            def send_frame(self, can_id: int, data: bytes, **_kwargs: Any) -> None:
+                self.tx.append((can_id, bytes(data)))
+
+            def recv(self, timeout: float | None = None) -> Any:
+                del timeout
+                return self.rx.pop(0) if self.rx else None
+
+            def shutdown(self) -> None:
+                pass
+
+        gs_prov = GsUsbTransport(bus_factory=_FakeNativeBus)
+        with gs_prov.open(
+            TransportConfig(provider_id="gs_usb", interface="can", channel="0", listen_only=False)
         ) as gs_conn:
             recv_timeouts: list[float] = []
             orig_recv = gs_conn.recv_frame
@@ -113,7 +118,7 @@ class TransportHardeningTests(unittest.TestCase):
                 arbitration_id=0x7E8, data=b"\x02\x7e\x00\x00\x00\x00\x00\x00"
             )
             reply.is_rx = True
-            gs_conn.bus._rx.append(reply)
+            gs_conn.bus.rx.append(reply)
             client = IsoTpRequestClient(gs_conn, tx_id=0x7E0, rx_id=0x7E8)
             resp = client.request(b"\x3e\x00", timeout_s=0.5)
             self.assertEqual(resp, b"\x7e\x00")
