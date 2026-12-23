@@ -69,11 +69,10 @@ def _transport_kind_for(provider_id: str, interface: str) -> str:
     iface = (interface or "").strip().lower()
     if pid == "serial-kline" or iface in ("kline", "iso9141", "iso14230"):
         return "kline"
-    if pid in ("python-can", "j2534", "sm2") or iface in (
+    if pid in ("python-can", "gs_usb", "j2534", "sm2") or iface in (
         "can",
         "iso15765",
         "pcan",
-        "gs_usb",
         "socketcan",
         "slcan",
         "kvaser",

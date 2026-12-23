@@ -381,7 +381,7 @@ class PythonCanTransportTests(unittest.TestCase):
         self.assertTrue(avail)
         self.assertIn("socketcan", prov.supported_interfaces())
         self.assertIn("slcan", prov.supported_interfaces())
-        self.assertIn("gs_usb", prov.supported_interfaces())
+        self.assertNotIn("gs_usb", prov.supported_interfaces())
         self.assertIn("kvaser", prov.supported_interfaces())
         self.assertIn("vector", prov.supported_interfaces())
         self.assertIn("virtual", prov.supported_interfaces())
@@ -390,13 +390,12 @@ class PythonCanTransportTests(unittest.TestCase):
         self.assertFalse(any(d.interface == "pcan" for d in discovered))
         self.assertTrue(any(d.interface == "virtual" and d.channel == "vcan0" for d in discovered))
 
-        # Verify listen_only & backend kwargs across PCAN, Kvaser, slcan, Vector, gs_usb, socketcan.
+        # Verify listen_only & backend kwargs across PCAN, Kvaser, slcan, Vector, socketcan.
         self.assertTrue(prov.supports_hardware_listen_only("pcan"))
         self.assertTrue(prov.supports_hardware_listen_only("kvaser"))
         self.assertTrue(prov.supports_hardware_listen_only("slcan"))
         self.assertTrue(prov.supports_hardware_listen_only("vector"))
         self.assertFalse(prov.supports_hardware_listen_only("socketcan"))
-        self.assertFalse(prov.supports_hardware_listen_only("gs_usb"))
 
         with prov.open(
             TransportConfig(
@@ -439,11 +438,6 @@ class PythonCanTransportTests(unittest.TestCase):
             )
         ) as vec_conn:
             self.assertTrue(vec_conn.bus.kwargs.get("listen_only"))
-        with prov.open(
-            TransportConfig(provider_id="python-can", interface="gs_usb", channel="2:5")
-        ) as gs_conn:
-            self.assertEqual(gs_conn.bus.kwargs.get("bus"), 2)
-            self.assertEqual(gs_conn.bus.kwargs.get("address"), 5)
         with prov.open(
             TransportConfig(
                 provider_id="python-can", interface="socketcan", channel="can0", listen_only=True

@@ -1,8 +1,8 @@
 """Generic SAE J2534 / ISO 14229-1 UDS (0x27/0x34/0x36/0x37) FlashProvider plugin.
 
 Provides a reusable, fail-closed UDS flashing foundation over any
-``TransportConnection`` (J2534 PassThru ``ISO15765``/``CAN``, ``python-can``, or
-loopback test transports) via ``IsoTpRequestClient``.
+``TransportConnection`` (J2534 PassThru ``ISO15765``/``CAN``, ``gs_usb``,
+``sm2``, ``python-can``, or loopback test transports) via ``IsoTpRequestClient``.
 """
 
 from __future__ import annotations
@@ -150,7 +150,7 @@ class UdsFlashProvider:
             supports_recovery=True,
             write_hardware_qualified=bool(self.config.hardware_qualified),
             read_only_default=True,
-            supported_transports=("j2534", "sm2", "python-can"),
+            supported_transports=("j2534", "sm2", "gs_usb", "python-can"),
             expected_rom_sizes=(self.config.rom_size,) if self.config.rom_size > 0 else (),
             block_size=self.config.block_size,
             notes=(
@@ -330,6 +330,9 @@ class UdsFlashProvider:
         _encode_addr_len(self.config.read_alfid, base + total - 1, 1)
 
         client = self._client(connection)
+        hw_max = client.hardware_isotp_max_pdu_size
+        if hw_max is not None:
+            chunk_sz = max(1, min(chunk_sz, hw_max - 1))
         self._enter_session(client, 0x03)
         self._security_unlock(client)
 
@@ -416,10 +419,16 @@ class UdsFlashProvider:
             raise ProtocolError(
                 f"UDS 0x74 RequestDownload reported invalid maxNumberOfBlockLength={ecu_max}"
             )
+        hw_max = client.hardware_isotp_max_pdu_size
+        max_isotp_data = (
+            min(UDS_ISOTP_MAX_TRANSFER_DATA, hw_max - 2)
+            if hw_max is not None
+            else UDS_ISOTP_MAX_TRANSFER_DATA
+        )
         max_block = min(
             int(self.config.transfer_chunk_size),
             ecu_max - 2,
-            UDS_ISOTP_MAX_TRANSFER_DATA,
+            max_isotp_data,
         )
         if max_block <= 0:
             raise ProtocolError(

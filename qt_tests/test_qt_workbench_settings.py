@@ -136,19 +136,19 @@ class QtWorkbenchSettingsAndUpdateTest(unittest.TestCase):
                 self.assertEqual(dlg.channel_combo.currentText(), "")
                 self.assertEqual(dlg.channel_combo.count(), 0)
 
-                # Regression: selecting a discovered PCAN_USBBUS2 while on gs_usb must NOT clobber
+                # Regression: selecting a discovered PCAN_USBBUS2 while on kvaser must NOT clobber
                 # the channel back to PCAN_USBBUS1 via _on_interface_changed().
-                dlg.interface_combo.setCurrentText("gs_usb")
+                dlg.interface_combo.setCurrentText("kvaser")
                 self.assertEqual(dlg.channel_combo.currentText(), "0")
                 dlg.channel_combo.blockSignals(True)
                 dlg.channel_combo.clear()
                 dlg.channel_combo.addItem(
-                    "128:5",
+                    "1",
                     DiscoveredDevice(
                         provider_id="python-can",
-                        interface="gs_usb",
-                        channel="128:5",
-                        label="gs_usb: canable (128:5)",
+                        interface="kvaser",
+                        channel="1",
+                        label="kvaser: 1",
                         protocol_hint="can",
                     ),
                 )
@@ -168,8 +168,8 @@ class QtWorkbenchSettingsAndUpdateTest(unittest.TestCase):
                 self.assertEqual(dlg.interface_combo.currentText(), "pcan")
                 self.assertEqual(dlg.channel_combo.currentText(), "PCAN_USBBUS2")
                 dlg.channel_combo.setCurrentIndex(0)
-                self.assertEqual(dlg.interface_combo.currentText(), "gs_usb")
-                self.assertEqual(dlg.channel_combo.currentText(), "128:5")
+                self.assertEqual(dlg.interface_combo.currentText(), "kvaser")
+                self.assertEqual(dlg.channel_combo.currentText(), "1")
                 dlg.interface_combo.setCurrentText("pcan")
                 self.assertEqual(dlg.channel_combo.currentText(), "PCAN_USBBUS1")
 
@@ -1039,8 +1039,8 @@ class QtWorkbenchSettingsAndUpdateTest(unittest.TestCase):
                 settings_path,
                 settings.Settings(
                     connection=settings.ConnectionSettings(
-                        provider_id="python-can",
-                        interface="gs_usb",
+                        provider_id="gs_usb",
+                        interface="can",
                         channel="128:3",
                         channel_label="canable (128:3)",
                         bitrate=500000,
@@ -1055,11 +1055,17 @@ class QtWorkbenchSettingsAndUpdateTest(unittest.TestCase):
             self.assertFalse(plan_default.channel_explicit)
             win = DashboardMainWindow(plan_default)
             try:
-                self.assertEqual(win._transport_provider, "python-can")
-                self.assertEqual(win._transport_interface, "gs_usb")
+                self.assertEqual(win._transport_provider, "gs_usb")
+                self.assertEqual(win._transport_interface, "can")
                 self.assertEqual(win._channel, "128:3")
                 self.assertEqual(win._cached_channel_display_label(), "canable (128:3)")
                 self.assertEqual(win._bitrate, 500000)
+
+                # Regression: channel labels are keyed by provider_id, never shared interface="can",
+                # so switching between gs_usb and sm2 never leaks another provider's label.
+                self.assertNotIn(("can", "128:3"), win._channel_display_labels)
+                win._transport_provider = "sm2"
+                self.assertEqual(win._cached_channel_display_label(), "")
             finally:
                 win.shutdown()
                 win.deleteLater()

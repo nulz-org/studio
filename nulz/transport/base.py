@@ -102,9 +102,24 @@ class TransportConnection(ABC):
     supports_non_intrusive_vbatt: bool = False
 
     @property
+    def supports_nonblocking_burst_drain(self) -> bool:
+        """Return True when ``recv_frame(timeout_s=0.0)`` can safely drain bursts."""
+        return True
+
+    @property
     def hardware_isotp_max_pdu_size(self) -> int | None:
         """Return max hardware ISO-TP PDU size in bytes when supported by the adapter."""
         return None
+
+    @property
+    def prefers_atomic_isotp_request(self) -> bool:
+        """Return True when hardware ISO-TP should use atomic ``request_isotp()`` calls."""
+        return False
+
+    @property
+    def handles_nrc78_in_atomic_request(self) -> bool:
+        """Return True when atomic ``request_isotp()`` loops over NRC 0x78 internally."""
+        return False
 
     def __init__(self, config: TransportConfig) -> None:
         self.config = config

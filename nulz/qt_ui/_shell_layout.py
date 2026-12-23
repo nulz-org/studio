@@ -44,60 +44,44 @@ class _ShellLayoutMixin:
     """UI construction, dock layout save/restore, menubar wiring, and window shortcuts."""
 
     def _set_channel_display_label(
-        self: DashboardMainWindow, interface: str, channel: str, label: str
+        self: DashboardMainWindow, provider_id: str, channel: str, label: str
     ) -> None:
-        iface = (interface or "").strip().lower()
+        pid = (provider_id or "").strip().lower()
         ch = (channel or "").strip()
         lbl = (label or "").strip()
-        if iface and ch and lbl:
-            self._channel_display_labels[(iface, ch)] = lbl
+        if pid and ch and lbl:
+            self._channel_display_labels[(pid, ch)] = lbl
 
     def _cached_channel_display_label(self: DashboardMainWindow) -> str:
         ch = (self._channel or "").strip()
         if not ch:
             return ""
         pid = (self._transport_provider or "").strip().lower()
-        iface = (self._transport_interface or "").strip().lower()
-        if pid in {"j2534", "sm2"}:
-            return (
-                self._channel_display_labels.get((pid, ch))
-                or self._channel_display_labels.get((iface, ch))
-                or ""
-            )
-        if iface == "gs_usb":
-            return self._channel_display_labels.get((iface, ch)) or ""
+        if pid in {"j2534", "sm2", "gs_usb"}:
+            return self._channel_display_labels.get((pid, ch)) or ""
         return ""
 
     def _format_channel_display(self: DashboardMainWindow) -> str:
         ch = (self._channel or "").strip()
-        if not ch:
-            return ch
         pid = (self._transport_provider or "").strip().lower()
-        iface = (self._transport_interface or "").strip().lower()
-        if pid in {"j2534", "sm2"}:
-            cached = self._cached_channel_display_label()
-            if cached:
-                return cached
-            if pid == "sm2":
-                from nulz.transport.sm2_defs import format_sm2_channel_label  # noqa: PLC0415
-
-                fallback = format_sm2_channel_label(ch)
-            else:
-                fallback = (
-                    ch.replace("\\", "/").rsplit("/", 1)[-1] if ch.lower().endswith(".dll") else ch
-                )
-            return fallback
-        if iface != "gs_usb" or self._demo or self.plan.smoke_test:
+        if not ch or pid not in {"j2534", "sm2", "gs_usb"}:
             return ch
-        key = (iface, ch)
-        cached = self._channel_display_labels.get(key)
-        if cached is not None:
+        cached = self._cached_channel_display_label()
+        if cached:
             return cached
-        from nulz.transport.python_can import resolve_channel_display_name  # noqa: PLC0415
+        if pid == "sm2":
+            from nulz.transport.sm2_defs import format_sm2_channel_label  # noqa: PLC0415
 
-        resolved = resolve_channel_display_name(iface, ch)
-        self._channel_display_labels[key] = resolved
-        return resolved
+            return format_sm2_channel_label(ch)
+        if pid == "gs_usb":
+            if self._demo or self.plan.smoke_test:
+                return ch
+            from nulz.transport.gs_usb import resolve_gs_usb_channel_display_name  # noqa: PLC0415
+
+            resolved = resolve_gs_usb_channel_display_name(ch)
+            self._channel_display_labels[(pid, ch)] = resolved
+            return resolved
+        return ch.replace("\\", "/").rsplit("/", 1)[-1] if ch.lower().endswith(".dll") else ch
 
     def _make_vdivider(self: DashboardMainWindow) -> QFrame:
         div = QFrame(self)

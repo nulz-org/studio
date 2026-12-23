@@ -48,7 +48,6 @@ _DEFAULT_PYTHON_CAN_CHANNELS: dict[str, str] = {
     "pcan": "PCAN_USBBUS1",
     "socketcan": "can0",
     "virtual": "vcan0",
-    "gs_usb": "0",
     "kvaser": "0",
     "vector": "0",
 }
@@ -181,7 +180,7 @@ def _validate_connect_params(
     ch = raw_channel
     if not ch and norm_prov == "python-can":
         ch = _DEFAULT_PYTHON_CAN_CHANNELS.get(norm_iface, "")
-    elif not ch and norm_prov == "sm2":
+    elif not ch and norm_prov in {"sm2", "gs_usb"}:
         ch = "0"
     if not ch:
         raise McpToolError(f"{action} requires a non-empty 'channel' for {norm_prov}/{norm_iface}")

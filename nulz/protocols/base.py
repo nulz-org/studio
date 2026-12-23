@@ -261,12 +261,9 @@ class IsoTpRequestClient:
         self._lock = threading.RLock()
         self._hw_fc_installed: set[tuple[int, int, bool]] = set()
         self._hw_rx_dirty: bool = True
-        if use_hardware_isotp is None:
-            proto = (getattr(connection.config, "protocol", "") or "").strip().lower()
-            iface = (getattr(connection.config, "interface", "") or "").strip().lower()
-            self.use_hardware_isotp = proto == "iso15765" or iface == "iso15765"
-        else:
-            self.use_hardware_isotp = bool(use_hardware_isotp)
+        self._use_hardware_isotp_override: bool | None = (
+            None if use_hardware_isotp is None else bool(use_hardware_isotp)
+        )
 
         self._channel = IsoTpChannel(
             IsoTpConfig(
@@ -309,12 +306,28 @@ class IsoTpRequestClient:
             self._hw_rx_dirty = True
 
     @property
+    def use_hardware_isotp(self) -> bool:
+        """Return True when ISO-TP framing is delegated to the transport's native ISO-TP."""
+        if self._use_hardware_isotp_override is not None:
+            return self._use_hardware_isotp_override
+        proto = (getattr(self.connection.config, "protocol", "") or "").strip().lower()
+        iface = (getattr(self.connection.config, "interface", "") or "").strip().lower()
+        if proto == "iso15765" or iface == "iso15765":
+            return True
+        hw_max = getattr(self.connection, "hardware_isotp_max_pdu_size", None)
+        return isinstance(hw_max, int) and not isinstance(hw_max, bool) and hw_max >= 8
+
+    @use_hardware_isotp.setter
+    def use_hardware_isotp(self, value: bool) -> None:
+        self._use_hardware_isotp_override = bool(value)
+
+    @property
     def hardware_isotp_max_pdu_size(self) -> int | None:
         """Return the transport's hardware ISO-TP max PDU size when active."""
         if not self.use_hardware_isotp:
             return None
         val = getattr(self.connection, "hardware_isotp_max_pdu_size", None)
-        return val if isinstance(val, int) and val >= 8 else None
+        return val if isinstance(val, int) and not isinstance(val, bool) and val >= 8 else None
 
     @contextlib.contextmanager
     def bulk_transfer_session(self) -> Generator[None]:
@@ -413,6 +426,10 @@ class IsoTpRequestClient:
         if not (
             self.use_hardware_isotp
             and bool(getattr(self.connection, "prefers_atomic_isotp_request", False))
+        ):
+            return None
+        if not handle_nrc78 and bool(
+            getattr(self.connection, "handles_nrc78_in_atomic_request", False)
         ):
             return None
         req_isotp_fn = getattr(self.connection, "request_isotp", None)

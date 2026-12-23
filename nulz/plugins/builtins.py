@@ -22,6 +22,7 @@ from nulz.protocols.uds import UdsProtocol
 from nulz.rom.providers import NativeJsonProvider
 from nulz.rom.romraider_xml import RomRaiderXmlProvider
 from nulz.transport.external_sensors import ExternalSensorTransport
+from nulz.transport.gs_usb import GsUsbTransport
 from nulz.transport.j2534 import J2534Transport
 from nulz.transport.python_can import PythonCanTransport
 from nulz.transport.serial_kline import SerialKlineTransport
@@ -50,6 +51,7 @@ class BuiltinCorePlugin:
     def register_core(self, ctx: PluginContext) -> None:
         for transport in (
             PythonCanTransport(),
+            GsUsbTransport(),
             Sm2Transport(),
             J2534Transport(),
             SerialKlineTransport(),
