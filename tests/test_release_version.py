@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
+from nulz import _updater_types
 from nulz import version as nulz_version
-from nulz._updater_types import parse_semver
+from nulz.plugins import catalog_net
+from nulz.version import SemVer, parse_semver
 from scripts import release_version
 
 
@@ -253,6 +257,64 @@ class ReleaseVersionScriptTest(unittest.TestCase):
             self.assertIn("version=1.0.0-rc.11\n", out_text)
             self.assertIn("tag=v1.0.0-rc.11\n", out_text)
             self.assertIn("prerelease=true\n", out_text)
+
+    def test_release_version_cli_is_stdlib_only(self) -> None:
+        self.assertIs(_updater_types.SemVer, SemVer)
+        self.assertIs(_updater_types.parse_semver, parse_semver)
+        self.assertIs(catalog_net.SemVer, SemVer)
+        self.assertIs(catalog_net.parse_semver, parse_semver)
+
+        repo_root = Path(release_version.__file__).resolve().parents[1]
+        # Every module executed under `uv run --no-project` in .github/workflows/release.yml
+        # must import cleanly with stdlib only (no third-party site-packages).
+        probe = (
+            "import importlib.util, sys; "
+            f"sys.path.insert(0, {str(repo_root)!r}); "
+            "assert importlib.util.find_spec('nulz_telemetry') is None, "
+            "'site-packages unexpectedly visible under -I -S'; "
+            "import nulz, nulz.version, nulz.package_locks, nulz.package_macos, "
+            "nulz.package_windows, scripts.release_version, scripts.release_notes; "
+            "assert nulz.PRODUCT_SLUG and nulz.PRODUCT_NAME"
+        )
+        import_check = subprocess.run(
+            [sys.executable, "-I", "-S", "-c", probe],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(import_check.returncode, 0, msg=import_check.stderr)
+
+        script = Path(release_version.__file__).resolve()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _init_git_repo(root)
+            _create_tag(root, "v1.0.0-rc.5")
+            sha = _commit_file(root, "change.txt", "x\n")
+
+            completed = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-S",
+                    str(script),
+                    "resolve",
+                    "--bump",
+                    "rc",
+                    "--head-sha",
+                    sha,
+                    "--repo-root",
+                    str(root),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(completed.returncode, 0, msg=completed.stderr)
+            payload = json.loads(completed.stdout)
+            self.assertEqual(
+                payload,
+                {"version": "1.0.0-rc.6", "tag": "v1.0.0-rc.6", "prerelease": True},
+            )
 
 
 if __name__ == "__main__":

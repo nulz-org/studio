@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from nulz._updater_types import SemVer, parse_semver  # noqa: E402
+from nulz.version import SemVer, parse_semver  # noqa: E402
 
 if TYPE_CHECKING:
     from collections.abc import Sequence

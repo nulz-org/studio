@@ -11,9 +11,10 @@ import ssl
 import urllib.parse
 import urllib.request
 from contextlib import suppress
-from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any, Literal
+
+from nulz.version import SemVer, parse_semver
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -45,11 +46,6 @@ DOWNLOAD_CHUNK_BYTES = 64 * 1024
 MAX_REDIRECTS = 5
 
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
-_SEMVER_RE = re.compile(
-    r"^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
-    r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
-    r"(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$"
-)
 _SHA256_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})[ \t]+\*?(.+?)[ \t]*$")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
@@ -58,112 +54,6 @@ UpdateStatus = Literal["up_to_date", "update_available", "error"]
 
 class PluginCatalogError(RuntimeError):
     """Raised on plugin catalog validation, download, checksum, or install failure."""
-
-
-def _compare_prerelease_ident(left: str, right: str) -> int:
-    left_num = left.isdigit()
-    right_num = right.isdigit()
-    if left_num and right_num:
-        li, ri = int(left), int(right)
-        return -1 if li < ri else (1 if li > ri else 0)
-    if left_num != right_num:
-        return -1 if left_num else 1
-    return -1 if left < right else (1 if left > right else 0)
-
-
-def _compare_semver(left: SemVer, right: SemVer) -> int:
-    l_core = (left.major, left.minor, left.patch)
-    r_core = (right.major, right.minor, right.patch)
-    if l_core != r_core:
-        return -1 if l_core < r_core else 1
-    if left.prerelease == right.prerelease:
-        return 0
-    if not left.prerelease or not right.prerelease:
-        return 1 if not left.prerelease else -1
-    for l_id, r_id in zip(left.prerelease, right.prerelease, strict=False):
-        cmp_val = _compare_prerelease_ident(l_id, r_id)
-        if cmp_val != 0:
-            return cmp_val
-    return -1 if len(left.prerelease) < len(right.prerelease) else 1
-
-
-@dataclass(frozen=True)
-class SemVer:
-    """Strict SemVer 2.0.0 version representation with total ordering."""
-
-    major: int
-    minor: int
-    patch: int
-    prerelease: tuple[str, ...] = ()
-    build: str = ""
-
-    @property
-    def canonical(self) -> str:
-        base = f"{self.major}.{self.minor}.{self.patch}"
-        if self.prerelease:
-            return f"{base}-{'.'.join(self.prerelease)}"
-        return base
-
-    def __str__(self) -> str:
-        return self.canonical
-
-    def __eq__(self, other: object) -> bool:
-        if not isinstance(other, SemVer):
-            return NotImplemented
-        return _compare_semver(self, other) == 0
-
-    def __lt__(self, other: object) -> bool:
-        if not isinstance(other, SemVer):
-            return NotImplemented
-        return _compare_semver(self, other) < 0
-
-    def __le__(self, other: object) -> bool:
-        if not isinstance(other, SemVer):
-            return NotImplemented
-        return _compare_semver(self, other) <= 0
-
-    def __gt__(self, other: object) -> bool:
-        if not isinstance(other, SemVer):
-            return NotImplemented
-        return _compare_semver(self, other) > 0
-
-    def __ge__(self, other: object) -> bool:
-        if not isinstance(other, SemVer):
-            return NotImplemented
-        return _compare_semver(self, other) >= 0
-
-    def __hash__(self) -> int:
-        return hash((self.major, self.minor, self.patch, self.prerelease))
-
-
-def parse_semver(raw: str) -> SemVer:
-    """Parse a SemVer 2.0.0 version string (with optional leading ``v``)."""
-    if not isinstance(raw, str):
-        raise ValueError(f"version must be a string, got {type(raw).__name__}")
-    cleaned = raw.strip()
-    match = _SEMVER_RE.fullmatch(cleaned)
-    if match is None:
-        raise ValueError(f"invalid SemVer version: {raw!r}")
-    g4 = match.group(4)
-    pre_raw = g4 if isinstance(g4, str) else ""
-    pre_parts: tuple[str, ...] = ()
-    if pre_raw:
-        parts = tuple(pre_raw.split("."))
-        for ident in parts:
-            if ident.isdigit() and len(ident) > 1 and ident.startswith("0"):
-                raise ValueError(
-                    f"invalid SemVer prerelease numeric identifier with leading zero: {raw!r}"
-                )
-        pre_parts = parts
-    g5 = match.group(5)
-    build_str = g5 if isinstance(g5, str) else ""
-    return SemVer(
-        major=int(match.group(1)),
-        minor=int(match.group(2)),
-        patch=int(match.group(3)),
-        prerelease=pre_parts,
-        build=build_str,
-    )
 
 
 def _validate_github_repo(repo: str) -> str:

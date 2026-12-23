@@ -18,6 +18,7 @@ import re
 import shutil
 import subprocess
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 DEFAULT_DEV_VERSION = "0.0.0"
@@ -40,20 +41,109 @@ _GIT_REPO_ENV_VARS = frozenset(
 )
 
 
+@dataclass(frozen=True)
+class SemVer:
+    """Strict SemVer 2.0.0 version representation with total ordering."""
+
+    major: int
+    minor: int
+    patch: int
+    prerelease: tuple[str, ...] = ()
+    build: str = ""
+
+    @property
+    def is_prerelease(self) -> bool:
+        return bool(self.prerelease)
+
+    @property
+    def canonical(self) -> str:
+        base = f"{self.major}.{self.minor}.{self.patch}"
+        if self.prerelease:
+            return f"{base}-{'.'.join(self.prerelease)}"
+        return base
+
+    def __str__(self) -> str:
+        return self.canonical
+
+    def _cmp_key(self) -> tuple[int, int, int, int, tuple[tuple[int, int, str], ...]]:
+        # SemVer 2.0.0 section 11: stable release has higher precedence than any pre-release;
+        # numeric identifiers have lower precedence than non-numeric identifiers.
+        if not self.prerelease:
+            return (self.major, self.minor, self.patch, 1, ())
+        pre_key: list[tuple[int, int, str]] = []
+        for ident in self.prerelease:
+            if ident.isdigit():
+                pre_key.append((0, int(ident), ""))
+            else:
+                pre_key.append((1, 0, ident))
+        return (self.major, self.minor, self.patch, 0, tuple(pre_key))
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, SemVer):
+            return NotImplemented
+        return self._cmp_key() == other._cmp_key()
+
+    def __lt__(self, other: object) -> bool:
+        if not isinstance(other, SemVer):
+            return NotImplemented
+        return self._cmp_key() < other._cmp_key()
+
+    def __le__(self, other: object) -> bool:
+        if not isinstance(other, SemVer):
+            return NotImplemented
+        return self._cmp_key() <= other._cmp_key()
+
+    def __gt__(self, other: object) -> bool:
+        if not isinstance(other, SemVer):
+            return NotImplemented
+        return self._cmp_key() > other._cmp_key()
+
+    def __ge__(self, other: object) -> bool:
+        if not isinstance(other, SemVer):
+            return NotImplemented
+        return self._cmp_key() >= other._cmp_key()
+
+    def __hash__(self) -> int:
+        return hash(self._cmp_key())
+
+
+def parse_semver(raw: str) -> SemVer:
+    """Parse a SemVer 2.0.0 string (with optional leading ``v``)."""
+    if not isinstance(raw, str):
+        raise ValueError(f"version must be a string, got {type(raw).__name__}")
+    cleaned = raw.strip().removeprefix("v")
+    match = SEMVER_RE.fullmatch(cleaned)
+    if match is None:
+        raise ValueError(f"invalid SemVer version: {raw!r}")
+    major = int(match.group(1))
+    minor = int(match.group(2))
+    patch = int(match.group(3))
+    pre_raw = match.group(4) or ""
+    build = match.group(5) or ""
+    pre_parts: tuple[str, ...] = ()
+    if pre_raw:
+        parts = tuple(str(seg) for seg in pre_raw.split("."))
+        for ident in parts:
+            if ident.isdigit() and len(ident) > 1 and ident.startswith("0"):
+                raise ValueError(
+                    f"invalid SemVer prerelease numeric identifier with leading zero: {raw!r}"
+                )
+        pre_parts = parts
+    return SemVer(major=major, minor=minor, patch=patch, prerelease=pre_parts, build=build)
+
+
 def normalize_semver(raw: str) -> str | None:
     """Return a validated SemVer 2.0.0 string (stripping one leading 'v'), or None."""
     cleaned = raw.strip()
     if len(cleaned) >= 2 and cleaned[0] in ("v", "V") and cleaned[1].isdigit():
         cleaned = cleaned[1:]
-    match = SEMVER_RE.fullmatch(cleaned)
-    if match is None:
+    if cleaned.startswith("v"):
         return None
-    pre_raw = match.group(4) or ""
-    if pre_raw:
-        for ident in pre_raw.split("."):
-            if ident.isdigit() and len(ident) > 1 and ident.startswith("0"):
-                return None
-    return cleaned
+    try:
+        parsed = parse_semver(cleaned)
+    except ValueError:
+        return None
+    return f"{parsed.canonical}+{parsed.build}" if parsed.build else parsed.canonical
 
 
 def _baked_version_candidates() -> tuple[Path, ...]:
@@ -165,8 +255,10 @@ def resolve_version(*, repo_root: Path | None = None) -> str:
 __all__ = [
     "DEFAULT_DEV_VERSION",
     "SEMVER_RE",
+    "SemVer",
     "normalize_semver",
     "parse_git_describe",
+    "parse_semver",
     "read_baked_version",
     "read_env_version",
     "read_git_version",
