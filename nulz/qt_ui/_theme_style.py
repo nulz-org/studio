@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
     QComboBox,
+    QHeaderView,
     QLabel,
     QProxyStyle,
     QPushButton,
@@ -19,6 +20,7 @@ from PySide6.QtWidgets import (
     QStyleOptionComboBox,
     QStyleOptionComplex,
     QStyleOptionFrame,
+    QStyleOptionHeader,
     QStyleOptionSpinBox,
     QStyleOptionTab,
     QStyleOptionToolButton,
@@ -129,6 +131,13 @@ class WorkbenchFusionStyle(QProxyStyle):
     """Cross-platform Fusion proxy style with symmetric tool buttons and crisp dark frames."""
 
     _LEFT_ALIGN_TOOLBUTTONS = frozenset({"AgentWorkToggleBtn", "AgentStepToggleBtn"})
+    _WIDGET_HEADER_ELEMENTS = frozenset(
+        {
+            QStyle.ControlElement.CE_HeaderSection,
+            QStyle.ControlElement.CE_HeaderEmptyArea,
+            QStyle.ControlElement.CE_HeaderLabel,
+        }
+    )
 
     def __init__(self, scaled_px_fn: Callable[[float], int] | None = None) -> None:
         super().__init__("Fusion")
@@ -157,6 +166,128 @@ class WorkbenchFusionStyle(QProxyStyle):
             and not widget.autoRaise()
             and widget.maximumHeight() > 100
         )
+
+    @staticmethod
+    def _is_inside_widget_card(widget: QWidget | None) -> bool:
+        """Return True when ``widget`` lives inside a ``WidgetCard`` without crossing windows."""
+        cur = widget
+        while cur is not None:
+            if cur.objectName() == "WidgetCard":
+                return True
+            if cur.isWindow():
+                return False
+            cur = cur.parentWidget()
+        return False
+
+    @classmethod
+    def _widget_header_colors(
+        cls,
+        opt: QStyleOption,
+        *,
+        interactive: bool = True,
+    ) -> tuple[QColor, QColor, QColor, QColor]:
+        is_dark = cls._is_dark_palette(opt)
+        sunken = interactive and bool(opt.state & QStyle.StateFlag.State_Sunken)
+        hovered = interactive and bool(opt.state & QStyle.StateFlag.State_MouseOver)
+        if is_dark:
+            fill = "#1e1e1e" if sunken else ("#141414" if hovered else "#000000")
+            edge = "#2e2e2e"
+            sep = "#252525"
+            text = "#bdbdbd" if (sunken or hovered) else "#969696"
+        else:
+            fill = "#e8e8e8" if sunken else ("#f2f2f2" if hovered else "#ffffff")
+            edge = "#d0d0d0"
+            sep = "#e2e2e2"
+            text = "#141414" if (sunken or hovered) else "#5e5e5e"
+        return QColor(fill), QColor(edge), QColor(sep), QColor(text)
+
+    def _draw_widget_header_section(
+        self,
+        opt: QStyleOptionHeader,
+        painter: QPainter,
+        widget: QWidget,
+    ) -> None:
+        rect = opt.rect
+        if rect.isEmpty():
+            return
+        fill, edge, sep, _text = self._widget_header_colors(opt)
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, on=False)
+        painter.fillRect(rect, fill)
+        if not isinstance(widget, QHeaderView):
+            painter.fillRect(QRect(rect.left(), rect.bottom(), rect.width(), 1), edge)
+            painter.fillRect(QRect(rect.right(), rect.top(), 1, rect.height()), edge)
+            painter.restore()
+            return
+        vp = widget.viewport()
+        is_end = opt.position in (
+            QStyleOptionHeader.SectionPosition.End,
+            QStyleOptionHeader.SectionPosition.OnlyOneSection,
+        )
+        if opt.orientation == Qt.Orientation.Vertical:
+            painter.fillRect(QRect(rect.right(), rect.top(), 1, rect.height()), edge)
+            if ((not is_end) or rect.bottom() < vp.height() - 2) and rect.width() > 2:
+                painter.fillRect(QRect(rect.left() + 1, rect.bottom(), rect.width() - 2, 1), sep)
+        else:
+            painter.fillRect(QRect(rect.left(), rect.bottom(), rect.width(), 1), edge)
+            if ((not is_end) or rect.right() < vp.width() - 2) and rect.height() > 2:
+                painter.fillRect(QRect(rect.right(), rect.top() + 1, 1, rect.height() - 2), sep)
+        painter.restore()
+
+    def _draw_widget_header_empty_area(
+        self,
+        opt: QStyleOption,
+        painter: QPainter,
+        widget: QWidget,
+    ) -> None:
+        rect = opt.rect
+        if rect.isEmpty():
+            return
+        fill, edge, _sep, _text = self._widget_header_colors(opt, interactive=False)
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, on=False)
+        painter.fillRect(rect, fill)
+        if isinstance(widget, QHeaderView) and widget.orientation() == Qt.Orientation.Vertical:
+            painter.fillRect(QRect(rect.right(), rect.top(), 1, rect.height()), edge)
+        else:
+            painter.fillRect(QRect(rect.left(), rect.bottom(), rect.width(), 1), edge)
+        painter.restore()
+
+    def _draw_widget_header_label(
+        self,
+        opt: QStyleOptionHeader,
+        painter: QPainter,
+        widget: QWidget,
+    ) -> None:
+        _fill, _edge, _sep, text_col = self._widget_header_colors(opt)
+        lbl_opt = QStyleOptionHeader(opt)
+        pal = QPalette(lbl_opt.palette)
+        pal.setColor(QPalette.ColorGroup.Active, QPalette.ColorRole.ButtonText, text_col)
+        pal.setColor(QPalette.ColorGroup.Inactive, QPalette.ColorRole.ButtonText, text_col)
+        lbl_opt.palette = pal
+        super().drawControl(QStyle.ControlElement.CE_HeaderLabel, lbl_opt, painter, widget)
+
+    def _draw_widget_card_header(
+        self,
+        element: QStyle.ControlElement,
+        option: QStyleOption,
+        painter: QPainter,
+        widget: QWidget,
+    ) -> bool:
+        if element == QStyle.ControlElement.CE_HeaderSection and isinstance(
+            option, QStyleOptionHeader
+        ):
+            self._draw_widget_header_section(option, painter, widget)
+            return True
+        if element == QStyle.ControlElement.CE_HeaderEmptyArea:
+            self._draw_widget_header_empty_area(option, painter, widget)
+            return True
+        if element == QStyle.ControlElement.CE_HeaderLabel and isinstance(
+            option, QStyleOptionHeader
+        ):
+            self._draw_widget_header_label(option, painter, widget)
+            return True
+        return False
 
     def pixelMetric(
         self,
@@ -334,6 +465,13 @@ class WorkbenchFusionStyle(QProxyStyle):
             and widget.objectName() == "WorkspaceQTabBar"
         ):
             self._draw_workspace_tab_shape(option, painter)
+            return
+        if (
+            element in self._WIDGET_HEADER_ELEMENTS
+            and widget is not None
+            and self._is_inside_widget_card(widget)
+            and self._draw_widget_card_header(element, option, painter, widget)
+        ):
             return
         if (
             element == QStyle.ControlElement.CE_ToolButtonLabel
