@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
 )
 
 from nulz.model import format_bitrate_label
+from nulz.qt_ui.e2e import set_e2e_id, set_e2e_ids
 
 if TYPE_CHECKING:
     from nulz.controller import DashboardController
@@ -75,10 +76,17 @@ class ProtocolInfoDialog(QDialog):
             settings_btn = box.addButton(
                 "Connection Settings...", QDialogButtonBox.ButtonRole.ActionRole
             )
+            set_e2e_id(settings_btn, "dialog.protocol_info.settings_btn")
             settings_btn.clicked.connect(self._open_settings)
         box.rejected.connect(self.accept)
         root.addWidget(box)
 
+        set_e2e_ids(
+            [
+                (self, "dialog.protocol_info"),
+                (self.table, "dialog.protocol_info.table"),
+            ]
+        )
         self.refresh()
 
     def _open_settings(self) -> None:

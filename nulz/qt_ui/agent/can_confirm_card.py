@@ -16,6 +16,7 @@ from nulz.mcp.bridge import (
     CanTxApprovalDecision,
     CanTxConfirmationRequest,
 )
+from nulz.qt_ui.e2e import set_e2e_ids
 from nulz.qt_ui.theme import DARK_THEME, MONO_CSS, ThemeTokens
 
 
@@ -62,6 +63,14 @@ class CanTxConfirmCard(QFrame):
             root.addWidget(frames_lbl)
 
         root.addLayout(self._build_buttons(request))
+        set_e2e_ids(
+            (
+                (self, "agent.card.can_confirm"),
+                (self.deny_btn, "agent.card.can_confirm.deny_btn"),
+                (self.approve_once_btn, "agent.card.can_confirm.approve_once_btn"),
+                (self.approve_session_btn, "agent.card.can_confirm.approve_session_btn"),
+            )
+        )
         self.set_theme(theme)
 
     def _build_warning_label(self, request: CanTxConfirmationRequest) -> QLabel | None:

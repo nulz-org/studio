@@ -30,6 +30,7 @@ from nulz.mcp.connect_snippets import (
     snippet_filename,
 )
 from nulz.qt_ui.agent._helpers import opt_clipboard
+from nulz.qt_ui.e2e import set_e2e_ids
 from nulz.qt_ui.theme import MONO_CSS
 
 if TYPE_CHECKING:
@@ -68,6 +69,20 @@ class ExternalAgentDialog(QDialog):
 
         self._build_status_and_pickers(root)
         self._build_snippet_and_footer(root)
+        set_e2e_ids(
+            (
+                (self, "dialog.external_agent"),
+                (self.status_label, "dialog.external_agent.status"),
+                (self.toggle_btn, "dialog.external_agent.toggle_btn"),
+                (self.client_combo, "dialog.external_agent.client"),
+                (self.mode_combo, "dialog.external_agent.mode"),
+                (self.transport_combo, "dialog.external_agent.transport"),
+                (self.copy_snippet_btn, "dialog.external_agent.copy_snippet_btn"),
+                (self.snippet_view, "dialog.external_agent.snippet"),
+                (self.copy_token_btn, "dialog.external_agent.copy_token_btn"),
+                (self.rotate_btn, "dialog.external_agent.rotate_btn"),
+            )
+        )
         self.refresh()
 
     def _build_status_and_pickers(self, root: QVBoxLayout) -> None:

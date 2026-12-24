@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING
 from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
-    QFileDialog,
     QHBoxLayout,
     QInputDialog,
     QLabel,
@@ -22,6 +21,7 @@ from PySide6.QtWidgets import (
 )
 
 from nulz import presets as dashboard_presets
+from nulz.qt_ui.e2e import get_open_file_name, get_save_file_name, set_e2e_ids
 from nulz.workspace import SessionPreset, Workspace
 
 if TYPE_CHECKING:
@@ -98,6 +98,19 @@ class PresetsDialog(QDialog):
         close_box.rejected.connect(self.accept)
         root.addWidget(close_box)
 
+        set_e2e_ids(
+            [
+                (self, "dialog.presets"),
+                (self.list_widget, "dialog.presets.list"),
+                (self.error_label, "dialog.presets.error"),
+                (self.load_btn, "dialog.presets.load_btn"),
+                (self.save_btn, "dialog.presets.save_btn"),
+                (self.rename_btn, "dialog.presets.rename_btn"),
+                (self.delete_btn, "dialog.presets.delete_btn"),
+                (self.import_btn, "dialog.presets.import_btn"),
+                (self.export_btn, "dialog.presets.export_btn"),
+            ]
+        )
         self._rebuild()
 
     def _build_actions(self) -> QHBoxLayout:
@@ -296,9 +309,7 @@ class PresetsDialog(QDialog):
 
     def _import_json(self) -> None:
         start = self._get_dir("session") if self._get_dir is not None else ""
-        chosen, _ = QFileDialog.getOpenFileName(
-            self, "Import Session JSON", start, "JSON files (*.json)"
-        )
+        chosen, _ = get_open_file_name(self, "Import Session JSON", start, "JSON files (*.json)")
         if not chosen:
             return
         if self._remember_dir is not None:
@@ -324,9 +335,7 @@ class PresetsDialog(QDialog):
     def _export_json(self) -> None:
         start_dir = self._get_dir("session") if self._get_dir is not None else ""
         initial = str(Path(start_dir) / "nulz-session.json") if start_dir else "nulz-session.json"
-        chosen, _ = QFileDialog.getSaveFileName(
-            self, "Export Session JSON", initial, "JSON files (*.json)"
-        )
+        chosen, _ = get_save_file_name(self, "Export Session JSON", initial, "JSON files (*.json)")
         if not chosen:
             return
         if self._remember_dir is not None:

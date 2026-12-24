@@ -24,6 +24,7 @@ from nulz.qt_ui._replay_scrubber import (
     event_color,
     format_eta,
 )
+from nulz.qt_ui.e2e import set_e2e_ids
 from nulz.qt_ui.icons import render_icon
 from nulz.qt_ui.theme import DARK_THEME, MONO_CSS, ThemeTokens, scaled_px
 from nulz.replay import SPEEDS, ReplayProgress
@@ -88,6 +89,32 @@ class ReplayTransportBar(QToolBar):
         outer.addWidget(self.load_progress_rail)
 
         self.addWidget(container)
+        set_e2e_ids(
+            (
+                (self, "replay.bar"),
+                (self._transport_row, "replay.row.transport"),
+                (self._loading_row, "replay.row.loading"),
+                (self.scrubber, "replay.scrubber"),
+                (self.load_progress_rail, "replay.load_rail"),
+                (self.play_btn, "replay.play"),
+                (self.speed_combo, "replay.speed"),
+                (self.loop_btn, "replay.loop"),
+                (self.in_btn, "replay.in"),
+                (self.out_btn, "replay.out"),
+                (self.events_btn, "replay.events"),
+                (self.export_btn, "replay.export"),
+                (self.open_btn, "replay.open"),
+                (self.file_label, "replay.file"),
+                (self.note_label, "replay.note"),
+                (self.region_label, "replay.region"),
+                (self.time_label, "replay.time"),
+                (self.load_badge, "replay.load_badge"),
+                (self.load_file_label, "replay.load_file"),
+                (self.load_detail_label, "replay.load_detail"),
+                (self.load_eta_label, "replay.load_eta"),
+                (self.cancel_load_btn, "replay.cancel_load"),
+            )
+        )
         self.set_theme(DARK_THEME)
 
     def _mk_transport_btn(

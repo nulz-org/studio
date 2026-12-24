@@ -12,7 +12,6 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDialog,
-    QFileDialog,
     QFormLayout,
     QHBoxLayout,
     QLabel,
@@ -30,6 +29,11 @@ from nulz.flashing import (
     provider_capabilities,
 )
 from nulz.flashing.engine import _format_size
+from nulz.qt_ui.dialogs._dialog_e2e import (
+    attach_eeprom_confirm_e2e_ids,
+    attach_flash_confirm_e2e_ids,
+)
+from nulz.qt_ui.e2e import get_save_file_name
 from nulz.qt_ui.theme import MONO_CSS, configure_form_layout
 
 if TYPE_CHECKING:
@@ -126,6 +130,7 @@ class FlashConfirmDialog(QDialog):
         )
         self._build_notices_and_buttons(root, warnings=warnings, is_recovery=is_recovery)
         self._refresh_blocker_state(blockers)
+        attach_flash_confirm_e2e_ids(self)
         self.adjustSize()
 
     def _build_form(  # noqa: PLR0913
@@ -322,6 +327,7 @@ class EepromWriteConfirmDialog(QDialog):
         )
         self._build_footer(root, warnings=warnings, eeprom_description=eeprom_description)
         self._refresh_blockers()
+        attach_eeprom_confirm_e2e_ids(self)
         self.adjustSize()
 
     def _build_form(  # noqa: PLR0913
@@ -445,7 +451,7 @@ class EepromWriteConfirmDialog(QDialog):
 
     def _on_browse_backup(self) -> None:
         initial = self.backup_path_edit.text().strip() or "ecu_eeprom_backup.bin"
-        chosen, _ = QFileDialog.getSaveFileName(
+        chosen, _ = get_save_file_name(
             self,
             "Save Pre-Write EEPROM Backup",
             initial,

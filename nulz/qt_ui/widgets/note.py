@@ -26,7 +26,6 @@ from PySide6.QtGui import (
     QTextOption,
 )
 from PySide6.QtWidgets import (
-    QFileDialog,
     QFrame,
     QHBoxLayout,
     QPlainTextEdit,
@@ -43,6 +42,7 @@ from nulz.qt_ui.agent.markdown_view import (
     toggle_markdown_task,
 )
 from nulz.qt_ui.card_base import WidgetCardBase, WidgetRenderContext
+from nulz.qt_ui.e2e import get_open_file_names
 from nulz.qt_ui.icons import render_icon
 from nulz.qt_ui.theme import MONO_CSS, ThemeTokens, scaled_px
 from nulz.qt_ui.widgets._common import clipboard_image, opt_scrollbar
@@ -422,7 +422,7 @@ class NoteWidgetCard(WidgetCardBase):
         self._render_preview(force=True)
 
     def _prompt_insert_image(self) -> None:
-        files, _ = QFileDialog.getOpenFileNames(
+        files, _ = get_open_file_names(
             self,
             "Insert Image into Note",
             "",

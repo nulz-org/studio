@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QFileDialog, QMessageBox, QTableWidgetItem
+from PySide6.QtWidgets import QMessageBox, QTableWidgetItem
 
 from nulz.plugins.api import PLUGIN_API_VERSION, is_api_compatible
 from nulz.plugins.sdk import (
@@ -21,6 +21,7 @@ from nulz.qt_ui.dialogs._plugins_dialog_ui import (
     format_installed_row,
     format_plugin_details,
 )
+from nulz.qt_ui.e2e import get_existing_directory, get_open_file_name
 
 if TYPE_CHECKING:
     from nulz.plugins.host import PluginRecord
@@ -261,7 +262,7 @@ def browse_install_zip(dlg: PluginManagerDialog) -> None:
     if dlg._busy:  # noqa: SLF001
         return
     start_dir = dlg._get_dir("plugins") if dlg._get_dir is not None else ""  # noqa: SLF001
-    chosen, _ = QFileDialog.getOpenFileName(
+    chosen, _ = get_open_file_name(
         dlg,
         "Install Plugin Archive",
         start_dir,
@@ -278,7 +279,7 @@ def browse_install_dir(dlg: PluginManagerDialog) -> None:
     if dlg._busy:  # noqa: SLF001
         return
     start_dir = dlg._get_dir("plugins") if dlg._get_dir is not None else ""  # noqa: SLF001
-    chosen = QFileDialog.getExistingDirectory(dlg, "Install Plugin Directory", start_dir)
+    chosen = get_existing_directory(dlg, "Install Plugin Directory", start_dir)
     if not chosen:
         return
     if dlg._remember_dir is not None:  # noqa: SLF001

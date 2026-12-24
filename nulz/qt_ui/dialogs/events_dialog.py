@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
 
 from nulz.controller import DashboardController, format_replay_time
 from nulz.events import EVENT_KINDS, EventRecord
+from nulz.qt_ui.e2e import set_e2e_ids
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -86,6 +87,15 @@ class EventsDialog(QDialog):
         box.rejected.connect(self.accept)
         root.addWidget(box)
 
+        set_e2e_ids(
+            [
+                (self, "dialog.events"),
+                (self.filter_combo, "dialog.events.filter"),
+                (self.table, "dialog.events.table"),
+                (self.seek_btn, "dialog.events.seek_btn"),
+                (self.rename_btn, "dialog.events.rename_btn"),
+            ]
+        )
         self.refresh()
 
     def _selected_event(self) -> EventRecord | None:

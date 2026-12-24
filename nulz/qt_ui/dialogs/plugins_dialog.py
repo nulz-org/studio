@@ -6,7 +6,7 @@ import inspect
 import threading
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
@@ -50,6 +50,7 @@ from nulz.qt_ui.dialogs._plugins_dialog_ui import (
     build_catalog_tab,
     build_installed_tab,
 )
+from nulz.qt_ui.e2e import set_e2e_id, set_e2e_ids
 
 if TYPE_CHECKING:
     from PySide6.QtGui import QCloseEvent
@@ -92,6 +93,7 @@ class PluginManagerDialog(QDialog):
         on_reload_plugins: Callable[..., None] | None = None,
         safety_check: Callable[[], Sequence[str] | str | bool | None] | None = None,
         catalog_entries: Sequence[CatalogEntry] | None = None,
+        urlopen_fn: Callable[..., Any] | None = None,
         include_prereleases: bool = False,
         get_dir: Callable[[str], str] | None = None,
         remember_dir: Callable[[str, str | Path], None] | None = None,
@@ -121,6 +123,7 @@ class PluginManagerDialog(QDialog):
         self._on_toggle_state_changed = on_toggle_state_changed
         self._on_reload_plugins = on_reload_plugins
         self._safety_check = safety_check
+        self._urlopen_fn = urlopen_fn
         self._get_dir = get_dir
         self._remember_dir = remember_dir
         self._records: list[PluginRecord] = []
@@ -147,6 +150,7 @@ class PluginManagerDialog(QDialog):
 
         self.setWindowTitle("Plugin Manager")
         self.setMinimumSize(860, 580)
+        set_e2e_id(self, "dialog.plugins")
         self._build_ui()
         self.refresh()
 
@@ -177,6 +181,14 @@ class PluginManagerDialog(QDialog):
         self.close_box = QDialogButtonBox(QDialogButtonBox.StandardButton.Close, self)
         self.close_box.rejected.connect(self.accept)
         root.addWidget(self.close_box)
+        set_e2e_ids(
+            (
+                (self.tabs, "dialog.plugins.tabs"),
+                (self.progress_bar, "dialog.plugins.progress"),
+                (self.status_label, "dialog.plugins.status"),
+                (self.close_box, "dialog.plugins.close_box"),
+            )
+        )
 
     def closeEvent(self, event: QCloseEvent) -> None:
         self._closed = True
@@ -439,6 +451,7 @@ class PluginManagerDialog(QDialog):
         plugins_dir = self._plugins_dir
         host_api = self._host.api_version
         include_pre = self._include_prereleases
+        urlopen_fn = self._urlopen_fn
         self._set_busy(busy=True, message=f"Resolving latest release for {entry.name}...")
 
         def _progress(stage: str, done: int, total: int) -> None:
@@ -450,6 +463,7 @@ class PluginManagerDialog(QDialog):
                     entry,
                     plugins_dir,
                     verify_contract=True,
+                    urlopen_fn=urlopen_fn,
                     progress_cb=_progress,
                     include_prereleases=include_pre,
                     host_api_version=host_api,
@@ -520,6 +534,7 @@ class PluginManagerDialog(QDialog):
         catalog = self._catalog
         host_api = self._host.api_version
         include_pre = self._include_prereleases
+        urlopen_fn = self._urlopen_fn
         self._set_busy(busy=True, message="Checking installed plugins for updates...")
 
         def _worker() -> None:
@@ -527,6 +542,7 @@ class PluginManagerDialog(QDialog):
                 infos = check_plugin_updates(
                     plugins_dir,
                     catalog,
+                    urlopen_fn=urlopen_fn,
                     include_prereleases=include_pre,
                     host_api_version=host_api,
                 )
@@ -627,6 +643,7 @@ class PluginManagerDialog(QDialog):
         host_api = self._host.api_version
         include_pre = self._include_prereleases
         safety_fn = self._safety_check
+        urlopen_fn = self._urlopen_fn
         self._set_busy(busy=True, message=f"Updating {len(ids)} plugin(s): {', '.join(ids)}...")
 
         def _progress(stage: str, done: int, total: int) -> None:
@@ -643,6 +660,7 @@ class PluginManagerDialog(QDialog):
                         catalog,
                         safety_check=safety_fn,
                         verify_contract=True,
+                        urlopen_fn=urlopen_fn,
                         progress_cb=_progress,
                         include_prereleases=include_pre,
                         host_api_version=host_api,

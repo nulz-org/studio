@@ -26,6 +26,7 @@ from nulz.qt_ui.agent.element_picker import ElementPickerController
 from nulz.qt_ui.agent.external_dialog import ExternalAgentDialog
 from nulz.qt_ui.agent.qt_bridge import QtWorkbenchBridge
 from nulz.qt_ui.agent.settings_dialog import AgentSettingsDialog
+from nulz.qt_ui.e2e import set_e2e_id
 from nulz.qt_ui.icons import render_icon
 from nulz.qt_ui.theme import ThemeTokens, scaled_px
 
@@ -140,6 +141,7 @@ class AgentWorkbenchPlugin:
 
         self.status_pill = QToolButton(window)
         self.status_pill.setObjectName("McpPillBtn")
+        set_e2e_id(self.status_pill, "agent.pill.mcp")
         self.status_pill.setText("MCP: off")
         self.status_pill.setToolTip("Local MCP server status (click to configure External Agent)")
         self.status_pill.clicked.connect(self.open_external_agent_dialog)
@@ -147,6 +149,7 @@ class AgentWorkbenchPlugin:
 
         self.chat_toggle_btn = QPushButton("AI Agent", window.tab_bar)
         self.chat_toggle_btn.setObjectName("DockToolBtn")
+        set_e2e_id(self.chat_toggle_btn, "agent.btn.toggle")
         self.chat_toggle_btn.setIconSize(QSize(14, 14))
         self.chat_toggle_btn.setFixedHeight(24)
         self.chat_toggle_btn.setToolTip("AI Chat Assistant (Alt+I)")

@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from nulz.qt_ui.e2e import set_e2e_ids
 from nulz.qt_ui.icons import render_icon
 from nulz.qt_ui.theme import DARK_THEME, ThemeTokens, scaled_px
 
@@ -180,6 +181,15 @@ class ChannelCatalogDock(QFrame):
         actions.addWidget(self.virtuals_btn)
         inner.addLayout(actions)
         layout.addLayout(inner, 1)
+        set_e2e_ids(
+            (
+                (self, "dock.channels"),
+                (self.search_input, "dock.channels.search"),
+                (self.tree, "dock.channels.tree"),
+                (self.virtuals_btn, "dock.channels.virtuals_btn"),
+                (self.close_btn, "dock.channels.close_btn"),
+            )
+        )
 
         self.set_theme(DARK_THEME)
 

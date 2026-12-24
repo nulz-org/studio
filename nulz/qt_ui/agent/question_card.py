@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from nulz.qt_ui.e2e import set_e2e_ids
 from nulz.qt_ui.theme import DARK_THEME, ThemeTokens
 
 if TYPE_CHECKING:
@@ -195,6 +196,13 @@ class QuestionCard(QFrame):
         self._scroll.setWidget(self._body)
         root.addWidget(self._scroll)
         root.addLayout(self._build_footer_buttons())
+        set_e2e_ids(
+            (
+                (self, "agent.card.question"),
+                (self.cancel_btn, "agent.card.question.cancel_btn"),
+                (self.submit_btn, "agent.card.question.submit_btn"),
+            )
+        )
 
         self.set_theme(theme)
         QTimer.singleShot(0, self._fit_scroll_height)

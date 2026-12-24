@@ -31,6 +31,7 @@ from nulz.diagnostics import (
     LearningTableSnapshot,
     SsmLtvProfile,
 )
+from nulz.qt_ui.e2e import set_e2e_ids
 from nulz.qt_ui.theme import configure_form_layout
 
 if TYPE_CHECKING:
@@ -77,6 +78,19 @@ class EcuToolsDialog(QDialog):
         root.addWidget(close_box)
 
         self.session_combo.currentIndexChanged.connect(self._on_session_changed)
+        set_e2e_ids(
+            [
+                (self, "dialog.ecu_tools"),
+                (self.session_combo, "dialog.ecu_tools.session"),
+                (self.info_btn, "dialog.ecu_tools.info_btn"),
+                (self.ltv_btn, "dialog.ecu_tools.ltv_btn"),
+                (self.trims_table, "dialog.ecu_tools.trims_table"),
+                (self.grid_table, "dialog.ecu_tools.grid_table"),
+                (self.reset_mode_combo, "dialog.ecu_tools.reset_mode"),
+                (self.reset_btn, "dialog.ecu_tools.reset_btn"),
+                (self.status_label, "dialog.ecu_tools.status"),
+            ]
+        )
         self._sync_controls()
 
     def _build_session_bar(self) -> QHBoxLayout:

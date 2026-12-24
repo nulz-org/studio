@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from nulz.qt_ui.e2e import set_e2e_ids
 from nulz.qt_ui.rom.card_2d_canvas import _Rom2DCurveCanvas
 from nulz.qt_ui.rom.card_common import _LiveBadgeState, _RomTableCardBase
 from nulz.qt_ui.rom.heatmap import set_tb_active
@@ -70,6 +71,15 @@ class Rom2DWidgetCard(_RomTableCardBase):
 
         vbox.addWidget(self._build_toolbar())
         vbox.addWidget(self._build_canvas_stack(get_session, get_tracker), 1)
+        set_e2e_ids(
+            (
+                (self.view_toggle_btn, "rom2d.view_toggle_btn"),
+                (self.live_btn, "rom2d.live_btn"),
+                (self.fit_btn, "rom2d.fit_btn"),
+                (self.curve_canvas, "rom2d.curve_canvas"),
+                (self.table_canvas, "rom2d.table_canvas"),
+            )
+        )
 
         self._sync_tb_styles()
         self._ensure_watched()

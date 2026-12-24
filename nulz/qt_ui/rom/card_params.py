@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from nulz.qt_ui.e2e import set_e2e_ids
 from nulz.qt_ui.rom.card_params_rows import (
     _ParamRowEventFilter,
     _ParamRowRef,
@@ -72,6 +73,13 @@ class RomParamsWidgetCard(_RomParamsCardBase):
         )
         self.search_input.textChanged.connect(self.rebuild_list)
         self.mod_only_btn.toggled.connect(lambda c: self._on_mod_toggled(checked=c))
+        set_e2e_ids(
+            (
+                (self.search_input, "romparams.search"),
+                (self.mod_only_btn, "romparams.mod_only_btn"),
+                (self.inspector_label, "romparams.inspector"),
+            )
+        )
         self.rebuild_list()
 
     def update_spec(self, spec: WidgetSpec) -> None:

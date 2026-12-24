@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from nulz.qt_ui.rom._rom_e2e import tag_rom3d_card
 from nulz.qt_ui.rom.card_3d_surface_paint import _Rom3DSurfaceCanvas
 from nulz.qt_ui.rom.card_common import _LiveBadgeState, _RomTableCardBase
 from nulz.qt_ui.rom.heatmap import set_tb_active
@@ -74,6 +75,7 @@ class Rom3DWidgetCard(_RomTableCardBase):
         vbox.addWidget(self._build_toolbar())
         vbox.addWidget(self._build_caption_bar())
         vbox.addWidget(self._build_canvas_stack(get_session, get_tracker), 1)
+        tag_rom3d_card(self)
 
         self._sync_tb_styles()
         self._ensure_watched()

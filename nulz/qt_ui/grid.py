@@ -32,6 +32,7 @@ from nulz.qt_ui.card_base import (
     WidgetFactoryRegistry,
     WidgetRenderContext,
 )
+from nulz.qt_ui.e2e import set_e2e_ids
 from nulz.qt_ui.tab_bar import WorkspaceTabBar
 from nulz.qt_ui.theme import DARK_THEME, ThemeTokens, scaled_px
 
@@ -104,6 +105,18 @@ class WorkspaceArea(QWidget):
         self.empty_tab_banner = self._build_empty_tab_banner()
         self.empty_state = self._build_empty_state()
         self._layout.addWidget(self.empty_state, 1)
+        set_e2e_ids(
+            (
+                (self, "workspace.area"),
+                (self._scroll_area, "workspace.scroll"),
+                (self.canvas, "workspace.canvas"),
+                (self.empty_tab_banner, "workspace.empty_tab.banner"),
+                (self.empty_tab_add_btn, "workspace.empty_tab.add_btn"),
+                (self.empty_state, "workspace.empty.state"),
+                (self.load_preset_btn, "workspace.empty.load_preset_btn"),
+                (self.empty_new_tab_btn, "workspace.empty.new_tab_btn"),
+            )
+        )
         self._apply_empty_banner_theme()
 
     def _build_empty_tab_banner(self) -> QFrame:

@@ -8,9 +8,10 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from PySide6.QtWidgets import QFileDialog, QInputDialog, QMessageBox
+from PySide6.QtWidgets import QInputDialog, QMessageBox
 
 from nulz import settings as dashboard_settings
+from nulz.qt_ui.e2e import get_open_file_name, get_save_file_name
 from nulz.qt_ui.rom.dialogs import DefinitionManagerDialog
 from nulz.qt_ui.rom.plugin_core import ROM_DOCK_ID
 from nulz.qt_ui.rom.plugin_live import _RomPluginLiveBase
@@ -662,7 +663,7 @@ class _RomPluginSessionsBase(_RomPluginLiveBase):
             else (self.window.dialog_dir("export_rom") or self.window.dialog_dir("rom"))
         )
         initial = str(Path(start_dir) / default_name) if start_dir else default_name
-        chosen, _ = QFileDialog.getSaveFileName(
+        chosen, _ = get_save_file_name(
             self.window,
             "Save ROM As (.bin)",
             initial,
@@ -704,7 +705,7 @@ class _RomPluginSessionsBase(_RomPluginLiveBase):
         return out
 
     def prompt_load_defs(self) -> None:
-        chosen, _ = QFileDialog.getOpenFileName(
+        chosen, _ = get_open_file_name(
             self.window,
             "Load ROM Definition Pack",
             self.window.dialog_dir("defs"),
@@ -731,7 +732,7 @@ class _RomPluginSessionsBase(_RomPluginLiveBase):
             self.prompt_load_defs()
             if self._current_pack() is None:
                 return
-        chosen, _ = QFileDialog.getOpenFileName(
+        chosen, _ = get_open_file_name(
             self.window,
             "Open ECU ROM Image",
             self.window.dialog_dir("rom"),
@@ -749,7 +750,7 @@ class _RomPluginSessionsBase(_RomPluginLiveBase):
         if self.session is None:
             QMessageBox.information(self.window, "Compare ROM", "Open a primary ROM (.bin) first.")
             return
-        chosen, _ = QFileDialog.getOpenFileName(
+        chosen, _ = get_open_file_name(
             self.window,
             "Open Compare ROM Image",
             self.window.dialog_dir("compare_rom") or self.window.dialog_dir("rom"),
@@ -771,7 +772,7 @@ class _RomPluginSessionsBase(_RomPluginLiveBase):
         default_name = f"{self.session.definition.rom_id.xmlid}-modified.bin"
         start_dir = self.window.dialog_dir("export_rom") or self.window.dialog_dir("rom")
         initial = str(Path(start_dir) / default_name) if start_dir else default_name
-        chosen, _ = QFileDialog.getSaveFileName(
+        chosen, _ = get_save_file_name(
             self.window,
             "Export Modified ROM (.bin)",
             initial,
