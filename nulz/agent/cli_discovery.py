@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 
 from nulz.agent.cli_platform import (
     _ENGINE_APP_KEYWORDS,  # noqa: F401
+    _GENERIC_APP_PATH_NAMES,
     _LOGIN_PATH_END,  # noqa: F401
     _LOGIN_PATH_START,  # noqa: F401
     _MACOS_APP_NAMES,  # noqa: F401
@@ -59,6 +60,7 @@ from nulz.agent.cli_platform import (
 )
 from nulz.agent.cli_windows import (
     _default_windows_registry_reader,
+    resolve_desktop_helper,
 )
 from nulz.agent.cli_windows import (
     _resolve_windows_registry as _resolve_windows_registry_impl,
@@ -413,7 +415,7 @@ def _resolve_windows_native(  # noqa: PLR0913
     found_known = _search_dirs_windows(_windows_known_bin_dirs(source_env), names, pathext)
     if found_known is not None:
         return ResolvedBinary(path=found_known, source="windows_known_dir")
-    return None
+    return resolve_desktop_helper(engine, source_env)
 
 
 def _resolve_macos_native(  # noqa: PLR0913
@@ -434,17 +436,16 @@ def _resolve_macos_native(  # noqa: PLR0913
         if found_login is not None:
             return ResolvedBinary(path=found_login, source="login_shell_path")
 
+    # An ambiguous alias such as "agent" must not shadow a bundled cursor-agent.
+    known_dirs = _macos_known_bin_dirs(source_env, system_roots=macos_system_roots)
+    found_known = _search_dirs_posix(known_dirs, names)
+    if found_known is not None and Path(found_known).name not in _GENERIC_APP_PATH_NAMES:
+        return ResolvedBinary(path=found_known, source="known_dir")
     app_dirs = _macos_app_bundle_dirs(engine, source_env, app_roots=macos_app_roots)
     found_app = _search_dirs_posix(app_dirs, names, exact_case=True)
     if found_app is not None:
         return ResolvedBinary(path=found_app, source="macos_app")
-
-    found_known = _search_dirs_posix(
-        _macos_known_bin_dirs(source_env, system_roots=macos_system_roots), names
-    )
-    if found_known is not None:
-        return ResolvedBinary(path=found_known, source="known_dir")
-    return None
+    return ResolvedBinary(path=found_known, source="known_dir") if found_known is not None else None
 
 
 def _resolve_engine_binary_uncached(  # noqa: PLR0913
@@ -467,7 +468,10 @@ def _resolve_engine_binary_uncached(  # noqa: PLR0913
     # 1. Manual override (strict: do not silently fall back when an explicit path is invalid)
     if configured_path.strip():
         found = _resolve_explicit_candidate(
-            configured_path, raw_path_dirs=raw_path_dirs, env=source_env, platform=platform
+            configured_path,
+            raw_path_dirs=raw_path_dirs,
+            env=source_env,
+            platform=platform,
         )
         return ResolvedBinary(path=found, source="manual") if found is not None else None
 

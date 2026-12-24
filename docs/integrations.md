@@ -81,12 +81,16 @@ The embedded AI Chat dock (`nulz/agent/`) delegates model inference to local CLI
 
 | Engine | Discovery Strategy | Transport Protocol |
 | --- | --- | --- |
-| **Codex** | `codex` binary in PATH or standard user install paths | JSON-RPC app-server (`codex_engine.py`) |
+| **Codex** | Standalone `codex` or a CLI bundled with the desktop app on Windows or macOS | JSON-RPC app-server (`codex_engine.py`) |
 | **Claude Code** | `claude` binary in PATH or `~/.local/bin` / npm global | Stream-JSON CLI (`claude_engine.py`) |
 | **Antigravity** | `antigravity` / `agy` CLI binary | ACP JSON-RPC (`acp_engine.py`) |
 | **Cursor** | `cursor-agent` / `agent` CLI binary | ACP JSON-RPC (`acp_engine.py`, `cursor_context.py`) |
 | **OpenCode** | `opencode` CLI binary | ACP JSON-RPC (`acp_engine.py`, `opencode_context.py`) |
 | **Kimi** | `kimi` CLI binary | ACP JSON-RPC (`acp_engine.py`) |
+
+Leave the binary path blank for automatic detection. An explicit path takes precedence over the engine environment variable (for example, `CODEX_BIN`) and PATH. Clear an outdated manual path to resume discovery.
+
+On Windows, Studio checks standard installation directories and asks Windows for the current user's registered Codex package to locate `app/resources/codex.exe`. On macOS, Studio checks `/Applications` and `~/Applications`, including one level of subfolders for known app names. For example, `Codex.app/Contents/Resources/codex` works without a separate CLI installation. The application must include a compatible CLI helper.
 
 Custom binary paths, default engine/model selection, reasoning effort parameters, MCP scope (`inherit_harness` vs `dashboard_only`), and CLI tool permissions (`allow_all`, `read_only`, `ask`, `mcp_only`) are configurable in **Settings -> AI Agent** and inspectable via `nulz/agent/selfcheck.py`.
 
