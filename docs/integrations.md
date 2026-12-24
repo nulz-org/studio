@@ -90,7 +90,9 @@ The embedded AI Chat dock (`nulz/agent/`) delegates model inference to local CLI
 
 Leave the binary path blank for automatic detection. An explicit path takes precedence over the engine environment variable (for example, `CODEX_BIN`) and PATH. Clear an outdated manual path to resume discovery.
 
-On Windows, Studio checks standard installation directories and asks Windows for the current user's registered Codex package to locate `app/resources/codex.exe`. On macOS, Studio checks `/Applications` and `~/Applications`, including one level of subfolders for known app names. For example, `Codex.app/Contents/Resources/codex` works without a separate CLI installation. The application must include a compatible CLI helper.
+On Windows, Studio checks standard installation directories and asks Windows for the current user's registered Codex package to locate `app/resources/codex.exe`. Studio also checks the versioned Claude Code directory in the Claude MSIX profile and the Cursor Agent launchers in `%LOCALAPPDATA%\cursor-agent`. Installing a GUI alone does not guarantee that a CLI is available.
+
+On macOS, Studio checks `/Applications` and `~/Applications`, including one level of subfolders for known app names. For example, `Codex.app/Contents/Resources/codex` works without a separate CLI installation. The application must include a compatible CLI helper.
 
 Custom binary paths, default engine/model selection, reasoning effort parameters, MCP scope (`inherit_harness` vs `dashboard_only`), and CLI tool permissions (`allow_all`, `read_only`, `ask`, `mcp_only`) are configurable in **Settings -> AI Agent** and inspectable via `nulz/agent/selfcheck.py`.
 
