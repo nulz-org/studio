@@ -768,6 +768,13 @@ def test_rom_plugin_autoloads_plugin_bundled_defs_and_respects_user_clear(
             assert src2.text() == "Local Named Pack"
             assert org2.text() == "Local file"
             assert src2.toolTip() == str(local_file.resolve())
+
+            # Default dialog geometry keeps both Origin and Source readable without crushing Source.
+            dlg.show()
+            qt_app.processEvents()
+            assert dlg.width() >= 960
+            assert 110 <= dlg.table.columnWidth(2) <= 300
+            assert dlg.table.columnWidth(1) >= 220
         finally:
             dlg.close()
     finally:
