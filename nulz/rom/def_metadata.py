@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
 _MAX_META_BYTES = 2 * 1024 * 1024
+_MAX_TOTAL_META_BYTES = 4 * _MAX_META_BYTES
 _GENERIC_PACK_NAMES: frozenset[str] = frozenset(
     {"rom-defs", "rom_defs", "defs", "rom-defs.json", "index.json"}
 )
@@ -134,25 +135,39 @@ def _read_json_file_pack_name(json_path: Path) -> str:
     return _extract_name_from_mapping(doc) if isinstance(doc, dict) else ""
 
 
-def _read_zip_member_bytes(zf: zipfile.ZipFile, member: str) -> bytes | None:
+def _read_zip_member_bytes(
+    zf: zipfile.ZipFile,
+    member: str,
+    budget: list[int],
+) -> bytes | None:
+    if budget[0] <= 0:
+        return None
     try:
-        return safe_read_zip_member(
+        raw = safe_read_zip_member(
             zf,
             member,
             max_file_bytes=_MAX_META_BYTES,
-            remaining_total_bytes=_MAX_META_BYTES,
+            remaining_total_bytes=budget[0],
         )
     except (OSError, KeyError, ValueError, zipfile.BadZipFile):
         return None
+    budget[0] -= len(raw)
+    return raw
 
 
-def _read_zip_json_name(zf: zipfile.ZipFile, names: Sequence[str]) -> str:
+def _read_zip_json_name(
+    zf: zipfile.ZipFile,
+    names: Sequence[str],
+    budget: list[int],
+) -> str:
     for target_name in (DEFAULT_INDEX_NAME, DEFAULT_PACK_NAME):
         for member in names:
+            if budget[0] <= 0:
+                return ""
             norm = member.replace("\\", "/")
             if norm != target_name and not norm.endswith(f"/{target_name}"):
                 continue
-            raw = _read_zip_member_bytes(zf, member)
+            raw = _read_zip_member_bytes(zf, member, budget)
             if raw is None:
                 continue
             with suppress(UnicodeError, json.JSONDecodeError):
@@ -164,12 +179,18 @@ def _read_zip_json_name(zf: zipfile.ZipFile, names: Sequence[str]) -> str:
     return ""
 
 
-def _read_zip_toml_name(zf: zipfile.ZipFile, names: Sequence[str]) -> str:
+def _read_zip_toml_name(
+    zf: zipfile.ZipFile,
+    names: Sequence[str],
+    budget: list[int],
+) -> str:
     for member in names:
+        if budget[0] <= 0:
+            return ""
         norm = member.replace("\\", "/")
         if norm != "pack.toml" and not norm.endswith("/pack.toml"):
             continue
-        raw = _read_zip_member_bytes(zf, member)
+        raw = _read_zip_member_bytes(zf, member, budget)
         if raw is None:
             continue
         with suppress(UnicodeError, tomllib.TOMLDecodeError):
@@ -191,7 +212,8 @@ def _read_zip_pack_name(zip_path: Path) -> str:
             if len(raw_names) > MAX_DEF_ZIP_ENTRIES:
                 return ""
             names = sorted(raw_names, key=lambda n: (n.replace("\\", "/").count("/"), n))
-            return _read_zip_toml_name(zf, names) or _read_zip_json_name(zf, names)
+            budget = [_MAX_TOTAL_META_BYTES]
+            return _read_zip_toml_name(zf, names, budget) or _read_zip_json_name(zf, names, budget)
     except (OSError, zipfile.BadZipFile):
         return ""
 
