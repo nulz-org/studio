@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import threading
 import time
 from collections import deque
@@ -85,6 +86,7 @@ if TYPE_CHECKING:
     from nulz import channels as dashboard_channels
     from nulz import csv_log as dashboard_csv
     from nulz import virtuals as dashboard_virtuals
+    from nulz.plugins.api_runtime import DemoSourceProvider
     from nulz.plugins.host import PluginHost
     from nulz.protocols import (
         LoggerXmlDefinition,
@@ -296,6 +298,10 @@ class DashboardController(
         self.control_status = "Control: idle"
         self._last_raw_status_at: float = 0.0
         self.demo_source = False
+        self.demo_source_selection: str = "auto"
+        self.active_demo_source_id: str | None = None
+        self.active_demo_source_name: str = ""
+        self.active_demo_scenario: str | None = None
 
     def _init_session_registries(self) -> None:
         self.transport_registry: TransportRegistry = self.plugin_host.transports
@@ -380,6 +386,7 @@ class DashboardController(
         self.history = TimeSeriesBuffer()
         self._live_time_origin: float | None = None
         self._live_event_detector = EventDetector(rule_registry=self.plugin_host.event_rules)
+        self._event_rules_sig: tuple[object, ...] = tuple(self.plugin_host.event_rules.providers())
         self.live_events: list[EventRecord] = []
         self._live_manual_markers: list[EventRecord] = []
         self._live_marker_renames: dict[str, str] = {}
@@ -450,7 +457,8 @@ class DashboardController(
         self.live_events.clear()
         self._live_manual_markers.clear()
         self._live_time_origin = None
-        self._live_event_detector.reset()
+        self._live_event_detector = EventDetector(rule_registry=self.plugin_host.event_rules)
+        self._event_rules_sig = tuple(self.plugin_host.event_rules.providers())
         self.data_epoch += 1
         self.last_ui_group = 0
         self.source_drops = 0
@@ -528,6 +536,9 @@ class DashboardController(
         )
         was_demo = bool(self.demo_source)
         self.demo_source = False
+        self.active_demo_source_id = None
+        self.active_demo_source_name = ""
+        self.active_demo_scenario = None
         if self.stop_event is not None:
             self.stop_event.set()
         self.stop_event = None
@@ -584,27 +595,109 @@ class DashboardController(
             )
         return self.thread_factory(target=target, args=args, daemon=True, name=name)
 
+    def available_demo_sources(self) -> tuple[tuple[str, str, str], ...]:
+        """Return ``(source_id, display_name, mode)`` choices for Auto, Universal, and plugins."""
+        default_prov = self.plugin_host.demo_sources.default_provider()
+        if default_prov is not None:
+            auto_label = f"Auto ({default_prov.display_name})"
+            auto_mode = (
+                str(getattr(default_prov, "mode", "snapshots") or "snapshots").strip().lower()
+            )
+        else:
+            auto_label = "Auto (Universal Semantic Demo)"
+            auto_mode = "snapshots"
+        choices: list[tuple[str, str, str]] = [
+            ("auto", auto_label, auto_mode),
+            ("universal", "Universal Semantic Demo", "snapshots"),
+        ]
+        for prov in self.plugin_host.demo_sources.providers():
+            sid = str(getattr(prov, "source_id", "") or "").strip().lower()
+            name = str(getattr(prov, "display_name", sid) or sid).strip()
+            mode = str(getattr(prov, "mode", "snapshots") or "snapshots").strip().lower()
+            choices.append((sid, name, mode))
+        return tuple(choices)
+
+    def set_demo_source_selection(self, source_id: str | None) -> str:
+        """Select the session-only demo source ('auto', 'universal', or plugin source_id)."""
+        cleaned = str(source_id or "").strip().lower()
+        self.demo_source_selection = cleaned or "auto"
+        return self.demo_source_selection
+
+    def resolve_demo_source(
+        self,
+        source_id: str | None = None,
+    ) -> tuple[DemoSourceProvider | None, str, str]:
+        """Resolve ``source_id`` (or current selection) to ``(provider, id, display_name)``."""
+        requested = (
+            self.demo_source_selection
+            if source_id is None
+            else str(source_id or "").strip().lower()
+        ) or "auto"
+        if requested == "universal":
+            return None, "universal", "Universal Semantic Demo"
+        if requested == "auto":
+            prov = self.plugin_host.demo_sources.default_provider()
+            if prov is not None:
+                sid = str(getattr(prov, "source_id", "") or "").strip().lower()
+                name = str(getattr(prov, "display_name", sid) or sid).strip()
+                return prov, sid, name
+            return None, "universal", "Universal Semantic Demo"
+        prov = self.plugin_host.demo_sources.get(requested)
+        if prov is not None:
+            sid = str(getattr(prov, "source_id", "") or "").strip().lower()
+            name = str(getattr(prov, "display_name", sid) or sid).strip()
+            return prov, sid, name
+        self.log.warning(
+            "demo source %r is not registered; falling back to Universal Semantic Demo",
+            requested,
+        )
+        return None, "universal", "Universal Semantic Demo"
+
     def start_demo(
         self,
         *,
+        source_id: str | None = None,
+        scenario: str | None = None,
         on_stop_recording: Callable[[], None] | None = None,
         on_clear_player: Callable[[], None] | None = None,
         on_new_model: Callable[[], None] | None = None,
     ) -> bool:
-        """Start the built-in universal synthetic telemetry demo source."""
+        """Start an RX-only synthetic telemetry demo source (plugin or universal semantic)."""
+        if source_id is not None:
+            self.set_demo_source_selection(source_id)
         self.stop_source(on_stop_recording=on_stop_recording, on_clear_player=on_clear_player)
         if on_new_model is not None:
             on_new_model()
         else:
             self.new_model()
+        provider, resolved_id, resolved_name = self.resolve_demo_source()
         self.demo_source = True
+        self.active_demo_source_id = resolved_id
+        self.active_demo_source_name = resolved_name
+        self.active_demo_scenario = scenario
         self.stop_event = threading.Event()
         self.control_requests = ControlMailbox(capacity=CONTROL_QUEUE_SIZE)
         self.control_active = False
+        self.pcan_listen_only = True
         self.source_gate = GateHolder(SourceGate(generation=self.generation))
         port = self.allocate_source_port()
+        prov_mode = (
+            str(getattr(provider, "mode", "snapshots") or "snapshots").strip().lower()
+            if provider is not None
+            else "snapshots"
+        )
+        demo_target = functools.partial(
+            run_demo,
+            control_requests=self.control_requests,
+            provider=provider,
+            catalog=self.catalog if provider is None else None,
+            capture=self.source_capture()
+            if (provider is not None and prov_mode == "frames")
+            else None,
+            scenario=scenario,
+        )
         self.worker = self._spawn_source_worker(
-            target=run_demo,
+            target=demo_target,
             args=(self.stop_event, port),
             port=port,
             name="telemetry-demo",

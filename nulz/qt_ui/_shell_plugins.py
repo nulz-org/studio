@@ -485,6 +485,15 @@ class _ShellPluginsMixin:
         if callable(refresh_defs):
             refresh_defs()
         self.controller.sync_workspace_runtime()
+        if (
+            self._demo
+            and self.controller.demo_source
+            and self.controller.player is None
+            and hasattr(self.controller, "resolve_demo_source")
+        ):
+            _prov, next_id, _next_name = self.controller.resolve_demo_source(self._demo_source)
+            if next_id != self.controller.active_demo_source_id:
+                self._start_demo_checked()
         on_reloaded = getattr(self.rom_plugin, "on_plugins_reloaded", None)
         if callable(on_reloaded):
             on_reloaded()

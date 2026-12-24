@@ -128,6 +128,7 @@ class SettingsDialog(QDialog):
     _provider_option_rows: list[QWidget]
     passive_can_check: QCheckBox
     demo_check: QCheckBox
+    demo_source_combo: QComboBox
     auto_connect_check: QCheckBox
     logs_dir_edit: QLineEdit
     browse_logs_btn: QPushButton
@@ -156,6 +157,8 @@ class SettingsDialog(QDialog):
         can_id: int | None = None,
         ack: bool,
         demo: bool,
+        demo_source: str = "auto",
+        demo_source_options: Sequence[tuple[str, str]] = (),
         record_trc: bool,
         provider_id: str = "python-can",
         interface: str = "pcan",
@@ -243,6 +246,8 @@ class SettingsDialog(QDialog):
                 bitrate=bitrate,
                 ack=ack,
                 demo=demo,
+                demo_source=demo_source,
+                demo_source_options=demo_source_options,
                 auto_connect=auto_connect,
             ),
             "Connection",
@@ -774,6 +779,7 @@ class SettingsDialog(QDialog):
             channel_label=(channel_label if provider_id in {"gs_usb", "j2534", "sm2"} else ""),
             transport_options=collect_provider_options(self),
             log_level=normalize_log_level(self.log_level_combo.currentData()),
+            demo_source=str(self.demo_source_combo.currentData() or "auto"),
         )
         self._committed = True
         self.accept()

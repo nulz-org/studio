@@ -393,6 +393,15 @@ class _ShellSessionsMixin:
         else:
             self.controller.stop_source()
 
+    def select_demo_source(self: DashboardMainWindow, source_id: str) -> None:
+        """Select a session-only demo source ('auto', 'universal', or plugin source_id)."""
+        if self._flashing_active:
+            return
+        self._demo_source = self.controller.set_demo_source_selection(source_id)
+        if self._demo and self.controller.player is None:
+            self._start_demo_checked()
+        self._sync_menu_states(force=True)
+
     def toggle_record_trc(self: DashboardMainWindow) -> None:
         if self._flashing_active:
             return

@@ -17,7 +17,7 @@ from nulz import workspace as dashboard_workspace
 from nulz._controller_host import _ControllerHost
 from nulz.acceleration import DEFAULT_RANGES
 from nulz.controller_types import HERO_HISTORY_LIMIT, RUN_METRICS
-from nulz.events import EVENT_KINDS
+from nulz.events import EVENT_KINDS, EventDetector
 from nulz.inbox import Origin
 from nulz.recording import build_bindings
 from nulz.runtime import AsyncSettingsWriter
@@ -319,6 +319,10 @@ class _ControllerCatalogMixin(_ControllerHost):
                 external_channels=ext_channels,
                 protocol_channels=proto_channels,
             )
+        rules_sig = tuple(self.plugin_host.event_rules.providers())
+        if rules_sig != getattr(self, "_event_rules_sig", None):
+            self._event_rules_sig = rules_sig
+            self._live_event_detector = EventDetector(rule_registry=self.plugin_host.event_rules)
         ranges: list[tuple[float, float]] = list(DEFAULT_RANGES)
         for tab in workspace.tabs:
             for widget in tab.widgets:

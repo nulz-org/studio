@@ -4,8 +4,16 @@ from __future__ import annotations
 
 import math
 import time
+from typing import TYPE_CHECKING
+from weakref import WeakKeyDictionary
 
+from nulz import units as dashboard_units
 from nulz._model_core import SnapshotRecord
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+    from nulz.channels import ChannelCatalog
 
 DEMO_CHANNEL_KEYS: tuple[str, ...] = (
     "engine_rpm",
@@ -23,6 +31,165 @@ DEMO_CHANNEL_KEYS: tuple[str, ...] = (
     "oil_temp_c",
 )
 
+_DEMO_CHANNEL_UNITS: dict[str, str] = {
+    "engine_rpm": "RPM",
+    "vehicle_speed_kmh": "km/h",
+    "throttle_pct": "%",
+    "coolant_temp_c": "degC",
+    "intake_air_temp_c": "degC",
+    "engine_load_pct": "%",
+    "ignition_timing_deg": "deg",
+    "afr": "AFR",
+    "stft_pct": "%",
+    "ltft_pct": "%",
+    "battery_v": "V",
+    "manifold_kpa": "kPa",
+    "oil_temp_c": "degC",
+}
+
+# Maps each universal demo channel to canonical STANDARD_SEMANTICS tags that
+# receive projected values when a plugin or protocol catalog defines channels
+# with those semantics. Primary tags precede secondary fallbacks so a direct
+# semantic match always wins over a secondary mapping.
+_DEMO_PRIMARY_SEMANTICS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("engine_rpm", ("engine_speed",)),
+    ("vehicle_speed_kmh", ("vehicle_speed",)),
+    ("throttle_pct", ("throttle_pos",)),
+    ("coolant_temp_c", ("coolant_temp",)),
+    ("intake_air_temp_c", ("intake_air_temp",)),
+    ("engine_load_pct", ("engine_load",)),
+    ("ignition_timing_deg", ("ignition_timing",)),
+    ("afr", ("afr_b1", "afr_b2", "lambda_b1", "lambda_b2")),
+    ("stft_pct", ("stft_b1", "stft_b2")),
+    ("ltft_pct", ("ltft_b1", "ltft_b2")),
+    ("battery_v", ("battery_voltage",)),
+    ("manifold_kpa", ("manifold_pressure",)),
+    ("oil_temp_c", ("oil_temp",)),
+)
+
+_DEMO_SECONDARY_SEMANTICS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("throttle_pct", ("accel_pedal_pos",)),
+    ("afr", ("target_afr",)),
+    ("stft_pct", ("total_fuel_trim_b1", "total_fuel_trim_b2")),
+)
+
+# Equivalence groups for units outside nulz.units affine conversion families.
+_DIMENSIONLESS_EQUIV: dict[str, str] = {
+    "rpm": "rpm",
+    "1/min": "rpm",
+    "rev/min": "rpm",
+    "%": "pct",
+    "pct": "pct",
+    "percent": "pct",
+    "v": "volt",
+    "volt": "volt",
+    "volts": "volt",
+    "deg": "deg",
+    "deg btdc": "deg",
+    "deg crk": "deg",
+    "\u00b0": "deg",
+    "\u00b0btdc": "deg",
+    "\u00b0 btdc": "deg",
+}
+
+# Tuple of (target_key, source_key, scale, offset, digits, sum_with_key)
+_ProjectionStep = tuple[str, str, float, float, int, str | None]
+_PROJECTION_CACHE: WeakKeyDictionary[ChannelCatalog, tuple[_ProjectionStep, ...]] = (
+    WeakKeyDictionary()
+)
+
+
+def _unit_projection(src_unit: str, dst_unit: str) -> tuple[float, float] | None:
+    """Return affine ``(scale, offset)`` mapping ``src_unit`` to ``dst_unit``, or None."""
+    src_raw = " ".join(str(src_unit or "").strip().lower().split())
+    dst_raw = " ".join(str(dst_unit or "").strip().lower().split())
+    if not dst_raw or src_raw == dst_raw:
+        return 1.0, 0.0
+    conv = dashboard_units.conversion_between(src_unit, dst_unit)
+    if conv is not None:
+        return conv.scale, conv.offset
+    src_eq = _DIMENSIONLESS_EQUIV.get(src_raw)
+    dst_eq = _DIMENSIONLESS_EQUIV.get(dst_raw)
+    if src_eq is not None and src_eq == dst_eq:
+        return 1.0, 0.0
+    return None
+
+
+def _compile_projection_plan(catalog: ChannelCatalog) -> tuple[_ProjectionStep, ...]:
+    cached = _PROJECTION_CACHE.get(catalog)
+    if cached is not None:
+        return cached
+
+    claimed_targets: set[str] = set(DEMO_CHANNEL_KEYS)
+    plan: list[_ProjectionStep] = []
+
+    def _add_targets(
+        pairs: tuple[tuple[str, tuple[str, ...]], ...],
+        *,
+        is_total_trim: bool = False,
+    ) -> None:
+        for src_key, sem_tags in pairs:
+            src_unit = _DEMO_CHANNEL_UNITS.get(src_key, "")
+            for tag in sem_tags:
+                sum_key = (
+                    "ltft_pct" if is_total_trim and tag.startswith("total_fuel_trim_") else None
+                )
+                for spec in catalog.by_semantic(tag):
+                    if spec.key in claimed_targets or spec.is_virtual or not spec.numeric:
+                        continue
+                    dst_unit = spec.base_unit or spec.unit
+                    affine = _unit_projection(src_unit, dst_unit)
+                    if affine is None:
+                        continue
+                    claimed_targets.add(spec.key)
+                    plan.append(
+                        (
+                            spec.key,
+                            src_key,
+                            affine[0],
+                            affine[1],
+                            max(0, min(6, int(spec.digits))),
+                            sum_key,
+                        )
+                    )
+
+    _add_targets(_DEMO_PRIMARY_SEMANTICS)
+    _add_targets(_DEMO_SECONDARY_SEMANTICS, is_total_trim=True)
+
+    compiled = tuple(plan)
+    _PROJECTION_CACHE[catalog] = compiled
+    return compiled
+
+
+def project_demo_sample(
+    base_values: Mapping[str, float],
+    catalog: ChannelCatalog | None,
+) -> dict[str, float]:
+    """Project universal demo values onto semantically matching channels in ``catalog``.
+
+    Preserves all universal keys from ``base_values`` and fans them out to any
+    plugin or protocol channels carrying matching ``STANDARD_SEMANTICS`` tags
+    whose base units are compatible (converting affine units such as AFR <->
+    lambda or degC <-> degF and skipping incompatible unit families such as
+    ``%`` -> ``ms``).
+    """
+    out = dict(base_values)
+    if catalog is None:
+        return out
+    for target_key, src_key, scale, offset, digits, sum_key in _compile_projection_plan(catalog):
+        raw_val = base_values.get(src_key)
+        if raw_val is None:
+            continue
+        val = float(raw_val)
+        if sum_key is not None:
+            extra = base_values.get(sum_key)
+            if extra is not None:
+                val += float(extra)
+        projected = val * scale + offset
+        if math.isfinite(projected):
+            out[target_key] = round(projected, digits)
+    return out
+
 
 class DemoGenerator:
     """Universal synthetic multi-channel engine telemetry generator for demo & benchmarks.
@@ -38,7 +205,12 @@ class DemoGenerator:
     def reset(self) -> None:
         self._elapsed = 0.0
 
-    def sample(self, elapsed_s: float) -> dict[str, float]:
+    def sample(
+        self,
+        elapsed_s: float,
+        *,
+        catalog: ChannelCatalog | None = None,
+    ) -> dict[str, float]:
         """Generate one deterministic channel dictionary at ``elapsed_s`` seconds."""
         t = max(0.0, float(elapsed_s))
         cycle = t % self.period_seconds
@@ -91,7 +263,7 @@ class DemoGenerator:
         ltft = -0.8 + 0.3 * math.sin(t * 0.12)
         battery = 14.15 + 0.12 * math.sin(t * 0.7) - 0.08 * (1.0 if rpm < 900.0 else 0.0)
 
-        return {
+        base = {
             "engine_rpm": round(rpm, 1),
             "vehicle_speed_kmh": round(max(0.0, speed), 2),
             "throttle_pct": round(max(0.0, min(100.0, throttle)), 2),
@@ -106,18 +278,20 @@ class DemoGenerator:
             "manifold_kpa": round(manifold_kpa, 2),
             "oil_temp_c": round(oil_temp, 2),
         }
+        return project_demo_sample(base, catalog) if catalog is not None else base
 
     def next_snapshot(
         self,
         *,
         timestamp: float | None = None,
         received_monotonic: float | None = None,
+        catalog: ChannelCatalog | None = None,
     ) -> SnapshotRecord:
         ts = self._elapsed if timestamp is None else float(timestamp)
         mono = time.monotonic() if received_monotonic is None else float(received_monotonic)
         return SnapshotRecord(
             timestamp=ts,
-            values=self.sample(ts),
+            values=self.sample(ts, catalog=catalog),
             received_monotonic=mono,
             decoded=True,
         )
@@ -127,9 +301,11 @@ class DemoGenerator:
         dt: float = 0.02,
         *,
         received_monotonic: float | None = None,
+        catalog: ChannelCatalog | None = None,
     ) -> SnapshotRecord:
         self._elapsed += max(0.0, float(dt))
         return self.next_snapshot(
             timestamp=self._elapsed,
             received_monotonic=received_monotonic,
+            catalog=catalog,
         )

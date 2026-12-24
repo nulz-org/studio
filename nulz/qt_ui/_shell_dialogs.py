@@ -41,7 +41,9 @@ class _ShellDialogsMixin:
         *,
         prev_demo: bool,
         prev_conn: tuple[str, str, str, int, bool, tuple[tuple[str, object], ...]],
+        prev_demo_source: str | None = None,
     ) -> None:
+        eff_prev_demo_source = self._demo_source if prev_demo_source is None else prev_demo_source
         self._transport_provider = res.provider_id
         self._transport_interface = res.interface
         self._transport_options = dict(res.transport_options)
@@ -51,6 +53,7 @@ class _ShellDialogsMixin:
         self._bitrate = res.bitrate
         self._ack = res.ack
         self._demo = res.demo
+        self._demo_source = self.controller.set_demo_source_selection(res.demo_source)
 
         if self._active_flash_dialog is not None:
             try:
@@ -115,7 +118,11 @@ class _ShellDialogsMixin:
         if res.show_fps_overlay:
             self.fps_overlay.reposition()
 
-        self._reconnect_after_settings_change(prev_demo=prev_demo, prev_conn=prev_conn)
+        self._reconnect_after_settings_change(
+            prev_demo=prev_demo,
+            prev_demo_source=eff_prev_demo_source,
+            prev_conn=prev_conn,
+        )
         self._sync_controller_adapter_config()
         self._sync_menu_states(force=True)
         scale_pct = round(res.ui_scale * 100)
@@ -145,6 +152,7 @@ class _ShellDialogsMixin:
         self: DashboardMainWindow,
         *,
         prev_demo: bool,
+        prev_demo_source: str,
         prev_conn: tuple[str, str, str, int, bool, tuple[tuple[str, object], ...]],
     ) -> None:
         if self._demo != prev_demo:
@@ -152,6 +160,9 @@ class _ShellDialogsMixin:
                 self._start_demo_checked()
             else:
                 self.controller.stop_source()
+            return
+        if self._demo and self._demo_source != prev_demo_source and self.controller.player is None:
+            self._start_demo_checked()
             return
         live_iface = self._effective_live_interface()
         cur_conn = (
@@ -240,6 +251,10 @@ class _ShellDialogsMixin:
             channel_label=self._cached_channel_display_label(),
             ack=self._ack,
             demo=self._demo,
+            demo_source=self._demo_source,
+            demo_source_options=[
+                (sid, label) for sid, label, _mode in self.controller.available_demo_sources()
+            ],
             record_trc=self.controller.settings.record_trc,
             provider_id=self._transport_provider,
             interface=self._transport_interface,
@@ -266,6 +281,7 @@ class _ShellDialogsMixin:
             parent=parent or self,
         )
         prev_demo = self._demo
+        prev_demo_source = self._demo_source
         prev_conn = (
             self._transport_provider,
             self._effective_live_interface(),
@@ -289,6 +305,7 @@ class _ShellDialogsMixin:
         self._apply_settings_result(
             result_value,
             prev_demo=prev_demo,
+            prev_demo_source=prev_demo_source,
             prev_conn=prev_conn,
         )
         return True

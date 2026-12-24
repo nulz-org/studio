@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
 from nulz.road_dyno import VehicleDynoProfile
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
+
+    from nulz.model import FrameRecord, SnapshotRecord
 
 _logger = logging.getLogger(__name__)
 
@@ -442,9 +445,152 @@ class DynoPresetRegistry:
         return preset_id.strip().lower() in self._presets
 
 
+DemoSourceMode = Literal["frames", "snapshots"]
+_RESERVED_DEMO_SOURCE_IDS: frozenset[str] = frozenset({"auto", "universal"})
+
+
+@dataclass(frozen=True)
+class DemoScenarioSpec:
+    """Declarative description of one selectable scenario offered by a ``DemoSourceProvider``."""
+
+    scenario_id: str
+    label: str
+    description: str = ""
+    duration_seconds: float | None = None
+
+    def __post_init__(self) -> None:
+        sid = str(self.scenario_id or "").strip()
+        if not sid:
+            raise ValueError("DemoScenarioSpec.scenario_id must be a non-empty string")
+        lbl = str(self.label or "").strip()
+        if not lbl:
+            raise ValueError(f"DemoScenarioSpec({sid!r}): label must be a non-empty string")
+        object.__setattr__(self, "scenario_id", sid)
+        object.__setattr__(self, "label", lbl)
+        object.__setattr__(self, "description", str(self.description or "").strip())
+        if self.duration_seconds is not None:
+            dur = float(self.duration_seconds)
+            if not math.isfinite(dur) or dur <= 0.0:
+                raise ValueError(
+                    f"DemoScenarioSpec({sid!r}): duration_seconds must be finite and > 0"
+                )
+            object.__setattr__(self, "duration_seconds", dur)
+
+
+@runtime_checkable
+class DemoSourceProvider(Protocol):
+    """Plugin contract for synthetic demo telemetry generators (RX-only).
+
+    Required attributes/methods:
+    - ``source_id: str`` (unique lowercase identifier, not ``"auto"`` or ``"universal"``)
+    - ``display_name: str`` (human-readable name shown in UI/CLI/MCP)
+    - ``mode: DemoSourceMode`` (``"frames"`` emits ``FrameRecord`` batches through the full
+      ``TelemetryModel.ingest_frame() -> CanFrameDecoderProvider`` pipeline;
+      ``"snapshots"`` emits ``SnapshotRecord`` or channel-value mappings)
+    - ``reset(scenario=None) -> None``
+    - ``step(elapsed_s, dt_s) -> Sequence[FrameRecord] | SnapshotRecord | Mapping[str, Any] | None``
+
+    Optional attributes/methods recognized by workbench consumers:
+    - ``priority: int`` (ascending selection order in Auto mode; default ``100``)
+    - ``interval_seconds: float`` (preferred tick spacing in seconds; default ``0.02``)
+    - ``description: str`` (short human summary)
+    - ``default_scenario: str | None``
+    - ``scenarios() -> Sequence[DemoScenarioSpec]``
+    """
+
+    source_id: str
+    display_name: str
+    if TYPE_CHECKING:
+
+        @property
+        def mode(self) -> DemoSourceMode: ...
+    else:
+        mode: DemoSourceMode
+
+    def reset(self, *, scenario: str | None = None) -> None: ...
+
+    def step(
+        self,
+        elapsed_s: float,
+        dt_s: float,
+    ) -> Sequence[FrameRecord] | SnapshotRecord | Mapping[str, Any] | None: ...
+
+
+class DemoSourceRegistry:
+    """Priority-ordered registry of ``DemoSourceProvider`` plugins."""
+
+    def __init__(self, providers: Sequence[DemoSourceProvider] = ()) -> None:
+        self._providers: dict[str, DemoSourceProvider] = {}
+        self._order: list[str] = []
+        for provider in providers:
+            self.register(provider)
+
+    def register(
+        self,
+        provider: DemoSourceProvider,
+        *,
+        replace: bool = True,
+    ) -> None:
+        sid = str(getattr(provider, "source_id", "") or "").strip().lower()
+        if not sid:
+            raise ValueError("DemoSourceProvider.source_id cannot be empty")
+        if sid in _RESERVED_DEMO_SOURCE_IDS:
+            raise ValueError(f"DemoSourceProvider.source_id {sid!r} is reserved")
+        mode = str(getattr(provider, "mode", "") or "").strip().lower()
+        if mode not in ("frames", "snapshots"):
+            raise ValueError(
+                f"DemoSourceProvider {sid!r} has invalid mode {mode!r}; "
+                "expected 'frames' or 'snapshots'"
+            )
+        if not callable(getattr(provider, "step", None)):
+            raise TypeError(f"DemoSourceProvider {sid!r} must define a callable step()")
+        reset_fn = getattr(provider, "reset", None)
+        if reset_fn is not None and not callable(reset_fn):
+            raise TypeError(f"DemoSourceProvider {sid!r}.reset must be callable when defined")
+        if sid in self._providers and not replace:
+            raise ValueError(f"demo source provider {sid!r} already registered")
+        if sid not in self._providers:
+            self._order.append(sid)
+        self._providers[sid] = provider
+
+    def unregister(self, source_id: str) -> None:
+        key = str(source_id or "").strip().lower()
+        self._providers.pop(key, None)
+        if key in self._order:
+            self._order.remove(key)
+
+    def get(self, source_id: str) -> DemoSourceProvider | None:
+        return self._providers.get(str(source_id or "").strip().lower())
+
+    def providers(self) -> tuple[DemoSourceProvider, ...]:
+        indexed = [
+            (int(getattr(self._providers[sid], "priority", 100)), idx, self._providers[sid])
+            for idx, sid in enumerate(self._order)
+            if sid in self._providers
+        ]
+        indexed.sort(key=lambda item: (item[0], item[1]))
+        return tuple(item[2] for item in indexed)
+
+    def default_provider(self) -> DemoSourceProvider | None:
+        items = self.providers()
+        return items[0] if items else None
+
+    def __len__(self) -> int:
+        return len(self._providers)
+
+    def __contains__(self, source_id: object) -> bool:
+        if not isinstance(source_id, str):
+            return False
+        return source_id.strip().lower() in self._providers
+
+
 __all__ = [
     "CanFrameDecoderProvider",
     "CanFrameDecoderRegistry",
+    "DemoScenarioSpec",
+    "DemoSourceMode",
+    "DemoSourceProvider",
+    "DemoSourceRegistry",
     "DynoPresetRegistry",
     "FlashProvider",
     "FlashRegistry",

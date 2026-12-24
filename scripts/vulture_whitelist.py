@@ -6,3 +6,6 @@ public callback/keyword parameter names, and dynamic hooks invoked indirectly.
 
 # Public keyword parameter name on LiveTuningManagerProtocol.disarm (nulz/rom/live_tuning.py).
 lock_keep_ram
+
+# Public Protocol parameter name on DemoSourceProvider.step (nulz/plugins/api_runtime.py).
+dt_s

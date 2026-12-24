@@ -434,27 +434,35 @@ class _ShellLayoutMixin:
         self.tab_bar.add_tool_button(widget, prepend=prepend)
 
     def _current_menu_sig(self: DashboardMainWindow) -> tuple[object, ...]:
-        return tuple(
-            (
-                c.menu_id,
-                c.title,
-                c.order,
-                c.parent_menu,
-                tuple(
-                    (
-                        i.item_id,
-                        i.action_id,
-                        i.label,
-                        i.shortcut,
-                        i.checkable,
-                        i.order,
-                        i.separator_before,
-                        id(i.handler) if i.handler is not None else 0,
-                    )
-                    for i in c.items
-                ),
-            )
-            for c in self.menu_registry.menus()
+        demo_sig = (
+            self.controller.available_demo_sources()
+            if hasattr(self.controller, "available_demo_sources")
+            else ()
+        )
+        return (
+            demo_sig,
+            tuple(
+                (
+                    c.menu_id,
+                    c.title,
+                    c.order,
+                    c.parent_menu,
+                    tuple(
+                        (
+                            i.item_id,
+                            i.action_id,
+                            i.label,
+                            i.shortcut,
+                            i.checkable,
+                            i.order,
+                            i.separator_before,
+                            id(i.handler) if i.handler is not None else 0,
+                        )
+                        for i in c.items
+                    ),
+                )
+                for c in self.menu_registry.menus()
+            ),
         )
 
     def _build_menubar(self: DashboardMainWindow) -> None:

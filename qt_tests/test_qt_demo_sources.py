@@ -1,0 +1,137 @@
+"""Offscreen PySide6 tests for Demo Source menu, SettingsDialog, and ProtocolInfoDialog."""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from nulz import cli
+from nulz.model import FrameRecord
+from nulz.plugins import PluginHost
+from nulz.qt_ui.dialogs import ProtocolInfoDialog, SettingsDialog
+from nulz.qt_ui.shell import DashboardMainWindow
+from nulz.sdk import PLUGIN_API_VERSION, DemoSourceMode, PluginContext, PluginManifest
+from qt_tests._qt_workbench_helpers import ensure_qt_app, make_plan
+
+
+class _QtDemoPlugin:
+    manifest = PluginManifest(
+        plugin_id="acme.qt_demo",
+        name="Acme Qt Demo",
+        version="1.0.0",
+        api_version=PLUGIN_API_VERSION,
+        capabilities=("demo_source",),
+    )
+
+    def register_core(self, ctx: PluginContext) -> None:
+        class _Prov:
+            source_id = "acme.qt_frames"
+            display_name = "Acme Qt Frames"
+            mode: DemoSourceMode = "frames"
+            priority = 15
+            interval_seconds = 0.02
+
+            def reset(self, *, scenario: str | None = None) -> None:
+                del scenario
+
+            def step(self, elapsed_s: float, dt_s: float) -> tuple[FrameRecord, ...]:
+                del elapsed_s, dt_s
+                return (FrameRecord(arbitration_id=0x510, data=b"\x00" * 8),)
+
+        ctx.register_demo_source(_Prov())
+
+
+class QtDemoSourceUiTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.app = ensure_qt_app()
+
+    def test_demo_source_menu_settings_and_protocol_info(self) -> None:
+        host = PluginHost()
+        host.register_builtin(_QtDemoPlugin())
+        host.load_core(include_entry_points=False)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_path = Path(tmp) / "settings.json"
+            plan = make_plan(settings_path, demo=True)
+            win = DashboardMainWindow(plan, plugin_host=host)
+            try:
+                self.assertIn("conn.demo_source.auto", win.menu_actions)
+                self.assertIn("conn.demo_source.universal", win.menu_actions)
+                self.assertIn("conn.demo_source.acme.qt_frames", win.menu_actions)
+                self.assertTrue(win.menu_actions["conn.demo_source.auto"].isChecked())
+                self.assertEqual(win.controller.active_demo_source_id, "acme.qt_frames")
+
+                win.select_demo_source("universal")
+                self.assertEqual(win.demo_source_selection, "universal")
+                self.assertTrue(win.menu_actions["conn.demo_source.universal"].isChecked())
+                self.assertEqual(win.controller.active_demo_source_id, "universal")
+
+                # ProtocolInfoDialog reports active demo source label.
+                proto_dlg = ProtocolInfoDialog(
+                    win.controller,
+                    channel=win.channel_name,
+                    ack=win.ack_enabled,
+                    parent=win,
+                )
+                try:
+                    labels = [
+                        item.text()
+                        for r in range(proto_dlg.table.rowCount())
+                        if (item := proto_dlg.table.item(r, 0)) is not None
+                    ]
+                    self.assertIn("Demo source", labels)
+                finally:
+                    proto_dlg.close()
+                    proto_dlg.deleteLater()
+
+                # SettingsDialog exposes Demo source combo and returns selection without persisting.
+                sdlg = SettingsDialog(
+                    theme="dark",
+                    channel="PCAN_USBBUS1",
+                    ack=False,
+                    demo=True,
+                    demo_source="universal",
+                    demo_source_options=[
+                        (sid, label)
+                        for sid, label, _mode in win.controller.available_demo_sources()
+                    ],
+                    record_trc=False,
+                    parent=win,
+                )
+                try:
+                    idx = sdlg.demo_source_combo.findData("acme.qt_frames")
+                    self.assertGreaterEqual(idx, 0)
+                    sdlg.demo_source_combo.setCurrentIndex(idx)
+                    sdlg._on_apply()
+                    assert sdlg.result_value is not None
+                    self.assertEqual(sdlg.result_value.demo_source, "acme.qt_frames")
+                finally:
+                    sdlg.close()
+                    sdlg.deleteLater()
+
+                # CLI --demo-source sets initial selection on window.
+                cli_plan = cli.parse_cli(
+                    [
+                        "--no-auto-connect",
+                        "--no-log-file",
+                        "--demo-source",
+                        "universal",
+                        "--settings",
+                        str(settings_path),
+                    ]
+                )
+                assert isinstance(cli_plan, cli.LaunchDashboard)
+                win2 = DashboardMainWindow(cli_plan, plugin_host=host)
+                try:
+                    self.assertEqual(win2.demo_source_selection, "universal")
+                    self.assertEqual(win2.controller.active_demo_source_id, "universal")
+                finally:
+                    win2.shutdown()
+            finally:
+                win.shutdown()
+
+
+if __name__ == "__main__":
+    unittest.main()
