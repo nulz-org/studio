@@ -14,6 +14,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from nulz.rom.def_metadata import (
+    DefinitionSourceDisplayInfo,
+    PluginRomDefSource,
+    resolve_definition_source_display_info,
+)
 from nulz.rom.def_sharded import is_sharded_index_file
 from nulz.rom.models import (
     DEFAULT_INDEX_NAME,
@@ -503,3 +508,13 @@ class DefinitionManager:
                         )
                     )
         return cls(entries, registry=registry)
+
+
+__all__ = [
+    "DefinitionManager",
+    "DefinitionSourceDisplayInfo",
+    "DefinitionSourceEntry",
+    "DefinitionSourceStatus",
+    "PluginRomDefSource",
+    "resolve_definition_source_display_info",
+]

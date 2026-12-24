@@ -26,6 +26,7 @@ from nulz.plugins.host_loader import (
     _validate_manifest_toml,
     _validate_zip_members,
 )
+from nulz.rom.def_metadata import PluginRomDefSource
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
@@ -461,3 +462,100 @@ def collect_bundled_rom_definition_paths(
         for path in candidates:
             _append_valid_rom_def_path(path, rom_formats, found, seen)
     return tuple(found)
+
+
+def _resolve_plugin_root(source_path: str) -> Path | None:
+    if not source_path:
+        return None
+    raw_root = Path(source_path)
+    if not raw_root.is_dir():
+        return None
+    with suppress(OSError):
+        return raw_root.resolve()
+    return None
+
+
+def _append_plugin_rom_def_sources(
+    rec: PluginRecord,
+    *,
+    candidates: Iterable[Path],
+    plugin_root: Path | None,
+    rom_sources: list[PluginRomDefSource],
+    seen: set[tuple[str, str]],
+) -> None:
+    manifest = rec.manifest
+    plugin_name = manifest.name if manifest is not None else rec.plugin_id
+    plugin_version = manifest.version if manifest is not None else ""
+    is_builtin = bool(
+        (manifest.builtin if manifest is not None else False) or rec.source == "builtin"
+    )
+    added = False
+    for path in candidates:
+        try:
+            resolved = path.expanduser().resolve()
+            if not resolved.exists():
+                continue
+            key = (rec.plugin_id, os.path.normcase(str(resolved)))
+        except OSError:
+            continue
+        if key in seen:
+            continue
+        seen.add(key)
+        added = True
+        rom_sources.append(
+            PluginRomDefSource(
+                path=resolved,
+                plugin_id=rec.plugin_id,
+                plugin_name=plugin_name,
+                plugin_version=plugin_version,
+                builtin=is_builtin,
+                plugin_root=plugin_root,
+            )
+        )
+    if not added and plugin_root is not None:
+        key = (rec.plugin_id, os.path.normcase(str(plugin_root)))
+        if key not in seen:
+            seen.add(key)
+            rom_sources.append(
+                PluginRomDefSource(
+                    path=plugin_root,
+                    plugin_id=rec.plugin_id,
+                    plugin_name=plugin_name,
+                    plugin_version=plugin_version,
+                    builtin=is_builtin,
+                    plugin_root=plugin_root,
+                )
+            )
+
+
+def collect_bundled_rom_definition_sources(
+    record_order: Iterable[str],
+    records: Mapping[str, PluginRecord],
+    loaded_ids: set[str],
+    rom_definition_sources: Iterable[tuple[int, str, Path]],
+    rom_formats: RomFormatRegistry,
+) -> tuple[PluginRomDefSource, ...]:
+    """Collect ownership metadata for plugin-provided and plugin-bundled ROM definition paths."""
+    explicit_by_plugin: dict[str, list[Path]] = {}
+    for _eid, pid, path in rom_definition_sources:
+        explicit_by_plugin.setdefault(pid, []).append(path)
+
+    sources: list[PluginRomDefSource] = []
+    seen: set[tuple[str, str]] = set()
+    for pid in record_order:
+        rec = records.get(pid)
+        if rec is None:
+            continue
+        candidates: list[Path] = []
+        if pid in loaded_ids and pid in explicit_by_plugin:
+            candidates.extend(explicit_by_plugin[pid])
+        if rec.source_path:
+            candidates.extend(discover_plugin_bundled_rom_defs(Path(rec.source_path), rom_formats))
+        _append_plugin_rom_def_sources(
+            rec,
+            candidates=candidates,
+            plugin_root=_resolve_plugin_root(rec.source_path),
+            rom_sources=sources,
+            seen=seen,
+        )
+    return tuple(sources)

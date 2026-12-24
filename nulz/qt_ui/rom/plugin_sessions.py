@@ -14,7 +14,11 @@ from nulz import settings as dashboard_settings
 from nulz.qt_ui.rom.dialogs import DefinitionManagerDialog
 from nulz.qt_ui.rom.plugin_core import ROM_DOCK_ID
 from nulz.qt_ui.rom.plugin_live import _RomPluginLiveBase
-from nulz.rom.def_manager import DefinitionManager, DefinitionSourceEntry
+from nulz.rom.def_manager import (
+    DefinitionManager,
+    DefinitionSourceEntry,
+    resolve_definition_source_display_info,
+)
 from nulz.rom.defs import RomDefinitionPack, default_definition_pack_path
 from nulz.rom.manager import CrossRomCopyResult, find_matching_table
 
@@ -31,11 +35,16 @@ class _RomPluginSessionsBase(_RomPluginLiveBase):
     def _format_pack_summary(self) -> str:
         if self.pack is None or not self.pack.roms:
             return "No definitions loaded"
-        statuses = self.def_manager.statuses()
-        loaded_n = sum(1 for st in statuses if st.loaded)
+        loaded_n = sum(1 for st in self.def_manager.statuses() if st.loaded)
         if loaded_n > 1:
             return f"Defs loaded: {len(self.pack.roms)} ROMs ({loaded_n} sources)"
-        src_name = self.pack.source_path.name if self.pack.source_path is not None else "pack"
+        src_name = "pack"
+        if self.pack.source_path is not None:
+            host = getattr(self.window, "plugin_host", None)
+            meta_fn = getattr(host, "rom_definition_source_metadata", None)
+            src_name = resolve_definition_source_display_info(
+                self.pack.source_path, plugin_sources=meta_fn() if callable(meta_fn) else ()
+            ).display_name
         return f"Defs loaded: {len(self.pack.roms)} ROMs ({src_name})"
 
     @staticmethod

@@ -62,6 +62,7 @@ from nulz.plugins.host_context import (
 )
 from nulz.plugins.host_discovery import (
     collect_bundled_rom_definition_paths,
+    collect_bundled_rom_definition_sources,
     discover_plugin_bundled_rom_defs,
     load_dir_plugin,
     load_entry_point_plugins,
@@ -92,7 +93,9 @@ from nulz.plugins.host_loader import (
 from nulz.telemetry.dynamic import DynamicWatchRegistry
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Mapping, Sequence
+    from collections.abc import Callable, Iterable, Mapping
+
+    from nulz.rom.def_metadata import PluginRomDefSource, Sequence
 else:
     from collections.abc import Mapping
 
@@ -762,6 +765,16 @@ class PluginHost:
     def bundled_rom_definition_paths(self) -> tuple[Path, ...]:
         """Return ordered, deduplicated ROM definition paths bundled by loaded plugins."""
         return collect_bundled_rom_definition_paths(
+            self._record_order,
+            self._records,
+            set(self._loaded_instances),
+            self._rom_definition_sources,
+            self.rom_formats,
+        )
+
+    def rom_definition_source_metadata(self) -> tuple[PluginRomDefSource, ...]:
+        """Return plugin ownership metadata for bundled and registered ROM definitions."""
+        return collect_bundled_rom_definition_sources(
             self._record_order,
             self._records,
             set(self._loaded_instances),

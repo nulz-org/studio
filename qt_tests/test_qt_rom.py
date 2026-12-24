@@ -681,18 +681,93 @@ def test_rom_plugin_autoloads_plugin_bundled_defs_and_respects_user_clear(
         window._reload_plugins_live((), ())
         assert plugin.pack is None
 
-        # 4) DefinitionManagerDialog's Add Default Pack button can re-add bundled plugin defs.
+        # 4) DefinitionManagerDialog's Add Default Pack button can re-add bundled plugin defs
+        #    and renders human-readable pack name, Origin column, and full resolved path tooltips.
+        local_dir = tmp_path / "local-defs-folder"
+        local_dir.mkdir()
+        (local_dir / "local1.romdef.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "roms": [
+                        {
+                            "rom_id": {
+                                "xmlid": "LOC1",
+                                "internal_id_address": 0,
+                                "internal_id_string": "LOC1",
+                                "ecu_id": "LOC1",
+                                "file_size": 64,
+                            },
+                            "tables": [],
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        local_file = tmp_path / "local_single.json"
+        local_file.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "name": "Local Named Pack",
+                    "roms": [
+                        {
+                            "rom_id": {
+                                "xmlid": "LOC2",
+                                "internal_id_address": 0,
+                                "internal_id_string": "LOC2",
+                                "ecu_id": "LOC2",
+                                "file_size": 64,
+                            },
+                            "tables": [],
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+
         dlg = DefinitionManagerDialog(
             plugin.def_manager,
             default_packs_provider=plugin._default_definition_candidates,
             parent=window,
         )
         try:
+            headers = [
+                dlg.table.horizontalHeaderItem(c).text()
+                for c in range(dlg.table.columnCount())
+                if dlg.table.horizontalHeaderItem(c) is not None
+            ]
+            assert headers == ["Priority", "Source", "Origin", "Format", "ROMs", "Status"]
             assert dlg.add_default_btn.isEnabled()
             dlg._add_default_pack()
             assert len(dlg.result_entries()) == 1
             assert Path(dlg.result_entries()[0].path).resolve() == defs_dir.resolve()
             assert not dlg.add_default_btn.isEnabled()
+
+            # Plugin-provided rom-defs renders human-readable pack name & Plugin origin.
+            src0 = dlg.table.item(0, 1)
+            org0 = dlg.table.item(0, 2)
+            assert src0 is not None and org0 is not None
+            assert src0.text() == "Acme Bundled ROM Definitions"
+            assert src0.text() != "rom-defs"
+            assert org0.text() == "Plugin: Acme Bundled v1.0.0"
+            assert src0.toolTip() == str(defs_dir.resolve())
+            assert org0.toolTip() == str(defs_dir.resolve())
+
+            # Add local folder & named local file and check their Source, Origin, and tooltips.
+            dlg.add_paths([local_dir, local_file])
+            src1, org1 = dlg.table.item(1, 1), dlg.table.item(1, 2)
+            src2, org2 = dlg.table.item(2, 1), dlg.table.item(2, 2)
+            assert src1 is not None and org1 is not None
+            assert src2 is not None and org2 is not None
+            assert src1.text() == "local-defs-folder"
+            assert org1.text() == "Local folder"
+            assert src1.toolTip() == str(local_dir.resolve())
+            assert src2.text() == "Local Named Pack"
+            assert org2.text() == "Local file"
+            assert src2.toolTip() == str(local_file.resolve())
         finally:
             dlg.close()
     finally:

@@ -28,8 +28,11 @@ from PySide6.QtWidgets import (
 from nulz.qt_ui.theme import MONO_CSS
 from nulz.rom.def_manager import (
     DefinitionManager,
+    DefinitionSourceDisplayInfo,
     DefinitionSourceEntry,
     DefinitionSourceStatus,
+    PluginRomDefSource,
+    resolve_definition_source_display_info,
 )
 from nulz.rom.defs import RomDefinitionPack, default_definition_pack_path
 
@@ -50,13 +53,14 @@ _FORMAT_LABELS: dict[str, str] = {
 class DefinitionManagerDialog(QDialog):
     """Manage ordered ROM definition files (.xml / .json / .zip / folders) with priority."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         manager: DefinitionManager,
         *,
         default_dir_provider: Callable[[], str] | None = None,
         on_remember_dir: Callable[[str], None] | None = None,
         default_packs_provider: Callable[[], Sequence[Path | None]] | None = None,
+        source_info_resolver: Callable[[Path | str], DefinitionSourceDisplayInfo] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -64,10 +68,11 @@ class DefinitionManagerDialog(QDialog):
         self._default_dir_provider = default_dir_provider
         self._on_remember_dir = on_remember_dir
         self._default_packs_provider = default_packs_provider
+        self._source_info_resolver = source_info_resolver
         self._updating_table = False
 
         self.setWindowTitle("ROM Definition Manager")
-        self.resize(760, 440)
+        self.resize(860, 440)
 
         root = QVBoxLayout(self)
         root.setSpacing(8)
@@ -104,14 +109,17 @@ class DefinitionManagerDialog(QDialog):
         self._reload_preview()
 
     def _build_sources_table(self) -> QTableWidget:
-        table = QTableWidget(0, 5, self)
-        table.setHorizontalHeaderLabels(["Priority", "Source", "Format", "ROMs", "Status"])
+        table = QTableWidget(0, 6, self)
+        table.setHorizontalHeaderLabels(
+            ["Priority", "Source", "Origin", "Format", "ROMs", "Status"]
+        )
         hdr = table.horizontalHeader()
         hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
         table.verticalHeader().setVisible(False)
         table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
@@ -261,8 +269,34 @@ class DefinitionManagerDialog(QDialog):
             return "OK (base only)"
         return "OK"
 
+    def _resolve_plugin_sources(self) -> tuple[PluginRomDefSource, ...]:
+        parent = self.parent()
+        host = getattr(parent, "plugin_host", None) if parent is not None else None
+        meta_fn = getattr(host, "rom_definition_source_metadata", None)
+        if callable(meta_fn):
+            try:
+                raw = meta_fn()
+                if isinstance(raw, tuple):
+                    return tuple(x for x in raw if isinstance(x, PluginRomDefSource))
+            except Exception:  # noqa: BLE001
+                return ()
+        return ()
+
+    def _resolve_source_info(
+        self,
+        path: str,
+        *,
+        plugin_sources: tuple[PluginRomDefSource, ...],
+    ) -> DefinitionSourceDisplayInfo:
+        if self._source_info_resolver is not None:
+            return self._source_info_resolver(path)
+        return resolve_definition_source_display_info(path, plugin_sources=plugin_sources)
+
     def _reload_preview(self, *, select_row: int | None = None) -> None:
         pack, statuses = self._working_manager.load_all()
+        plugin_sources = (
+            () if self._source_info_resolver is not None else self._resolve_plugin_sources()
+        )
         self._updating_table = True
         try:
             self.table.setRowCount(len(statuses))
@@ -278,19 +312,23 @@ class DefinitionManagerDialog(QDialog):
                 )
                 self.table.setItem(idx, 0, prio_item)
 
-                src_path = Path(st.entry.path)
-                src_item = QTableWidgetItem(src_path.name or st.entry.path)
-                src_item.setToolTip(st.entry.path)
+                info = self._resolve_source_info(st.entry.path, plugin_sources=plugin_sources)
+                src_item = QTableWidgetItem(info.display_name)
+                src_item.setToolTip(info.resolved_path)
                 self.table.setItem(idx, 1, src_item)
 
+                origin_item = QTableWidgetItem(info.origin)
+                origin_item.setToolTip(info.resolved_path)
+                self.table.setItem(idx, 2, origin_item)
+
                 fmt_label = _FORMAT_LABELS.get(st.format_id, st.format_id or "--")
-                self.table.setItem(idx, 2, QTableWidgetItem(fmt_label))
-                self.table.setItem(idx, 3, QTableWidgetItem(str(st.rom_count)))
+                self.table.setItem(idx, 3, QTableWidgetItem(fmt_label))
+                self.table.setItem(idx, 4, QTableWidgetItem(str(st.rom_count)))
 
                 status_item = QTableWidgetItem(self._format_source_status(st))
                 if st.error and st.entry.enabled:
                     status_item.setToolTip(st.error)
-                self.table.setItem(idx, 4, status_item)
+                self.table.setItem(idx, 5, status_item)
         finally:
             self._updating_table = False
 
