@@ -578,6 +578,95 @@ class DiagnosticFormattingAndMcpTest(unittest.TestCase):
         finally:
             ctrl.worker = None
 
+    def test_mcp_scan_all_dual_bus_j2534_includes_kline_and_survives_can_only_dll(self):
+        from nulz.transport.base import TransportError
+
+        server, _bridge, ctrl, cleared_log = self._build_server(
+            confirmer=lambda _req: CanTxApprovalDecision("approve_session_ids", "ok")
+        )
+        opened_protos: list[str] = []
+        fail_kline = [False]
+
+        class _DualBusTransport(TransportProvider):
+            provider_id = "j2534"
+            display_name = "Mock J2534 Dual-Bus"
+            kind = "can"
+            capabilities = TransportCapabilities(
+                can_frames=True, isotp_native=True, kline_bytes=True
+            )
+
+            def open(self, config: TransportConfig) -> TransportConnection:
+                opened_protos.append(config.protocol)
+                if fail_kline[0] and config.protocol in ("iso14230", "iso9141", "kline"):
+                    raise TransportError("PassThruConnect(ISO14230): ERR_NOT_SUPPORTED")
+                return _DummyConn(config)
+
+        class _DualProto(ProtocolProvider):
+            protocol_id = "mock_kline"
+            display_name = "Mock K-Line"
+            capabilities = ProtocolCapabilities(read_dtc=True, clear_dtc=True)
+
+            def create_session(self, connection: TransportConnection, **kwargs):
+                del kwargs
+                return _MockDiagSession(
+                    connection,
+                    protocol_id="mock_kline",
+                    entries=[
+                        DtcEntry(code="P0700", raw_code=0x0700, status="active", status_byte=0x80)
+                    ],
+                    cleared_log=cleared_log,
+                    target_tag="tcm",
+                )
+
+        class _DualDiagExt(DiagnosticsExtensionProvider):
+            provider_id = "mock.diag"
+            display_name = "Mock Dual Diagnostics"
+
+            def dtc_descriptions(self):
+                return {"P1089": "Valve Lift", "P0700": "TCM Request"}
+
+            def diagnostic_targets(self):
+                return (
+                    DiagnosticTargetSpec(
+                        target_id="mock.ecm",
+                        name="Mock ECM",
+                        protocol_id="mock_ncs",
+                        transport_hint="can",
+                        protocol_options={"tx_id": 0x7E0, "rx_id": 0x7E8},
+                        order=20,
+                    ),
+                    DiagnosticTargetSpec(
+                        target_id="mock.tcm_kline",
+                        name="Mock TCM (K-Line)",
+                        protocol_id="mock_kline",
+                        transport_hint="kline",
+                        order=30,
+                    ),
+                )
+
+        ctrl.transport_registry.register(_DualBusTransport())
+        ctrl.protocol_registry.register(_DualProto())
+        ctrl.plugin_host.diagnostics.register(_DualDiagExt(), replace=True)
+        ctrl.transport_provider = "j2534"
+        ctrl.transport_interface = "can"
+        ctrl.pcan_channel = "C:\\fake.dll"
+
+        # Dual-bus J2534 with interface="can" scans both CAN and K-Line targets.
+        r_dual = self._call(server, "read_dtcs", {"scan_all": True}, read_only=False)
+        data_dual = json.loads(r_dual["result"]["content"][0]["text"])
+        self.assertEqual(data_dual["modules_scanned"], ["mock.ecm", "mock.tcm_kline"])
+        self.assertEqual(data_dual["modules_responded"], ["mock.ecm", "mock.tcm_kline"])
+        self.assertEqual([d["code"] for d in data_dual["dtcs"]], ["P1089", "P0700"])
+        self.assertIn("iso14230", opened_protos)
+
+        # CAN-only J2534 DLL failing ISO14230 open preserves CAN DTCs instead of aborting scan.
+        fail_kline[0] = True
+        r_can_only = self._call(server, "read_dtcs", {"scan_all": True}, read_only=False)
+        data_can_only = json.loads(r_can_only["result"]["content"][0]["text"])
+        self.assertEqual(data_can_only["modules_responded"], ["mock.ecm"])
+        self.assertEqual(data_can_only["no_response"], ["mock.tcm_kline"])
+        self.assertEqual([d["code"] for d in data_can_only["dtcs"]], ["P1089"])
+
 
 if __name__ == "__main__":
     unittest.main()

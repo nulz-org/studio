@@ -883,6 +883,67 @@ class QtWorkbenchDiagnosticsTest(unittest.TestCase):
                         )
                     finally:
                         dlg_empty.deleteLater()
+
+                    # Dual-bus J2534/SM2 with interface="can" includes K-Line targets in Scan All,
+                    # survives CAN-only J2534 DLL failing iso14230 open, and still surfaces errors
+                    # when the adapter fails to open any bus at all.
+                    dual_fail_mode = ["kline_only"]
+                    dual_opened: list[str] = []
+
+                    class _DualJ2534Prov:
+                        capabilities = TransportCapabilities(
+                            can_frames=True, isotp_native=True, kline_bytes=True
+                        )
+
+                        def open(self, cfg: TransportConfig) -> _LoopConn:
+                            dual_opened.append(cfg.protocol)
+                            if dual_fail_mode[0] == "all":
+                                raise TransportError("adapter disconnected")
+                            if dual_fail_mode[0] == "kline_only" and cfg.protocol in {
+                                "iso14230",
+                                "iso9141",
+                                "kline",
+                            }:
+                                raise TransportError("ERR_NOT_SUPPORTED")
+                            target_stub = DiagnosticTargetSpec(
+                                target_id="mock.ecm",
+                                name="Mock ECM",
+                                protocol_id="obd2",
+                                transport_hint="can",
+                                protocol_options={"tx_id": 0x7E0, "rx_id": 0x7E8},
+                            )
+                            return _make_conn(target_stub)
+
+                    class _DualReg:
+                        def get(self, _pid: str) -> _DualJ2534Prov:
+                            return _DualJ2534Prov()
+
+                    dlg_dual = DtcManagerDialog(
+                        win.controller,
+                        transport_registry=cast("Any", _DualReg()),
+                        protocol_registry=win.plugin_host.protocols,
+                        diagnostics_registry=win.plugin_host.diagnostics,
+                        default_transport_provider="j2534",
+                        default_interface="can",
+                        default_channel="C:\\fake.dll",
+                        default_bitrate=500000,
+                        parent=win,
+                    )
+                    try:
+                        scan_ids = [t.target_id for t in dlg_dual._compatible_targets_for_scan()]
+                        self.assertIn("mock.ecm", scan_ids)
+                        self.assertIn("mock.tcm_kline", scan_ids)
+
+                        entries_dual = dlg_dual.read_dtcs()
+                        self.assertEqual([e.code for e in entries_dual], ["P1089"])
+                        self.assertIn("iso14230", dual_opened)
+                        self.assertIn("no response", dlg_dual.status_label.text())
+
+                        dual_fail_mode[0] = "all"
+                        self.assertEqual(dlg_dual.read_dtcs(), [])
+                        self.assertIn("adapter disconnected", dlg_dual.status_label.text())
+                    finally:
+                        dlg_dual.deleteLater()
                 finally:
                     dlg.deleteLater()
             finally:

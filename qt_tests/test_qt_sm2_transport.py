@@ -416,11 +416,13 @@ def test_settings_dialog_decouples_live_can_and_migrates_legacy_protocols() -> N
             1_000_000,
         ]
 
-        # Entering a K-Line baud rate in the live CAN bitrate combo is rejected on Apply.
-        dlg.bitrate_combo.setCurrentText("10400")
-        dlg._on_apply()
-        assert dlg.result_value is None
-        assert not dlg.error_label.isHidden()
+        # Entering any K-Line baud rate (10400/38400/57600) is rejected on Apply.
+        for bad_kline_baud in ("10400", "38400", "57600"):
+            dlg.result_value = None
+            dlg.bitrate_combo.setCurrentText(bad_kline_baud)
+            dlg._on_apply()
+            assert dlg.result_value is None
+            assert not dlg.error_label.isHidden()
     finally:
         dlg.close()
 

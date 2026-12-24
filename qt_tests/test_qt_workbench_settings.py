@@ -132,8 +132,11 @@ class QtWorkbenchSettingsAndUpdateTest(unittest.TestCase):
                 self.assertEqual(dlg.channel_combo.currentText(), "Tactrix OpenPort 2.0 (Tactrix)")
                 self.assertIn("[32-bit]", dlg.channel_combo.itemText(1))
 
-                # Switch to serial-kline: scan discovers serial port; backend and live CAN
-                # telemetry rows (CAN bitrate + Passive CAN) stay hidden.
+                # Switch to serial-kline from a non-default CAN bitrate (250k): scan discovers
+                # serial port, live CAN rows stay hidden, and Apply does NOT leak 250000 into
+                # SerialKlineTransport (uses DEFAULT_BITRATE sentinel so serial uses default baud).
+                dlg.provider_combo.setCurrentIndex(dlg.provider_combo.findData("python-can"))
+                dlg.bitrate_combo.setCurrentText("250000")
                 sk_idx = dlg.provider_combo.findData("serial-kline")
                 dlg.provider_combo.setCurrentIndex(sk_idx)
                 self.assertTrue(dlg.browse_dll_btn.isHidden())
@@ -147,6 +150,30 @@ class QtWorkbenchSettingsAndUpdateTest(unittest.TestCase):
                 self.assertIsNotNone(conn_kline)
                 assert conn_kline is not None
                 self.assertEqual(conn_kline[:3], ("serial-kline", "kline", "/dev/ttyUSB0"))
+                self.assertEqual(conn_kline[4], 500_000)
+                opened_serial_bauds: list[int] = []
+
+                class _FakeSerial:
+                    def close(self) -> None:
+                        pass
+
+                sk_check = SerialKlineTransport(
+                    serial_factory=lambda _p, baud, _t: (
+                        opened_serial_bauds.append(baud) or _FakeSerial()
+                    )
+                )
+                from nulz.transport.base import TransportConfig
+
+                sk_conn = sk_check.open(
+                    TransportConfig(
+                        provider_id=conn_kline[0],
+                        interface=conn_kline[1],
+                        channel=conn_kline[2],
+                        bitrate=conn_kline[4],
+                    )
+                )
+                sk_conn.close()
+                self.assertEqual(opened_serial_bauds, [4_800])
 
                 # Switching back to python-can must NOT carry over K-Line or J2534 channel
                 # and must NOT inject nonexistent PCAN_USBBUS1..4 presets into the dropdown.
@@ -201,7 +228,7 @@ class QtWorkbenchSettingsAndUpdateTest(unittest.TestCase):
                 # Switch back to J2534, scan, select the 32-bit driver, and apply CAN bitrate.
                 dlg.provider_combo.setCurrentIndex(j_idx)
                 self.assertEqual(dlg._selected_interface_id(), "can")
-                self.assertEqual(dlg._parse_bitrate(), 500_000)
+                self.assertEqual(dlg._parse_bitrate(), 250_000)
                 dlg.scan_adapters()
                 dlg.channel_combo.setCurrentIndex(1)
                 self.assertEqual(dlg._selected_interface_id(), "can")

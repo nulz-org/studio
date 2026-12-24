@@ -142,18 +142,20 @@ def parse_can_bitrate(dlg: SettingsDialog) -> int:
         raise ValueError(
             f"CAN bitrate out of range ({MIN_CAN_BITRATE}..{MAX_CAN_BITRATE} bit/s): {val}"
         )
+    if not is_valid_live_can_bitrate(val):
+        raise ValueError(
+            f"K-Line baud rate {val} is not a live CAN bitrate "
+            "(ECU Flasher and diagnostics set K-Line baud automatically per target)"
+        )
     return val
 
 
 def resolve_connection_bitrate(dlg: SettingsDialog) -> int:
     """Return validated live CAN bitrate, or DEFAULT_BITRATE when live CAN controls are hidden."""
     live_can, _hw = provider_supports_live_can(dlg)
-    if live_can:
-        return parse_can_bitrate(dlg)
-    try:
-        return parse_can_bitrate(dlg)
-    except ValueError:
+    if not live_can:
         return DEFAULT_BITRATE
+    return parse_can_bitrate(dlg)
 
 
 def _display_label_for_device(dev: DiscoveredDevice) -> str:

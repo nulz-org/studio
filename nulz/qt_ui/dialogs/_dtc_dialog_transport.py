@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, TypeVar
 
 from nulz.diagnostics import (
@@ -93,10 +94,21 @@ def target_compatibility_reason(dlg: DtcManagerDialog, target: DiagnosticTargetS
     return reason
 
 
+def _provider_capabilities(dlg: DtcManagerDialog) -> object:
+    if dlg._transport_registry is None or not dlg._transport_provider:  # noqa: SLF001
+        return None
+    try:
+        prov = dlg._transport_registry.get(dlg._transport_provider)  # noqa: SLF001
+    except KeyError:
+        return None
+    return getattr(prov, "capabilities", None)
+
+
 def compatible_targets_for_scan(dlg: DtcManagerDialog) -> list[DiagnosticTargetSpec]:
     prov = dlg._transport_provider  # noqa: SLF001
     iface = dlg._transport_interface  # noqa: SLF001
-    cur_kind = _transport_kind_for(prov, iface)
+    caps = _provider_capabilities(dlg)
+    cur_kind = "" if caps is not None else _transport_kind_for(prov, iface)
     out: list[DiagnosticTargetSpec] = []
     for tgt in available_targets(dlg):
         if target_compatibility_reason(dlg, tgt):
@@ -280,6 +292,22 @@ def _format_scan_summary(
     return f"No modules responded ({total_targets} scanned). Check ignition and adapter connection."
 
 
+_SCAN_IO_ERRORS = (ProtocolError, TransportError, IsoTpError, TimeoutError, OSError)
+
+
+@dataclass
+class _ScanAllState:
+    total_targets: int = 0
+    multi_bus: bool = False
+    rows: list[tuple[str, str, DtcEntry]] = field(default_factory=list)
+    responded: int = 0
+    no_response_count: int = 0
+    cancelled: bool = False
+    opened_any: bool = False
+    first_open_error: Exception | None = None
+    progress_index: int = 0
+
+
 def _query_one_scan_target(  # noqa: PLR0913
     dlg: DtcManagerDialog,
     tgt: DiagnosticTargetSpec,
@@ -289,12 +317,22 @@ def _query_one_scan_target(  # noqa: PLR0913
     *,
     include_pending: bool,
     include_permanent: bool,
+    state: _ScanAllState | None = None,
 ) -> tuple[list[tuple[str, str, DtcEntry]] | None, bool]:
     conn = shared_conn
     owns = False
-    # Adapter/driver open errors abort immediately rather than repeating per module.
+    multi_bus = bool(state.multi_bus) if state is not None else False
     if conn is None:
-        conn, owns = open_target_connection(dlg, tgt, adapter)
+        try:
+            conn, owns = open_target_connection(dlg, tgt, adapter)
+        except _SCAN_IO_ERRORS as exc:
+            if state is not None and state.first_open_error is None:
+                state.first_open_error = exc
+            if not multi_bus and (state is None or not state.opened_any):
+                raise
+            return None, False
+        if state is not None:
+            state.opened_any = True
     try:
         sess = create_target_session(dlg, tgt, conn)
         with sess:
@@ -305,7 +343,7 @@ def _query_one_scan_target(  # noqa: PLR0913
                 timeout_s=0.8,
             )
         return [(tgt.name, tgt.protocol_id, entry) for entry in entries], True
-    except (ProtocolError, TransportError, IsoTpError, TimeoutError, OSError):
+    except _SCAN_IO_ERRORS:
         if shared_conn is not None and not getattr(shared_conn, "is_open", True):
             raise
         return None, False
@@ -313,6 +351,61 @@ def _query_one_scan_target(  # noqa: PLR0913
         if owns:
             with contextlib.suppress(Exception):
                 conn.close()
+
+
+def _scan_target_group(  # noqa: PLR0913
+    dlg: DtcManagerDialog,
+    group: list[DiagnosticTargetSpec],
+    adapter: _AdapterSnapshot,
+    catalog: DtcDescriptionCatalog,
+    state: _ScanAllState,
+    *,
+    include_pending: bool,
+    include_permanent: bool,
+    cancel_event: threading.Event | None,
+    on_progress: Callable[[str], None] | None,
+) -> None:
+    shared_conn: TransportConnection | None = None
+    shared_owns = False
+    try:
+        if can_share_scan_connection(dlg, group, adapter):
+            try:
+                shared_conn, shared_owns = open_target_connection(dlg, group[0], adapter)
+            except _SCAN_IO_ERRORS as exc:
+                if state.first_open_error is None:
+                    state.first_open_error = exc
+                if not state.multi_bus:
+                    raise
+                state.no_response_count += len(group)
+                state.progress_index += len(group)
+                return
+            state.opened_any = True
+        for tgt in group:
+            if cancel_event is not None and cancel_event.is_set():
+                state.cancelled = True
+                return
+            state.progress_index += 1
+            if on_progress is not None:
+                on_progress(f"Scanning {state.progress_index}/{state.total_targets}: {tgt.name}...")
+            tgt_rows, ok = _query_one_scan_target(
+                dlg,
+                tgt,
+                adapter,
+                catalog,
+                shared_conn,
+                include_pending=include_pending,
+                include_permanent=include_permanent,
+                state=state,
+            )
+            if ok and tgt_rows is not None:
+                state.responded += 1
+                state.rows.extend(tgt_rows)
+            else:
+                state.no_response_count += 1
+    finally:
+        if shared_owns and shared_conn is not None:
+            with contextlib.suppress(Exception):
+                shared_conn.close()
 
 
 def run_scan_all_targets(  # noqa: PLR0913
@@ -326,45 +419,34 @@ def run_scan_all_targets(  # noqa: PLR0913
     cancel_event: threading.Event | None = None,
     on_progress: Callable[[str], None] | None = None,
 ) -> tuple[list[tuple[str, str, DtcEntry]], str]:
-    rows: list[tuple[str, str, DtcEntry]] = []
-    responded = 0
-    no_response_count = 0
-    cancelled = False
-    shared_conn: TransportConnection | None = None
-    shared_owns = False
-    try:
-        if can_share_scan_connection(dlg, targets, adapter):
-            shared_conn, shared_owns = open_target_connection(dlg, targets[0], adapter)
-        for idx, tgt in enumerate(targets, start=1):
-            if cancel_event is not None and cancel_event.is_set():
-                cancelled = True
-                break
-            if on_progress is not None:
-                on_progress(f"Scanning {idx}/{len(targets)}: {tgt.name}...")
-            tgt_rows, ok = _query_one_scan_target(
-                dlg,
-                tgt,
-                adapter,
-                catalog,
-                shared_conn,
-                include_pending=include_pending,
-                include_permanent=include_permanent,
-            )
-            if ok and tgt_rows is not None:
-                responded += 1
-                rows.extend(tgt_rows)
-            else:
-                no_response_count += 1
-    finally:
-        if shared_owns and shared_conn is not None:
-            with contextlib.suppress(Exception):
-                shared_conn.close()
+    can_targets = [t for t in targets if (t.transport_hint or "").strip().lower() == "can"]
+    other_targets = [t for t in targets if (t.transport_hint or "").strip().lower() != "can"]
+    groups = [g for g in (can_targets, other_targets) if g]
+    state = _ScanAllState(total_targets=len(targets), multi_bus=len(groups) > 1)
+
+    for group in groups:
+        _scan_target_group(
+            dlg,
+            group,
+            adapter,
+            catalog,
+            state,
+            include_pending=include_pending,
+            include_permanent=include_permanent,
+            cancel_event=cancel_event,
+            on_progress=on_progress,
+        )
+        if state.cancelled:
+            break
+
+    if not state.cancelled and not state.opened_any and state.first_open_error is not None:
+        raise state.first_open_error
 
     msg = _format_scan_summary(
-        rows=rows,
-        responded=responded,
+        rows=state.rows,
+        responded=state.responded,
         total_targets=len(targets),
-        no_response_count=no_response_count,
-        cancelled=cancelled,
+        no_response_count=state.no_response_count,
+        cancelled=state.cancelled,
     )
-    return rows, msg
+    return state.rows, msg

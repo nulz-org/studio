@@ -276,12 +276,15 @@ class NormalizeTest(unittest.TestCase):
         self.assertNotIn("programming_voltage_mv", doc["connection"]["options"])
 
     def test_connection_migrates_legacy_kline_and_isotp_protocols(self):
-        # J2534/SM2 K-Line protocols migrate to CAN and drop K-Line baud rates.
+        # J2534/SM2 K-Line protocols and stale K-Line baud rates migrate cleanly to live CAN.
         for pid, legacy_iface, legacy_br in (
             ("j2534", "iso14230", 10400),
             ("j2534", "iso9141", 4800),
+            ("j2534", "can", 57600),
+            ("j2534", "", 10400),
             ("sm2", "iso14230", 57600),
             ("sm2", "iso9141", 10400),
+            ("sm2", "can", 10400),
         ):
             parsed = settings.normalize(
                 {
@@ -295,7 +298,7 @@ class NormalizeTest(unittest.TestCase):
                 }
             )
             self.assertEqual(parsed.connection.provider_id, pid)
-            self.assertEqual(parsed.connection.interface, "can")
+            self.assertEqual(parsed.connection.interface, "can" if legacy_iface else "")
             self.assertEqual(parsed.connection.bitrate, 0)
 
         # J2534/SM2 iso15765 migrates to CAN while preserving valid CAN bitrates.
@@ -315,17 +318,18 @@ class NormalizeTest(unittest.TestCase):
             self.assertEqual(parsed.connection.bitrate, 250000)
 
         # Serial K-Line sub-protocols normalize to canonical "kline".
-        parsed_sk = settings.normalize(
-            {
-                "version": 2,
-                "connection": {
-                    "provider_id": "serial-kline",
-                    "interface": "iso9141",
-                    "channel": "/dev/ttyUSB0",
-                },
-            }
-        )
-        self.assertEqual(parsed_sk.connection.interface, "kline")
+        for legacy_sk_iface in ("iso9141", "iso14230", "ssm", "kwp2000"):
+            parsed_sk = settings.normalize(
+                {
+                    "version": 2,
+                    "connection": {
+                        "provider_id": "serial-kline",
+                        "interface": legacy_sk_iface,
+                        "channel": "/dev/ttyUSB0",
+                    },
+                }
+            )
+            self.assertEqual(parsed_sk.connection.interface, "kline")
 
     def test_effective_workspace_uses_builtin_preset_only_when_none(self):
         default_ws = settings.effective_workspace(settings.Settings())
