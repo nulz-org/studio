@@ -140,6 +140,7 @@ class UdsFlashProvider:
         self.config = config if config is not None else UdsFlashConfig()
         self._clock = clock
         self._sleep = sleep
+        self.last_ecu_identity: FlashEcuIdentity | None = None
 
     def capabilities(self) -> FlashCapabilities:
         return FlashCapabilities(
@@ -297,7 +298,7 @@ class UdsFlashProvider:
             extra["vin"] = vin
         if part:
             extra["part_number"] = part
-        return FlashEcuIdentity(
+        ident = FlashEcuIdentity(
             ecu_id=part or sw or vin,
             rom_id=sw or part,
             mcu="UDS",
@@ -306,6 +307,8 @@ class UdsFlashProvider:
             battery_voltage=vbatt,
             extra=extra,
         )
+        self.last_ecu_identity = ident
+        return ident
 
     def read_rom(
         self,

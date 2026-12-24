@@ -45,6 +45,7 @@ def _begin_direct_worker_state(
     dlg._transfer_state = None  # noqa: SLF001
     dlg._transfer_started_at = 0.0  # noqa: SLF001
     dlg._transfer_start_bytes = 0  # noqa: SLF001
+    dlg._op_live_vbat = None  # noqa: SLF001
     dlg._current_state = state  # noqa: SLF001
     dlg.state_label.setText(state_label)
     dlg.progress_bar.setFormat("%p%")

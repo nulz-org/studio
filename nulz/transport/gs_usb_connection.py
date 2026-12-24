@@ -141,6 +141,37 @@ class GsUsbConnection(TransportConnection):
         self._candlelight_isotp_pair = target
         return hw
 
+    def _verify_hardware_listen_only(self) -> None:
+        dev_flags = getattr(self._bus, "device_flags", None)
+        listen_only_ok = (
+            isinstance(dev_flags, int)
+            and not isinstance(dev_flags, bool)
+            and bool(dev_flags & _gs_defs.GS_CAN_MODE_LISTEN_ONLY)
+        )
+        if not listen_only_ok:
+            bus_to_close: Any = self._bus
+            self._bus = None
+            with contextlib.suppress(Exception):
+                bus_to_close.shutdown()
+            raise TransportError(
+                "gs_usb adapter firmware does not support hardware listen-only mode"
+            )
+
+    def _probe_isotp_on_open(self) -> None:
+        try:
+            self._candlelight_isotp_info = _gs_defs.probe_gs_usb_hardware_isotp(
+                self._bus, channel=0
+            )
+        except _gs_defs.UsbControlTransferHungError as exc:
+            self._mark_bus_ep0_hung()
+            bus: Any = self._bus
+            self._bus = None
+            self._open = False
+            if bus is not None:
+                with contextlib.suppress(Exception):
+                    bus.shutdown()
+            raise TransportError(str(exc)) from exc
+
     def open(self) -> None:
         if self._open:
             return
@@ -151,33 +182,27 @@ class GsUsbConnection(TransportConnection):
         addr_opt = self.config.option("address")
         factory = self._bus_factory or _gs_defs.NativeGsUsbBus
         try:
-            self._bus = factory(
-                channel=ch,
-                bitrate=int(self.config.bitrate),
-                bus=int(bus_opt) if bus_opt is not None else None,
-                address=int(addr_opt) if addr_opt is not None else None,
-                receive_own_messages=False,
-            )
+            open_kwargs: dict[str, Any] = {
+                "channel": ch,
+                "bitrate": int(self.config.bitrate),
+                "bus": int(bus_opt) if bus_opt is not None else None,
+                "address": int(addr_opt) if addr_opt is not None else None,
+                "receive_own_messages": False,
+            }
+            if self.config.listen_only:
+                open_kwargs["flags"] = (
+                    _gs_defs.GS_CAN_MODE_LISTEN_ONLY | _gs_defs.GS_CAN_MODE_HW_TIMESTAMP
+                )
+            self._bus = factory(**open_kwargs)
         except TransportError:
             raise
         except Exception as exc:
             raise TransportError(f"gs_usb initialization failed: {exc}") from exc
-        else:
-            self._open = True
-            if not self.config.listen_only:
-                try:
-                    self._candlelight_isotp_info = _gs_defs.probe_gs_usb_hardware_isotp(
-                        self._bus, channel=0
-                    )
-                except _gs_defs.UsbControlTransferHungError as exc:
-                    self._mark_bus_ep0_hung()
-                    bus: Any = self._bus
-                    self._bus = None
-                    self._open = False
-                    if bus is not None:
-                        with contextlib.suppress(Exception):
-                            bus.shutdown()
-                    raise TransportError(str(exc)) from exc
+        if self.config.listen_only:
+            self._verify_hardware_listen_only()
+        self._open = True
+        if not self.config.listen_only:
+            self._probe_isotp_on_open()
 
     def close(self) -> None:
         self._disarm_candlelight_isotp()

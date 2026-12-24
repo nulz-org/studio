@@ -555,6 +555,158 @@ class QtWorkbenchFlashTest(unittest.TestCase):
                     unblock.set()
                     dlg2.cleanup_signals()
                     dlg2.deleteLater()
+
+                # 6) Read/Verify/Compare update ECU badge via non-intrusive provider identity,
+                #    switching provider/adapter resets stale identity, preflight failure resets
+                #    stale identity, and live VBAT < 11.0 V is never rolled back on completion.
+                from nulz.flashing import (
+                    FlashPreflightReport,
+                    FlashProgress,
+                    FlashSessionOutcome,
+                )
+                from nulz.qt_ui.dialogs._flash_dialog_ops import _apply_preflight_outcome
+
+                rom_img = b"\x5a" * 0x1000
+                for op_name in ("read", "verify", "compare"):
+                    freg_id = FlashRegistry()
+                    freg_id.register(
+                        SimulatedFlashProvider(
+                            rom_img,
+                            ecu_id="ECU77",
+                            rom_id="SYN01",
+                            block_size=0x0800,
+                            chunk_size=0x0800,
+                            battery_voltage=12.6,
+                        )
+                    )
+                    dlg_id = FlashDialog(
+                        freg_id,
+                        active_rom_bytes=rom_img,
+                        active_rom_label="target.bin",
+                        parent=win,
+                    )
+                    try:
+                        self.assertEqual(dlg_id.ecu_id_badge.text(), "ECU: Not probed")
+                        if op_name == "read":
+                            out_id = dlg_id.run_read()
+                        elif op_name == "verify":
+                            out_id = dlg_id.run_verify()
+                        else:
+                            out_id = dlg_id.run_compare()
+                        self.assertTrue(out_id.ok, out_id.error)
+                        self.assertIn("SYN01", dlg_id.ecu_id_badge.text())
+                        self.assertIn("12.60 V", dlg_id.ecu_vbat_badge.text())
+                    finally:
+                        dlg_id.cleanup_signals()
+                        dlg_id.deleteLater()
+
+                class _NoCachedIdentitySim(SimulatedFlashProvider):
+                    def read_rom(
+                        self,
+                        connection: object,
+                        *,
+                        on_progress: object = None,
+                    ) -> bytes:
+                        data = super().read_rom(connection, on_progress=cast("Any", on_progress))
+                        self.last_ecu_identity = None
+                        return data
+
+                freg_keep = FlashRegistry()
+                freg_keep.register(
+                    _NoCachedIdentitySim(
+                        rom_img,
+                        provider_id="sim.one",
+                        ecu_id="ECU77",
+                        rom_id="SYN01",
+                        block_size=0x0800,
+                        chunk_size=0x0800,
+                        battery_voltage=12.5,
+                    )
+                )
+                freg_keep.register(
+                    SimulatedFlashProvider(
+                        rom_img,
+                        provider_id="sim.two",
+                        ecu_id="ECU88",
+                        rom_id="SYN02",
+                        block_size=0x0800,
+                        chunk_size=0x0800,
+                        battery_voltage=12.4,
+                    )
+                )
+                dlg_keep = FlashDialog(freg_keep, parent=win)
+                try:
+                    self.assertTrue(dlg_keep.select_provider("sim.one"))
+                    self.assertTrue(dlg_keep.start_identify())
+                    self.assertIsNotNone(dlg_keep.wait_for_operation())
+                    self.assertIn("SYN01", dlg_keep.ecu_id_badge.text())
+                    # Same provider read without cached identity preserves identified ECU badge.
+                    self.assertTrue(dlg_keep.run_read().ok)
+                    self.assertIn("SYN01", dlg_keep.ecu_id_badge.text())
+
+                    # Fresh live VBAT (< 11.0 V red warning) is NOT rolled back by stale preflight.
+                    dlg_keep._op_live_vbat = None
+                    dlg_keep._handle_progress(FlashProgress(state="writing", battery_voltage=10.75))
+                    self.assertIn("10.75 V", dlg_keep.ecu_vbat_badge.text())
+                    self.assertIn("#F87171", dlg_keep.ecu_vbat_badge.styleSheet())
+                    _apply_preflight_outcome(
+                        dlg_keep,
+                        FlashSessionOutcome(
+                            ok=True,
+                            operation="write",
+                            state="complete",
+                            preflight=FlashPreflightReport(
+                                passed=True,
+                                operation="write",
+                                checks=(),
+                                ecu_identity=dlg_keep._last_identity,
+                                battery_voltage=12.5,
+                            ),
+                        ),
+                    )
+                    self.assertIn("10.75 V", dlg_keep.ecu_vbat_badge.text())
+                    self.assertIn("#F87171", dlg_keep.ecu_vbat_badge.styleSheet())
+
+                    # Failed preflight identify (pf.ecu_identity=None) clears stale _last_identity.
+                    dlg_keep._op_live_vbat = None
+                    _apply_preflight_outcome(
+                        dlg_keep,
+                        FlashSessionOutcome(
+                            ok=False,
+                            operation="write",
+                            state="error",
+                            preflight=FlashPreflightReport(
+                                passed=False,
+                                operation="write",
+                                checks=(),
+                                ecu_identity=None,
+                                battery_voltage=12.2,
+                            ),
+                        ),
+                    )
+                    self.assertIsNone(dlg_keep._last_identity)
+                    self.assertEqual(dlg_keep.ecu_id_badge.text(), "ECU: Not probed")
+
+                    # Switching provider or changing adapter channel clears previous ECU identity.
+                    self.assertTrue(dlg_keep.start_identify())
+                    self.assertIsNotNone(dlg_keep.wait_for_operation())
+                    self.assertIn("SYN01", dlg_keep.ecu_id_badge.text())
+                    self.assertTrue(dlg_keep.select_provider("sim.two"))
+                    self.assertIsNone(dlg_keep._last_identity)
+                    self.assertEqual(dlg_keep.ecu_id_badge.text(), "ECU: Not probed")
+
+                    self.assertTrue(dlg_keep.run_read().ok)
+                    self.assertIn("SYN02", dlg_keep.ecu_id_badge.text())
+                    dlg_keep.sync_connection_settings(
+                        provider_id="gs_usb",
+                        interface="can",
+                        channel="128:9",
+                    )
+                    self.assertIsNone(dlg_keep._last_identity)
+                    self.assertEqual(dlg_keep.ecu_id_badge.text(), "ECU: Not probed")
+                finally:
+                    dlg_keep.cleanup_signals()
+                    dlg_keep.deleteLater()
             finally:
                 win.shutdown()
                 win.deleteLater()

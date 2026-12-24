@@ -657,9 +657,19 @@ def _apply_menu_action_states(  # noqa: PLR0913
     _set_action_enabled(actions, "conn.connect", val=not in_replay and not flashing)
     _set_action_enabled(actions, "conn.settings", val=not flashing)
     live_can = window.live_can_mode_selected
+    hw_listen_only = window.hardware_listen_only_supported
     ack_act = actions.get("conn.ack")
     if ack_act is not None and ack_act.isVisible() != live_can:
         ack_act.setVisible(live_can)
+    _set_action_text(
+        actions,
+        "conn.ack",
+        (
+            "Passive CAN Mode (Listen-Only)"
+            if hw_listen_only
+            else "Passive CAN Mode (TX Disabled \u00b7 Adapter ACKs)"
+        ),
+    )
     _set_action_checked(actions, "conn.ack", val=not window.ack_enabled)
     _set_action_enabled(
         actions,
@@ -757,6 +767,7 @@ def sync_menu_states(window: DashboardMainWindow, *, force: bool = False) -> Non
         window.channel_name,
         window.ack_enabled,
         window.live_can_mode_selected,
+        window.hardware_listen_only_supported,
         window.demo_enabled,
         bool(window.controller.settings.record_trc),
         ch_vis,

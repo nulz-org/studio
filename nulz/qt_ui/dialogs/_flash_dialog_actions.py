@@ -112,6 +112,8 @@ class FlashDialogFields:
     _active_write_image: bytes | None
     _last_identity: FlashEcuIdentity | None
     _last_voltage: float | None
+    _op_live_vbat: float | None
+    _active_provider_id: str
     _last_outcome: FlashSessionOutcome | None
     _checksum_verifier: Callable[[bytes], ChecksumReport | bool] | None
     _last_checksum_valid: bool
@@ -193,6 +195,8 @@ def init_flash_rom_state(  # noqa: PLR0913
     dlg._active_write_image = None  # noqa: SLF001
     dlg._last_identity = None  # noqa: SLF001
     dlg._last_voltage = None  # noqa: SLF001
+    dlg._op_live_vbat = None  # noqa: SLF001
+    dlg._active_provider_id = ""  # noqa: SLF001
     dlg._last_outcome = None  # noqa: SLF001
     dlg._checksum_verifier = None  # noqa: SLF001
     dlg._last_checksum_valid = True  # noqa: SLF001

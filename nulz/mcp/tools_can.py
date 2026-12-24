@@ -90,16 +90,27 @@ def _can_connection_status(bridge: WorkbenchBridge) -> dict[str, Any]:
     elif ctrl.source_is_active():
         mode = "live"
     model_can_id = getattr(ctrl.model, "can_id", None)
+    prov_id = getattr(ctrl, "transport_provider", None)
+    iface = getattr(ctrl, "transport_interface", None)
+    hw_listen_only: bool | None = None
+    if isinstance(prov_id, str) and prov_id.strip():
+        try:
+            prov = ctrl.transport_registry.get(prov_id.strip().lower())
+        except KeyError:
+            hw_listen_only = None
+        else:
+            hw_listen_only = bool(prov.supports_hardware_listen_only(iface))
     return {
         "action": "status",
         "connected": bool(ctrl.source_is_active()),
         "mode": mode,
-        "provider": getattr(ctrl, "transport_provider", None),
-        "interface": getattr(ctrl, "transport_interface", None),
+        "provider": prov_id,
+        "interface": iface,
         "channel": getattr(ctrl, "pcan_channel", "") or None,
         "bitrate": int(ctrl.bitrate),
         "can_id": f"0x{int(model_can_id):03X}" if model_can_id is not None else None,
         "listen_only": bool(getattr(ctrl, "pcan_listen_only", not ctrl.control_active)),
+        "hardware_listen_only": hw_listen_only,
         "control_active": bool(ctrl.control_active),
         "source_state": ctrl.source_state,
         "source_detail": ctrl.source_detail,

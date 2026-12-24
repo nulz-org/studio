@@ -343,7 +343,7 @@ def _open_transport_connection(
     registry: TransportRegistry | None,
     emit: Callable[[object], object],
     control_requests: object,
-) -> tuple[TransportConnection, str, str] | None:
+) -> tuple[TransportConnection, str, str, bool] | None:
     reg = registry if registry is not None else default_transport_registry()
     prov_id = str(getattr(config, "provider_id", "python-can") or "python-can")
     iface = str(getattr(config, "interface", "pcan") or "pcan")
@@ -392,7 +392,7 @@ def _open_transport_connection(
         _cancel_queued_on_exit(control_requests, emit, msg)
         emit(SourceStatus("error", msg, at=time.monotonic()))
         return None
-    return conn, prov_id, iface
+    return conn, prov_id, iface, bool(prov.supports_hardware_listen_only(iface))
 
 
 def _drain_transport_burst(
@@ -483,11 +483,14 @@ def _run_transport(  # noqa: PLR0913, PLR0917
     opened = _open_transport_connection(config, registry, emit, control_requests)
     if opened is None:
         return
-    conn, prov_id, iface = opened
+    conn, prov_id, iface, hw_listen_only = opened
     label = f"{prov_id}/{iface}"
     channel = getattr(config, "channel", "")
     bitrate = getattr(config, "bitrate", DEFAULT_BITRATE)
-    mode = "listen-only" if getattr(config, "listen_only", False) else "active/ACK"
+    if getattr(config, "listen_only", False):
+        mode = "listen-only" if hw_listen_only else "tx-disabled (adapter ACKs)"
+    else:
+        mode = "active/ACK"
     terminal_error: str | None = None
     helper = _ReceiveHelper(
         emit=emit,

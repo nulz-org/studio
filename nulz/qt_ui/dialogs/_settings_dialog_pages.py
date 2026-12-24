@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -477,6 +478,13 @@ def build_connection_page(  # noqa: PLR0913
     demo: bool,
     auto_connect: bool,
 ) -> QWidget:
+    if (provider_id or "python-can").strip().lower() in {"", "python-can"} and (
+        interface or ""
+    ).strip().lower() == "gs_usb":
+        with contextlib.suppress(KeyError):
+            dlg._transport_registry.get("gs_usb")  # noqa: SLF001
+            provider_id = "gs_usb"
+            interface = "can"
     conn_tab = QWidget(dlg.pages_stack)
     conn_outer = QVBoxLayout(conn_tab)
     conn_outer.setContentsMargins(6, 4, 6, 4)

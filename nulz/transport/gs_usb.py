@@ -30,8 +30,10 @@ from nulz.transport.gs_usb_defs import (
     CAN_RTR_FLAG,
     CAN_SFF_MASK,
     GS_CAN_FEATURE_BATCH_RX,
+    GS_CAN_FEATURE_LISTEN_ONLY,
     GS_CAN_FEATURE_PAD_PKTS_TO_MAX_PKT_SIZE,
     GS_CAN_MODE_HW_TIMESTAMP,
+    GS_CAN_MODE_LISTEN_ONLY,
     GS_CAN_MODE_LOOP_BACK,
     GS_CAN_MODE_NORMAL,
     GS_CAN_MODE_RESET,
@@ -148,7 +150,7 @@ class GsUsbTransport(TransportProvider):
     capabilities = TransportCapabilities(
         can_frames=True,
         raw_tx=True,
-        listen_only=False,
+        listen_only=True,
         isotp_native=True,
     )
 
@@ -169,7 +171,7 @@ class GsUsbTransport(TransportProvider):
 
     def supports_hardware_listen_only(self, interface: str | None = None) -> bool:
         del interface
-        return False
+        return True
 
     def default_config(self) -> TransportConfig:
         return TransportConfig(
@@ -276,8 +278,10 @@ __all__ = [
     "CAN_RTR_FLAG",
     "CAN_SFF_MASK",
     "GS_CAN_FEATURE_BATCH_RX",
+    "GS_CAN_FEATURE_LISTEN_ONLY",
     "GS_CAN_FEATURE_PAD_PKTS_TO_MAX_PKT_SIZE",
     "GS_CAN_MODE_HW_TIMESTAMP",
+    "GS_CAN_MODE_LISTEN_ONLY",
     "GS_CAN_MODE_LOOP_BACK",
     "GS_CAN_MODE_NORMAL",
     "GS_CAN_MODE_RESET",

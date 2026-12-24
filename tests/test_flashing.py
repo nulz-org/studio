@@ -1394,6 +1394,78 @@ class FlashingSubsystemTests(unittest.TestCase):
         self.assertTrue(out_err.ok, out_err.error)
         self.assertEqual(out_err.rom_bytes, rom)
 
+    def test_read_verify_compare_use_nonintrusive_provider_identity_without_extra_probe(
+        self,
+    ) -> None:
+        rom = bytes(range(256)) * 32  # 8 KiB
+        identify_calls: list[str] = []
+        active_at_verify_entry: list[bool] = []
+        sm = FlashStateMachine()
+
+        class _SpySim(SimulatedFlashProvider):
+            def identify_ecu(self, connection: object = None) -> FlashEcuIdentity:
+                identify_calls.append("identify")
+                return super().identify_ecu(connection)
+
+            def verify_rom(
+                self,
+                connection: object,
+                image: bytes,
+                *,
+                on_progress: object = None,
+            ) -> FlashResult:
+                active_at_verify_entry.append(sm.is_active)
+                return super().verify_rom(connection, image, on_progress=cast("Any", on_progress))
+
+        prov = _SpySim(
+            rom,
+            ecu_id="SIMID1",
+            rom_id="CAL99Z",
+            block_size=0x1000,
+            chunk_size=0x0800,
+            battery_voltage=12.4,
+        )
+        for op_name, fn in (
+            ("read", lambda cb: sm.read_rom(prov, None, on_progress=cb)),
+            ("verify", lambda cb: sm.verify_rom(prov, None, rom, on_progress=cb)),
+            ("compare", lambda cb: sm.compare_rom(prov, None, rom, on_progress=cb)),
+        ):
+            evts: list[FlashProgress] = []
+            out = fn(evts.append)
+            self.assertTrue(out.ok, f"{op_name}: {out.error}")
+            self.assertIsNotNone(out.ecu_identity)
+            assert out.ecu_identity is not None
+            self.assertEqual(out.ecu_identity.rom_id, "CAL99Z")
+            self.assertTrue(any(e.ecu_identity is not None for e in evts))
+        # No intrusive identify_ecu() on read/verify/compare; verify enters active state first.
+        self.assertEqual(identify_calls, [])
+        self.assertEqual(active_at_verify_entry, [True])
+
+        # Error after provider captured identity preserves it; pre-existing prior_id does not leak.
+        class _FailMidRead(_SpySim):
+            def read_rom(self, connection: object, *, on_progress: object = None) -> bytes:
+                del connection, on_progress
+                self.last_ecu_identity = self._build_identity()
+                raise RuntimeError("mid-read bus drop")
+
+        mid_fail = _FailMidRead(rom, rom_id="MID99", block_size=0x1000, chunk_size=0x0800)
+        mid_out = sm.read_rom(mid_fail, None)
+        self.assertFalse(mid_out.ok)
+        self.assertIsNotNone(mid_out.ecu_identity)
+        assert mid_out.ecu_identity is not None
+        self.assertEqual(mid_out.ecu_identity.rom_id, "MID99")
+
+        class _FailBeforeProbe(_SpySim):
+            def read_rom(self, connection: object, *, on_progress: object = None) -> bytes:
+                del connection, on_progress
+                raise RuntimeError("KOEO blocked")
+
+        stale_prov = _FailBeforeProbe(rom, rom_id="OLD01", block_size=0x1000, chunk_size=0x0800)
+        stale_prov.last_ecu_identity = stale_prov._build_identity()
+        stale_out = sm.read_rom(stale_prov, None)
+        self.assertFalse(stale_out.ok)
+        self.assertIsNone(stale_out.ecu_identity)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -34,6 +34,7 @@ class ProtocolInfoDialog(QDialog):
         *,
         channel: str,
         ack: bool,
+        hardware_listen_only: bool = True,
         bitrate: int | None = None,
         on_open_settings: Callable[[], None] | None = None,
         plugin_contributors: Sequence[ProtocolInfoContributor] = (),
@@ -43,6 +44,7 @@ class ProtocolInfoDialog(QDialog):
         self.controller = controller
         self._channel = channel
         self._ack = ack
+        self._hardware_listen_only = bool(hardware_listen_only)
         self._bitrate = int(bitrate) if bitrate is not None and int(bitrate) > 0 else None
         self._on_open_settings = on_open_settings
         self._plugin_contributors = tuple(plugin_contributors)
@@ -94,6 +96,8 @@ class ProtocolInfoDialog(QDialog):
             else "Active ACK"
             if self._ack
             else "Listen-only"
+            if self._hardware_listen_only
+            else "TX disabled (adapter ACKs)"
         )
         plugin_rows: list[tuple[str, str]] = []
         notes: list[str] = []

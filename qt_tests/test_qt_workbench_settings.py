@@ -1271,6 +1271,149 @@ class QtWorkbenchSettingsAndUpdateTest(unittest.TestCase):
                 win.deleteLater()
                 self.app.processEvents()
 
+    def test_settings_reentrancy_legacy_gs_usb_passive_labels_and_macos_ax_guard(self) -> None:
+        from nulz.qt_ui import launch as qt_launch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_path = Path(tmp) / "settings.json"
+            # Legacy rc.5 config using python-can/gs_usb migrates cleanly on load.
+            settings_path.write_text(
+                json.dumps(
+                    {
+                        "version": 2,
+                        "connection": {
+                            "provider_id": "python-can",
+                            "interface": "gs_usb",
+                            "channel": "128:3",
+                            "bitrate": 500000,
+                            "listen_only": True,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            win = DashboardMainWindow(make_plan(settings_path))
+            try:
+                self.assertEqual(win._transport_provider, "gs_usb")
+                self.assertEqual(win._transport_interface, "can")
+                self.assertEqual(win._channel, "128:3")
+                self.assertTrue(win.hardware_listen_only_supported)
+                self.assertEqual(
+                    win.menu_actions["conn.ack"].text(),
+                    "Passive CAN Mode (Listen-Only)",
+                )
+
+                # Non-hardware listen-only provider updates menu label and header badge accurately.
+                win._transport_provider = "j2534"
+                win._transport_interface = "can"
+                win._ack = False
+                win._sync_menu_states(force=True)
+                self.assertFalse(win.hardware_listen_only_supported)
+                self.assertIn("Adapter ACKs", win.menu_actions["conn.ack"].text())
+                win._sync_source_badge(connected=True, in_replay=False, loading_replay=None)
+                self.assertIn("TX DISABLED", win.source_badge.text())
+                self.assertIn("ACK", win.source_badge.toolTip())
+
+                from nulz.qt_ui.dialogs.protocol_info_dialog import ProtocolInfoDialog
+
+                proto_soft = ProtocolInfoDialog(
+                    win.controller,
+                    channel="j2534",
+                    ack=False,
+                    hardware_listen_only=False,
+                    parent=win,
+                )
+                try:
+                    vals = [
+                        item.text()
+                        for r in range(proto_soft.table.rowCount())
+                        if (item := proto_soft.table.item(r, 1)) is not None
+                    ]
+                    self.assertTrue(any("TX disabled (adapter ACKs)" in v for v in vals), vals)
+                finally:
+                    proto_soft.deleteLater()
+
+                # Direct SettingsDialog init with legacy python-can/gs_usb also migrates.
+                dlg_legacy = SettingsDialog(
+                    theme="dark",
+                    logs_dir="",
+                    channel="128:3",
+                    ack=True,
+                    demo=False,
+                    record_trc=False,
+                    provider_id="python-can",
+                    interface="gs_usb",
+                    transport_registry=win.controller.transport_registry,
+                    parent=win,
+                )
+                try:
+                    self.assertEqual(dlg_legacy._selected_provider_id(), "gs_usb")
+                    self.assertEqual(dlg_legacy._selected_interface_id(), "can")
+                    self.assertEqual(dlg_legacy.channel_combo.currentText(), "128:3")
+                    self.assertIn("no ACK / no TX", dlg_legacy.passive_can_check.text())
+
+                    # Switching to j2534 updates Passive CAN checkbox text to honest software TX.
+                    j_idx = dlg_legacy.provider_combo.findData("j2534")
+                    self.assertGreaterEqual(j_idx, 0)
+                    dlg_legacy.provider_combo.setCurrentIndex(j_idx)
+                    self.assertIn("adapter still sends ACK", dlg_legacy.passive_can_check.text())
+
+                    # Manual entry of python-can/gs_usb is rejected with migration guidance.
+                    pc_idx = dlg_legacy.provider_combo.findData("python-can")
+                    self.assertGreaterEqual(pc_idx, 0)
+                    dlg_legacy.provider_combo.setCurrentIndex(pc_idx)
+                    dlg_legacy.interface_combo.setCurrentText("gs_usb")
+                    self.assertIsNone(dlg_legacy._validate_connection_inputs())
+                    self.assertFalse(dlg_legacy.error_label.isHidden())
+                    self.assertIn("native provider 'gs_usb'", dlg_legacy.error_label.text())
+                finally:
+                    dlg_legacy.deleteLater()
+
+                # Single-instance re-entrancy guard in open_settings_dialog().
+                calls: list[str] = []
+
+                class _FakeActiveSettings:
+                    def select_section_by_key(self, key: str) -> bool:
+                        calls.append(f"section:{key}")
+                        return True
+
+                    def raise_(self) -> None:
+                        calls.append("raise")
+
+                    def activateWindow(self) -> None:
+                        calls.append("activate")
+
+                win._active_settings_dialog = cast("Any", _FakeActiveSettings())
+                self.assertFalse(win.open_settings_dialog(section="connection"))
+                self.assertEqual(calls, ["section:connection", "raise", "activate"])
+
+                class _DeletedSettings:
+                    def raise_(self) -> None:
+                        raise RuntimeError("Internal C++ object already deleted")
+
+                win._active_settings_dialog = cast("Any", _DeletedSettings())
+                win._flashing_active = True  # block exec() right after stale-ref cleanup
+                self.assertFalse(win.open_settings_dialog())
+                self.assertIsNone(win._active_settings_dialog)
+                win._flashing_active = False
+            finally:
+                win.shutdown()
+                win.deleteLater()
+                self.app.processEvents()
+
+        # Verify macOS Qt accessibility crash guard version & platform gating.
+        self.assertEqual(qt_launch._parse_qt_version("6.11.2"), (6, 11, 2))
+        self.assertEqual(qt_launch._parse_qt_version("6.12.1-beta1"), (6, 12, 1))
+        self.assertIsNone(qt_launch._parse_qt_version("invalid"))
+        self.assertFalse(qt_launch._install_macos_qt_accessibility_guard("offscreen"))
+        self.assertFalse(
+            qt_launch._install_macos_qt_accessibility_guard("cocoa", qt_version="6.12.1")
+        )
+        with mock.patch.object(qt_launch.sys, "platform", "linux"):
+            self.assertFalse(
+                qt_launch._install_macos_qt_accessibility_guard("cocoa", qt_version="6.11.2")
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
