@@ -55,6 +55,11 @@ class _ControllerRecordingMixin(_ControllerHost):
         self._live_manual_markers = []
         self._live_marker_renames = {}
 
+    def _release_recording_event_ownership(self) -> None:
+        self._live_events_owned_by_recording = False
+        self.live_events.clear()
+        self._live_event_detector.reset()
+
     def start_csv_recording(
         self,
         output: Path,
@@ -224,6 +229,7 @@ class _ControllerRecordingMixin(_ControllerHost):
                 "recording saved: %s, %d snapshots", summary.output, summary.event_records
             )
         else:
+            self._release_recording_event_ownership()
             detail = "existing file unchanged" if summary.output_existed else "file not created"
             self._set_record_status(f"MLG: no complete snapshots, {detail}")
 
@@ -241,6 +247,7 @@ class _ControllerRecordingMixin(_ControllerHost):
             self._set_record_status(f"CSV: saved {summary.output.name}, {summary.records} rows")
             self.log.info("CSV recording saved: %s, %d rows", summary.output, summary.records)
         else:
+            self._release_recording_event_ownership()
             self._set_record_status(f"CSV: no rows captured, {summary.output.name} not written")
             self.log.info("CSV recording discarded (0 rows): %s", summary.output)
 
@@ -251,6 +258,7 @@ class _ControllerRecordingMixin(_ControllerHost):
     ) -> None:
         retained = recorder.abort()
         if retained is None:
+            self._release_recording_event_ownership()
             self._set_record_status(f"MLG error: {error}")
             self.log.error("recording failed without retained data: %s", error)
         else:
@@ -278,6 +286,8 @@ class _ControllerRecordingMixin(_ControllerHost):
         self._active_recording_id = None
         self._deferred_mlg_row = None
         self.bus_recording.stop()
+        if not self.live_events:
+            self._release_recording_event_ownership()
         self._notify_record_state()
         return True
 

@@ -402,11 +402,14 @@ def build_connection_mode_rows(  # noqa: PLR0913
         ("universal", "Universal Semantic Demo"),
     )
     sel_demo = str(demo_source or "auto").strip().lower() or "auto"
-    matched_demo_idx = 0
+    matched_demo_idx = -1
     for idx, (sid, lbl) in enumerate(choices):
         dlg.demo_source_combo.addItem(lbl, sid)
         if sid == sel_demo:
             matched_demo_idx = idx
+    if matched_demo_idx < 0:
+        matched_demo_idx = dlg.demo_source_combo.count()
+        dlg.demo_source_combo.addItem(f"{sel_demo} (unavailable)", sel_demo)
     dlg.demo_source_combo.setCurrentIndex(matched_demo_idx)
     form.addRow("Demo source:", dlg.demo_source_combo)
 

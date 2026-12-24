@@ -10,7 +10,7 @@ import time
 import unittest
 from pathlib import Path
 
-from nulz import cli, settings
+from nulz import cli, csv_log, settings
 from nulz.channels import (
     UNIVERSAL_SEMANTIC_PRIORITY,
     ChannelCatalog,
@@ -1141,6 +1141,51 @@ class ControllerDemoIntegrationTest(unittest.TestCase):
                 ctrl.new_model()
                 ctrl.model.values["ecu_knock_flag"] = 1.0
                 ctrl._record_live_sample(start_mono + 60.0)
+                self.assertEqual(len(ctrl.events()), 1)
+                self.assertEqual(ctrl.events()[0].kind, "Knock")
+            finally:
+                ctrl.close()
+
+    def test_empty_or_failed_recording_restores_live_event_detection(self) -> None:
+        host = PluginHost()
+        host.event_rules.register(_SyntheticKnockRuleProvider())
+        with tempfile.TemporaryDirectory() as tmp:
+            ctrl = DashboardController(plugin_host=host)
+            try:
+                # 1. Empty CSV recording (0 rows) releases recording ownership.
+                csv_path = Path(tmp) / "empty.csv"
+                self.assertTrue(ctrl.start_csv_recording(csv_path, force=True))
+                ctrl.stop_recording()
+                self.assertFalse(csv_path.exists())
+                ctrl.model.values["ecu_knock_flag"] = 1.0
+                ctrl._record_live_sample(10.0)
+                self.assertEqual(len(ctrl.events()), 1)
+                self.assertEqual(ctrl.events()[0].kind, "Knock")
+
+                # 2. Failed recording with retained=None releases recording ownership.
+                fail_csv = Path(tmp) / "failed.csv"
+                failing_rec = csv_log.CsvLogRecorder(
+                    fail_csv,
+                    catalog=ctrl.base_catalog(),
+                    force=True,
+                )
+                ctrl._reset_recording_markers(fail_csv, None)
+                ctrl.recording_failed(failing_rec, OSError("disk full"))
+                ctrl.model.values["ecu_knock_flag"] = 1.0
+                ctrl._record_live_sample(20.0)
+                self.assertEqual(len(ctrl.events()), 1)
+                self.assertEqual(ctrl.events()[0].kind, "Knock")
+
+                # 3. Empty async MLG recording (0 snapshots) releases recording ownership on pump.
+                mlg_path = Path(tmp) / "empty.mlg"
+                self.assertTrue(ctrl.start_recording(mlg_path, force=True))
+                ctrl.stop_recording()
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline and ctrl._pending_resources:
+                    ctrl.pump()
+                    time.sleep(0.01)
+                ctrl.model.values["ecu_knock_flag"] = 1.0
+                ctrl._record_live_sample(30.0)
                 self.assertEqual(len(ctrl.events()), 1)
                 self.assertEqual(ctrl.events()[0].kind, "Knock")
             finally:
