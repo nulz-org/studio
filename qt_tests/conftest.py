@@ -12,8 +12,20 @@ from __future__ import annotations
 
 import contextlib
 import gc
+import os
+import sys
+from pathlib import Path
 
 import pytest
+
+
+def pytest_configure() -> None:
+    """Make system fonts available before offscreen tests create QApplication."""
+    if sys.platform != "win32" or "QT_QPA_FONTDIR" in os.environ:
+        return
+    fonts = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
+    if fonts.is_dir():
+        os.environ["QT_QPA_FONTDIR"] = str(fonts)
 
 
 @pytest.fixture(autouse=True)
