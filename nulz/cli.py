@@ -337,7 +337,11 @@ def _resolve_paths(
     elif isinstance(args.log_file, Path):
         log_file = args.log_file
     else:
-        log_file = dashboard_log.default_path(PRODUCT_NAME, PRODUCT_SLUG)
+        log_file = (
+            settings.with_name(dashboard_log.FILE_NAME)
+            if settings is not None
+            else dashboard_log.default_path(PRODUCT_NAME, PRODUCT_SLUG)
+        )
     return demo, no_auto_connect, settings, log_file, no_log_file
 
 

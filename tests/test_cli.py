@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from nulz import __version__, cli, logfile, settings
+from nulz import PRODUCT_NAME, PRODUCT_SLUG, __version__, cli, logfile, settings
 from nulz.formats import mlvlg
 
 
@@ -217,6 +217,71 @@ class CliParseAndDispatchTest(unittest.TestCase):
             launch.assert_not_called()
             self.assertEqual(mlvlg.validate_mlg(output).data_records, 1)
             self.assertIn("3 damaged trailing bytes excluded", stdout.getvalue())
+
+    def test_settings_defaults_log_file_beside_custom_settings(self):
+        with tempfile.TemporaryDirectory() as directory:
+            custom_settings = Path(directory) / "custom" / "settings.json"
+            plan = cli.parse_cli(["--settings", str(custom_settings)], platform="linux")
+            self.assertIsInstance(plan, cli.LaunchDashboard)
+            assert isinstance(plan, cli.LaunchDashboard)
+            self.assertEqual(plan.settings, custom_settings)
+            self.assertEqual(plan.log_file, custom_settings.with_name(logfile.FILE_NAME))
+            self.assertFalse(plan.no_log_file)
+
+    def test_explicit_log_file_overrides_beside_settings_default(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            custom_settings = root / "custom" / "settings.json"
+            explicit_log = root / "logs" / "explicit.log"
+            plan = cli.parse_cli(
+                ["--settings", str(custom_settings), "--log-file", str(explicit_log)],
+                platform="linux",
+            )
+            self.assertIsInstance(plan, cli.LaunchDashboard)
+            assert isinstance(plan, cli.LaunchDashboard)
+            self.assertEqual(plan.log_file, explicit_log)
+
+    def test_no_log_file_disables_log_even_with_custom_settings(self):
+        with tempfile.TemporaryDirectory() as directory:
+            custom_settings = Path(directory) / "custom" / "settings.json"
+            plan = cli.parse_cli(
+                ["--settings", str(custom_settings), "--no-log-file"],
+                platform="linux",
+            )
+            self.assertIsInstance(plan, cli.LaunchDashboard)
+            assert isinstance(plan, cli.LaunchDashboard)
+            self.assertIsNone(plan.log_file)
+            self.assertTrue(plan.no_log_file)
+
+    def test_recover_recording_defaults_log_file_beside_custom_settings(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            custom_settings = root / "custom" / "settings.json"
+            source = root / "retained.tmp"
+            output = root / "recovered.mlg"
+            plan = cli.parse_cli(
+                [
+                    "--recover-recording",
+                    str(source),
+                    "--recovery-output",
+                    str(output),
+                    "--settings",
+                    str(custom_settings),
+                ],
+                platform="linux",
+            )
+            self.assertIsInstance(plan, cli.RecoverRecording)
+            assert isinstance(plan, cli.RecoverRecording)
+            self.assertEqual(plan.log_file, custom_settings.with_name(logfile.FILE_NAME))
+
+    def test_default_log_file_without_settings_resolves_beside_default_settings(self):
+        plan = cli.parse_cli([], platform="linux")
+        self.assertIsInstance(plan, cli.LaunchDashboard)
+        assert isinstance(plan, cli.LaunchDashboard)
+        expected_settings = Path(settings.default_path(PRODUCT_NAME, PRODUCT_SLUG))
+        self.assertEqual(plan.settings, expected_settings)
+        self.assertEqual(plan.log_file, expected_settings.with_name(logfile.FILE_NAME))
+        self.assertEqual(plan.log_file, logfile.default_path(PRODUCT_NAME, PRODUCT_SLUG))
 
 
 class HeadlessNoTkSubprocessTest(unittest.TestCase):
