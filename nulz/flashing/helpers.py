@@ -96,18 +96,31 @@ def _read_provider_ecu_identity(provider: Any) -> FlashEcuIdentity | None:  # no
 
 def _poll_provider_ecu_identity(
     provider: Any,  # noqa: ANN401
+    prior_id: FlashEcuIdentity | None,
     ident_box: list[FlashEcuIdentity | None],
     emitted_ident: list[FlashEcuIdentity | None],
 ) -> FlashEcuIdentity | None:
     """Capture updated provider identity and return it once per distinct value."""
     cur_id = _read_provider_ecu_identity(provider)
-    if cur_id is None:
+    if cur_id is None or cur_id is prior_id:
         return None
     ident_box[0] = cur_id
     if cur_id != emitted_ident[0]:
         emitted_ident[0] = cur_id
         return cur_id
     return None
+
+
+def _resolve_final_ecu_identity(
+    provider: Any,  # noqa: ANN401
+    prior_id: FlashEcuIdentity | None,
+    ident_box: list[FlashEcuIdentity | None],
+) -> FlashEcuIdentity | None:
+    """Return ECU identity captured during the current operation upon completion."""
+    cur_id = _read_provider_ecu_identity(provider)
+    if cur_id is not None and cur_id is not prior_id:
+        return cur_id
+    return ident_box[0]
 
 
 def _resolve_error_ecu_identity(

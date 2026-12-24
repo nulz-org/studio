@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import time
 from typing import TYPE_CHECKING, cast
 
@@ -35,6 +36,8 @@ from nulz.flashing.engine import _format_size
 from nulz.qt_ui.theme import MONO_CSS
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from nulz.plugins.api import FlashProvider
     from nulz.qt_ui.dialogs.flash_dialog import FlashDialog
 
@@ -442,6 +445,25 @@ def refresh_ecu_status_badges(
         dlg.ecu_id_badge.setToolTip("\n".join(tip_parts))
         dlg.ecu_boot_badge.setVisible(bool(ident.in_bootloader))
     update_vbat_badge(dlg, eff_v)
+
+
+def canonical_transport_options(options: Mapping[str, object]) -> str:
+    """Return a deterministic string representation of transport options for equality checks."""
+    return json.dumps(dict(options), sort_keys=True, default=repr)
+
+
+def reset_ecu_session_state(dlg: FlashDialog) -> None:
+    """Clear ECU identity, VBAT, and ECU-derived ROM baselines after adapter/provider change."""
+    if dlg._reference_image is not None and (  # noqa: SLF001
+        dlg._reference_image is dlg._ecu_baseline_bytes  # noqa: SLF001
+        or dlg._reference_image is dlg._last_read_bytes  # noqa: SLF001
+    ):
+        dlg._reference_image = None  # noqa: SLF001
+    dlg._ecu_baseline_bytes = None  # noqa: SLF001
+    dlg._last_read_bytes = None  # noqa: SLF001
+    dlg._last_read_path = None  # noqa: SLF001
+    dlg._last_voltage = None  # noqa: SLF001
+    dlg._refresh_ecu_status_badges(None, None)  # noqa: SLF001
 
 
 def refresh_target_display(dlg: FlashDialog) -> None:

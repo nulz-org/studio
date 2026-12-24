@@ -1455,16 +1455,44 @@ class FlashingSubsystemTests(unittest.TestCase):
         assert mid_out.ecu_identity is not None
         self.assertEqual(mid_out.ecu_identity.rom_id, "MID99")
 
-        class _FailBeforeProbe(_SpySim):
-            def read_rom(self, connection: object, *, on_progress: object = None) -> bytes:
-                del connection, on_progress
-                raise RuntimeError("KOEO blocked")
+        class _StaleNoUpdate(_SpySim):
+            fail_read = True
 
-        stale_prov = _FailBeforeProbe(rom, rom_id="OLD01", block_size=0x1000, chunk_size=0x0800)
-        stale_prov.last_ecu_identity = stale_prov._build_identity()
-        stale_out = sm.read_rom(stale_prov, None)
+            def read_rom(self, connection: object, *, on_progress: object = None) -> bytes:
+                del connection
+                if callable(on_progress):
+                    on_progress(len(rom) // 2, len(rom))
+                if self.fail_read:
+                    raise RuntimeError("KOEO blocked")
+                return rom
+
+            def verify_rom(
+                self, connection: object, image: bytes, *, on_progress: object = None
+            ) -> FlashResult:
+                del connection, image
+                if callable(on_progress):
+                    on_progress(len(rom) // 2, len(rom))
+                return FlashResult(ok=False, detail="mismatch without identify")
+
+        stale_prov = _StaleNoUpdate(rom, rom_id="OLD01", block_size=0x1000, chunk_size=0x0800)
+        stale_prov.identify_ecu()
+        stale_evts: list[FlashProgress] = []
+        stale_out = sm.read_rom(stale_prov, None, on_progress=stale_evts.append)
         self.assertFalse(stale_out.ok)
         self.assertIsNone(stale_out.ecu_identity)
+        self.assertTrue(all(e.ecu_identity is None for e in stale_evts))
+        ver_evts: list[FlashProgress] = []
+        ver_out = sm.verify_rom(stale_prov, None, rom, on_progress=ver_evts.append)
+        self.assertFalse(ver_out.ok)
+        self.assertIsNone(ver_out.ecu_identity)
+        self.assertTrue(all(e.ecu_identity is None for e in ver_evts))
+        stale_prov.fail_read = False
+        ok_read = sm.read_rom(stale_prov, None)
+        self.assertTrue(ok_read.ok)
+        self.assertIsNone(ok_read.ecu_identity)
+        ok_cmp = sm.compare_rom(stale_prov, None, rom)
+        self.assertTrue(ok_cmp.ok)
+        self.assertIsNone(ok_cmp.ecu_identity)
 
 
 if __name__ == "__main__":
