@@ -71,7 +71,10 @@ class QtWorkbenchSettingsAndUpdateTest(unittest.TestCase):
             ],
             allow_bridged_32bit=True,
         )
-        fake_serial = SerialKlineTransport(port_lister=lambda: [("/dev/ttyUSB0", "FTDI KKL")])
+        fake_serial = SerialKlineTransport(
+            serial_factory=lambda _p, _b, _t: None,
+            port_lister=lambda: [("/dev/ttyUSB0", "FTDI KKL")],
+        )
         reg = TransportRegistry((PythonCanTransport(), fake_j2534, fake_serial))
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -104,12 +107,11 @@ class QtWorkbenchSettingsAndUpdateTest(unittest.TestCase):
                     dlg.bitrate_combo.itemData(i) for i in range(dlg.bitrate_combo.count())
                 ]
                 self.assertEqual(can_rates, [500_000, 250_000, 125_000, 1_000_000])
-                # Switch to J2534 provider: stale PCAN channel cleared, Browse... shown,
-                # protocol selector hidden (ECU Flasher / diagnostics select protocol per target).
+                # Switch to J2534 provider: auto-scans installed 64-bit and 32-bit DLLs,
+                # clears stale PCAN channel, shows Browse..., and hides protocol selector.
                 j_idx = dlg.provider_combo.findData("j2534")
                 self.assertGreaterEqual(j_idx, 0)
                 dlg.provider_combo.setCurrentIndex(j_idx)
-                self.assertEqual(dlg.channel_combo.currentText(), "")
                 self.assertFalse(dlg.browse_dll_btn.isHidden())
                 self.assertTrue(dlg.interface_combo.isHidden())
                 self.assertEqual(dlg._selected_interface_id(), "can")
@@ -121,18 +123,24 @@ class QtWorkbenchSettingsAndUpdateTest(unittest.TestCase):
                     [dlg.bitrate_combo.itemData(i) for i in range(dlg.bitrate_combo.count())],
                     [500_000, 250_000, 125_000, 1_000_000],
                 )
+                # Auto-scan discovered both 64-bit and 32-bit WOW6432Node DLLs immediately.
+                self.assertEqual(dlg.channel_combo.count(), 2)
+                self.assertEqual(dlg.channel_combo.currentText(), "Tactrix OpenPort 2.0 (Tactrix)")
+                self.assertIn("[32-bit]", dlg.channel_combo.itemText(1))
                 # Empty J2534 channel is rejected cleanly without substituting PCAN_USBBUS1.
+                dlg.channel_combo.setCurrentIndex(-1)
+                dlg.channel_combo.setCurrentText("")
                 dlg._on_apply()
                 self.assertIsNone(dlg.result_value)
                 self.assertFalse(dlg.error_label.isHidden())
 
-                # scan_adapters() discovers both 64-bit and 32-bit WOW6432Node DLLs.
+                # Manual scan_adapters() still refreshes discovered 64-bit and 32-bit DLLs.
                 found = dlg.scan_adapters()
                 self.assertEqual(len(found), 2)
                 self.assertEqual(dlg.channel_combo.currentText(), "Tactrix OpenPort 2.0 (Tactrix)")
                 self.assertIn("[32-bit]", dlg.channel_combo.itemText(1))
 
-                # Switch to serial-kline from a non-default CAN bitrate (250k): scan discovers
+                # Switch to serial-kline from a non-default CAN bitrate (250k): auto-scan discovers
                 # serial port, live CAN rows stay hidden, and Apply does NOT leak 250000 into
                 # SerialKlineTransport (uses DEFAULT_BITRATE sentinel so serial uses default baud).
                 dlg.provider_combo.setCurrentIndex(dlg.provider_combo.findData("python-can"))
@@ -144,8 +152,8 @@ class QtWorkbenchSettingsAndUpdateTest(unittest.TestCase):
                 self.assertTrue(dlg.bitrate_combo.isHidden())
                 self.assertTrue(dlg.passive_can_check.isHidden())
                 self.assertEqual(dlg._selected_interface_id(), "kline")
-                self.assertEqual(dlg.scan_adapters()[0].channel, "/dev/ttyUSB0")
                 self.assertEqual(dlg.channel_combo.currentText(), "/dev/ttyUSB0")
+                self.assertEqual(dlg.scan_adapters()[0].channel, "/dev/ttyUSB0")
                 conn_kline = dlg._validate_connection_inputs()
                 self.assertIsNotNone(conn_kline)
                 assert conn_kline is not None
