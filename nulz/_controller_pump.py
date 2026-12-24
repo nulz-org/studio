@@ -247,6 +247,8 @@ class _ControllerPumpMixin(_ControllerHost):
             status = f"MLG: saved {event.output.name}, {event.records} snapshots"
             self.log.info("recording saved: %s, %d snapshots", event.output, event.records)
         else:
+            if active or (self.recorder is None and origin.instance_id == self._next_recording_id):
+                self._release_recording_event_ownership()
             detail = "existing file unchanged" if event.output_existed else "file not created"
             status = f"MLG: no complete snapshots, {detail}"
         if active or self.recorder is None:
@@ -273,6 +275,8 @@ class _ControllerPumpMixin(_ControllerHost):
             self.bus_recording.stop()
             self._notify_record_state()
         if event.retained is None:
+            if active or (self.recorder is None and origin.instance_id == self._next_recording_id):
+                self._release_recording_event_ownership()
             status = f"MLG error: {event.detail}"
             self.log.error("recording failed without retained data: %s", event.detail)
         else:

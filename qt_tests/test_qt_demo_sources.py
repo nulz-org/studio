@@ -116,6 +116,33 @@ class QtDemoSourceUiTest(unittest.TestCase):
                     sdlg.close()
                     sdlg.deleteLater()
 
+                # Unregistered demo_source stays preserved instead of resetting to 'auto'.
+                sdlg_missing = SettingsDialog(
+                    theme="dark",
+                    channel="PCAN_USBBUS1",
+                    ack=False,
+                    demo=True,
+                    demo_source="missing.plugin.demo",
+                    demo_source_options=[
+                        (sid, label)
+                        for sid, label, _mode in win.controller.available_demo_sources()
+                    ],
+                    record_trc=False,
+                    parent=win,
+                )
+                try:
+                    self.assertEqual(
+                        sdlg_missing.demo_source_combo.currentData(),
+                        "missing.plugin.demo",
+                    )
+                    self.assertIn("unavailable", sdlg_missing.demo_source_combo.currentText())
+                    sdlg_missing._on_apply()
+                    assert sdlg_missing.result_value is not None
+                    self.assertEqual(sdlg_missing.result_value.demo_source, "missing.plugin.demo")
+                finally:
+                    sdlg_missing.close()
+                    sdlg_missing.deleteLater()
+
                 # Live plugin reload replacing provider instance with same source_id restarts demo.
                 win.select_demo_source("auto")
                 first_prov = win.controller.active_demo_provider
