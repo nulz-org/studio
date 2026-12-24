@@ -10,7 +10,12 @@ from collections import deque
 from typing import TYPE_CHECKING, Any
 
 from nulz.model import DEFAULT_BITRATE, FrameRecord
-from nulz.transport.base import TransportConfig, TransportConnection, TransportError
+from nulz.transport.base import (
+    TransportConfig,
+    TransportConnection,
+    TransportError,
+    UnsupportedProtocolError,
+)
 from nulz.transport.j2534_defs import (
     _J2534_CAN_BATCH_SIZE,
     J2534_CAN_29BIT_ID,
@@ -165,7 +170,7 @@ class J2534Connection(TransportConnection):
 
         proto_key = _resolve_j2534_protocol(self.config.interface, self.config.protocol)
         if proto_key not in J2534_PROTOCOL_NAMES:
-            raise TransportError(f"unsupported J2534 protocol: {proto_key!r}")
+            raise UnsupportedProtocolError(f"unsupported J2534 protocol: {proto_key!r}")
         self._protocol_id = J2534_PROTOCOL_NAMES[proto_key]
         if self._protocol_id == J2534_PROTOCOL_ISO15765 and self.config.listen_only:
             raise TransportError(

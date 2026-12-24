@@ -7,7 +7,13 @@ from typing import TYPE_CHECKING, Any
 from PySide6.QtCore import QSignalBlocker
 from PySide6.QtWidgets import QCheckBox, QComboBox, QFormLayout, QLabel, QLineEdit, QWidget
 
-from nulz.model import DEFAULT_BITRATE
+from nulz.model import (
+    DEFAULT_BITRATE,
+    LEGACY_KLINE_BAUDRATES,
+    MAX_CAN_BITRATE,
+    MIN_CAN_BITRATE,
+    is_valid_live_can_bitrate,
+)
 from nulz.transport import DiscoveredDevice, format_sm2_channel_label
 
 if TYPE_CHECKING:
@@ -24,9 +30,6 @@ CAN_BITRATE_OPTIONS: tuple[tuple[str, int], ...] = (
 
 BITRATE_OPTIONS: tuple[tuple[str, int], ...] = CAN_BITRATE_OPTIONS
 
-MIN_CAN_BITRATE = 20_000
-MAX_CAN_BITRATE = 8_000_000
-_LEGACY_KLINE_RATES: frozenset[int] = frozenset({4_800, 9_600, 10_400, 19_200, 38_400, 57_600})
 _CORE_CONN_OPTION_KEYS: frozenset[str] = frozenset({"interface", "channel", "bitrate"})
 
 
@@ -37,11 +40,6 @@ def format_interface_label(provider_id: str, iface: str) -> str:
     if pid == "python-can":
         return iface
     return norm.upper() if norm else iface
-
-
-def is_valid_live_can_bitrate(rate: int) -> bool:
-    """Return True when ``rate`` is a valid live CAN bitrate (excluding legacy K-Line bauds)."""
-    return MIN_CAN_BITRATE <= rate <= MAX_CAN_BITRATE and rate not in _LEGACY_KLINE_RATES
 
 
 def provider_live_can_interfaces(dlg: SettingsDialog) -> tuple[str, ...]:
@@ -138,22 +136,32 @@ def parse_can_bitrate(dlg: SettingsDialog) -> int:
         val = int(raw, 0)
     except ValueError as exc:
         raise ValueError(f"Invalid CAN bitrate: {raw!r}") from exc
-    if not (MIN_CAN_BITRATE <= val <= MAX_CAN_BITRATE):
-        raise ValueError(
-            f"CAN bitrate out of range ({MIN_CAN_BITRATE}..{MAX_CAN_BITRATE} bit/s): {val}"
-        )
-    if not is_valid_live_can_bitrate(val):
+    if val in LEGACY_KLINE_BAUDRATES:
         raise ValueError(
             f"K-Line baud rate {val} is not a live CAN bitrate "
             "(ECU Flasher and diagnostics set K-Line baud automatically per target)"
+        )
+    if not is_valid_live_can_bitrate(val):
+        raise ValueError(
+            f"CAN bitrate out of range ({MIN_CAN_BITRATE}..{MAX_CAN_BITRATE} bit/s): {val}"
         )
     return val
 
 
 def resolve_connection_bitrate(dlg: SettingsDialog) -> int:
-    """Return validated live CAN bitrate, or DEFAULT_BITRATE when live CAN controls are hidden."""
+    """Return validated live CAN bitrate, preserving explicit K-Line baud on unchanged non-CAN."""
     live_can, _hw = provider_supports_live_can(dlg)
     if not live_can:
+        pid = dlg._selected_provider_id()  # noqa: SLF001
+        init_pid = getattr(dlg, "_initial_provider", "")
+        init_br = getattr(dlg, "_initial_bitrate", 0)
+        if (
+            pid == init_pid
+            and isinstance(init_br, int)
+            and init_br > 0
+            and not is_valid_live_can_bitrate(init_br)
+        ):
+            return init_br
         return DEFAULT_BITRATE
     return parse_can_bitrate(dlg)
 

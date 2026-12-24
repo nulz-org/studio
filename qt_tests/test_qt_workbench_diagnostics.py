@@ -885,10 +885,17 @@ class QtWorkbenchDiagnosticsTest(unittest.TestCase):
                         dlg_empty.deleteLater()
 
                     # Dual-bus J2534/SM2 with interface="can" includes K-Line targets in Scan All,
-                    # survives CAN-only J2534 DLL failing iso14230 open, and still surfaces errors
-                    # when the adapter fails to open any bus at all.
-                    dual_fail_mode = ["kline_only"]
-                    dual_opened: list[str] = []
+                    # survives CAN-only J2534 DLL failing PassThruConnect(iso14230) with
+                    # ERR_NOT_SUPPORTED, preserves low-speed 33333 CAN bitrate (and maps it to
+                    # 10400 for K-Line), and still surfaces fatal adapter disconnects mid-scan.
+                    from nulz.transport.j2534_defs import (
+                        J2534_ERR_DEVICE_NOT_CONNECTED,
+                        J2534_ERR_NOT_SUPPORTED,
+                        J2534Error,
+                    )
+
+                    dual_fail_mode = ["kline_unsupported"]
+                    dual_opened: list[tuple[str, int]] = []
 
                     class _DualJ2534Prov:
                         capabilities = TransportCapabilities(
@@ -896,15 +903,14 @@ class QtWorkbenchDiagnosticsTest(unittest.TestCase):
                         )
 
                         def open(self, cfg: TransportConfig) -> _LoopConn:
-                            dual_opened.append(cfg.protocol)
+                            dual_opened.append((cfg.protocol, cfg.bitrate))
                             if dual_fail_mode[0] == "all":
                                 raise TransportError("adapter disconnected")
-                            if dual_fail_mode[0] == "kline_only" and cfg.protocol in {
-                                "iso14230",
-                                "iso9141",
-                                "kline",
-                            }:
-                                raise TransportError("ERR_NOT_SUPPORTED")
+                            if cfg.protocol in {"iso14230", "iso9141", "kline"}:
+                                if dual_fail_mode[0] == "kline_unsupported":
+                                    raise J2534Error("PassThruConnect", J2534_ERR_NOT_SUPPORTED)
+                                if dual_fail_mode[0] == "kline_disconnect":
+                                    raise J2534Error("PassThruOpen", J2534_ERR_DEVICE_NOT_CONNECTED)
                             target_stub = DiagnosticTargetSpec(
                                 target_id="mock.ecm",
                                 name="Mock ECM",
@@ -926,24 +932,61 @@ class QtWorkbenchDiagnosticsTest(unittest.TestCase):
                         default_transport_provider="j2534",
                         default_interface="can",
                         default_channel="C:\\fake.dll",
-                        default_bitrate=500000,
+                        default_bitrate=33_333,
                         parent=win,
                     )
                     try:
+                        self.assertIn("33.333 kbps", dlg_dual.adapter_label.text())
                         scan_ids = [t.target_id for t in dlg_dual._compatible_targets_for_scan()]
                         self.assertIn("mock.ecm", scan_ids)
                         self.assertIn("mock.tcm_kline", scan_ids)
 
                         entries_dual = dlg_dual.read_dtcs()
                         self.assertEqual([e.code for e in entries_dual], ["P1089"])
-                        self.assertIn("iso14230", dual_opened)
+                        self.assertIn(("can", 33_333), dual_opened)
+                        self.assertIn(("iso14230", 10_400), dual_opened)
                         self.assertIn("no response", dlg_dual.status_label.text())
+
+                        # Fatal disconnect on 2nd bus mid-scan surfaces error, not no_response.
+                        dual_fail_mode[0] = "kline_disconnect"
+                        self.assertEqual(dlg_dual.read_dtcs(), [])
+                        self.assertIn("ERR_DEVICE_NOT_CONNECTED", dlg_dual.status_label.text())
 
                         dual_fail_mode[0] = "all"
                         self.assertEqual(dlg_dual.read_dtcs(), [])
                         self.assertIn("adapter disconnected", dlg_dual.status_label.text())
                     finally:
                         dlg_dual.deleteLater()
+
+                    # Single-bus scan-all surfaces fatal open error even after 1st target succeeds.
+                    mid_calls = [0]
+
+                    def _fail_second_open(target: DiagnosticTargetSpec) -> _LoopConn:
+                        mid_calls[0] += 1
+                        if mid_calls[0] >= 2:
+                            raise OSError("USB adapter disconnected mid-scan")
+                        return _make_conn(target)
+
+                    dlg_mid = DtcManagerDialog(
+                        win.controller,
+                        transport_registry=win.plugin_host.transports,
+                        protocol_registry=win.plugin_host.protocols,
+                        diagnostics_registry=win.plugin_host.diagnostics,
+                        default_transport_provider="gs_usb",
+                        default_interface="can",
+                        default_channel="128:3",
+                        default_bitrate=500000,
+                        connection_factory=_fail_second_open,
+                        parent=win,
+                    )
+                    try:
+                        self.assertEqual(dlg_mid.read_dtcs(), [])
+                        self.assertIn(
+                            "USB adapter disconnected mid-scan",
+                            dlg_mid.status_label.text(),
+                        )
+                    finally:
+                        dlg_mid.deleteLater()
                 finally:
                     dlg.deleteLater()
             finally:

@@ -14,6 +14,7 @@ from nulz.flashing.engine import (
     _format_supersession_detail,
     _ids_compatible,
 )
+from nulz.model import DEFAULT_BITRATE, is_valid_live_can_bitrate
 from nulz.qt_ui.dialogs._flash_dialog_ui import set_badge
 from nulz.rom.checksums import (
     ChecksumReport,
@@ -108,7 +109,7 @@ def _build_transport_config(
     tid: str,
     ch: str,
 ) -> TransportConfig:
-    can_bitrate = dlg._bitrate if dlg._bitrate >= 50_000 else 500_000  # noqa: SLF001
+    can_bitrate = dlg._bitrate if is_valid_live_can_bitrate(dlg._bitrate) else DEFAULT_BITRATE  # noqa: SLF001
     session_opts = dict(getattr(dlg, "_transport_options", {}) or {})
     pref_fn = getattr(prov, "preferred_transport_config", None)
     pref_cfg = pref_fn(tid, ch) if callable(pref_fn) else None

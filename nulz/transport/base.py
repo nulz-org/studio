@@ -20,6 +20,24 @@ OptionType = Literal["text", "int", "choice", "bool"]
 class TransportError(RuntimeError):
     """Base error raised by transport discovery, open, send, or receive operations."""
 
+    @property
+    def is_unsupported_protocol(self) -> bool:
+        """Return True when the adapter does not support the requested bus protocol."""
+        return False
+
+
+class UnsupportedProtocolError(TransportError):
+    """Raised when an adapter does not support the requested bus protocol."""
+
+    @property
+    def is_unsupported_protocol(self) -> bool:
+        return True
+
+
+def is_unsupported_protocol_error(exc: BaseException) -> bool:
+    """Return True when ``exc`` indicates an unsupported bus protocol rather than I/O failure."""
+    return isinstance(exc, TransportError) and bool(exc.is_unsupported_protocol)
+
 
 @dataclass(frozen=True)
 class TransportCapabilities:

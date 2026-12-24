@@ -12,13 +12,19 @@ from nulz.diagnostics import (
     DiagnosticTargetSpec,
     DtcDescriptionCatalog,
 )
+from nulz.model import DEFAULT_BITRATE, is_valid_live_can_bitrate
 from nulz.protocols.base import DtcEntry, ProtocolError, ProtocolSession
 from nulz.qt_ui.dialogs._dtc_dialog_ui import (
     _AdapterSnapshot,
     _opt_int,
     _transport_kind_for,
 )
-from nulz.transport.base import TransportConfig, TransportConnection, TransportError
+from nulz.transport.base import (
+    TransportConfig,
+    TransportConnection,
+    TransportError,
+    is_unsupported_protocol_error,
+)
 from nulz.transport.isotp import IsoTpError
 
 if TYPE_CHECKING:
@@ -144,14 +150,14 @@ def _build_target_transport_config(
             iface = "iso14230"
         elif snap.provider_id == "serial-kline" and not iface:
             iface = "kline"
-        if bitrate >= 50_000 or bitrate <= 0:
+        if bitrate <= 0 or is_valid_live_can_bitrate(bitrate):
             bitrate = 10_400
         protocol = iface if iface in {"iso14230", "iso9141"} else "kline"
     elif hint == "can":
         if snap.provider_id in {"j2534", "sm2"} and iface in {"iso14230", "iso9141"}:
             iface = "can"
-        if bitrate < 50_000:
-            bitrate = 500_000
+        if not is_valid_live_can_bitrate(bitrate):
+            bitrate = DEFAULT_BITRATE
         protocol = (
             "iso15765" if (snap.provider_id in {"j2534", "sm2"} and iface == "iso15765") else "can"
         )
@@ -326,11 +332,11 @@ def _query_one_scan_target(  # noqa: PLR0913
         try:
             conn, owns = open_target_connection(dlg, tgt, adapter)
         except _SCAN_IO_ERRORS as exc:
-            if state is not None and state.first_open_error is None:
-                state.first_open_error = exc
-            if not multi_bus and (state is None or not state.opened_any):
-                raise
-            return None, False
+            if multi_bus and is_unsupported_protocol_error(exc):
+                if state is not None and state.first_open_error is None:
+                    state.first_open_error = exc
+                return None, False
+            raise
         if state is not None:
             state.opened_any = True
     try:
@@ -372,13 +378,13 @@ def _scan_target_group(  # noqa: PLR0913
             try:
                 shared_conn, shared_owns = open_target_connection(dlg, group[0], adapter)
             except _SCAN_IO_ERRORS as exc:
-                if state.first_open_error is None:
-                    state.first_open_error = exc
-                if not state.multi_bus:
-                    raise
-                state.no_response_count += len(group)
-                state.progress_index += len(group)
-                return
+                if state.multi_bus and is_unsupported_protocol_error(exc):
+                    if state.first_open_error is None:
+                        state.first_open_error = exc
+                    state.no_response_count += len(group)
+                    state.progress_index += len(group)
+                    return
+                raise
             state.opened_any = True
         for tgt in group:
             if cancel_event is not None and cancel_event.is_set():

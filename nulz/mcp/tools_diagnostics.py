@@ -29,7 +29,11 @@ from nulz.mcp.tools_diagnostics_runtime import (
     _tx_ids_for_targets,
 )
 from nulz.protocols.base import DtcEntry, ProtocolError, ProtocolSession, encode_j2012_dtc
-from nulz.transport.base import TransportConnection, TransportError
+from nulz.transport.base import (
+    TransportConnection,
+    TransportError,
+    is_unsupported_protocol_error,
+)
 from nulz.transport.isotp import IsoTpError
 
 if TYPE_CHECKING:
@@ -118,11 +122,11 @@ def _scan_one_target(
         try:
             conn = _open_target_connection(tgt, snap.adapter, snap.transport_reg)
         except _MCP_SCAN_IO_ERRORS as exc:
-            if state is not None and state.first_open_error is None:
-                state.first_open_error = exc
-            if not multi_bus and (state is None or not state.opened_any):
-                raise
-            return None
+            if multi_bus and is_unsupported_protocol_error(exc):
+                if state is not None and state.first_open_error is None:
+                    state.first_open_error = exc
+                return None
+            raise
         owns = True
         if state is not None:
             state.opened_any = True
@@ -165,12 +169,12 @@ def _scan_mcp_group(
             try:
                 shared_conn = _open_target_connection(group[0], snap.adapter, snap.transport_reg)
             except _MCP_SCAN_IO_ERRORS as exc:
-                if state.first_open_error is None:
-                    state.first_open_error = exc
-                if not state.multi_bus:
-                    raise
-                state.no_response.extend(t.target_id for t in group)
-                return
+                if state.multi_bus and is_unsupported_protocol_error(exc):
+                    if state.first_open_error is None:
+                        state.first_open_error = exc
+                    state.no_response.extend(t.target_id for t in group)
+                    return
+                raise
             state.opened_any = True
         for tgt in group:
             rows = _scan_one_target(

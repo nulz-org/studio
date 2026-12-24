@@ -160,6 +160,13 @@ class J2534Error(TransportError):
         self.status = status
         self.code_name = code_name
 
+    @property
+    def is_unsupported_protocol(self) -> bool:
+        return self.call_name == "PassThruConnect" and self.status in (
+            J2534_ERR_NOT_SUPPORTED,
+            J2534_ERR_INVALID_PROTOCOL_ID,
+        )
+
 
 # C structures per SAE J2534-1 (04.04) specification
 class PASSTHRU_MSG(ctypes.Structure):  # noqa: N801

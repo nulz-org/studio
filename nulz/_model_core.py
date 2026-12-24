@@ -13,9 +13,27 @@ if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
 DEFAULT_BITRATE = 500_000
+MIN_CAN_BITRATE = 20_000
+MAX_CAN_BITRATE = 8_000_000
+LEGACY_KLINE_BAUDRATES: frozenset[int] = frozenset({4_800, 9_600, 10_400, 19_200, 38_400, 57_600})
 FRAME_CLOCK_TOLERANCE_SECONDS = 1.0
 RATE_WINDOW_SECONDS = 2.0
 BASE_TICK_SECONDS = 0.01
+
+
+def is_valid_live_can_bitrate(rate: int) -> bool:
+    """Return True when ``rate`` is a valid live CAN bitrate (excluding legacy K-Line bauds)."""
+    return MIN_CAN_BITRATE <= rate <= MAX_CAN_BITRATE and rate not in LEGACY_KLINE_BAUDRATES
+
+
+def format_bitrate_label(rate: int, *, can_unit: str = "kbit/s") -> str:
+    """Format a CAN or K-Line bus rate without truncating non-multiple-of-1000 values."""
+    if is_valid_live_can_bitrate(rate):
+        if rate % 1000 == 0:
+            return f"{rate // 1000} {can_unit}"
+        khz = f"{rate / 1000:.3f}".rstrip("0").rstrip(".")
+        return f"{khz} {can_unit}"
+    return f"{rate} baud"
 
 
 def _finite(value: object) -> bool:

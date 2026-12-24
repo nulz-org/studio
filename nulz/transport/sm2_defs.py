@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from nulz.transport.base import TransportError
+from nulz.transport.base import TransportError, UnsupportedProtocolError
 from nulz.transport.isotp import IsoTpError, IsoTpTimeoutError
 
 if TYPE_CHECKING:
@@ -192,7 +192,9 @@ def _resolve_sm2_protocol(interface: str | None, protocol: str | None) -> str:
         return _PROTOCOL_ALIASES[proto_raw]
     if not iface_key and not proto_raw:
         return "can"
-    raise TransportError(f"unsupported SM2 protocol/interface: {(iface_key or proto_raw)!r}")
+    raise UnsupportedProtocolError(
+        f"unsupported SM2 protocol/interface: {(iface_key or proto_raw)!r}"
+    )
 
 
 def _is_sm2_timeout(exc: Exception) -> bool:

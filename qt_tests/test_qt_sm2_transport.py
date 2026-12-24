@@ -417,17 +417,27 @@ def test_settings_dialog_decouples_live_can_and_migrates_legacy_protocols() -> N
             1_000_000,
         ]
 
-        # Entering any K-Line baud rate (10400/38400/57600) is rejected on Apply.
-        for bad_kline_baud in ("10400", "38400", "57600"):
+        # Entering any K-Line baud rate (4800..57600) is rejected with a clear K-Line message;
+        # out-of-range non-K-Line values report range bounds.
+        for bad_kline_baud in ("4800", "9600", "10400", "19200", "38400", "57600"):
             dlg.result_value = None
             dlg.bitrate_combo.setCurrentText(bad_kline_baud)
             dlg._on_apply()
             assert dlg.result_value is None
             assert not dlg.error_label.isHidden()
+            assert "K-Line baud rate" in dlg.error_label.text()
+
+        dlg.result_value = None
+        dlg.bitrate_combo.setCurrentText("15000")
+        dlg._on_apply()
+        assert dlg.result_value is None
+        assert "out of range" in dlg.error_label.text()
     finally:
         dlg.close()
 
-    # Custom valid CAN bitrates (e.g. 83333 or 100000) are preserved; legacy K-Line bauds reset.
+    # Custom valid CAN bitrates (including low-speed 33333 SW-CAN) are preserved;
+    # legacy K-Line bauds reset on CAN providers, while explicit serial-kline baud is preserved
+    # when applying Settings without switching away from serial-kline.
     dlg_custom_br = SettingsDialog(
         theme="dark",
         channel="0",
@@ -436,13 +446,40 @@ def test_settings_dialog_decouples_live_can_and_migrates_legacy_protocols() -> N
         record_trc=False,
         provider_id="sm2",
         interface="can",
-        bitrate=100_000,
+        bitrate=33_333,
         transport_registry=reg,
     )
     try:
-        assert dlg_custom_br._parse_bitrate() == 100_000
+        assert dlg_custom_br._parse_bitrate() == 33_333
+        dlg_custom_br._on_apply()
+        assert dlg_custom_br.result_value is not None
+        assert dlg_custom_br.result_value.bitrate == 33_333
     finally:
         dlg_custom_br.close()
+
+    from nulz.transport import SerialKlineTransport
+
+    reg_sk = TransportRegistry(
+        (SerialKlineTransport(port_lister=list), Sm2Transport(discover_fn=list))
+    )
+    dlg_sk_keep = SettingsDialog(
+        theme="dark",
+        channel="/dev/ttyUSB0",
+        ack=False,
+        demo=False,
+        record_trc=False,
+        provider_id="serial-kline",
+        interface="kline",
+        bitrate=4_800,
+        transport_registry=reg_sk,
+    )
+    try:
+        dlg_sk_keep._on_apply()
+        assert dlg_sk_keep.result_value is not None
+        assert dlg_sk_keep.result_value.provider_id == "serial-kline"
+        assert dlg_sk_keep.result_value.bitrate == 4_800
+    finally:
+        dlg_sk_keep.close()
 
     dlg_legacy_kline_br = SettingsDialog(
         theme="dark",

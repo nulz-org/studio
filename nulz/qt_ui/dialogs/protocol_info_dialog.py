@@ -17,6 +17,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from nulz.model import format_bitrate_label
+
 if TYPE_CHECKING:
     from nulz.controller import DashboardController
 
@@ -123,11 +125,7 @@ class ProtocolInfoDialog(QDialog):
             rows.append(("Protocol", "Neutral (no active protocol plugin)"))
 
         eff_bitrate = self._bitrate if self._bitrate is not None else ctrl.bitrate
-        bitrate_txt = (
-            f"{eff_bitrate // 1000} kbit/s"
-            if eff_bitrate >= 50_000 and eff_bitrate % 1000 == 0
-            else f"{eff_bitrate} baud"
-        )
+        bitrate_txt = format_bitrate_label(eff_bitrate, can_unit="kbit/s")
         if ctrl.demo_source:
             rows.append(
                 (
