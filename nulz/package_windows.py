@@ -97,8 +97,6 @@ EXCLUDED_MODULES = (
     "PySide6.QtTextToSpeech",
     "PySide6.QtWebSockets",
     "PySide6.QtXml",
-    "numpy",
-    "pyqtgraph",
 )
 DEFAULT_ISCC_PATHS = (
     Path(r"C:\Program Files (x86)\Inno Setup 6\ISCC.exe"),

@@ -71,7 +71,6 @@ class MacosPackageTest(unittest.TestCase):
         self.assertIn("tkinter", spec)
         self.assertIn("PySide6.QtQml", spec)
         self.assertIn("PySide6.QtWebEngine", spec)
-        self.assertIn("pyqtgraph", spec)
         self.assertIn(package_macos.TARGET_ARCHITECTURE, spec)
         self.assertIn(package_macos.BUNDLE_IDENTIFIER, spec)
         self.assertIn("can.interfaces.pcan", spec)

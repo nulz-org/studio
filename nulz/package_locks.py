@@ -35,14 +35,6 @@ WRITE_COMMAND = "python nulz/package_locks.py --write"
 MACOSX_DEPLOYMENT_TARGET = "14.0"
 QT_REQUIREMENTS = "nulz/requirements-qt.txt"
 QT_PACKAGES = ("pyside6-essentials", "pyside6-qtads", "shiboken6")
-FORBIDDEN_PACKAGES = frozenset(
-    {
-        "numpy",
-        "pyqtgraph",
-        "pyside6",
-        "pyside6-addons",
-    }
-)
 
 _REQUIRES_PYTHON_RE = re.compile(r">=(\d+\.\d+)")
 
@@ -236,20 +228,6 @@ def header(target: LockTarget, requirements_text: str, python: str) -> str:
     )
 
 
-def _check_forbidden_packages(
-    target: LockTarget,
-    pins: dict[str, str],
-    entries: dict[str, LockEntry],
-) -> list[str]:
-    problems: list[str] = []
-    for name in sorted(FORBIDDEN_PACKAGES):
-        if name in pins:
-            problems.append(f"{target.requirements} declares forbidden package {name}")
-        if name in entries:
-            problems.append(f"{target.lock} locks forbidden package {name}")
-    return problems
-
-
 def check_lock(
     target: LockTarget, requirements_text: str, lock_text: str, python: str
 ) -> list[str]:
@@ -294,7 +272,6 @@ def check_lock(
                 expected_installed_version(entry)
             except ValueError as error:
                 problems.append(f"{target.lock}: {error}")
-    problems.extend(_check_forbidden_packages(target, pins, entries))
     return problems
 
 
@@ -327,80 +304,13 @@ def check_qt_parity(requirements_by_path: dict[str, str], qt_requirements_text: 
     except ValueError as error:
         return [f"{QT_REQUIREMENTS}: {error}"]
     problems = [
-        f"{QT_REQUIREMENTS} declares forbidden package {name}"
-        for name in sorted(FORBIDDEN_PACKAGES)
-        if name in qt_pins
-    ]
-    problems.extend(
         f"{QT_REQUIREMENTS} does not declare {name}" for name in QT_PACKAGES if name not in qt_pins
-    )
+    ]
     if problems:
         return problems
     for path, text in requirements_by_path.items():
         if path != QT_REQUIREMENTS:
             problems.extend(_check_target_qt_pins(path, text, qt_pins))
-    return problems
-
-
-_PEP508_NAME_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
-
-
-def _extract_pep508_name(spec: str) -> str:
-    match = _PEP508_NAME_RE.match(spec)
-    return normalize(match.group(1)) if match is not None else ""
-
-
-def _check_uv_lock_forbidden_packages(uv_lock_text: str) -> list[str]:
-    problems: list[str] = []
-    lock_data = tomllib.loads(uv_lock_text)
-    seen_lock: set[str] = set()
-    for pkg in lock_data.get("package", []):
-        if not isinstance(pkg, dict):
-            continue
-        pkg_name = normalize(str(pkg.get("name", "")))
-        if pkg_name in FORBIDDEN_PACKAGES and pkg_name not in seen_lock:
-            seen_lock.add(pkg_name)
-            problems.append(f"uv.lock locks forbidden package {pkg_name}")
-    return problems
-
-
-def _iter_pyproject_dep_groups(data: dict[str, object]) -> Iterator[tuple[str, list[str]]]:
-    project = data.get("project")
-    if isinstance(project, dict):
-        deps = project.get("dependencies")
-        if isinstance(deps, list):
-            yield ("pyproject.toml [project.dependencies]", [x for x in deps if isinstance(x, str)])
-        opt = project.get("optional-dependencies")
-        if isinstance(opt, dict):
-            for opt_name, opt_deps in opt.items():
-                if isinstance(opt_deps, list):
-                    yield (
-                        f"pyproject.toml [project.optional-dependencies.{opt_name}]",
-                        [x for x in opt_deps if isinstance(x, str)],
-                    )
-    dep_groups = data.get("dependency-groups")
-    if isinstance(dep_groups, dict):
-        for grp_name, grp_deps in dep_groups.items():
-            if isinstance(grp_deps, list):
-                yield (
-                    f"pyproject.toml [dependency-groups.{grp_name}]",
-                    [x for x in grp_deps if isinstance(x, str)],
-                )
-
-
-def check_project_forbidden_packages(
-    pyproject_text: str, uv_lock_text: str | None = None
-) -> list[str]:
-    """Ensure forbidden packages are absent from ``pyproject.toml`` and ``uv.lock``."""
-    problems: list[str] = []
-    data = tomllib.loads(pyproject_text)
-    for label, specs in _iter_pyproject_dep_groups(data):
-        for raw_spec in specs:
-            pkg_name = _extract_pep508_name(raw_spec)
-            if pkg_name in FORBIDDEN_PACKAGES:
-                problems.append(f"{label} declares forbidden package {pkg_name}")
-    if uv_lock_text is not None:
-        problems.extend(_check_uv_lock_forbidden_packages(uv_lock_text))
     return problems
 
 
@@ -414,8 +324,6 @@ def check_locks(python: str) -> list[str]:
         problems.extend(check_lock(target, req_text, _read(target.lock), python))
     qt_text = requirements_by_path.get(QT_REQUIREMENTS) or _read(QT_REQUIREMENTS)
     problems.extend(check_qt_parity(requirements_by_path, qt_text))
-    uv_lock_text = _read("uv.lock") if (ROOT / "uv.lock").is_file() else None
-    problems.extend(check_project_forbidden_packages(_read("pyproject.toml"), uv_lock_text))
     return problems
 
 

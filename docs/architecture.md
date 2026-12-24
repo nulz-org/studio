@@ -50,7 +50,7 @@ This document describes the internal architecture, concurrency guarantees, exten
 
 ## 2. Pure QPainter Desktop UI & Docking
 
-- **Runtime footprint**: `nulz` depends exclusively on `PySide6-Essentials`, `PySide6-QtAds`, and `shiboken6`. Heavy meta-packages (`PySide6`, `PySide6-Addons`, `QtWebEngine`, `QtQml`, `QtQuick`, `pyqtgraph`, `numpy`) are explicitly forbidden in `nulz/package_locks.py` and excluded from PyInstaller specs.
+- **Runtime stack**: The desktop UI runs on `PySide6-Essentials`, `PySide6-QtAds`, and `shiboken6`, excluding unused Qt modules (`QtWebEngine`, `QtQml`, `QtQuick`, etc.) from PyInstaller bundles.
 - **Pure QPainter rendering**: All real-time charts, gauges, bar meters, XY scatter plots, ROM 2D curves, and ROM 3D surface/heatmap grids render directly with `QPainter` using bucketed min/max decimation (`events.py`) to preserve sharp peaks and missing-data gaps without GPU shader or OpenGL driver fragility.
 - **Docking & Multi-Tab Canvas**: Top-level side docks (Channel Browser, ROM Tree, Events/Markers, AI Chat, and plugin docks) are hosted via `PySide6-QtAds`. The central area hosts multi-tab responsive grid canvases (`qt_ui/grid.py`, 28..112 columns) with snap-to-grid resize, push-down/swap layout solver, drag reordering, and persisted layout state.
 - **Explicit Qt Plugin Allowlist**: Packaged macOS and Windows bundles strip unused Qt plugins and translations, shipping only the exact allowlisted platform (`cocoa`/`windows`, `offscreen`) and SVG plugins. Packaging scripts enforce Mach-O `LC_RPATH` closure on macOS and bundle layout validation on Windows.

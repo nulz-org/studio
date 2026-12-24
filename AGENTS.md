@@ -18,9 +18,8 @@ Product: **`nulz studio`** (universal multi-ECU telemetry, ROM calibration, flas
    - Core logic, protocols, transports, ROM engine, flashing state machine, updater, MCP server, and agent engines must remain testable without any Qt installation.
    - Enforced automatically by `python3 scripts/check_hygiene.py` and `make test`.
 
-3. **Pure QPainter UI (No Heavy Plot/Web Dependencies)**:
-   - Desktop UI uses `PySide6-Essentials`, `PySide6-QtAds`, and `shiboken6` only.
-   - `numpy`, `pyqtgraph`, `PySide6` (meta-package), and `PySide6-Addons` are forbidden in all requirement and lock files (enforced by `nulz/package_locks.py --check`).
+3. **Pure QPainter Desktop UI**:
+   - Desktop UI renders charts, gauges, and ROM views directly with `QPainter` on `PySide6-Essentials`, `PySide6-QtAds`, and `shiboken6` for predictable performance on low-end hardware without GPU/OpenGL or WebEngine overhead.
 
 4. **Single-Source Identity and Tag-Driven Version Ownership**:
    - Brand constants (`PRODUCT_NAME`, `PRODUCT_SLUG`, `GITHUB_REPO`, `BUNDLE_IDENTIFIER`, `PLUGIN_ENTRYPOINT_GROUP`, `MCP_DASHBOARD_SERVER_NAME`) live exclusively in `nulz/brand.py` and are re-exported by `nulz/__init__.py`.
