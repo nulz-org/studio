@@ -6,9 +6,17 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from PySide6.QtCore import QPoint
+from PySide6.QtCore import QPoint, QRect, Qt
 from PySide6.QtGui import QImage, QPainter
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import (
+    QApplication,
+    QDialog,
+    QStyle,
+    QStyleOption,
+    QStyleOptionHeader,
+    QTableWidget,
+    QVBoxLayout,
+)
 
 from nulz import cli, model, presets
 from nulz.channels import AlertRule
@@ -619,6 +627,215 @@ class TelemetryWidgetsOffscreenTest(unittest.TestCase):
                 win.shutdown()
                 win.deleteLater()
                 self.app.processEvents()
+
+    def test_widget_table_headers_use_darker_card_surface_without_affecting_dialogs(self) -> None:
+        ws = Workspace(
+            version=1,
+            active_tab_id="tab-hdr",
+            tabs=(
+                TabSpec(
+                    id="tab-hdr",
+                    name="Header Check",
+                    widgets=(
+                        WidgetSpec(
+                            id="w-table",
+                            type="table",
+                            title="Fuel Live Check",
+                            ids=("stft_pct", "ltft_pct", "afr"),
+                            x=0,
+                            y=0,
+                            w=14,
+                            h=8,
+                            options={"paired": True},
+                        ),
+                    ),
+                ),
+            ),
+            virtuals=presets.default_virtuals(),
+        )
+        with tempfile.TemporaryDirectory() as td:
+            win = DashboardMainWindow(_make_plan(Path(td) / "settings.json", demo=False))
+            try:
+                win.resize(960, 540)
+                win.show()
+                win.commit_workspace(ws)
+                table_card = win.workspace_area.canvas.card("w-table")
+                assert isinstance(table_card, ChannelTableWidgetCard)
+                catalog = win.controller.catalog
+                assert catalog is not None
+
+                # Top-level dialog table (parent=window) and card-parented dialog table
+                # (matching ROM dialogs parented to a WidgetCardBase) must keep native Fusion
+                # headers untouched.
+                colors_dlg = ColorsDialog(
+                    workspace=win.workspace,
+                    catalog=catalog,
+                    theme=win.theme,
+                    parent=win,
+                )
+                colors_dlg.resize(520, 240)
+                colors_dlg.show()
+
+                child_dlg = QDialog(table_card)
+                child_tbl = QTableWidget(1, 2, child_dlg)
+                child_tbl.setHorizontalHeaderLabels(["Param", "Value"])
+                child_tbl.setColumnWidth(0, 140)
+                child_tbl.setColumnWidth(1, 120)
+                QVBoxLayout(child_dlg).addWidget(child_tbl)
+                child_dlg.resize(320, 140)
+                child_dlg.show()
+
+                try:
+                    for theme_name, expected_bg, expected_edge in (
+                        ("dark", "#000000", "#2e2e2e"),
+                        ("day", "#ffffff", "#d0d0d0"),
+                    ):
+                        with self.subTest(theme=theme_name):
+                            win.apply_theme_name(theme_name, ui_scale=1.0, force=True)
+                            win._paint_tick()
+                            self.app.processEvents()
+
+                            hdr = table_card.table.horizontalHeader()
+                            self.assertTrue(hdr.isVisible())
+                            # Shrink columns slightly so both section and empty area are rendered.
+                            table_card.table.setColumnWidth(0, 120)
+                            table_card.table.setColumnWidth(1, 48)
+                            table_card.table.setColumnWidth(2, 48)
+                            table_card.table.setColumnWidth(3, 44)
+                            self.app.processEvents()
+
+                            hdr_img = hdr.grab().toImage()
+                            dpr = hdr_img.devicePixelRatio()
+                            mid_y = round((hdr.height() // 2) * dpr)
+                            bot_y = hdr_img.height() - 1
+                            # Sample background inside the first section (well right of "Signal").
+                            sec_x = round(90 * dpr)
+                            self.assertEqual(hdr_img.pixelColor(sec_x, mid_y).name(), expected_bg)
+                            self.assertEqual(hdr_img.pixelColor(sec_x, bot_y).name(), expected_edge)
+
+                            # Sample empty header area to the right of the last column if present.
+                            used_w = sum(
+                                table_card.table.columnWidth(c)
+                                for c in range(table_card.table.columnCount())
+                            )
+                            if hdr.width() > used_w + 16:
+                                empty_x = round((used_w + 8) * dpr)
+                                self.assertEqual(
+                                    hdr_img.pixelColor(empty_x, mid_y).name(), expected_bg
+                                )
+                                self.assertEqual(
+                                    hdr_img.pixelColor(empty_x, bot_y).name(), expected_edge
+                                )
+
+                            # Dialog tables must NOT receive the widget-card flat header fill.
+                            for dlg_name, dlg_hdr in (
+                                ("ColorsDialog", colors_dlg.table.horizontalHeader()),
+                                ("CardParentedDialog", child_tbl.horizontalHeader()),
+                            ):
+                                dlg_img = dlg_hdr.grab().toImage()
+                                dlg_dpr = dlg_img.devicePixelRatio()
+                                sample_x = round(max(60, dlg_hdr.sectionSize(0) - 16) * dlg_dpr)
+                                sample_y = round((dlg_hdr.height() // 2) * dlg_dpr)
+                                dlg_px = dlg_img.pixelColor(sample_x, sample_y)
+                                if theme_name == "dark":
+                                    self.assertGreater(
+                                        dlg_px.lightness(),
+                                        32,
+                                        f"{dlg_name} header unexpectedly darkened: {dlg_px.name()}",
+                                    )
+                                else:
+                                    self.assertNotEqual(
+                                        dlg_px.name(),
+                                        expected_bg,
+                                        f"{dlg_name} header unexpectedly flattened in day theme",
+                                    )
+                    win.apply_theme_name("dark", ui_scale=1.0, force=True)
+                    self.app.processEvents()
+                finally:
+                    child_dlg.close()
+                    child_dlg.deleteLater()
+                    colors_dlg.close()
+                    colors_dlg.deleteLater()
+            finally:
+                win.shutdown()
+                win.deleteLater()
+                self.app.processEvents()
+
+    def test_widget_table_header_borders_align_on_hidpi_and_tiny_rects(self) -> None:
+        from nulz.qt_ui.card_base import WidgetCardBase
+        from nulz.qt_ui.theme import apply_theme
+
+        apply_theme(self.app, "dark")
+        card = WidgetCardBase(
+            WidgetSpec(id="w-hi", type="custom", title="HiDPI", ids=(), x=0, y=0, w=8, h=6)
+        )
+        tbl = QTableWidget(2, 2, card.body)
+        QVBoxLayout(card.body).addWidget(tbl)
+        card.resize(240, 120)
+        card.show()
+        self.app.processEvents()
+        try:
+            style = self.app.style()
+            h_hdr = tbl.horizontalHeader()
+            v_hdr = tbl.verticalHeader()
+
+            # HiDPI (1.5x / 2.0x): edge must sit flush on the outermost physical pixel.
+            for dpr in (1.0, 1.5, 2.0):
+                lw, lh = 40, 20
+                pw, ph = round(lw * dpr), round(lh * dpr)
+                img = QImage(pw, ph, QImage.Format.Format_ARGB32)
+                img.setDevicePixelRatio(dpr)
+                img.fill(0)
+                p = QPainter(img)
+                opt = QStyleOptionHeader()
+                opt.initFrom(h_hdr)
+                opt.rect = QRect(0, 0, lw, lh)
+                opt.orientation = Qt.Orientation.Horizontal
+                opt.position = QStyleOptionHeader.SectionPosition.Beginning
+                style.drawControl(QStyle.ControlElement.CE_HeaderSection, opt, p, h_hdr)
+                p.end()
+                self.assertEqual(img.pixelColor(pw // 2, ph - 1).name(), "#2e2e2e")
+                self.assertEqual(img.pixelColor(pw - 1, ph // 2).name(), "#252525")
+
+                empty_img = QImage(pw, ph, QImage.Format.Format_ARGB32)
+                empty_img.setDevicePixelRatio(dpr)
+                empty_img.fill(0)
+                ep = QPainter(empty_img)
+                eopt = QStyleOption()
+                eopt.initFrom(h_hdr)
+                eopt.rect = QRect(0, 0, lw, lh)
+                style.drawControl(QStyle.ControlElement.CE_HeaderEmptyArea, eopt, ep, h_hdr)
+                ep.end()
+                self.assertEqual(empty_img.pixelColor(pw // 2, ph - 1).name(), "#2e2e2e")
+
+            # Tiny rects (<= 2px): internal separator must not overwrite the outer edge pixel.
+            h_tiny = QImage(4, 2, QImage.Format.Format_ARGB32)
+            h_tiny.fill(0)
+            hp = QPainter(h_tiny)
+            hopt = QStyleOptionHeader()
+            hopt.initFrom(h_hdr)
+            hopt.rect = QRect(0, 0, 4, 2)
+            hopt.orientation = Qt.Orientation.Horizontal
+            hopt.position = QStyleOptionHeader.SectionPosition.Beginning
+            style.drawControl(QStyle.ControlElement.CE_HeaderSection, hopt, hp, h_hdr)
+            hp.end()
+            self.assertEqual(h_tiny.pixelColor(3, 1).name(), "#2e2e2e")
+
+            v_tiny = QImage(2, 4, QImage.Format.Format_ARGB32)
+            v_tiny.fill(0)
+            vp = QPainter(v_tiny)
+            vopt = QStyleOptionHeader()
+            vopt.initFrom(v_hdr)
+            vopt.rect = QRect(0, 0, 2, 4)
+            vopt.orientation = Qt.Orientation.Vertical
+            vopt.position = QStyleOptionHeader.SectionPosition.Beginning
+            style.drawControl(QStyle.ControlElement.CE_HeaderSection, vopt, vp, v_hdr)
+            vp.end()
+            self.assertEqual(v_tiny.pixelColor(1, 3).name(), "#2e2e2e")
+        finally:
+            card.close()
+            card.deleteLater()
+            self.app.processEvents()
 
 
 if __name__ == "__main__":
