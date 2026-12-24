@@ -739,6 +739,129 @@ class QtWorkbenchFlashTest(unittest.TestCase):
                 finally:
                     dlg_keep.cleanup_signals()
                     dlg_keep.deleteLater()
+
+                # 7) Switching Target clears cached ECU identity, bootloader/VBAT header badges,
+                #    supersession opt-in, and stale ROM ID / size mismatch indicators.
+                from nulz.flashing import FlashEcuIdentity
+                from nulz.rom import RomDefinition, RomIdDef, RomSupersession
+
+                rom_small = b"\x33" * 0x0800
+                rom_small_def = RomDefinition(
+                    rom_id=RomIdDef(
+                        xmlid="TARGET_B_ROM",
+                        ecu_id="TARGET_B_ROM",
+                        internal_id_address=0,
+                        internal_id_string="TARGET_B_ROM",
+                        file_size=len(rom_small),
+                    ),
+                    checksum_layout=None,
+                    tables=(),
+                )
+                sup_entry = RomSupersession(
+                    source="TARGET_A_ROM",
+                    target="TARGET_B_ROM",
+                    kind="factory-update",
+                    mcu="MCU-SIM",
+                    flash_size=len(rom_small),
+                )
+
+                class _CustomIdSim(SimulatedFlashProvider):
+                    def __init__(
+                        self,
+                        initial: bytes,
+                        *,
+                        provider_id: str,
+                        rom_id: str,
+                        in_bootloader: bool = False,
+                    ) -> None:
+                        super().__init__(
+                            initial,
+                            provider_id=provider_id,
+                            display_name=provider_id,
+                            ecu_id=rom_id,
+                            rom_id=rom_id,
+                            block_size=0x0800,
+                            chunk_size=0x0800,
+                            battery_voltage=12.6,
+                        )
+                        self._boot = in_bootloader
+
+                    def identify_ecu(self, connection: object = None) -> FlashEcuIdentity:
+                        base = super().identify_ecu(connection)
+                        return FlashEcuIdentity(
+                            ecu_id=base.ecu_id,
+                            rom_id=base.rom_id,
+                            mcu=base.mcu,
+                            rom_size=base.rom_size,
+                            protocol=base.protocol,
+                            battery_voltage=base.battery_voltage,
+                            in_bootloader=self._boot,
+                        )
+
+                freg_switch = FlashRegistry(
+                    (
+                        _CustomIdSim(
+                            b"\x11" * 0x1000, provider_id="target.a", rom_id="TARGET_A_ROM"
+                        ),
+                        _CustomIdSim(rom_small, provider_id="target.b", rom_id="TARGET_B_ROM"),
+                        _CustomIdSim(
+                            b"\x22" * 0x1000,
+                            provider_id="target.boot",
+                            rom_id="BOOT_ROM",
+                            in_bootloader=True,
+                        ),
+                    )
+                )
+                dlg_sw = FlashDialog(
+                    freg_switch,
+                    active_rom_bytes=rom_small,
+                    active_rom_definition=rom_small_def,
+                    active_rom_label="target_b.bin",
+                    supersessions={"TARGET_A_ROM->TARGET_B_ROM": sup_entry},
+                    parent=win,
+                )
+                try:
+                    self.assertTrue(dlg_sw.select_provider("target.a"))
+                    self.assertTrue(dlg_sw.start_identify())
+                    self.assertIsNotNone(dlg_sw.wait_for_operation())
+                    self.assertIn("TARGET_A_ROM", dlg_sw.ecu_id_badge.text())
+                    self.assertIn("12.60 V", dlg_sw.ecu_vbat_badge.text())
+                    self.assertFalse(dlg_sw._last_size_ok)
+                    self.assertIn("Size mismatch", dlg_sw.check_size_badge.text())
+                    self.assertTrue(dlg_sw._last_rom_id_mismatch)
+                    self.assertFalse(dlg_sw.check_id_badge.isHidden())
+                    self.assertIn("TARGET_A_ROM", dlg_sw.check_id_badge.text())
+                    self.assertFalse(dlg_sw.supersession_detail_label.isHidden())
+                    dlg_sw.allow_supersession_checkbox.setChecked(True)
+
+                    # Switch Target to target.b: header identity, mismatch badges, and opt-in reset.
+                    self.assertTrue(dlg_sw.select_provider("target.b"))
+                    self.assertIsNone(dlg_sw._last_identity)
+                    self.assertIsNone(dlg_sw._last_voltage)
+                    self.assertEqual(dlg_sw.ecu_id_badge.text(), "ECU: Not probed")
+                    self.assertEqual(dlg_sw.ecu_id_badge.toolTip(), "")
+                    self.assertTrue(dlg_sw.ecu_boot_badge.isHidden())
+                    self.assertEqual(dlg_sw.ecu_vbat_badge.text(), "VBAT: --")
+                    self.assertTrue(dlg_sw._last_size_ok)
+                    self.assertEqual(dlg_sw._last_size_blocker, "")
+                    self.assertIn("Size: 2 KB", dlg_sw.check_size_badge.text())
+                    self.assertFalse(dlg_sw._last_rom_id_mismatch)
+                    self.assertEqual(dlg_sw._last_rom_id_warning, "")
+                    self.assertTrue(dlg_sw.check_id_badge.isHidden())
+                    self.assertTrue(dlg_sw.supersession_detail_label.isHidden())
+                    self.assertFalse(dlg_sw.allow_supersession_checkbox.isChecked())
+
+                    # Switching from a bootloader-identified target clears the Bootloader badge.
+                    self.assertTrue(dlg_sw.select_provider("target.boot"))
+                    self.assertTrue(dlg_sw.start_identify())
+                    self.assertIsNotNone(dlg_sw.wait_for_operation())
+                    self.assertFalse(dlg_sw.ecu_boot_badge.isHidden())
+                    self.assertTrue(dlg_sw.select_provider("target.b"))
+                    self.assertTrue(dlg_sw.ecu_boot_badge.isHidden())
+                    self.assertEqual(dlg_sw.ecu_id_badge.text(), "ECU: Not probed")
+                finally:
+                    dlg_sw.cleanup_signals()
+                    dlg_sw.deleteLater()
             finally:
                 win.shutdown()
                 win.deleteLater()

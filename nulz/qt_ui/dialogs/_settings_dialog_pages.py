@@ -36,15 +36,21 @@ from nulz.model import DEFAULT_BITRATE
 from nulz.qt_ui.dialogs._settings_dialog_conn import (
     BITRATE_OPTIONS,
     CAN_BITRATE_OPTIONS,
-    KLINE_BAUDRATE_OPTIONS,
-    PROTOCOL_DISPLAY_LABELS,
+    MAX_CAN_BITRATE,
+    MIN_CAN_BITRATE,
     _display_label_for_device,
     build_connection_mode_rows,
     collect_provider_options,
     format_interface_label,
     init_channel_combo,
     make_sm2_channel_device,
+    parse_can_bitrate,
+    populate_interfaces_for_provider,
+    provider_live_can_interfaces,
+    provider_shows_backend_selector,
+    provider_supports_live_can,
     repopulate_discovered_channels,
+    resolve_connection_bitrate,
     sync_bitrate_options_ui,
     sync_connection_mode_ui,
     sync_provider_options_ui,
@@ -436,7 +442,7 @@ def _build_provider_and_channel_rows(  # noqa: PLR0913
 
     dlg.interface_combo = QComboBox(conn_tab)
     dlg.interface_combo.setEditable(True)
-    form.addRow("Backend / protocol:", dlg.interface_combo)
+    form.addRow("CAN backend:", dlg.interface_combo)
 
     ch_row = QHBoxLayout()
     ch_row.setContentsMargins(0, 0, 0, 0)
@@ -467,6 +473,11 @@ def _build_provider_and_channel_rows(  # noqa: PLR0913
     ch_row.addWidget(dlg.browse_dll_btn)
     form.addRow("Adapter / channel:", ch_row)
 
+    dlg.scan_status_label = QLabel("", conn_tab)
+    dlg.scan_status_label.setProperty("role", "muted")
+    dlg.scan_status_label.hide()
+    form.addRow("", dlg.scan_status_label)
+
 
 def build_connection_page(  # noqa: PLR0913
     dlg: SettingsDialog,
@@ -496,7 +507,8 @@ def build_connection_page(  # noqa: PLR0913
     conn_outer.addWidget(make_section_header("Connection & Adapter", conn_tab))
     conn_hint = QLabel(
         "Single adapter configuration shared by live telemetry, diagnostics, and ECU Flasher. "
-        "Adapter preferences are saved to settings.json "
+        "ECU Flasher and diagnostics automatically select the required protocol and baud rate "
+        "per target. Adapter preferences are saved to settings.json "
         "(programming voltage Vprog and DEMO mode are never persisted).",
         conn_tab,
     )
@@ -515,31 +527,6 @@ def build_connection_page(  # noqa: PLR0913
         channel_label=channel_label,
     )
 
-    dlg.scan_status_label = QLabel("", conn_tab)
-    dlg.scan_status_label.setProperty("role", "muted")
-    dlg.scan_status_label.hide()
-    form.addRow("", dlg.scan_status_label)
-
-    dlg.bitrate_combo = QComboBox(conn_tab)
-    dlg.bitrate_combo.setEditable(True)
-    init_bitrate = int(bitrate or DEFAULT_BITRATE)
-    form.addRow("Bitrate / baud:", dlg.bitrate_combo)
-
-    dlg.conn_capability_label = QLabel("", conn_tab)
-    dlg.conn_capability_label.setProperty("role", "muted")
-    dlg.conn_capability_label.setWordWrap(True)
-    dlg.conn_capability_label.hide()
-    form.addRow("", dlg.conn_capability_label)
-
-    dlg._conn_form = form  # noqa: SLF001
-    dlg._conn_tab = conn_tab  # noqa: SLF001
-    dlg._provider_option_widgets = {}  # noqa: SLF001
-    dlg._provider_option_rows = []  # noqa: SLF001
-
-    dlg._populate_interfaces_for_provider(preferred_interface=interface)  # noqa: SLF001
-    sync_bitrate_options_ui(dlg, preferred_bitrate=init_bitrate)
-    dlg.interface_combo.currentTextChanged.connect(dlg._on_interface_changed)  # noqa: SLF001
-
     build_connection_mode_rows(
         dlg,
         conn_tab,
@@ -550,6 +537,16 @@ def build_connection_page(  # noqa: PLR0913
         demo_source_options=demo_source_options,
         auto_connect=auto_connect,
     )
+
+    dlg._conn_form = form  # noqa: SLF001
+    dlg._conn_tab = conn_tab  # noqa: SLF001
+    dlg._provider_option_widgets = {}  # noqa: SLF001
+    dlg._provider_option_rows = []  # noqa: SLF001
+
+    init_bitrate = int(bitrate or DEFAULT_BITRATE)
+    dlg._populate_interfaces_for_provider(preferred_interface=interface)  # noqa: SLF001
+    sync_bitrate_options_ui(dlg, preferred_bitrate=init_bitrate)
+    dlg.interface_combo.currentTextChanged.connect(dlg._on_interface_changed)  # noqa: SLF001
     conn_outer.addLayout(form)
     conn_outer.addStretch(1)
     return conn_tab
@@ -738,9 +735,9 @@ def build_updates_page(
 __all__ = [
     "BITRATE_OPTIONS",
     "CAN_BITRATE_OPTIONS",
-    "KLINE_BAUDRATE_OPTIONS",
     "LOG_LEVEL_OPTIONS",
-    "PROTOCOL_DISPLAY_LABELS",
+    "MAX_CAN_BITRATE",
+    "MIN_CAN_BITRATE",
     "SOUND_SCHEME_OPTIONS",
     "TOOLBAR_STYLE_OPTIONS",
     "UI_SCALE_OPTIONS",
@@ -758,8 +755,14 @@ __all__ = [
     "format_interface_label",
     "make_sm2_channel_device",
     "open_directory_in_file_manager",
+    "parse_can_bitrate",
+    "populate_interfaces_for_provider",
+    "provider_live_can_interfaces",
+    "provider_shows_backend_selector",
+    "provider_supports_live_can",
     "repopulate_discovered_channels",
     "resolve_app_logs_dir",
+    "resolve_connection_bitrate",
     "sync_bitrate_options_ui",
     "sync_connection_mode_ui",
     "sync_provider_options_ui",

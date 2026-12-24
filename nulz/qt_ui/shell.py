@@ -171,10 +171,14 @@ class DashboardMainWindow(
         if saved_conn.provider_id and saved_conn.provider_id != self._transport_provider:
             return
         if saved_conn.interface:
-            self._transport_interface = (
-                "can"
-                if (self._transport_provider == "sm2" and saved_conn.interface == "iso15765")
-                else saved_conn.interface
+            fixed_ifaces = {
+                "sm2": "can",
+                "j2534": "can",
+                "gs_usb": "can",
+                "serial-kline": "kline",
+            }
+            self._transport_interface = fixed_ifaces.get(
+                self._transport_provider, saved_conn.interface
             )
         if not channel_explicit and saved_conn.channel:
             self._channel = saved_conn.channel
