@@ -695,6 +695,7 @@ class RomWorkbenchPlugin(_RomPluginSessionsBase):
             self.status_pill.setToolTip("No ROM image loaded (click to open ROM)")
             self.status_pill.setStyleSheet("")
             self._update_live_status_pill()
+            self.window.refresh_window_title()
             _win_sync_menu_states(self.window, force=True)
             return
 
@@ -709,6 +710,7 @@ class RomWorkbenchPlugin(_RomPluginSessionsBase):
         self.status_pill.setToolTip("\n".join(tip_lines))
         self.status_pill.setStyleSheet("")
         self._update_live_status_pill()
+        self.window.refresh_window_title()
         _win_sync_menu_states(self.window, force=True)
 
 
@@ -719,6 +721,7 @@ def install_rom_plugin(window: DashboardMainWindow) -> RomWorkbenchPlugin:
     """Attach the ROM calibration editor plugin to ``window`` via extension registries."""
     plugin = RomWorkbenchPlugin(window)
     setattr(window, _WINDOW_ROM_PLUGIN_ATTR, plugin)
+    window.refresh_window_title()
     return plugin
 
 

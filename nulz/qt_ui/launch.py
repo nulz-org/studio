@@ -177,13 +177,23 @@ def _run_smoke_test(
     )
 
 
+def _configure_app_identity(app: QApplication, *, platform: str | None = None) -> None:
+    """Configure Qt app metadata without triggering duplicated window title suffixes on Windows."""
+    plat = sys.platform if platform is None else platform
+    app.setApplicationName(PRODUCT_NAME)
+    # On Windows and X11/Wayland, Qt appends " - <applicationDisplayName>" to top-level window
+    # titles whenever the title does not end with applicationDisplayName. Because the main window
+    # title already includes "<PRODUCT_NAME> v<version>", clear applicationDisplayName outside
+    # macOS (where Cocoa ignores it for window titles and uses it for the application menu).
+    app.setApplicationDisplayName(PRODUCT_NAME if plat == "darwin" else "")
+    app.setApplicationVersion(__version__)
+
+
 def launch_qt(plan: dashboard_cli.LaunchDashboard) -> int:
     """Start the PySide6 workbench window for ``plan`` and return its exit code."""
     _set_windows_app_user_model_id()
     app, owns_app = _acquire_application()
-    app.setApplicationName(PRODUCT_NAME)
-    app.setApplicationDisplayName(PRODUCT_NAME)
-    app.setApplicationVersion(__version__)
+    _configure_app_identity(app)
     with contextlib.suppress(RuntimeError):
         app.setWindowIcon(render_app_icon())
 
