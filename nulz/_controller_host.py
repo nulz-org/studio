@@ -112,6 +112,7 @@ class _ControllerHost:
         _last_raw_status_at: float
         demo_source: bool
         demo_source_selection: str
+        active_demo_provider: DemoSourceProvider | None
         active_demo_source_id: str | None
         active_demo_source_name: str
         active_demo_scenario: str | None
@@ -196,6 +197,7 @@ class _ControllerHost:
         _live_time_origin: float | None
         _live_event_detector: EventDetector
         _event_rules_sig: tuple[object, ...]
+        _live_events_owned_by_recording: bool
         live_events: list[EventRecord]
         _live_manual_markers: list[EventRecord]
         _live_marker_renames: dict[str, str]

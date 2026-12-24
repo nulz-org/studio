@@ -24,6 +24,9 @@ class _QtDemoPlugin:
         capabilities=("demo_source",),
     )
 
+    def __init__(self) -> None:
+        self.instances: list[object] = []
+
     def register_core(self, ctx: PluginContext) -> None:
         class _Prov:
             source_id = "acme.qt_frames"
@@ -39,7 +42,9 @@ class _QtDemoPlugin:
                 del elapsed_s, dt_s
                 return (FrameRecord(arbitration_id=0x510, data=b"\x00" * 8),)
 
-        ctx.register_demo_source(_Prov())
+        prov = _Prov()
+        self.instances.append(prov)
+        ctx.register_demo_source(prov)
 
 
 class QtDemoSourceUiTest(unittest.TestCase):
@@ -110,6 +115,17 @@ class QtDemoSourceUiTest(unittest.TestCase):
                 finally:
                     sdlg.close()
                     sdlg.deleteLater()
+
+                # Live plugin reload replacing provider instance with same source_id restarts demo.
+                win.select_demo_source("auto")
+                first_prov = win.controller.active_demo_provider
+                self.assertIsNotNone(first_prov)
+                self.assertTrue(win.plugin_host.unload_plugin("acme.qt_demo"))
+                win._reload_plugins_live(disabled_ids=(), enabled_ids=())
+                second_prov = win.controller.active_demo_provider
+                self.assertIsNotNone(second_prov)
+                self.assertIsNot(second_prov, first_prov)
+                self.assertEqual(win.controller.active_demo_source_id, "acme.qt_frames")
 
                 # CLI --demo-source sets initial selection on window.
                 cli_plan = cli.parse_cli(

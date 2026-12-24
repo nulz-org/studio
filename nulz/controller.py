@@ -299,6 +299,7 @@ class DashboardController(
         self._last_raw_status_at: float = 0.0
         self.demo_source = False
         self.demo_source_selection: str = "auto"
+        self.active_demo_provider: DemoSourceProvider | None = None
         self.active_demo_source_id: str | None = None
         self.active_demo_source_name: str = ""
         self.active_demo_scenario: str | None = None
@@ -387,6 +388,7 @@ class DashboardController(
         self._live_time_origin: float | None = None
         self._live_event_detector = EventDetector(rule_registry=self.plugin_host.event_rules)
         self._event_rules_sig: tuple[object, ...] = tuple(self.plugin_host.event_rules.providers())
+        self._live_events_owned_by_recording: bool = False
         self.live_events: list[EventRecord] = []
         self._live_manual_markers: list[EventRecord] = []
         self._live_marker_renames: dict[str, str] = {}
@@ -440,6 +442,10 @@ class DashboardController(
         prev_proto = dict(self.model.protocol_values) if self._protocol_sessions else {}
         prev_proto_at = dict(self.model.protocol_updated_at) if self._protocol_sessions else {}
         prev_lp = dict(self.model.logparam_values) if self._protocol_sessions else {}
+        reset_decoders = getattr(self.plugin_host.can_decoders, "reset_all", None)
+        if callable(reset_decoders):
+            with contextlib.suppress(RuntimeError, ValueError, TypeError, OSError):
+                reset_decoders()
         self.model = TelemetryModel(
             can_decoders=self.plugin_host.can_decoders,
             acceleration_ranges=self._timer_ranges,
@@ -455,6 +461,7 @@ class DashboardController(
             self.model.logparam_values.update(prev_lp)
         self.history.clear()
         self.live_events.clear()
+        self._live_events_owned_by_recording = False
         self._live_manual_markers.clear()
         self._live_time_origin = None
         self._live_event_detector = EventDetector(rule_registry=self.plugin_host.event_rules)
@@ -536,6 +543,7 @@ class DashboardController(
         )
         was_demo = bool(self.demo_source)
         self.demo_source = False
+        self.active_demo_provider = None
         self.active_demo_source_id = None
         self.active_demo_source_name = ""
         self.active_demo_scenario = None
@@ -672,6 +680,7 @@ class DashboardController(
             self.new_model()
         provider, resolved_id, resolved_name = self.resolve_demo_source()
         self.demo_source = True
+        self.active_demo_provider = provider
         self.active_demo_source_id = resolved_id
         self.active_demo_source_name = resolved_name
         self.active_demo_scenario = scenario
@@ -690,7 +699,7 @@ class DashboardController(
             run_demo,
             control_requests=self.control_requests,
             provider=provider,
-            catalog=self.catalog if provider is None else None,
+            catalog_getter=(lambda: self.catalog) if provider is None else None,
             capture=self.source_capture()
             if (provider is not None and prov_mode == "frames")
             else None,
