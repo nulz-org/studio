@@ -14,11 +14,7 @@ from nulz import settings as dashboard_settings
 from nulz.qt_ui.rom.dialogs import DefinitionManagerDialog
 from nulz.qt_ui.rom.plugin_core import ROM_DOCK_ID
 from nulz.qt_ui.rom.plugin_live import _RomPluginLiveBase
-from nulz.rom.def_manager import (
-    DefinitionManager,
-    DefinitionSourceEntry,
-    resolve_definition_source_display_info,
-)
+from nulz.rom.def_manager import DefinitionManager, DefinitionSourceEntry
 from nulz.rom.defs import RomDefinitionPack, default_definition_pack_path
 from nulz.rom.manager import CrossRomCopyResult, find_matching_table
 
@@ -40,11 +36,7 @@ class _RomPluginSessionsBase(_RomPluginLiveBase):
             return f"Defs loaded: {len(self.pack.roms)} ROMs ({loaded_n} sources)"
         src_name = "pack"
         if self.pack.source_path is not None:
-            host = getattr(self.window, "plugin_host", None)
-            meta_fn = getattr(host, "rom_definition_source_metadata", None)
-            src_name = resolve_definition_source_display_info(
-                self.pack.source_path, plugin_sources=meta_fn() if callable(meta_fn) else ()
-            ).display_name
+            src_name = self._resolve_definition_source_info(self.pack.source_path).display_name
         return f"Defs loaded: {len(self.pack.roms)} ROMs ({src_name})"
 
     @staticmethod
@@ -218,6 +210,7 @@ class _RomPluginSessionsBase(_RomPluginLiveBase):
             default_dir_provider=lambda: self.window.dialog_dir("defs"),
             on_remember_dir=lambda p: self.window.remember_dialog_dir("defs", p),
             default_packs_provider=self._default_definition_candidates,
+            source_info_resolver=self._resolve_definition_source_info,
             parent=self.window,
         )
         if dlg.exec() == DefinitionManagerDialog.DialogCode.Accepted:

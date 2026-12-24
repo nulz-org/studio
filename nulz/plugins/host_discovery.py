@@ -549,7 +549,7 @@ def collect_bundled_rom_definition_sources(
         candidates: list[Path] = []
         if pid in loaded_ids and pid in explicit_by_plugin:
             candidates.extend(explicit_by_plugin[pid])
-        if rec.source_path:
+        elif rec.source_path:
             candidates.extend(discover_plugin_bundled_rom_defs(Path(rec.source_path), rom_formats))
         _append_plugin_rom_def_sources(
             rec,

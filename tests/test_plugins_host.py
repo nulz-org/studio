@@ -1302,6 +1302,18 @@ VAL_ 384 IgnTiming 0 "TDC" ;
             self.assertNotIn(outside_defs.resolve(), bundled)
             self.assertNotIn((exp_pl / "data" / "rom-defs").resolve(), bundled)
 
+            # Metadata collection matches bundled_rom_definition_paths: explicit overrides default.
+            from nulz.rom.def_manager import resolve_definition_source_display_info
+
+            meta_sources = host.rom_definition_source_metadata()
+            exp_meta_paths = [s.path for s in meta_sources if s.plugin_id == "acme.explicit"]
+            self.assertEqual(exp_meta_paths, [(exp_pl / "extra").resolve()])
+            exp_info = resolve_definition_source_display_info(
+                exp_pl / "extra", plugin_sources=meta_sources
+            )
+            self.assertEqual(exp_info.display_name, "Acme Explicit ROM Definitions")
+            self.assertEqual(exp_info.origin, "Plugin: Acme Explicit v1.0.0")
+
             # HeadlessMcpBridge auto-discovers bundled defs from plugin_host without defs_path.
             rom_bin = root / "syn2.bin"
             raw = bytearray(64)

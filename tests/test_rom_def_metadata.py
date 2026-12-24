@@ -104,6 +104,82 @@ class RomDefMetadataTest(unittest.TestCase):
             self.assertEqual(zip_info.origin, "Local file")
             self.assertEqual(zip_info.resolved_path, str(zip_path.resolve()))
 
+    def test_rom_defs_name_precedence_and_zip_priority_and_limits(self) -> None:
+        from nulz.rom.def_sharded import MAX_DEF_ZIP_ENTRIES
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # Multi-purpose pack.toml prefers rom_defs_name over generic pack name (folder).
+            pack_root = root / "multi_pack"
+            defs_dir = pack_root / "rom-defs"
+            defs_dir.mkdir(parents=True)
+            (pack_root / "pack.toml").write_text(
+                "[pack]\n"
+                'id = "acme.multi"\n'
+                'name = "Acme Platform Data Pack"\n'
+                'rom_defs_name = "Acme Platform ROM Definitions"\n'
+                'rom_defs = "rom-defs"\n',
+                encoding="utf-8",
+            )
+            (defs_dir / "index.json").write_text(
+                json.dumps({"schema_version": 1, "name": "Fallback JSON Name"}),
+                encoding="utf-8",
+            )
+            folder_info = resolve_definition_source_display_info(defs_dir)
+            self.assertEqual(folder_info.display_name, "Acme Platform ROM Definitions")
+
+            # ZIP pack: pack.toml beats index.json, shallow beats nested, rom_defs_name beats name.
+            prio_zip = root / "priority_pack.zip"
+            with zipfile.ZipFile(prio_zip, "w") as zf:
+                zf.writestr(
+                    "index.json",
+                    json.dumps({"schema_version": 1, "name": "Root JSON Name"}),
+                )
+                zf.writestr(
+                    "a/deep/pack.toml",
+                    '[pack]\nname = "Deep Pack Name"\nrom_defs_name = "Deep ROM Defs"\n',
+                )
+                zf.writestr(
+                    "z/pack.toml",
+                    '[pack]\nname = "Shallow Data Pack"\nrom_defs_name = "Shallow ROM Defs"\n',
+                )
+            prio_info = resolve_definition_source_display_info(prio_zip)
+            self.assertEqual(prio_info.display_name, "Shallow ROM Defs")
+
+            # Shallow index.json beats lexicographically earlier deep index.json.
+            json_zip = root / "depth_json.zip"
+            with zipfile.ZipFile(json_zip, "w") as zf:
+                zf.writestr(
+                    "a/deep/index.json",
+                    json.dumps({"schema_version": 1, "name": "Deep JSON"}),
+                )
+                zf.writestr(
+                    "z/index.json",
+                    json.dumps({"schema_version": 1, "name": "Shallow JSON"}),
+                )
+            json_info = resolve_definition_source_display_info(json_zip)
+            self.assertEqual(json_info.display_name, "Shallow JSON")
+
+            # Archive exceeding MAX_DEF_ZIP_ENTRIES falls back safely to filename.
+            many_zip = root / "too_many_entries.zip"
+            with zipfile.ZipFile(many_zip, "w") as zf:
+                zf.writestr("pack.toml", '[pack]\nname = "Ignored Pack"\n')
+                for idx in range(MAX_DEF_ZIP_ENTRIES + 2):
+                    zf.writestr(f"e/{idx}.txt", "")
+            many_info = resolve_definition_source_display_info(many_zip)
+            self.assertEqual(many_info.display_name, "too_many_entries.zip")
+
+            # Oversized metadata entry is rejected cleanly by safe_read_zip_member.
+            big_zip = root / "oversized_meta.zip"
+            with zipfile.ZipFile(big_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr(
+                    "pack.toml",
+                    '[pack]\nname = "Huge"\n# ' + ("x" * (3 * 1024 * 1024)),
+                )
+            big_info = resolve_definition_source_display_info(big_zip)
+            self.assertEqual(big_info.display_name, "oversized_meta.zip")
+
 
 if __name__ == "__main__":
     unittest.main()
