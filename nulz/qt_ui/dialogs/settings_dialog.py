@@ -27,8 +27,8 @@ from PySide6.QtWidgets import (
 
 from nulz.model import DEFAULT_BITRATE
 from nulz.qt_ui.dialogs._settings_dialog_apply import (
+    ConnectionSettingsValues,
     GeneralSettingsValues,
-    InitialConnectionState,
     apply_settings_dialog,
     collect_general_settings,
     default_channel_for,
@@ -191,6 +191,7 @@ class SettingsDialog(QDialog):
         on_preview_appearance: Callable[[str, float], None] | None = None,
         on_persist_sound_settings: Callable[[bool, str, dict[str, str]], None] | None = None,
         on_persist_general_settings: Callable[[GeneralSettingsValues], None] | None = None,
+        on_persist_connection_settings: Callable[[ConnectionSettingsValues], None] | None = None,
         plugin_sections: Sequence[object] = (),
         initial_section: str | int | None = None,
         parent: QWidget | None = None,
@@ -208,6 +209,7 @@ class SettingsDialog(QDialog):
         self._on_preview_appearance = on_preview_appearance
         self._on_persist_sound_settings = on_persist_sound_settings
         self._on_persist_general_settings = on_persist_general_settings
+        self._on_persist_connection_settings = on_persist_connection_settings
         self._audio_player = audio_player
         self._sound_overrides: dict[str, str] = normalize_sound_overrides(sound_overrides or {})
         self._skipped_version: str = normalize_skipped_version(skipped_version)
@@ -331,7 +333,7 @@ class SettingsDialog(QDialog):
         auto_connect: bool,
         transport_options: Mapping[str, Any] | None,
     ) -> None:
-        self._initial_conn_state = InitialConnectionState(
+        self._initial_conn_state = ConnectionSettingsValues(
             provider_id=(provider_id or "python-can").strip().lower(),
             interface=(interface or "").strip().lower(),
             channel=channel.strip(),
@@ -459,16 +461,18 @@ class SettingsDialog(QDialog):
         """Adopt confirmed per-event sound overrides, sync AudioCuePlayer, and persist."""
         cleaned = normalize_sound_overrides(overrides)
         self._sound_overrides = dict(cleaned)
-        enabled = self.sound_check.isChecked()
-        scheme = normalize_sound_scheme(self.sound_scheme_combo.currentData())
+        base_enabled = self._initial_general_values.sound_effects
+        base_scheme = self._initial_general_values.sound_scheme
         if self._audio_player is not None:
-            self._audio_player.configure(enabled=enabled, scheme=scheme, overrides=cleaned)
+            self._audio_player.configure(
+                enabled=base_enabled,
+                scheme=base_scheme,
+                overrides=cleaned,
+            )
         if self._on_persist_sound_settings is not None:
-            self._on_persist_sound_settings(enabled, scheme, dict(cleaned))
+            self._on_persist_sound_settings(base_enabled, base_scheme, dict(cleaned))
         self._initial_general_values = replace(
             self._initial_general_values,
-            sound_effects=enabled,
-            sound_scheme=scheme,
             sound_overrides=dict(cleaned),
         )
 
@@ -718,30 +722,31 @@ class SettingsDialog(QDialog):
             self._show_section_error(self._conn_tab_index, err, focus_w)
         return conn
 
-    def _apply_plugin_sections(self) -> bool:
+    def _run_plugin_section_phase(
+        self,
+        section_attr: str,
+        widget_attr: str,
+        *,
+        show_error: bool,
+    ) -> bool:
         for section, widget, tab_idx in self._plugin_sections_bound:
-            validator = getattr(section, "validate", None)
-            widget_validate = getattr(widget, "validate_settings", None)
+            section_cb = getattr(section, section_attr, None)
+            widget_cb = getattr(widget, widget_attr, None)
             try:
-                if callable(validator):
-                    validator(widget)
-                elif callable(widget_validate):
-                    widget_validate()
+                if callable(section_cb):
+                    section_cb(widget)
+                elif callable(widget_cb):
+                    widget_cb()
             except Exception as error:  # noqa: BLE001
-                self._show_section_error(tab_idx, str(error))
-                return False
-        for section, widget, tab_idx in self._plugin_sections_bound:
-            on_apply = getattr(section, "on_apply", None)
-            widget_apply = getattr(widget, "apply_settings", None)
-            try:
-                if callable(on_apply):
-                    on_apply(widget)
-                elif callable(widget_apply):
-                    widget_apply()
-            except Exception as error:  # noqa: BLE001
-                self._show_section_error(tab_idx, str(error))
+                if show_error:
+                    self._show_section_error(tab_idx, str(error))
                 return False
         return True
+
+    def _apply_plugin_sections(self, *, show_error: bool = True) -> bool:
+        return self._run_plugin_section_phase(
+            "validate", "validate_settings", show_error=show_error
+        ) and self._run_plugin_section_phase("on_apply", "apply_settings", show_error=show_error)
 
     def _on_apply(self) -> None:
         apply_settings_dialog(self)

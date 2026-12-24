@@ -276,6 +276,158 @@ class QtSettingsIndependentPersistenceTest(unittest.TestCase):
                 win.deleteLater()
                 self.app.processEvents()
 
+    def test_connection_tab_validates_unmodified_invalid_connection_and_isolates_sections(
+        self,
+    ) -> None:
+        """Connection tab validates when active; valid sections persist despite unrelated errors."""
+        from PySide6.QtWidgets import QLabel
+
+        from nulz.extensions import SettingsSectionSpec
+
+        fake_j2534 = J2534Transport(registry_reader=list, allow_bridged_32bit=True)
+        reg = TransportRegistry((PythonCanTransport(), fake_j2534))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_path = Path(tmp) / "settings.json"
+            win = DashboardMainWindow(make_plan(settings_path))
+            try:
+                # 1. Opening directly on Connection tab with invalid empty J2534 DLL validates
+                #    on Apply instead of silently closing.
+                applied_valid_plugin: list[str] = []
+                valid_section = SettingsSectionSpec(
+                    section_id="test.valid_sec",
+                    title="Valid Plugin",
+                    factory=lambda parent: QLabel("OK", parent),
+                    on_apply=lambda _w: applied_valid_plugin.append("applied"),
+                )
+                dlg_conn = SettingsDialog(
+                    theme="dark",
+                    channel="",
+                    ack=True,
+                    demo=False,
+                    record_trc=False,
+                    provider_id="j2534",
+                    interface="can",
+                    transport_registry=reg,
+                    on_persist_sound_settings=win._persist_sound_settings,
+                    on_persist_general_settings=win._apply_general_settings,
+                    on_persist_connection_settings=win._apply_connection_settings,
+                    plugin_sections=(valid_section,),
+                    initial_section="connection",
+                    parent=win,
+                )
+                try:
+                    dlg_conn.day_radio.setChecked(True)
+                    dlg_conn._on_apply()
+                    self.assertIsNone(dlg_conn.result_value)
+                    self.assertFalse(dlg_conn.error_label.isHidden())
+                    self.assertEqual(dlg_conn.nav_list.currentRow(), dlg_conn._conn_tab_index)
+                    # Valid general edits and valid plugin section still applied.
+                    self.assertEqual(applied_valid_plugin, ["applied"])
+                    self.assertEqual(settings.load(settings_path).theme, "day")
+                finally:
+                    dlg_conn.deleteLater()
+
+                # 2. Valid modified Connection persists even when a plugin section fails validation.
+                def _fail_validate(_w: object) -> None:
+                    raise ValueError("Broken plugin setting")
+
+                failing_section = SettingsSectionSpec(
+                    section_id="test.failing_sec",
+                    title="Failing Plugin",
+                    factory=lambda parent: QLabel("Fail", parent),
+                    validate=_fail_validate,
+                )
+                dlg_plug = SettingsDialog(
+                    theme="day",
+                    channel="PCAN_USBBUS1",
+                    ack=True,
+                    demo=False,
+                    record_trc=False,
+                    provider_id="python-can",
+                    interface="pcan",
+                    bitrate=500_000,
+                    transport_registry=reg,
+                    on_persist_sound_settings=win._persist_sound_settings,
+                    on_persist_general_settings=win._apply_general_settings,
+                    on_persist_connection_settings=win._apply_connection_settings,
+                    plugin_sections=(failing_section,),
+                    parent=win,
+                )
+                try:
+                    dlg_plug.bitrate_combo.setCurrentText("250000")
+                    dlg_plug._on_apply()
+                    self.assertIsNone(dlg_plug.result_value)
+                    self.assertFalse(dlg_plug.error_label.isHidden())
+                    self.assertIn("Broken plugin setting", dlg_plug.error_label.text())
+                    dlg_plug.reject()
+                finally:
+                    dlg_plug.deleteLater()
+
+                self.assertEqual(win._bitrate, 250_000)
+                self.assertEqual(settings.load(settings_path).connection.bitrate, 250_000)
+            finally:
+                win.shutdown()
+                win.deleteLater()
+                self.app.processEvents()
+
+    def test_sound_overrides_cancel_does_not_leak_uncommitted_sound_controls(self) -> None:
+        """Confirming SoundOverridesDialog and cancelling parent must not leak scheme/enabled."""
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_path = Path(tmp) / "settings.json"
+            settings.save(
+                settings_path,
+                settings.Settings(
+                    sound_effects=True,
+                    sound_scheme="system",
+                    sound_overrides={},
+                ),
+            )
+            win = DashboardMainWindow(make_plan(settings_path))
+            try:
+                dlg = SettingsDialog(
+                    theme="dark",
+                    channel="PCAN_USBBUS1",
+                    ack=True,
+                    demo=False,
+                    record_trc=False,
+                    sound_effects=True,
+                    sound_scheme="system",
+                    sound_overrides={},
+                    audio_player=win.audio,
+                    on_persist_sound_settings=win._persist_sound_settings,
+                    on_persist_general_settings=win._apply_general_settings,
+                    parent=win,
+                )
+                try:
+                    # Edit sound_scheme and sound_effects in parent dialog without clicking Apply.
+                    synth_idx = dlg.sound_scheme_combo.findData("synth")
+                    self.assertGreaterEqual(synth_idx, 0)
+                    dlg.sound_scheme_combo.setCurrentIndex(synth_idx)
+                    dlg.sound_check.setChecked(False)
+
+                    # Confirm overrides sub-dialog, then Cancel the parent SettingsDialog.
+                    dlg.commit_sound_overrides({"connect": "Chimes", "marker": "off"})
+                    dlg.reject()
+                finally:
+                    dlg.deleteLater()
+
+                # Overrides persisted, but uncommitted sound_effects & sound_scheme did NOT leak.
+                reloaded = settings.load(settings_path)
+                self.assertTrue(reloaded.sound_effects)
+                self.assertEqual(reloaded.sound_scheme, "system")
+                self.assertEqual(
+                    reloaded.sound_overrides,
+                    {"connect": "Chimes", "marker": "off"},
+                )
+                self.assertTrue(win.audio.enabled)
+                self.assertEqual(win.audio.scheme, "system")
+                self.assertEqual(win.audio.overrides, {"connect": "Chimes", "marker": "off"})
+            finally:
+                win.shutdown()
+                win.deleteLater()
+                self.app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()

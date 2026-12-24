@@ -53,8 +53,8 @@ class GeneralSettingsValues:
 
 
 @dataclass(frozen=True)
-class InitialConnectionState:
-    """Preserved initial Connection settings used when Connection is not modified."""
+class ConnectionSettingsValues:
+    """Validated or preserved Connection section values."""
 
     provider_id: str
     interface: str
@@ -66,6 +66,46 @@ class InitialConnectionState:
     demo_source: str
     auto_connect: bool
     transport_options: dict[str, Any] = field(default_factory=dict)
+
+
+InitialConnectionState = ConnectionSettingsValues
+
+
+def general_settings_from_result(res: SettingsDialogResult) -> GeneralSettingsValues:
+    """Extract non-Connection core settings from a confirmed SettingsDialogResult."""
+    return GeneralSettingsValues(
+        theme=res.theme,
+        ui_scale=res.ui_scale,
+        toolbar_button_style=res.toolbar_button_style,
+        unit_system=res.unit_system,
+        sound_effects=bool(res.sound_effects),
+        sound_scheme=res.sound_scheme,
+        sound_overrides=dict(res.sound_overrides),
+        show_fps_overlay=res.show_fps_overlay,
+        dock_hover_open=res.dock_hover_open,
+        logs_dir=res.logs_dir,
+        record_trc=res.record_trc,
+        auto_check_updates=res.auto_check_updates,
+        update_channel=res.update_channel,
+        skipped_version=res.skipped_version,
+        log_level=res.log_level,
+    )
+
+
+def connection_settings_from_result(res: SettingsDialogResult) -> ConnectionSettingsValues:
+    """Extract Connection section settings from a confirmed SettingsDialogResult."""
+    return ConnectionSettingsValues(
+        provider_id=res.provider_id,
+        interface=res.interface,
+        channel=res.channel,
+        channel_label=res.channel_label,
+        bitrate=res.bitrate,
+        ack=res.ack,
+        demo=res.demo,
+        demo_source=res.demo_source,
+        auto_connect=res.auto_connect,
+        transport_options=dict(res.transport_options),
+    )
 
 
 def _canonical_options_key(opts: dict[str, Any]) -> tuple[tuple[str, str], ...]:
@@ -188,41 +228,53 @@ def _persist_dirty_general_settings(
     dlg._last_previewed = (general.theme, general.ui_scale)  # noqa: SLF001
 
 
+def _persist_dirty_connection_settings(
+    dlg: SettingsDialog,
+    conn_values: ConnectionSettingsValues,
+) -> None:
+    cb = dlg._on_persist_connection_settings  # noqa: SLF001
+    if cb is None:
+        return
+    cb(conn_values)
+    dlg._initial_conn_state = conn_values  # noqa: SLF001
+    dlg._initial_conn_ui_snapshot = snapshot_connection_ui(dlg)  # noqa: SLF001
+
+
 def apply_settings_dialog(dlg: SettingsDialog) -> None:
     """Apply Settings sections cleanly without unrelated Connection failures blocking saves."""
     general = collect_general_settings(dlg)
     conn, conn_err, conn_focus = validate_connection_inputs_quiet(dlg)
     conn_modified = snapshot_connection_ui(dlg) != dlg._initial_conn_ui_snapshot  # noqa: SLF001
+    conn_tab_active = dlg.nav_list.currentRow() == dlg._conn_tab_index  # noqa: SLF001
 
     if conn is not None:
         provider_id, interface, channel, channel_label, bitrate = conn
-        ack = not dlg.passive_can_check.isChecked()
-        demo = dlg.demo_check.isChecked()
-        demo_source = str(dlg.demo_source_combo.currentData() or "auto")
-        auto_connect = dlg.auto_connect_check.isChecked()
-        transport_options = collect_provider_options(dlg)
-        eff_channel_label = channel_label if provider_id in {"gs_usb", "j2534", "sm2"} else ""
+        conn_values = ConnectionSettingsValues(
+            provider_id=provider_id,
+            interface=interface,
+            channel=channel,
+            channel_label=channel_label if provider_id in {"gs_usb", "j2534", "sm2"} else "",
+            bitrate=bitrate,
+            ack=not dlg.passive_can_check.isChecked(),
+            demo=dlg.demo_check.isChecked(),
+            demo_source=str(dlg.demo_source_combo.currentData() or "auto"),
+            auto_connect=dlg.auto_connect_check.isChecked(),
+            transport_options=collect_provider_options(dlg),
+        )
         connection_updated = True
-    elif conn_modified:
+    elif conn_modified or conn_tab_active:
         _persist_dirty_general_settings(dlg, general)
+        dlg._apply_plugin_sections(show_error=False)  # noqa: SLF001
         dlg._show_section_error(dlg._conn_tab_index, conn_err, conn_focus)  # noqa: SLF001
         return
     else:
-        init_conn = dlg._initial_conn_state  # noqa: SLF001
-        provider_id = init_conn.provider_id
-        interface = init_conn.interface
-        channel = init_conn.channel
-        eff_channel_label = init_conn.channel_label
-        bitrate = init_conn.bitrate
-        ack = init_conn.ack
-        demo = init_conn.demo
-        demo_source = init_conn.demo_source
-        auto_connect = init_conn.auto_connect
-        transport_options = dict(init_conn.transport_options)
+        conn_values = dlg._initial_conn_state  # noqa: SLF001
         connection_updated = False
 
-    if not dlg._apply_plugin_sections():  # noqa: SLF001
+    if not dlg._apply_plugin_sections(show_error=True):  # noqa: SLF001
         _persist_dirty_general_settings(dlg, general)
+        if conn is not None and conn_modified:
+            _persist_dirty_connection_settings(dlg, conn_values)
         return
 
     dlg.error_label.hide()
@@ -230,30 +282,30 @@ def apply_settings_dialog(dlg: SettingsDialog) -> None:
         theme=general.theme,
         logs_dir=general.logs_dir,
         show_fps_overlay=general.show_fps_overlay,
-        channel=channel,
+        channel=conn_values.channel,
         can_id=dlg._initial_can_id,  # noqa: SLF001
-        ack=ack,
-        demo=demo,
+        ack=conn_values.ack,
+        demo=conn_values.demo,
         record_trc=general.record_trc,
         ui_rate=DEFAULT_UI_RATE,
         ui_scale=general.ui_scale,
         sound_effects=general.sound_effects,
         sound_scheme=general.sound_scheme,
         sound_overrides=dict(general.sound_overrides),
-        provider_id=provider_id,
-        interface=interface,
-        bitrate=bitrate,
-        auto_connect=auto_connect,
+        provider_id=conn_values.provider_id,
+        interface=conn_values.interface,
+        bitrate=conn_values.bitrate,
+        auto_connect=conn_values.auto_connect,
         unit_system=general.unit_system,
         auto_check_updates=general.auto_check_updates,
         update_channel=general.update_channel,
         skipped_version=general.skipped_version,
         toolbar_button_style=general.toolbar_button_style,
         dock_hover_open=general.dock_hover_open,
-        channel_label=eff_channel_label,
-        transport_options=transport_options,
+        channel_label=conn_values.channel_label,
+        transport_options=dict(conn_values.transport_options),
         log_level=general.log_level,
-        demo_source=demo_source,
+        demo_source=conn_values.demo_source,
         connection_updated=connection_updated,
     )
     dlg._committed = True  # noqa: SLF001
@@ -261,11 +313,14 @@ def apply_settings_dialog(dlg: SettingsDialog) -> None:
 
 
 __all__ = [
+    "ConnectionSettingsValues",
     "GeneralSettingsValues",
     "InitialConnectionState",
     "apply_settings_dialog",
     "collect_general_settings",
+    "connection_settings_from_result",
     "default_channel_for",
+    "general_settings_from_result",
     "snapshot_connection_ui",
     "validate_connection_inputs_quiet",
 ]
