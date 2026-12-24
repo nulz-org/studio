@@ -29,7 +29,11 @@ from nulz.qt_ui.rom.widgets import (
     RomParamsWidgetCard,
 )
 from nulz.qt_ui.theme import ThemeTokens, scaled_px
-from nulz.rom.def_manager import DefinitionManager, DefinitionSourceEntry
+from nulz.rom.def_manager import (
+    DefinitionManager,
+    DefinitionSourceEntry,
+    resolve_definition_source_display_info,
+)
 from nulz.rom.manager import RomSessionManager
 from nulz.rom.tracker import RomLiveTracker
 
@@ -40,6 +44,7 @@ if TYPE_CHECKING:
 
     from nulz.extensions import MenuContribution
     from nulz.qt_ui.shell import DashboardMainWindow
+    from nulz.rom.def_manager import DefinitionSourceDisplayInfo
     from nulz.rom.defs import RomDefinitionPack
     from nulz.rom.engine import RomSession
     from nulz.rom.live_tuning import (
@@ -573,6 +578,14 @@ class _RomPluginCore:
 
     def _on_theme_changed(self, theme: ThemeTokens) -> None:
         raise NotImplementedError
+
+    def _resolve_definition_source_info(self, path: Path | str) -> DefinitionSourceDisplayInfo:
+        host = getattr(self.window, "plugin_host", None)
+        meta_fn = getattr(host, "rom_definition_source_metadata", None)
+        return resolve_definition_source_display_info(
+            path,
+            plugin_sources=meta_fn() if callable(meta_fn) else (),
+        )
 
     def _refresh_chrome(self, *, tree_mode: str = "rebuild") -> None:
         raise NotImplementedError

@@ -93,9 +93,9 @@ from nulz.plugins.host_loader import (
 from nulz.telemetry.dynamic import DynamicWatchRegistry
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Mapping
+    from collections.abc import Callable, Iterable, Mapping, Sequence
 
-    from nulz.rom.def_metadata import PluginRomDefSource, Sequence
+    from nulz.rom.def_metadata import PluginRomDefSource
 else:
     from collections.abc import Mapping
 

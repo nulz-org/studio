@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from nulz.rom.def_sharded import MAX_DEF_ZIP_ENTRIES, safe_read_zip_member
 from nulz.rom.models import DEFAULT_INDEX_NAME, DEFAULT_PACK_NAME
 
 if TYPE_CHECKING:
@@ -63,13 +64,13 @@ def _safe_resolve(path: Path) -> Path:
 
 
 def _extract_name_from_mapping(doc: Mapping[str, object]) -> str:
-    for key in ("name", "pack_name", "title", "display_name"):
+    for key in ("rom_defs_name", "name", "pack_name", "title", "display_name"):
         val = doc.get(key)
         if isinstance(val, str) and val.strip():
             return val.strip()
     nested = doc.get("pack")
     if isinstance(nested, Mapping):
-        for key in ("name", "title", "display_name"):
+        for key in ("rom_defs_name", "name", "pack_name", "title", "display_name"):
             val: object = nested.get(key)
             if isinstance(val, str) and val.strip():
                 return val.strip()
@@ -134,10 +135,15 @@ def _read_json_file_pack_name(json_path: Path) -> str:
 
 
 def _read_zip_member_bytes(zf: zipfile.ZipFile, member: str) -> bytes | None:
-    info = zf.getinfo(member)
-    if info.file_size > _MAX_META_BYTES:
+    try:
+        return safe_read_zip_member(
+            zf,
+            member,
+            max_file_bytes=_MAX_META_BYTES,
+            remaining_total_bytes=_MAX_META_BYTES,
+        )
+    except (OSError, KeyError, ValueError, zipfile.BadZipFile):
         return None
-    return zf.read(member)
 
 
 def _read_zip_json_name(zf: zipfile.ZipFile, names: Sequence[str]) -> str:
@@ -181,8 +187,11 @@ def _read_zip_pack_name(zip_path: Path) -> str:
         return ""
     try:
         with zipfile.ZipFile(zip_path, "r") as zf:
-            names = sorted(zf.namelist())
-            return _read_zip_json_name(zf, names) or _read_zip_toml_name(zf, names)
+            raw_names = zf.namelist()
+            if len(raw_names) > MAX_DEF_ZIP_ENTRIES:
+                return ""
+            names = sorted(raw_names, key=lambda n: (n.replace("\\", "/").count("/"), n))
+            return _read_zip_toml_name(zf, names) or _read_zip_json_name(zf, names)
     except (OSError, zipfile.BadZipFile):
         return ""
 
