@@ -537,8 +537,19 @@ class SettingsDialog(QDialog):
         self.scan_status_label.hide()
         self._sync_connection_mode_ui()
         sync_provider_options_ui(self)
+        self._auto_scan_selected_provider()
 
-    def scan_adapters(self) -> list[DiscoveredDevice]:
+    def _auto_scan_selected_provider(self) -> None:
+        pid = self._selected_provider_id()
+        try:
+            prov = self._transport_registry.get(pid)
+            avail, _detail = prov.is_available()
+        except Exception:  # noqa: BLE001
+            return
+        if avail:
+            self.scan_adapters(auto=True)
+
+    def scan_adapters(self, *, auto: bool = False) -> list[DiscoveredDevice]:
         """Discover adapters for the currently selected TransportProvider and populate channels."""
         pid = self._selected_provider_id()
         app = QApplication.instance()
@@ -557,10 +568,21 @@ class SettingsDialog(QDialog):
                 QApplication.restoreOverrideCursor()
 
         self._discovered_devices = found
-        repopulate_discovered_channels(self, pid, found)
+        virtual_only_auto = (
+            auto
+            and pid == "python-can"
+            and bool(found)
+            and all(d.interface.strip().lower() == "virtual" for d in found)
+        )
+        repopulate_discovered_channels(self, pid, found, auto_select=not virtual_only_auto)
         if self.channel_combo.currentIndex() >= 0:
             self._on_discovered_channel_selected(self.channel_combo.currentIndex())
-        if found:
+        if virtual_only_auto:
+            self.scan_status_label.setText(
+                f"No hardware adapters discovered for {prov.provider_id} "
+                "(virtual loopback available)"
+            )
+        elif found:
             self.scan_status_label.setText(
                 f"Discovered {len(found)} adapter(s) for {prov.provider_id}"
             )

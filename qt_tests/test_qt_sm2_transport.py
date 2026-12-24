@@ -151,6 +151,7 @@ def test_settings_dialog_sm2_discovery_and_session_only_options(tmp_path: Path) 
     try:
         found = dlg.scan_adapters()
         assert len(found) == 1
+        assert dlg.channel_combo.count() == 1
         assert dlg.channel_combo.currentText() == "Scanmatik 2 / 2 Pro (USB 20:5)"
 
         pins_cb = dlg._provider_option_widgets["can_pins"]
@@ -483,6 +484,90 @@ def test_settings_dialog_decouples_live_can_and_migrates_legacy_protocols() -> N
         assert dlg_raw.result_value.interface == "can"
     finally:
         dlg_raw.close()
+
+    # Switching provider auto-scans available adapters, omits placeholder "0" on gs_usb/sm2,
+    # and does not auto-switch python-can from "pcan" to synthetic "virtual".
+    from nulz.transport import DiscoveredDevice, PythonCanTransport, TransportCapabilities
+    from nulz.transport.base import TransportProvider
+
+    class _FakeGsUsbAuto(TransportProvider):
+        provider_id = "gs_usb"
+        display_name = "gs_usb / candleLight (Native USB)"
+        kind = "can"
+        capabilities = TransportCapabilities(can_frames=True, raw_tx=True, listen_only=True)
+
+        def supported_interfaces(self) -> tuple[str, ...]:
+            return ("can",)
+
+        def discover(self) -> list[DiscoveredDevice]:
+            return [
+                DiscoveredDevice(
+                    provider_id="gs_usb",
+                    interface="can",
+                    channel="128:3",
+                    label="gs_usb: canable F072 gs_usb (128:3)",
+                    protocol_hint="can",
+                )
+            ]
+
+        def open(self, config: TransportConfig) -> TransportConnection:
+            del config
+            raise NotImplementedError
+
+    class _VirtualOnlyPythonCan(PythonCanTransport):
+        def is_available(self) -> tuple[bool, str]:
+            return True, "injected"
+
+        def discover(self) -> list[DiscoveredDevice]:
+            return [
+                DiscoveredDevice(
+                    provider_id="python-can",
+                    interface="virtual",
+                    channel="vcan0",
+                    label="virtual: vcan0 (loopback)",
+                    protocol_hint="can",
+                )
+            ]
+
+    reg_auto = TransportRegistry(
+        (
+            _VirtualOnlyPythonCan(),
+            _FakeGsUsbAuto(),
+            Sm2Transport(discover_fn=lambda: [_FakeSm2UsbDev(bus=20, address=5)]),
+        )
+    )
+    dlg_auto = SettingsDialog(
+        theme="dark",
+        channel="PCAN_USBBUS1",
+        ack=True,
+        demo=False,
+        record_trc=False,
+        provider_id="python-can",
+        interface="pcan",
+        transport_registry=reg_auto,
+    )
+    try:
+        dlg_auto.provider_combo.setCurrentIndex(dlg_auto.provider_combo.findData("gs_usb"))
+        gs_items = [
+            dlg_auto.channel_combo.itemText(i) for i in range(dlg_auto.channel_combo.count())
+        ]
+        assert gs_items == ["canable F072 gs_usb (128:3)"]
+        assert dlg_auto.channel_combo.currentText() == "canable F072 gs_usb (128:3)"
+
+        dlg_auto.provider_combo.setCurrentIndex(dlg_auto.provider_combo.findData("sm2"))
+        sm2_items = [
+            dlg_auto.channel_combo.itemText(i) for i in range(dlg_auto.channel_combo.count())
+        ]
+        assert sm2_items == ["Scanmatik 2 / 2 Pro (USB 20:5)"]
+
+        dlg_auto.provider_combo.setCurrentIndex(dlg_auto.provider_combo.findData("python-can"))
+        assert dlg_auto._selected_interface_id() == "pcan"
+        assert dlg_auto.channel_combo.currentText() == ""
+        assert [
+            dlg_auto.channel_combo.itemText(i) for i in range(dlg_auto.channel_combo.count())
+        ] == ["vcan0"]
+    finally:
+        dlg_auto.close()
 
 
 def test_flash_dialog_kline_target_resolves_protocol_and_read_baud_from_live_can_adapter() -> None:
