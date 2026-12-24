@@ -22,7 +22,7 @@ dev = [
   "actionlint-py>=1.7.12.25",
   "deptry>=0.25.1",
   "nulz-gsusb @ https://github.com/nulz-org/gs-usb/releases/download/v0.1.0/nulz_gsusb-0.1.0-py3-none-any.whl",
-  "nulz-sm2 @ https://github.com/nulz-org/sm2/releases/download/v0.1.0/nulz_sm2-0.1.0-py3-none-any.whl",
+  "nulz-sm2 @ https://github.com/nulz-org/sm2/releases/download/v0.1.1/nulz_sm2-0.1.1-py3-none-any.whl",
   "pre-commit>=4.7.0",
   "pytest>=8.3,<9",
   "pytest-xdist>=3.6,<4",
