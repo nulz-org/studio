@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
 )
 
 from nulz.channels import ChannelCatalog, sanitize_alias
+from nulz.qt_ui.e2e import set_e2e_ids
 from nulz.qt_ui.theme import MONO_CSS, configure_form_layout
 from nulz.virtuals import (
     VirtualEngine,
@@ -92,6 +93,26 @@ class VirtualsDialog(QDialog):
         self.digits_spin.valueChanged.connect(self._on_form_edited)
         self.formula_edit.textChanged.connect(self._on_form_edited)
 
+        set_e2e_ids(
+            [
+                (self, "dialog.virtuals"),
+                (self.list_widget, "dialog.virtuals.list"),
+                (self.add_btn, "dialog.virtuals.add_btn"),
+                (self.dup_btn, "dialog.virtuals.dup_btn"),
+                (self.del_btn, "dialog.virtuals.del_btn"),
+                (self.name_edit, "dialog.virtuals.name"),
+                (self.alias_edit, "dialog.virtuals.alias"),
+                (self.unit_edit, "dialog.virtuals.unit"),
+                (self.digits_spin, "dialog.virtuals.digits"),
+                (self.desc_edit, "dialog.virtuals.desc"),
+                (self.channel_picker, "dialog.virtuals.channel_picker"),
+                (self.insert_btn, "dialog.virtuals.insert_btn"),
+                (self.formula_edit, "dialog.virtuals.formula"),
+                (self.validation_label, "dialog.virtuals.validation"),
+                (self.preview_label, "dialog.virtuals.preview"),
+                (self.save_btn, "dialog.virtuals.save_btn"),
+            ]
+        )
         self._rebuild_list(select_row=0 if self._params else -1)
 
     def _build_left_pane(self) -> QWidget:
@@ -182,9 +203,9 @@ class VirtualsDialog(QDialog):
             if spec.numeric:
                 self.channel_picker.addItem(f"{spec.label} [{spec.alias}]", spec.alias)
         insert_row.addWidget(self.channel_picker, 1)
-        insert_btn = QPushButton("Insert")
-        insert_btn.clicked.connect(self._insert_selected_channel)
-        insert_row.addWidget(insert_btn)
+        self.insert_btn = QPushButton("Insert")
+        self.insert_btn.clicked.connect(self._insert_selected_channel)
+        insert_row.addWidget(self.insert_btn)
         return insert_row
 
     def _build_operator_chips(self) -> QGridLayout:

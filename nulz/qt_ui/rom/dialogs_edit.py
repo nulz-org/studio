@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from nulz.qt_ui.e2e import set_e2e_ids
 from nulz.rom.ops import (
     _parse_numeric_token,
     apply_pclink_math,
@@ -105,6 +106,15 @@ class PclinkMathDialog(QDialog):
         buttons.rejected.connect(self.reject)
         root.addWidget(buttons)
 
+        set_e2e_ids(
+            (
+                (self, "dialog.rom_math"),
+                (self.expr_input, "dialog.rom_math.expr"),
+                (self.status_label, "dialog.rom_math.status"),
+                (self.preview_table, "dialog.rom_math.preview"),
+                (self._ok_btn, "dialog.rom_math.ok_btn"),
+            )
+        )
         self._prefill_expression(initial_text)
 
     def _prefill_expression(self, initial_text: str | None) -> None:
@@ -222,6 +232,18 @@ class AxisSetupDialog(QDialog):
         buttons.accepted.connect(self._save_and_accept)
         buttons.rejected.connect(self.reject)
         root.addWidget(buttons)
+        set_e2e_ids(
+            (
+                (self, "dialog.rom_axis"),
+                (self.tabs, "dialog.rom_axis.tabs"),
+                (self.x_combo, "dialog.rom_axis.x_combo"),
+                (self.y_combo, "dialog.rom_axis.y_combo"),
+                (self.overlay_combo, "dialog.rom_axis.overlay_combo"),
+                (self.unlock_edit_check, "dialog.rom_axis.unlock_edit_check"),
+                (self.x_table, "dialog.rom_axis.x_table"),
+                (self.y_table, "dialog.rom_axis.y_table"),
+            )
+        )
         self._set_breakpoints_unlocked(unlocked=False)
 
     def _build_shared_header(

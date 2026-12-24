@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from nulz.qt_ui.e2e import set_e2e_ids
 from nulz.qt_ui.theme import format_axis_value
 from nulz.rom.checksums import ChecksumError, ChecksumProvider
 from nulz.rom.ops import TableDiffSummary, compute_diff_summary
@@ -63,6 +64,17 @@ class RomDiffSummaryDialog(QDialog):
         root.addWidget(self.table, 1)
         root.addLayout(self._build_action_bar(on_jump=on_jump))
 
+        set_e2e_ids(
+            (
+                (self, "dialog.rom_diff"),
+                (self.against_combo, "dialog.rom_diff.against"),
+                (self.summary_label, "dialog.rom_diff.summary"),
+                (self.table, "dialog.rom_diff.table"),
+                (self.jump_btn, "dialog.rom_diff.jump_btn"),
+                (self.revert_table_btn, "dialog.rom_diff.revert_table_btn"),
+                (self.revert_all_btn, "dialog.rom_diff.revert_all_btn"),
+            )
+        )
         self.refresh()
 
     def _build_top_bar(self) -> QHBoxLayout:
@@ -234,6 +246,17 @@ class RomInfoDialog(QDialog):
         root.addWidget(self._build_checksum_box(), 1)
         root.addLayout(self._build_footer_buttons())
 
+        set_e2e_ids(
+            (
+                (self, "dialog.rom_info"),
+                (self.mirror_status, "dialog.rom_info.mirror_status"),
+                (self.mirror_table, "dialog.rom_info.mirror_table"),
+                (self.resync_mirrors_btn, "dialog.rom_info.resync_mirrors_btn"),
+                (self.cs_status, "dialog.rom_info.cs_status"),
+                (self.cs_table, "dialog.rom_info.cs_table"),
+                (self.verify_btn, "dialog.rom_info.verify_btn"),
+            )
+        )
         self._populate_mirrors()
         self._populate_checksums(recalculated=False)
 

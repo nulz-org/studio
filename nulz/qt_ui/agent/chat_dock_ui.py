@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING, Any
 from PySide6.QtCore import QSize, Qt
 from PySide6.QtWidgets import (
     QComboBox,
-    QFileDialog,
     QFrame,
     QHBoxLayout,
     QInputDialog,
@@ -33,6 +32,7 @@ from nulz.qt_ui.agent.chat_widgets import (
     _PromptInput,
     plain_notification_preview,
 )
+from nulz.qt_ui.e2e import get_open_file_name, get_save_file_name, set_e2e_ids
 from nulz.qt_ui.icons import render_icon
 from nulz.qt_ui.theme import MONO_CSS, ThemeTokens, scaled_px
 
@@ -95,6 +95,33 @@ def build_dock_chrome(parent: QWidget, *, on_configure: Callable[[], None]) -> _
         build_quick_attach_bar(parent)
     )
     composer, prompt_edit, queue_send_btn, send_btn = build_composer(parent)
+    set_e2e_ids(
+        (
+            (parent, "dock.agent_chat"),
+            (session_combo, "dock.agent_chat.session_combo"),
+            (new_session_btn, "dock.agent_chat.new_session_btn"),
+            (session_menu_btn, "dock.agent_chat.session_menu_btn"),
+            (close_btn, "dock.agent_chat.close_btn"),
+            (engine_badge_btn, "dock.agent_chat.engine_badge_btn"),
+            (mcp_btn, "dock.agent_chat.mcp_btn"),
+            (onboarding_card, "dock.agent_chat.onboarding_card"),
+            (scroll_area, "dock.agent_chat.feed_scroll"),
+            (scroll_latest_btn, "dock.agent_chat.scroll_latest_btn"),
+            (activity_banner, "dock.agent_chat.activity_banner"),
+            (context_label, "dock.agent_chat.context_label"),
+            (agreements_btn, "dock.agent_chat.agreements_btn"),
+            (compact_btn, "dock.agent_chat.compact_btn"),
+            (queue_bar, "dock.agent_chat.queue_bar"),
+            (pick_btn, "dock.agent_chat.pick_btn"),
+            (add_replay_btn, "dock.agent_chat.add_replay_btn"),
+            (add_rom_btn, "dock.agent_chat.add_rom_btn"),
+            (add_shot_btn, "dock.agent_chat.add_shot_btn"),
+            (add_file_btn, "dock.agent_chat.add_file_btn"),
+            (prompt_edit, "dock.agent_chat.prompt_edit"),
+            (queue_send_btn, "dock.agent_chat.queue_send_btn"),
+            (send_btn, "dock.agent_chat.send_btn"),
+        )
+    )
     return _DockChromeRefs(
         head_bar=head_bar,
         sub_bar=sub_bar,
@@ -616,7 +643,7 @@ def prompt_rename_session(parent: QWidget, agent: ChatAgent) -> bool:
 
 
 def prompt_export_session(parent: QWidget, window: DashboardMainWindow, agent: ChatAgent) -> None:
-    chosen, _ = QFileDialog.getSaveFileName(
+    chosen, _ = get_save_file_name(
         parent,
         "Export Chat Session",
         f"{agent.active_session_id}.tar.gz",
@@ -628,9 +655,7 @@ def prompt_export_session(parent: QWidget, window: DashboardMainWindow, agent: C
 
 
 def prompt_import_session(parent: QWidget, window: DashboardMainWindow, agent: ChatAgent) -> bool:
-    chosen, _ = QFileDialog.getOpenFileName(
-        parent, "Import Chat Session", "", "Archives (*.tar.gz)"
-    )
+    chosen, _ = get_open_file_name(parent, "Import Chat Session", "", "Archives (*.tar.gz)")
     if not chosen:
         return False
     try:

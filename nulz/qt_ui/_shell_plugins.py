@@ -11,6 +11,7 @@ from PySide6.QtWidgets import QToolBar, QToolButton, QWidget
 from nulz import logfile as dashboard_log
 from nulz import settings as dashboard_settings
 from nulz.extensions import MenuContribution
+from nulz.qt_ui.e2e import set_e2e_id
 from nulz.qt_ui.theme import scaled_px
 
 if TYPE_CHECKING:
@@ -46,6 +47,7 @@ class _ShellPluginsMixin:
             return existing
         tb = QToolBar(title, self)
         tb.setObjectName(f"PluginToolBar_{toolbar_id}")
+        set_e2e_id(tb, f"shell.toolbar.plugin.{toolbar_id}")
         tb.setProperty("plugin_toolbar", "true")
         tb.setMovable(True)
         tb.setFloatable(True)

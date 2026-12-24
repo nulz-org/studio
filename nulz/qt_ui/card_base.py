@@ -35,6 +35,7 @@ from PySide6.QtWidgets import (
 from nulz.channels import ChannelCatalog, evaluate_alert_rules
 from nulz.extensions import WidgetRegistry, default_widget_registry
 from nulz.qt_ui.docks import CHANNEL_MIME_TYPE
+from nulz.qt_ui.e2e import set_e2e_id, set_e2e_ids
 from nulz.qt_ui.icons import render_icon
 from nulz.qt_ui.theme import (
     DARK_THEME,
@@ -228,10 +229,22 @@ class WidgetCardBase(QFrame):
             edge: _EdgeResizeHandle(self, edge)
             for edge in ("l", "r", "t", "b", "tl", "tr", "bl", "br")
         }
-        for _h in self._resize_handles.values():
-            _h.hide()
+        for edge, handle in self._resize_handles.items():
+            set_e2e_id(handle, f"card.{spec.id}.resize.{edge}")
+            handle.hide()
         self._grip = self._resize_handles["br"]
         self._grip.setToolTip("Drag any edge or corner to resize widget")
+        set_e2e_ids(
+            (
+                (self, f"card.{spec.id}"),
+                (self._header, f"card.{spec.id}.header"),
+                (self._title_label, f"card.{spec.id}.title"),
+                (self.body, f"card.{spec.id}.body"),
+                (self._collapse_btn, f"card.{spec.id}.collapse"),
+                (self._menu_btn, f"card.{spec.id}.menu"),
+                (self._close_btn, f"card.{spec.id}.close"),
+            )
+        )
 
         self._apply_title_style()
         self._apply_collapsed_state()

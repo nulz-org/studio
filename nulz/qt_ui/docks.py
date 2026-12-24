@@ -6,14 +6,7 @@ import contextlib
 
 from PySide6.QtCore import QEvent, QObject, QPoint, QSignalBlocker, Qt, Signal
 from PySide6.QtGui import QAction, QIcon, QMouseEvent
-from PySide6.QtWidgets import (
-    QApplication,
-    QHBoxLayout,
-    QMenu,
-    QSplitter,
-    QVBoxLayout,
-    QWidget,
-)
+from PySide6.QtWidgets import QApplication, QHBoxLayout, QMenu, QSplitter, QVBoxLayout, QWidget
 
 from nulz.extensions import DockRegistry, default_dock_registry
 from nulz.qt_ui._docks_catalog import CHANNEL_MIME_TYPE, ChannelCatalogDock
@@ -32,14 +25,10 @@ from nulz.qt_ui._docks_state import (
     encode_dock_layout_state,
     reset_dock_entries,
 )
+from nulz.qt_ui.e2e import set_e2e_id, set_e2e_ids
 from nulz.qt_ui.theme import DARK_THEME, ThemeTokens, scaled_px
 
-__all__ = [
-    "CHANNEL_MIME_TYPE",
-    "DOCK_MIME_TYPE",
-    "ChannelCatalogDock",
-    "DockHost",
-]
+__all__ = ["CHANNEL_MIME_TYPE", "DOCK_MIME_TYPE", "ChannelCatalogDock", "DockHost"]
 
 
 class DockHost(QWidget):
@@ -105,6 +94,13 @@ class DockHost(QWidget):
 
         self._panes: dict[str, SidePane] = {}
         self._init_side_panes(left_rail, right_rail)
+        set_e2e_ids(
+            (
+                (self, "dock.host"),
+                (self._body, "dock.body"),
+                (self._splitter, "dock.splitter"),
+            )
+        )
 
         app = QApplication.instance()
         if app is not None:
@@ -161,6 +157,7 @@ class DockHost(QWidget):
     def _make_dock_slot(self, side: str) -> tuple[QWidget, QVBoxLayout]:
         slot = QWidget(self._splitter)
         slot.setObjectName(f"DockSlot_{side}")
+        set_e2e_id(slot, f"dock.slot.{side}")
         layout = QVBoxLayout(slot)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)

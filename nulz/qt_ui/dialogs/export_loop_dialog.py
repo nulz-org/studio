@@ -7,7 +7,6 @@ from pathlib import Path
 from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
-    QFileDialog,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -20,6 +19,7 @@ from PySide6.QtWidgets import (
 
 from nulz import excerpt as replay_excerpt
 from nulz.controller import DashboardController, format_replay_time
+from nulz.qt_ui.e2e import get_save_file_name, set_e2e_ids
 
 
 class ExportLoopDialog(QDialog):
@@ -71,6 +71,18 @@ class ExportLoopDialog(QDialog):
         root.addWidget(box)
 
         self._update_default_path()
+        set_e2e_ids(
+            [
+                (self, "dialog.export_loop"),
+                (self.csv_radio, "dialog.export_loop.csv_radio"),
+                (self.mlg_radio, "dialog.export_loop.mlg_radio"),
+                (self.trc_radio, "dialog.export_loop.trc_radio"),
+                (self.path_edit, "dialog.export_loop.path"),
+                (self.browse_btn, "dialog.export_loop.browse_btn"),
+                (self.error_label, "dialog.export_loop.error"),
+                (self.export_btn, "dialog.export_loop.export_btn"),
+            ]
+        )
 
     def _build_format_box(self) -> QGroupBox:
         fmt_box = QGroupBox("Output Format", self)
@@ -117,9 +129,9 @@ class ExportLoopDialog(QDialog):
         dest_row = QHBoxLayout()
         self.path_edit = QLineEdit()
         dest_row.addWidget(self.path_edit, 1)
-        browse_btn = QPushButton("Browse...")
-        browse_btn.clicked.connect(self._browse)
-        dest_row.addWidget(browse_btn)
+        self.browse_btn = QPushButton("Browse...")
+        self.browse_btn.clicked.connect(self._browse)
+        dest_row.addWidget(self.browse_btn)
         return dest_row
 
     def selected_suffix(self) -> str:
@@ -148,7 +160,7 @@ class ExportLoopDialog(QDialog):
             ".mlg": "MegaLogViewer (*.mlg)",
             ".trc": "PEAK TRC (*.trc)",
         }[suffix]
-        chosen, _ = QFileDialog.getSaveFileName(
+        chosen, _ = get_save_file_name(
             self,
             "Export Loop",
             self.path_edit.text(),

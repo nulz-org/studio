@@ -36,6 +36,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from nulz.qt_ui.e2e import set_e2e_id, set_e2e_ids
 from nulz.qt_ui.theme import DARK_THEME, ThemeTokens, scaled_px
 
 if TYPE_CHECKING:
@@ -180,6 +181,7 @@ class DockRailTab(QtAds.ads.CPushButton):
         self._on_drag_end = on_drag_end
 
         self.setObjectName(f"DockRailTab_{dock_id}")
+        set_e2e_id(self, f"dock.rail_tab.{dock_id}")
         is_rail = True
         is_active = False
         self.setProperty("dockRailTab", is_rail)
@@ -300,6 +302,7 @@ class DockSideRail(QFrame):
         self._on_drag_start = on_drag_start
         self._on_drag_end = on_drag_end
         self.setObjectName(f"DockSideRail_{side}")
+        set_e2e_id(self, f"dock.rail.{side}")
         self.setAcceptDrops(True)
         self._theme: ThemeTokens = DARK_THEME
         self._tabs: dict[str, DockRailTab] = {}
@@ -474,6 +477,7 @@ class DropZoneOverlay(QFrame):
         super().__init__(parent)
         self.side = side
         self.setObjectName(f"DockDropZone_{side}")
+        set_e2e_id(self, f"dock.drop_zone.{side}")
         self.setAcceptDrops(True)
         self._theme: ThemeTokens = DARK_THEME
         self._hovered = False
@@ -744,6 +748,16 @@ class SidePanelFrame(QFrame):
             outer.addWidget(col_host, 1)
 
         self.set_theme(DARK_THEME)
+        set_e2e_ids(
+            (
+                (self, f"dock.panel.{side}"),
+                (self.header, f"dock.panel.{side}.header"),
+                (self.header.title_label, f"dock.panel.{side}.title"),
+                (self.header.pin_btn, f"dock.panel.{side}.pin"),
+                (self.header.close_btn, f"dock.panel.{side}.close"),
+                (self.resize_handle, f"dock.panel.{side}.resize_handle"),
+            )
+        )
 
     def set_header(self, title: str, *, pinned: bool) -> None:
         self.header.set_header(title, pinned=pinned)

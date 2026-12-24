@@ -14,7 +14,6 @@ from PySide6.QtWidgets import (
     QApplication,
     QDialog,
     QDialogButtonBox,
-    QFileDialog,
     QHBoxLayout,
     QLabel,
     QListWidget,
@@ -26,6 +25,7 @@ from PySide6.QtWidgets import (
 )
 
 from nulz.model import DEFAULT_BITRATE
+from nulz.qt_ui.dialogs._dialog_e2e import attach_settings_e2e_ids
 from nulz.qt_ui.dialogs._settings_dialog_apply import (
     ConnectionSettingsValues,
     GeneralSettingsValues,
@@ -63,6 +63,7 @@ from nulz.qt_ui.dialogs._settings_dialog_pages import (
     sync_connection_mode_ui,
     sync_provider_options_ui,
 )
+from nulz.qt_ui.e2e import get_existing_directory, get_open_file_name
 from nulz.settings import (
     DEFAULT_LOG_LEVEL,
     DEFAULT_TOOLBAR_BUTTON_STYLE,
@@ -403,6 +404,7 @@ class SettingsDialog(QDialog):
             self.apply_btn.clicked.connect(self._on_apply)
         if self.cancel_btn is not None:
             self.cancel_btn.clicked.connect(self.reject)
+        attach_settings_e2e_ids(self)
         return self.button_box
 
     def _sync_sound_controls(self) -> None:
@@ -478,7 +480,7 @@ class SettingsDialog(QDialog):
 
     def _browse_logs_dir(self) -> None:
         start = self.logs_dir_edit.text().strip() or str(default_logs_dir())
-        chosen = QFileDialog.getExistingDirectory(self, "Select Recordings Folder", start)
+        chosen = get_existing_directory(self, "Select Recordings Folder", start)
         if chosen:
             self.logs_dir_edit.setText(chosen)
 
@@ -543,7 +545,7 @@ class SettingsDialog(QDialog):
             if isinstance(cur_data, DiscoveredDevice)
             else self.channel_combo.currentText().strip()
         )
-        chosen, _flt = QFileDialog.getOpenFileName(
+        chosen, _flt = get_open_file_name(
             self,
             "Select J2534 PassThru DLL",
             start,

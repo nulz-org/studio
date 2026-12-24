@@ -7,7 +7,6 @@ from typing import TYPE_CHECKING, cast
 from PySide6.QtCore import QRectF, QSize, Qt
 from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
-    QColorDialog,
     QComboBox,
     QDialog,
     QDialogButtonBox,
@@ -30,6 +29,7 @@ from nulz.channels import (
     assign_workspace_colors,
     normalize_color_spec,
 )
+from nulz.qt_ui.e2e import get_color, set_e2e_ids
 from nulz.qt_ui.theme import DARK_THEME, ThemeTokens
 
 if TYPE_CHECKING:
@@ -85,36 +85,8 @@ class ColorPickerDialog(QDialog):
         info.setProperty("role", "muted")
         root.addWidget(info)
 
-        grid = QGridLayout()
-        grid.setSpacing(6)
-        swatch_border = QColor(theme.line)
-        for idx, token in enumerate(PALETTE_PRESETS):
-            btn = QPushButton(f"  {token.title()}")
-            qcol = theme.trace_color(token)
-            btn.setIcon(_swatch_icon(qcol, swatch_border, 12))
-            btn.setIconSize(QSize(12, 12))
-            is_cur = (current_override or "").strip().lower() == token
-            border_col = theme.cyan if is_cur else theme.line
-            btn.setStyleSheet(
-                f"text-align: left; padding: 4px 10px; border: 1px solid {border_col};"
-            )
-            btn.clicked.connect(lambda _checked=False, tok=token: self._select_token(tok))
-            grid.addWidget(btn, idx // 2, idx % 2)
-        root.addLayout(grid)
-
-        hex_row = QHBoxLayout()
-        hex_row.addWidget(QLabel("Custom Hex"))
-        initial_hex = current_override if (current_override or "").startswith("#") else ""
-        self.hex_edit = QLineEdit(initial_hex)
-        self.hex_edit.setPlaceholderText("#429aff")
-        hex_row.addWidget(self.hex_edit, 1)
-        pick_btn = QPushButton("Pick...")
-        pick_btn.clicked.connect(self._open_qcolor)
-        hex_row.addWidget(pick_btn)
-        apply_hex_btn = QPushButton("Use Hex")
-        apply_hex_btn.clicked.connect(self._apply_hex)
-        hex_row.addWidget(apply_hex_btn)
-        root.addLayout(hex_row)
+        root.addLayout(self._build_preset_grid(current_override))
+        root.addLayout(self._build_hex_row(current_override))
 
         self.error_label = QLabel("")
         self.error_label.setProperty("role", "error")
@@ -128,6 +100,45 @@ class ColorPickerDialog(QDialog):
             all_btn.clicked.connect(self._open_all)
         box.rejected.connect(self.reject)
         root.addWidget(box)
+        set_e2e_ids(
+            [
+                (self, "dialog.color_picker"),
+                (self.hex_edit, "dialog.color_picker.hex"),
+            ]
+        )
+
+    def _build_preset_grid(self, current_override: str | None) -> QGridLayout:
+        grid = QGridLayout()
+        grid.setSpacing(6)
+        swatch_border = QColor(self._theme.line)
+        for idx, token in enumerate(PALETTE_PRESETS):
+            btn = QPushButton(f"  {token.title()}")
+            qcol = self._theme.trace_color(token)
+            btn.setIcon(_swatch_icon(qcol, swatch_border, 12))
+            btn.setIconSize(QSize(12, 12))
+            is_cur = (current_override or "").strip().lower() == token
+            border_col = self._theme.cyan if is_cur else self._theme.line
+            btn.setStyleSheet(
+                f"text-align: left; padding: 4px 10px; border: 1px solid {border_col};"
+            )
+            btn.clicked.connect(lambda _checked=False, tok=token: self._select_token(tok))
+            grid.addWidget(btn, idx // 2, idx % 2)
+        return grid
+
+    def _build_hex_row(self, current_override: str | None) -> QHBoxLayout:
+        hex_row = QHBoxLayout()
+        hex_row.addWidget(QLabel("Custom Hex"))
+        initial_hex = current_override if (current_override or "").startswith("#") else ""
+        self.hex_edit = QLineEdit(initial_hex)
+        self.hex_edit.setPlaceholderText("#429aff")
+        hex_row.addWidget(self.hex_edit, 1)
+        pick_btn = QPushButton("Pick...")
+        pick_btn.clicked.connect(self._open_qcolor)
+        hex_row.addWidget(pick_btn)
+        apply_hex_btn = QPushButton("Use Hex")
+        apply_hex_btn.clicked.connect(self._apply_hex)
+        hex_row.addWidget(apply_hex_btn)
+        return hex_row
 
     def _open_all(self) -> None:
         self.reject()
@@ -141,7 +152,7 @@ class ColorPickerDialog(QDialog):
 
     def _open_qcolor(self) -> None:
         initial = self._theme.trace_color(self.chosen_override or "blue")
-        color = QColorDialog.getColor(initial, self, "Pick Channel Color")
+        color = get_color(initial, self, "Pick Channel Color")
         if color.isValid():
             self.hex_edit.setText(color.name())
 
@@ -188,6 +199,15 @@ class ColorsDialog(QDialog):
         root.addLayout(self._build_actions_row())
         root.addWidget(self._build_dialog_buttons())
 
+        set_e2e_ids(
+            [
+                (self, "dialog.colors"),
+                (self.mode_combo, "dialog.colors.mode"),
+                (self.scope_combo, "dialog.colors.scope"),
+                (self.search_edit, "dialog.colors.search"),
+                (self.table, "dialog.colors.table"),
+            ]
+        )
         self._rebuild_table()
 
     def _build_top_bar(self) -> QHBoxLayout:

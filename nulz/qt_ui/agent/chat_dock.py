@@ -7,11 +7,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from PySide6.QtCore import QSignalBlocker, Qt, QTimer, QUrl, Signal
-from PySide6.QtWidgets import (
-    QFileDialog,
-    QFrame,
-    QWidget,
-)
+from PySide6.QtWidgets import QFrame, QWidget
 
 from nulz.agent.types import (
     AgentEvent,
@@ -56,6 +52,7 @@ from nulz.qt_ui.agent.chat_feed_items import (
     _WorkGroupWidget,
 )
 from nulz.qt_ui.agent.chat_widgets import NEAR_BOTTOM_PX, plain_notification_preview
+from nulz.qt_ui.e2e import get_open_file_name
 from nulz.qt_ui.theme import ThemeTokens, current_ui_scale
 
 if TYPE_CHECKING:
@@ -417,7 +414,7 @@ class AgentChatDock(QFrame):
         return self.add_attachment(make_pasted_png_attachment(self.agent, png_bytes, label=label))
 
     def prompt_attach_file(self) -> None:
-        chosen, _ = QFileDialog.getOpenFileName(self, "Attach File to AI Chat", "")
+        chosen, _ = get_open_file_name(self, "Attach File to AI Chat", "")
         if chosen:
             self.attach_local_file(Path(chosen))
 

@@ -10,6 +10,7 @@ from PySide6.QtWidgets import QMenu
 
 from nulz import PRODUCT_NAME
 from nulz.qt_ui._menubar_sync import sync_menu_states
+from nulz.qt_ui.e2e import set_e2e_id
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -33,12 +34,14 @@ def _populate_contribution_menu(
         if item.shortcut:
             action.setShortcut(QKeySequence(item.shortcut))
         action.setCheckable(item.checkable)
-        action.setProperty("action_id", item.action_id or item.item_id)
+        act_id = item.action_id or item.item_id
+        action.setProperty("action_id", act_id)
+        set_e2e_id(action, f"menu.{act_id}")
         if item.handler is not None:
             action.triggered.connect(lambda _checked=False, fn=item.handler: fn())
         menu.addAction(action)
         added.append(action)
-        window.menu_actions[item.action_id or item.item_id] = action
+        window.menu_actions[act_id] = action
     return added
 
 
@@ -68,6 +71,7 @@ def _add_action(  # noqa: PLR0913
     if menu_role is not None:
         action.setMenuRole(menu_role)
     action.setCheckable(checkable)
+    set_e2e_id(action, f"menu.{key}")
     action.triggered.connect(lambda _checked=False: slot())
     menu.addAction(action)
     window.menu_actions[key] = action
@@ -77,6 +81,7 @@ def _add_action(  # noqa: PLR0913
 def _add_shared_action(
     window: DashboardMainWindow, menu: QMenu, key: str, action: QAction
 ) -> QAction:
+    set_e2e_id(action, f"menu.{key}")
     menu.addAction(action)
     window.menu_actions[key] = action
     return action
@@ -381,6 +386,7 @@ def _build_view_menu(window: DashboardMainWindow) -> QMenu:
     for dock_id in window.dock_host.all_dock_ids():
         act = window.dock_host.toggle_view_action(dock_id)
         if act is not None:
+            set_e2e_id(act, f"menu.panel.{dock_id}")
             panels_menu.addAction(act)
     panels_menu.addSeparator()
     _add_action(

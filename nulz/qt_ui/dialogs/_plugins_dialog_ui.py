@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
 
 from nulz.plugins.api import is_api_compatible
 from nulz.plugins.catalog import CatalogEntry, PluginUpdateInfo, read_install_meta
+from nulz.qt_ui.e2e import set_e2e_ids
 
 if TYPE_CHECKING:
     from nulz.plugins.host import PluginRecord
@@ -64,36 +65,7 @@ def _format_bytes(num_bytes: int) -> str:
     return f"{n / (1024.0 * 1024.0):.1f} MB"
 
 
-def build_installed_tab(dlg: PluginManagerDialog) -> QWidget:
-    installed_tab = QWidget(dlg.tabs)
-    inst_layout = QVBoxLayout(installed_tab)
-    inst_layout.setContentsMargins(6, 8, 6, 6)
-    inst_layout.setSpacing(8)
-
-    dlg.table = QTableWidget(0, 8, installed_tab)
-    dlg.table.setHorizontalHeaderLabels(
-        ["Name", "Plugin ID", "Version", "Update", "API", "Origin", "State", "Capabilities"]
-    )
-    dlg.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-    dlg.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-    dlg.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-    dlg.table.verticalHeader().setVisible(False)
-    hdr = dlg.table.horizontalHeader()
-    hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-    for col in range(1, 7):
-        hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
-    hdr.setSectionResizeMode(7, QHeaderView.ResizeMode.Stretch)
-    dlg.table.itemSelectionChanged.connect(dlg._sync_selection_details)  # noqa: SLF001
-    inst_layout.addWidget(dlg.table, 3)
-
-    dlg.details_box = QPlainTextEdit(installed_tab)
-    dlg.details_box.setReadOnly(True)
-    dlg.details_box.setMinimumHeight(110)
-    dlg.details_box.setPlaceholderText(
-        "Select a plugin to inspect metadata, capabilities, install provenance, and diagnostics."
-    )
-    inst_layout.addWidget(dlg.details_box, 1)
-
+def _build_installed_actions(dlg: PluginManagerDialog, installed_tab: QWidget) -> QHBoxLayout:
     actions = QHBoxLayout()
     dlg.toggle_btn = QPushButton("Disable", installed_tab)
     dlg.toggle_btn.clicked.connect(dlg._on_toggle_selected)  # noqa: SLF001
@@ -130,7 +102,54 @@ def build_installed_tab(dlg: PluginManagerDialog) -> QWidget:
     dlg.remove_btn = QPushButton("Uninstall", installed_tab)
     dlg.remove_btn.clicked.connect(dlg._on_remove_selected)  # noqa: SLF001
     actions.addWidget(dlg.remove_btn)
-    inst_layout.addLayout(actions)
+    return actions
+
+
+def build_installed_tab(dlg: PluginManagerDialog) -> QWidget:
+    installed_tab = QWidget(dlg.tabs)
+    inst_layout = QVBoxLayout(installed_tab)
+    inst_layout.setContentsMargins(6, 8, 6, 6)
+    inst_layout.setSpacing(8)
+
+    dlg.table = QTableWidget(0, 8, installed_tab)
+    dlg.table.setHorizontalHeaderLabels(
+        ["Name", "Plugin ID", "Version", "Update", "API", "Origin", "State", "Capabilities"]
+    )
+    dlg.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+    dlg.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+    dlg.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+    dlg.table.verticalHeader().setVisible(False)
+    hdr = dlg.table.horizontalHeader()
+    hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+    for col in range(1, 7):
+        hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
+    hdr.setSectionResizeMode(7, QHeaderView.ResizeMode.Stretch)
+    dlg.table.itemSelectionChanged.connect(dlg._sync_selection_details)  # noqa: SLF001
+    inst_layout.addWidget(dlg.table, 3)
+
+    dlg.details_box = QPlainTextEdit(installed_tab)
+    dlg.details_box.setReadOnly(True)
+    dlg.details_box.setMinimumHeight(110)
+    dlg.details_box.setPlaceholderText(
+        "Select a plugin to inspect metadata, capabilities, install provenance, and diagnostics."
+    )
+    inst_layout.addWidget(dlg.details_box, 1)
+
+    inst_layout.addLayout(_build_installed_actions(dlg, installed_tab))
+    set_e2e_ids(
+        (
+            (dlg.table, "dialog.plugins.table"),
+            (dlg.details_box, "dialog.plugins.details"),
+            (dlg.toggle_btn, "dialog.plugins.toggle_btn"),
+            (dlg.check_updates_btn, "dialog.plugins.check_updates_btn"),
+            (dlg.update_selected_btn, "dialog.plugins.update_selected_btn"),
+            (dlg.update_all_btn, "dialog.plugins.update_all_btn"),
+            (dlg.install_zip_btn, "dialog.plugins.install_zip_btn"),
+            (dlg.install_dir_btn, "dialog.plugins.install_dir_btn"),
+            (dlg.verify_btn, "dialog.plugins.verify_btn"),
+            (dlg.remove_btn, "dialog.plugins.remove_btn"),
+        )
+    )
     return installed_tab
 
 
@@ -180,6 +199,13 @@ def build_catalog_tab(dlg: PluginManagerDialog) -> QWidget:
     cat_actions.addWidget(dlg.install_catalog_btn)
     cat_actions.addStretch(1)
     cat_layout.addLayout(cat_actions)
+    set_e2e_ids(
+        (
+            (dlg.catalog_table, "dialog.plugins.catalog_table"),
+            (dlg.catalog_details_box, "dialog.plugins.catalog_details"),
+            (dlg.install_catalog_btn, "dialog.plugins.install_catalog_btn"),
+        )
+    )
     return catalog_tab
 
 

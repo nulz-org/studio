@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from nulz.qt_ui.e2e import set_e2e_ids
 from nulz.qt_ui.theme import DARK_THEME, ThemeTokens
 
 if TYPE_CHECKING:
@@ -67,6 +68,19 @@ class AgreementsDialog(QDialog):
         self._build_left_pane(splitter)
         self._build_right_pane(splitter)
         splitter.setSizes([240, 360])
+        set_e2e_ids(
+            (
+                (self, "dialog.agreements"),
+                (self.list_widget, "dialog.agreements.list"),
+                (self.new_btn, "dialog.agreements.new_btn"),
+                (self.delete_btn, "dialog.agreements.delete_btn"),
+                (self.title_edit, "dialog.agreements.title"),
+                (self.detail_edit, "dialog.agreements.detail"),
+                (self.active_check, "dialog.agreements.active_check"),
+                (self.save_btn, "dialog.agreements.save_btn"),
+                (self.close_btn, "dialog.agreements.close_btn"),
+            )
+        )
         self._reload_list()
 
     def _build_left_pane(self, splitter: QSplitter) -> None:

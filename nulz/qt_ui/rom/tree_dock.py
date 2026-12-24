@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from nulz.qt_ui.e2e import set_e2e_ids
 from nulz.qt_ui.icons import render_icon
 from nulz.qt_ui.rom.tree_widgets import (
     CAT_META_ROLE,
@@ -126,6 +127,26 @@ class RomCalibrationTreeDock(QFrame):
 
         layout.addWidget(self._build_footer_bar())
 
+        set_e2e_ids(
+            (
+                (self, "dock.rom_tree"),
+                (self.open_btn, "dock.rom_tree.open_btn"),
+                (self.compare_btn, "dock.rom_tree.compare_btn"),
+                (self.export_btn, "dock.rom_tree.export_btn"),
+                (self.rom_selector, "dock.rom_tree.rom_selector"),
+                (self.close_rom_btn, "dock.rom_tree.close_rom_btn"),
+                (self.search_input, "dock.rom_tree.search"),
+                (self.user_level_combo, "dock.rom_tree.user_level"),
+                (self.modified_only_btn, "dock.rom_tree.modified_only_btn"),
+                (self.tree, "dock.rom_tree.tree"),
+                (self.diff_btn, "dock.rom_tree.diff_btn"),
+                (self.defs_btn, "dock.rom_tree.defs_btn"),
+                (self.info_btn, "dock.rom_tree.info_btn"),
+                (self.rom_id_badge, "dock.rom_tree.rom_id_badge"),
+                (self.info_label, "dock.rom_tree.info_label"),
+                (self.close_btn, "dock.rom_tree.close_btn"),
+            )
+        )
         self.set_theme(DARK_THEME)
         self._sync_buttons()
 

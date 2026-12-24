@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
 from nulz.qt_ui.card_base import QUICK_CLOSE_WIDGET_TYPES, WidgetCardBase
 from nulz.qt_ui.chrome import FpsOverlay, ProtocolFooter, ToastStack
 from nulz.qt_ui.docks import ChannelCatalogDock, DockHost
+from nulz.qt_ui.e2e import set_e2e_id, set_e2e_ids
 from nulz.qt_ui.grid import WorkspaceArea, WorkspaceTabBar
 from nulz.qt_ui.menubar import (
     build_menubar as build_window_menubar,
@@ -209,6 +210,24 @@ class _ShellLayoutMixin:
         self.ext_bar.hide()
 
         self._apply_toolbar_button_style(self.controller.settings.toolbar_button_style)
+        set_e2e_ids(
+            (
+                (self.top_bar, "shell.toolbar.main"),
+                (self.ext_bar, "shell.toolbar.ext"),
+                (self.connect_btn, "shell.btn.connect"),
+                (self.rec_btn, "shell.btn.record"),
+                (self.mark_btn, "shell.btn.mark"),
+                (self.replay_btn, "shell.btn.replay"),
+                (self.flasher_btn, "shell.btn.flasher"),
+                (self.settings_btn, "shell.btn.settings"),
+                (self.source_badge, "shell.badge.source"),
+                (self.schema_warn_badge, "shell.badge.schema_warn"),
+                (self.brand_label, "shell.badge.brand"),
+                (self.trc_badge, "shell.badge.trc"),
+                (self._clock_group, "shell.clock.group"),
+                (self.clock_label, "shell.clock.value"),
+            )
+        )
 
     def _build_replay_bar(self: DashboardMainWindow) -> None:
         self.replay_bar = ReplayTransportBar(self)
@@ -239,6 +258,7 @@ class _ShellLayoutMixin:
         self.channels_btn.setToolTip("Toggle Channel Catalog (Ctrl+K)")
         self.channels_btn.clicked.connect(self.toggle_channel_catalog)
         self.channels_btn.hide()
+        set_e2e_id(self.channels_btn, "shell.btn.channels")
         ws_layout.addWidget(self.tab_bar)
 
         self.workspace_area = WorkspaceArea(

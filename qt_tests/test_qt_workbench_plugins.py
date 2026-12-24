@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import importlib
+import io
+import json
 import shutil
 import tempfile
 import time
@@ -23,6 +25,7 @@ from nulz.plugins.catalog import (
     write_install_meta,
 )
 from nulz.qt_ui.dialogs.plugins_dialog import PluginManagerDialog
+from nulz.qt_ui.e2e import E2E_ID_PROPERTY
 from nulz.qt_ui.shell import DashboardMainWindow
 from nulz.workspace import TabSpec, WidgetSpec, Workspace
 from qt_tests._qt_workbench_helpers import ensure_qt_app, make_plan
@@ -554,6 +557,238 @@ class QtWorkbenchPluginManagerTest(unittest.TestCase):
             finally:
                 live_win.shutdown()
                 live_win.deleteLater()
+                self.app.processEvents()
+
+    def test_open_plugins_dialog_e2e_ids_and_urlopen_fn_forwarding(self) -> None:
+        def _wait_until(predicate: Any, timeout_s: float = 4.0) -> None:
+            deadline = time.monotonic() + timeout_s
+            while time.monotonic() < deadline:
+                self.app.processEvents()
+                if predicate():
+                    return
+                time.sleep(0.01)
+            self.fail("timed out waiting for async PluginManagerDialog operation")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings_path = root / "settings.json"
+            plugins_dir = root / "plugins"
+            ext_dir = plugins_dir / "acme.catalog_demo"
+            ext_dir.mkdir(parents=True)
+            (ext_dir / "plugin.toml").write_text(
+                '[plugin]\nid = "acme.catalog_demo"\nname = "Acme Catalog Demo"\n'
+                'version = "1.0.0"\napi_version = "1.0"\nentrypoint = "mod:create_plugin"\n',
+                encoding="utf-8",
+            )
+            (ext_dir / "mod.py").write_text(
+                "from nulz.plugins.api import PluginManifest\n"
+                "class _P:\n"
+                "    manifest = PluginManifest(\n"
+                "        plugin_id='acme.catalog_demo', name='Acme Catalog Demo', version='1.0.0'\n"
+                "    )\n"
+                "    def register_core(self, ctx): pass\n"
+                "def create_plugin(): return _P()\n",
+                encoding="utf-8",
+            )
+            cat_entry = CatalogEntry(
+                plugin_id="acme.catalog_demo",
+                name="Acme Catalog Demo",
+                github_repo="acme-org/nulz-catalog-demo",
+                asset_prefix="acme-catalog-demo",
+            )
+            default_entry = CatalogEntry(
+                plugin_id="acme.default_demo",
+                name="Acme Default Demo",
+                github_repo="acme-org/nulz-default-demo",
+                asset_prefix="acme-default-demo",
+            )
+            write_install_meta(
+                ext_dir,
+                PluginInstallMeta(
+                    plugin_id="acme.catalog_demo",
+                    version="1.0.0",
+                    github_repo=cat_entry.github_repo,
+                    release_tag="v1.0.0",
+                    asset_name="acme-catalog-demo-1.0.0.zip",
+                    sha256="a" * 64,
+                    source="catalog",
+                ),
+            )
+
+            win = DashboardMainWindow(make_plan(settings_path))
+            try:
+                self.app.processEvents()
+                self.assertEqual(win.property(E2E_ID_PROPERTY), "shell.window")
+                self.assertEqual(win.menuBar().property(E2E_ID_PROPERTY), "menu.bar")
+
+                def _default_urlopen(_req: Any, **_kwargs: Any) -> io.BytesIO:
+                    return io.BytesIO(b"[]")
+
+                def _override_urlopen(_req: Any, **_kwargs: Any) -> io.BytesIO:
+                    return io.BytesIO(b"[]")
+
+                captured_calls: list[dict[str, Any]] = []
+
+                class _FakeDialog:
+                    def __init__(self, *_args: Any, **kwargs: Any) -> None:
+                        captured_calls.append(kwargs)
+
+                    def exec(self) -> int:
+                        return 0
+
+                    def deleteLater(self) -> None:
+                        pass
+
+                with mock.patch(
+                    "nulz.qt_ui.dialogs.plugins_dialog.PluginManagerDialog",
+                    side_effect=_FakeDialog,
+                ):
+                    # Explicit keyword arguments are forwarded directly.
+                    win.open_plugins_dialog(
+                        catalog_entries=(cat_entry,),
+                        urlopen_fn=_override_urlopen,
+                    )
+                    self.assertEqual(len(captured_calls), 1)
+                    self.assertEqual(captured_calls[-1]["catalog_entries"], (cat_entry,))
+                    self.assertIs(captured_calls[-1]["urlopen_fn"], _override_urlopen)
+
+                    # Window defaults are used when called with no args or via menu action.
+                    win._plugin_catalog_entries = (default_entry,)
+                    win._plugin_urlopen_fn = _default_urlopen
+                    win.open_plugins_dialog()
+                    self.assertEqual(captured_calls[-1]["catalog_entries"], (default_entry,))
+                    self.assertIs(captured_calls[-1]["urlopen_fn"], _default_urlopen)
+
+                    win._menu_actions["tools.plugins"].trigger()
+                    self.assertEqual(len(captured_calls), 3)
+                    self.assertEqual(captured_calls[-1]["catalog_entries"], (default_entry,))
+                    self.assertIs(captured_calls[-1]["urlopen_fn"], _default_urlopen)
+
+                    # Explicit kwargs override window defaults.
+                    win.open_plugins_dialog(
+                        catalog_entries=(cat_entry,),
+                        urlopen_fn=_override_urlopen,
+                    )
+                    self.assertEqual(captured_calls[-1]["catalog_entries"], (cat_entry,))
+                    self.assertIs(captured_calls[-1]["urlopen_fn"], _override_urlopen)
+
+                requested_urls: list[str] = []
+                release_payload = [
+                    {
+                        "tag_name": "v1.1.0",
+                        "draft": False,
+                        "prerelease": False,
+                        "assets": [
+                            {
+                                "name": "acme-catalog-demo-1.1.0.zip",
+                                "browser_download_url": (
+                                    "https://github.com/acme-org/nulz-catalog-demo/"
+                                    "releases/download/v1.1.0/acme-catalog-demo-1.1.0.zip"
+                                ),
+                                "size": 128,
+                            },
+                            {
+                                "name": "SHA256SUMS.txt",
+                                "browser_download_url": (
+                                    "https://github.com/acme-org/nulz-catalog-demo/"
+                                    "releases/download/v1.1.0/SHA256SUMS.txt"
+                                ),
+                                "size": 96,
+                            },
+                        ],
+                    }
+                ]
+
+                def _stub_urlopen(req: Any, timeout: float = 0.0) -> io.BytesIO:
+                    _ = timeout
+                    requested_urls.append(str(req.full_url))
+                    return io.BytesIO(json.dumps(release_payload).encode("utf-8"))
+
+                dlg = PluginManagerDialog(
+                    win.plugin_host,
+                    plugins_dir=plugins_dir,
+                    plugin_dirs=(plugins_dir,),
+                    catalog_entries=(cat_entry, default_entry),
+                    urlopen_fn=_stub_urlopen,
+                    parent=win,
+                )
+                try:
+                    expected_ids = {
+                        dlg: "dialog.plugins",
+                        dlg.tabs: "dialog.plugins.tabs",
+                        dlg.table: "dialog.plugins.table",
+                        dlg.details_box: "dialog.plugins.details",
+                        dlg.toggle_btn: "dialog.plugins.toggle_btn",
+                        dlg.check_updates_btn: "dialog.plugins.check_updates_btn",
+                        dlg.update_selected_btn: "dialog.plugins.update_selected_btn",
+                        dlg.update_all_btn: "dialog.plugins.update_all_btn",
+                        dlg.install_zip_btn: "dialog.plugins.install_zip_btn",
+                        dlg.install_dir_btn: "dialog.plugins.install_dir_btn",
+                        dlg.verify_btn: "dialog.plugins.verify_btn",
+                        dlg.remove_btn: "dialog.plugins.remove_btn",
+                        dlg.catalog_table: "dialog.plugins.catalog_table",
+                        dlg.catalog_details_box: "dialog.plugins.catalog_details",
+                        dlg.install_catalog_btn: "dialog.plugins.install_catalog_btn",
+                        dlg.progress_bar: "dialog.plugins.progress",
+                        dlg.status_label: "dialog.plugins.status",
+                        dlg.close_box: "dialog.plugins.close_box",
+                    }
+                    for widget, expected_id in expected_ids.items():
+                        self.assertEqual(widget.property(E2E_ID_PROPERTY), expected_id)
+
+                    # End-to-end check_plugin_updates uses the injected urlopen_fn.
+                    self.assertTrue(dlg.start_check_updates())
+                    _wait_until(lambda: (not dlg._busy) and dlg.update_all_btn.isEnabled())
+                    self.assertEqual(
+                        requested_urls,
+                        [
+                            "https://api.github.com/repos/acme-org/nulz-catalog-demo/releases?per_page=30"
+                        ],
+                    )
+                    self.assertIn("1.1.0", dlg.status_label.text())
+
+                    # install_from_catalog receives urlopen_fn.
+                    install_urlopen_seen: list[Any] = []
+
+                    def _capture_install(*_args: Any, **kwargs: Any) -> PluginInstallResult:
+                        install_urlopen_seen.append(kwargs.get("urlopen_fn"))
+                        raise RuntimeError("stop after capture")
+
+                    with (
+                        mock.patch(
+                            "nulz.qt_ui.dialogs.plugins_dialog.install_from_catalog",
+                            side_effect=_capture_install,
+                        ),
+                        mock.patch("nulz.qt_ui.dialogs.plugins_dialog.QMessageBox.warning"),
+                    ):
+                        self.assertTrue(dlg.start_catalog_install(default_entry))
+                        _wait_until(lambda: not dlg._busy)
+                    self.assertEqual(len(install_urlopen_seen), 1)
+                    self.assertIs(install_urlopen_seen[0], _stub_urlopen)
+
+                    # update_installed_plugin receives urlopen_fn.
+                    update_urlopen_seen: list[Any] = []
+
+                    def _capture_update(*_args: Any, **kwargs: Any) -> PluginInstallResult:
+                        update_urlopen_seen.append(kwargs.get("urlopen_fn"))
+                        raise RuntimeError("stop after capture")
+
+                    with (
+                        mock.patch(
+                            "nulz.qt_ui.dialogs.plugins_dialog.update_installed_plugin",
+                            side_effect=_capture_update,
+                        ),
+                        mock.patch("nulz.qt_ui.dialogs.plugins_dialog.QMessageBox.warning"),
+                    ):
+                        self.assertTrue(dlg.start_update_plugins(["acme.catalog_demo"]))
+                        _wait_until(lambda: not dlg._busy)
+                    self.assertEqual(len(update_urlopen_seen), 1)
+                    self.assertIs(update_urlopen_seen[0], _stub_urlopen)
+                finally:
+                    dlg.deleteLater()
+            finally:
+                win.shutdown()
+                win.deleteLater()
                 self.app.processEvents()
 
 

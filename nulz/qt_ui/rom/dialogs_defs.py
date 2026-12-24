@@ -11,7 +11,6 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QDialogButtonBox,
-    QFileDialog,
     QFormLayout,
     QHBoxLayout,
     QHeaderView,
@@ -25,6 +24,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from nulz.qt_ui.e2e import get_existing_directory, get_open_file_names, set_e2e_ids
 from nulz.qt_ui.theme import MONO_CSS
 from nulz.rom.def_manager import (
     DefinitionManager,
@@ -108,6 +108,19 @@ class DefinitionManagerDialog(QDialog):
         buttons.rejected.connect(self.reject)
         root.addWidget(buttons)
 
+        set_e2e_ids(
+            (
+                (self, "dialog.rom_defs"),
+                (self.table, "dialog.rom_defs.table"),
+                (self.add_file_btn, "dialog.rom_defs.add_file_btn"),
+                (self.add_folder_btn, "dialog.rom_defs.add_folder_btn"),
+                (self.add_default_btn, "dialog.rom_defs.add_default_btn"),
+                (self.move_up_btn, "dialog.rom_defs.move_up_btn"),
+                (self.move_down_btn, "dialog.rom_defs.move_down_btn"),
+                (self.remove_btn, "dialog.rom_defs.remove_btn"),
+                (self.summary_label, "dialog.rom_defs.summary"),
+            )
+        )
         self._reload_preview()
 
     def _build_sources_table(self) -> QTableWidget:
@@ -211,7 +224,7 @@ class DefinitionManagerDialog(QDialog):
         return ""
 
     def _prompt_add_files(self) -> None:
-        chosen, _ = QFileDialog.getOpenFileNames(
+        chosen, _ = get_open_file_names(
             self,
             "Add ROM Definition Files",
             self._start_dir(),
@@ -227,7 +240,7 @@ class DefinitionManagerDialog(QDialog):
         self.add_paths(chosen)
 
     def _prompt_add_folder(self) -> None:
-        chosen = QFileDialog.getExistingDirectory(
+        chosen = get_existing_directory(
             self,
             "Add ROM Definitions Folder",
             self._start_dir(),
@@ -460,6 +473,14 @@ class TablePropertiesDialog(QDialog):
         btns.accepted.connect(self.accept)
         root.addWidget(btns)
 
+        set_e2e_ids(
+            (
+                (self, "dialog.rom_table_props"),
+                (self.region_combo, "dialog.rom_table_props.region"),
+                (self.source_combo, "dialog.rom_table_props.source"),
+                (self.hex_view, "dialog.rom_table_props.hex_view"),
+            )
+        )
         self._rebuild_region_combo()
         self._refresh_hex()
 

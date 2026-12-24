@@ -8,8 +8,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QEvent, QPoint, Qt, Signal
-from PySide6.QtWidgets import QApplication, QFileDialog, QPushButton, QWidget
+from PySide6.QtWidgets import QApplication, QPushButton, QWidget
 
+from nulz.qt_ui.e2e import get_save_file_name
 from nulz.qt_ui.rom.help_popover import show_help_popover
 from nulz.qt_ui.rom.ui_helpers import (
     push_window_toast,
@@ -528,7 +529,7 @@ class _RomTableCanvasBase(QWidget):
         )
         default_name = f"{safe_stem}.csv"
         initial = str(Path(base_dir) / default_name) if base_dir else default_name
-        chosen, _ = QFileDialog.getSaveFileName(
+        chosen, _ = get_save_file_name(
             self,
             f"Export {tbl.name} as CSV",
             initial,

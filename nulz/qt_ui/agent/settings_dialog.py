@@ -14,7 +14,6 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QDialogButtonBox,
-    QFileDialog,
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
@@ -34,6 +33,7 @@ from nulz.agent.cli_discovery import (
     source_label,
 )
 from nulz.brand import MCP_DASHBOARD_SERVER_NAME
+from nulz.qt_ui.e2e import get_existing_directory, get_open_file_name, set_e2e_ids
 from nulz.qt_ui.theme import configure_form_layout
 from nulz.settings import (
     AGENT_ENGINES,
@@ -105,6 +105,26 @@ class AgentSettingsDialog(QDialog):
         root.addWidget(self._build_mcp_group(current))
         root.addWidget(self._build_button_box())
 
+        set_e2e_ids(
+            (
+                (self, "dialog.agent_settings"),
+                (self.engine_combo, "dialog.agent_settings.engine"),
+                (self.binary_edit, "dialog.agent_settings.binary"),
+                (self.detect_bin_btn, "dialog.agent_settings.detect_btn"),
+                (self.browse_bin_btn, "dialog.agent_settings.browse_btn"),
+                (self.model_combo, "dialog.agent_settings.model"),
+                (self.load_models_btn, "dialog.agent_settings.load_models_btn"),
+                (self.effort_combo, "dialog.agent_settings.effort"),
+                (self.mcp_scope_combo, "dialog.agent_settings.mcp_scope"),
+                (self.tool_policy_combo, "dialog.agent_settings.tool_policy"),
+                (self.rom_policy_combo, "dialog.agent_settings.rom_policy"),
+                (self.mcp_auto_start_check, "dialog.agent_settings.mcp_auto_start"),
+                (self.mcp_port_spin, "dialog.agent_settings.mcp_port"),
+                (self.repo_root_edit, "dialog.agent_settings.repo_root"),
+                (self.cancel_btn, "dialog.agent_settings.cancel_btn"),
+                (self.save_btn, "dialog.agent_settings.save_btn"),
+            )
+        )
         has_engine = bool(current.engine)
         self.binary_edit.setEnabled(has_engine)
         self.browse_bin_btn.setEnabled(has_engine)
@@ -463,7 +483,7 @@ class AgentSettingsDialog(QDialog):
         self.trigger_binary_probe(force_refresh=False)
 
     def _browse_binary(self) -> None:
-        chosen, _ = QFileDialog.getOpenFileName(
+        chosen, _ = get_open_file_name(
             self, "Select CLI Binary", self.binary_edit.text().strip() or ""
         )
         if chosen:
@@ -523,7 +543,7 @@ class AgentSettingsDialog(QDialog):
             )
 
     def _browse_repo_root(self) -> None:
-        chosen = QFileDialog.getExistingDirectory(
+        chosen = get_existing_directory(
             self, "Select Repository Root", self.repo_root_edit.text().strip() or ""
         )
         if chosen:

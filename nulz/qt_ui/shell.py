@@ -31,6 +31,7 @@ from nulz.qt_ui._shell_updates import (
     _ShellUpdatesMixin,
 )
 from nulz.qt_ui._shell_workspace import _ShellWorkspaceMixin
+from nulz.qt_ui.e2e import set_e2e_id
 from nulz.qt_ui.grid import WidgetFactoryRegistry
 from nulz.qt_ui.icons import render_app_icon
 from nulz.qt_ui.notifications import DesktopNotifier
@@ -39,13 +40,14 @@ from nulz.qt_ui.widgets import register_telemetry_widgets
 from nulz.updater import UpdateCheckResult, UpdateClient
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
 
     from PySide6.QtGui import QAction, QCloseEvent, QResizeEvent, QShowEvent
     from PySide6.QtWidgets import QToolBar
 
     from nulz.cli import LaunchDashboard
     from nulz.extensions import DockRegistry, MenuRegistry, WidgetRegistry
+    from nulz.plugins.catalog import CatalogEntry
     from nulz.qt_ui.agent.plugin import AgentWorkbenchPlugin
     from nulz.qt_ui.dialogs import SettingsDialog, UpdateDialog
     from nulz.qt_ui.dialogs.flash_dialog import FlashDialog
@@ -93,6 +95,7 @@ class DashboardMainWindow(
     ) -> None:
         super().__init__(parent)
         ensure_fusion_style()
+        set_e2e_id(self, "shell.window")
         self.plan = plan
         self.closed = False
         self._bitrate: int = int(plan.bitrate)
@@ -135,6 +138,7 @@ class DashboardMainWindow(
 
         self._build_ui()
         self._build_menubar()
+        set_e2e_id(self.menuBar(), "menu.bar")
         self.plugin_host.load_ui(self)
         self.mount_plugin_ui_contributions()
         self._install_shortcuts()
@@ -398,6 +402,8 @@ class DashboardMainWindow(
         self._update_bridge.update_found.connect(self._on_background_update_found)
         self._update_bridge.check_finished.connect(self._on_background_check_finished)
         self._update_client_factory: Callable[[], UpdateClient] = UpdateClient
+        self._plugin_catalog_entries: Sequence[CatalogEntry] | None = None
+        self._plugin_urlopen_fn: Callable[..., Any] | None = None
 
     def _start_timers_and_source(self) -> None:
         self._pump_timer = QTimer(self)
