@@ -21,6 +21,7 @@ from nulz.workspace import SessionPreset, Workspace
 
 if TYPE_CHECKING:
     from nulz.qt_ui.shell import DashboardMainWindow
+    from nulz.rom.engine import RomSession
 
 
 def workspace_content_snapshot(workspace: Workspace) -> dict[str, object]:
@@ -29,6 +30,16 @@ def workspace_content_snapshot(workspace: Workspace) -> dict[str, object]:
     doc.pop("active", None)
     doc.pop("active_tab_id", None)
     return doc
+
+
+def _compare_rom_title_name(sess: RomSession) -> str:
+    if sess.compare_path is not None:
+        return sess.compare_path.name
+    if sess.compare_session is not None:
+        if sess.compare_session.source_path is not None:
+            return sess.compare_session.source_path.name
+        return sess.compare_session.definition.rom_id.xmlid
+    return (sess.compare_label or "").strip()
 
 
 _CONN_ERROR_TOAST_KEY = "connection_error"
@@ -78,13 +89,46 @@ class _ShellSessionsMixin:
         """Return True when tabs, widgets, virtuals, or colors differ from saved baseline."""
         return workspace_content_snapshot(self._workspace) != self._saved_workspace_snapshot
 
+    def _active_rom_title_segment(self: DashboardMainWindow) -> str:
+        rom_plugin = self.rom_plugin
+        if rom_plugin is None:
+            return ""
+        sess = rom_plugin.session
+        if sess is None:
+            return ""
+        entry = rom_plugin.session_manager.active_entry
+        if sess.source_path is not None:
+            rom_name = sess.source_path.name
+        elif entry is not None and entry.label:
+            rom_name = entry.label
+        else:
+            rom_name = sess.definition.rom_id.xmlid
+        if sess.is_dirty:
+            rom_name = f"{rom_name}*"
+        if sess.has_compare:
+            cmp_name = _compare_rom_title_name(sess)
+            if cmp_name:
+                return f"{rom_name} (vs {cmp_name})"
+        return rom_name
+
     def _refresh_window_title(self: DashboardMainWindow) -> None:
-        base = f"{PRODUCT_NAME} v{__version__}"
-        if self._active_preset_name:
-            base = f"{base} \u00b7 {self._active_preset_name}"
-        if self.is_workspace_dirty():
-            base = f"{base} *"
-        self.setWindowTitle(base)
+        parts: list[str] = []
+        rom_part = self._active_rom_title_segment()
+        if rom_part:
+            parts.append(rom_part)
+        ws_dirty = self.is_workspace_dirty()
+        session_name = self._active_preset_name.strip()
+        if session_name:
+            parts.append(f"{session_name}*" if ws_dirty else session_name)
+        app_part = f"{PRODUCT_NAME} v{__version__}"
+        if ws_dirty and not session_name:
+            app_part = f"{app_part} *"
+        parts.append(app_part)
+        self.setWindowTitle(" \u00b7 ".join(parts))
+
+    def refresh_window_title(self: DashboardMainWindow) -> None:
+        """Recompute the main window title from active ROM, compare ROM, and session state."""
+        self._refresh_window_title()
 
     def _set_active_session_baseline(
         self: DashboardMainWindow,
