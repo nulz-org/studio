@@ -24,7 +24,6 @@ from nulz.qt_ui.card_base import (
     GRID_MAX_ROW_H,
     GRID_MIN_COLS,
     GRID_MIN_ROW_H,
-    GRID_MIN_WIDTH_PX,
     GRID_PAD_X,
     GRID_PAD_Y,
     WidgetCardBase,
@@ -93,6 +92,8 @@ class WorkspaceGridCanvas(QWidget):
         self._resize_edge: str = "br"
         self._swap_target_id: str | None = None
         self._last_pointer_global: QPoint | None = None
+        self._relayouting: bool = False
+        self._pending_relayout: bool = False
 
         self._autoscroll_timer = QTimer(self)
         self._autoscroll_timer.setInterval(30)
@@ -115,8 +116,9 @@ class WorkspaceGridCanvas(QWidget):
 
     def _cell_w(self) -> float:
         vp_w = max(0, self._scroll_area.viewport().width() - 2 * GRID_PAD_X)
-        base_w = max(float(vp_w), float(GRID_MIN_WIDTH_PX))
-        return base_w / float(GRID_MIN_COLS)
+        if vp_w <= 0:
+            return 1.0
+        return float(vp_w) / float(GRID_MIN_COLS)
 
     def _row_h(self) -> float:
         vp_h = max(0, self._scroll_area.viewport().height() - 2 * GRID_PAD_Y)
@@ -305,7 +307,7 @@ class WorkspaceGridCanvas(QWidget):
             self.select_widget(None)
         super().mousePressEvent(event)
 
-    def _relayout_cards(self) -> None:
+    def _apply_relayout_pass(self) -> None:
         cw = self._cell_w()
         rh = self._row_h()
         max_bottom = 0
@@ -326,16 +328,51 @@ class WorkspaceGridCanvas(QWidget):
                 card.setGeometry(px_rect)
             max_bottom = max(max_bottom, rect.bottom)
             max_right = max(max_right, rect.right)
+        needs_hscroll = max_right > GRID_MIN_COLS
+        desired_hpolicy = (
+            Qt.ScrollBarPolicy.ScrollBarAsNeeded
+            if needs_hscroll
+            else Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        if self._scroll_area.horizontalScrollBarPolicy() != desired_hpolicy:
+            self._scroll_area.setHorizontalScrollBarPolicy(desired_hpolicy)
         vp = self._scroll_area.viewport()
-        content_w = 2 * GRID_PAD_X + round(max_right * cw)
+        vp_w = max(0, vp.width())
+        vp_h = max(0, vp.height())
+        if needs_hscroll:
+            content_w = 2 * GRID_PAD_X + round(max_right * cw)
+            width = max(vp_w, content_w)
+        else:
+            width = vp_w
         # Always keep 300px of vertical overscroll room below the lowest widget.
         overscroll_y = 300 if self._widgets else 0
         content_h = 2 * GRID_PAD_Y + round(max_bottom * rh) + overscroll_y
-        width = max(vp.width(), content_w)
-        height = max(vp.height(), content_h)
+        height = max(vp_h, content_h)
         self.setMinimumSize(width, height)
         self.resize(width, height)
         self.update()
+
+    def _consume_pending_relayout(self) -> bool:
+        pending = self._pending_relayout
+        self._pending_relayout = False
+        return pending
+
+    def _relayout_cards(self) -> None:
+        if self._relayouting:
+            self._pending_relayout = True
+            return
+        self._relayouting = True
+        try:
+            for _ in range(3):
+                self._pending_relayout = False
+                prev_vp_w = self._scroll_area.viewport().width()
+                self._apply_relayout_pass()
+                cur_vp_w = self._scroll_area.viewport().width()
+                if not self._consume_pending_relayout() and cur_vp_w == prev_vp_w:
+                    break
+        finally:
+            self._relayouting = False
+            self._pending_relayout = False
 
     def _set_swap_target(self, target_id: str | None) -> None:
         if target_id == self._swap_target_id:

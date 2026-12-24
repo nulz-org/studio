@@ -98,6 +98,7 @@ class WorkspaceArea(QWidget):
         self.canvas.setObjectName("WorkspaceCanvas")
         self._scroll_area.setWidget(self.canvas)
         self._scroll_area.viewport().installEventFilter(self)
+        self._scroll_area.verticalScrollBar().installEventFilter(self)
         self._layout.addWidget(self._scroll_area, 1)
 
         self.empty_tab_banner = self._build_empty_tab_banner()
@@ -190,10 +191,11 @@ class WorkspaceArea(QWidget):
             self.empty_tab_banner.hide()
             return
         vp = self._scroll_area.viewport()
-        vw = max(self.empty_tab_banner.width() + 24, vp.width())
+        vw = vp.width()
         vh = max(self.empty_tab_banner.height() + 24, vp.height())
         if self.canvas.height() < vh:
-            self.canvas.setFixedHeight(vh)
+            self.canvas.setMinimumHeight(vh)
+            self.canvas.resize(self.canvas.width(), vh)
         x = max(12, (vw - self.empty_tab_banner.width()) // 2)
         y = max(24, (vh - self.empty_tab_banner.height()) // 2)
         self.empty_tab_banner.move(x, y)
@@ -201,7 +203,10 @@ class WorkspaceArea(QWidget):
         self.empty_tab_banner.raise_()
 
     def eventFilter(self, obj: QObject, event: QEvent) -> bool:
-        if obj is self._scroll_area.viewport() and event.type() == QEvent.Type.Resize:
+        if (obj is self._scroll_area.viewport() and event.type() == QEvent.Type.Resize) or (
+            obj is self._scroll_area.verticalScrollBar()
+            and event.type() in (QEvent.Type.Show, QEvent.Type.Hide)
+        ):
             self.canvas.set_viewport_width(self._scroll_area.viewport().width())
             self._position_empty_tab_banner()
         return super().eventFilter(obj, event)
