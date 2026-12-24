@@ -83,12 +83,14 @@ from nulz.qt_ui.dialogs._flash_dialog_ops import (
 )
 from nulz.qt_ui.dialogs._flash_dialog_ui import (
     build_flash_dialog_ui,
+    canonical_transport_options,
     handle_progress,
     log_compare_report,
     refresh_connection_summary,
     refresh_ecu_status_badges,
     refresh_kline_baud_controls,
     refresh_target_display,
+    reset_ecu_session_state,
     set_badge,
     sync_flash_controls,
     update_vbat_badge,
@@ -242,6 +244,7 @@ class FlashDialog(FlashDialogFields, QDialog):
             self._transport_provider.lower(),
             self._transport_interface.lower(),
             self._channel,
+            canonical_transport_options(self._transport_options),
         )
         self._transport_provider = provider_id.strip()
         self._transport_interface = interface.strip()
@@ -255,12 +258,10 @@ class FlashDialog(FlashDialogFields, QDialog):
             self._transport_provider.lower(),
             self._transport_interface.lower(),
             self._channel,
+            canonical_transport_options(self._transport_options),
         )
-        if new_conn != prev_conn and (
-            self._last_identity is not None or self._last_voltage is not None
-        ):
-            self._last_voltage = None
-            self._refresh_ecu_status_badges(None, None)
+        if new_conn != prev_conn:
+            reset_ecu_session_state(self)
         self._refresh_bus_conflict_banner()
         self._refresh_connection_summary()
         self._run_local_image_audit()
@@ -357,8 +358,7 @@ class FlashDialog(FlashDialogFields, QDialog):
         prov = self.selected_provider()
         new_pid = prov.provider_id.strip().lower() if prov is not None else ""
         if self._active_provider_id and new_pid != self._active_provider_id:
-            self._last_voltage = None
-            self._refresh_ecu_status_badges(None, None)
+            reset_ecu_session_state(self)
         self._active_provider_id = new_pid
         self._refresh_kline_baud_controls(prov)
         self._refresh_bus_conflict_banner()

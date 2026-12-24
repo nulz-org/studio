@@ -94,12 +94,15 @@ def _can_connection_status(bridge: WorkbenchBridge) -> dict[str, Any]:
     iface = getattr(ctrl, "transport_interface", None)
     hw_listen_only: bool | None = None
     if isinstance(prov_id, str) and prov_id.strip():
+        norm_prov = prov_id.strip().lower()
+        norm_iface = iface.strip().lower() if isinstance(iface, str) else ""
+        eff_iface = "can" if (norm_prov in {"sm2", "j2534"} and norm_iface == "iso15765") else iface
         try:
-            prov = ctrl.transport_registry.get(prov_id.strip().lower())
+            prov = ctrl.transport_registry.get(norm_prov)
         except KeyError:
             hw_listen_only = None
         else:
-            hw_listen_only = bool(prov.supports_hardware_listen_only(iface))
+            hw_listen_only = bool(prov.supports_hardware_listen_only(eff_iface))
     return {
         "action": "status",
         "connected": bool(ctrl.source_is_active()),

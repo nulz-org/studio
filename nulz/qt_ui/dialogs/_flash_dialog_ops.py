@@ -444,10 +444,11 @@ def _apply_preflight_outcome(dlg: FlashDialog, outcome: FlashSessionOutcome) -> 
     pf = outcome.preflight
     live_vbat = dlg._op_live_vbat  # noqa: SLF001
     if pf is not None:
-        if pf.ecu_identity is not None or pf.battery_voltage is not None or live_vbat is not None:
-            eff_v = live_vbat if live_vbat is not None else pf.battery_voltage
-            dlg._refresh_ecu_status_badges(pf.ecu_identity, eff_v)  # noqa: SLF001
-            dlg._run_local_image_audit()  # noqa: SLF001
+        eff_v = live_vbat if live_vbat is not None else pf.battery_voltage
+        if eff_v is None and (pf.ecu_identity is None or pf.ecu_identity.battery_voltage is None):
+            dlg._last_voltage = None  # noqa: SLF001
+        dlg._refresh_ecu_status_badges(pf.ecu_identity, eff_v)  # noqa: SLF001
+        dlg._run_local_image_audit()  # noqa: SLF001
         for chk in pf.checks:
             if chk.code == "rom_supersession":
                 status_tag = "OK" if chk.passed else "BLOCKED"

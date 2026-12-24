@@ -29,6 +29,7 @@ from nulz.flashing.helpers import (
     _probe_live_vbat,
     _read_provider_ecu_identity,
     _resolve_error_ecu_identity,
+    _resolve_final_ecu_identity,
     _resolve_supersession_for_target,
     _sha256_hex,
     _total_blocks_for_image,
@@ -228,13 +229,14 @@ class FlashStateMachine:
             write_mode=write_mode,
         )
 
-    def _read_rom_unlocked(
+    def _read_rom_unlocked(  # noqa: PLR0913
         self,
         provider: FlashProvider,
         connection: Any,  # noqa: ANN401
         *,
         output_path: Path | str | None,
         on_progress: Callable[[FlashProgress], None] | None,
+        prior_id: FlashEcuIdentity | None,
         ident_box: list[FlashEcuIdentity | None],
     ) -> FlashSessionOutcome:
         caps = provider_capabilities(provider)
@@ -255,7 +257,7 @@ class FlashStateMachine:
         def _prog(done: int, total: int) -> None:
             self._check_cancelled()
             blk_idx, blk_total = _compute_block_progress(done, total, None, caps)
-            prog_id = _poll_provider_ecu_identity(provider, ident_box, emitted_ident)
+            prog_id = _poll_provider_ecu_identity(provider, prior_id, ident_box, emitted_ident)
             self._set_state(
                 "reading",
                 on_progress=on_progress,
@@ -275,7 +277,7 @@ class FlashStateMachine:
         self._check_cancelled()
         if not data:
             raise RuntimeError("ECU returned empty ROM image")
-        final_id = _read_provider_ecu_identity(provider) or ident_box[0]
+        final_id = _resolve_final_ecu_identity(provider, prior_id, ident_box)
         ident_box[0] = final_id
         digest = _sha256_hex(data)
         saved_path: Path | None = None
@@ -338,6 +340,7 @@ class FlashStateMachine:
                 connection,
                 output_path=output_path,
                 on_progress=on_progress,
+                prior_id=prior_id,
                 ident_box=ident_box,
             )
         except FlashAbortedError as exc:
@@ -356,13 +359,14 @@ class FlashStateMachine:
             self._ensure_terminal_state()
             self._op_lock.release()
 
-    def _verify_rom_unlocked(
+    def _verify_rom_unlocked(  # noqa: PLR0913
         self,
         provider: FlashProvider,
         connection: Any,  # noqa: ANN401
         image: bytes | bytearray,
         *,
         on_progress: Callable[[FlashProgress], None] | None,
+        prior_id: FlashEcuIdentity | None,
         ident_box: list[FlashEcuIdentity | None],
     ) -> FlashSessionOutcome:
         caps = provider_capabilities(provider)
@@ -394,7 +398,7 @@ class FlashStateMachine:
         def _ver_prog(done: int, total: int) -> None:
             self._check_cancelled()
             blk_idx, blk_total = _compute_block_progress(done, total, None, caps)
-            prog_id = _poll_provider_ecu_identity(provider, ident_box, emitted_ident)
+            prog_id = _poll_provider_ecu_identity(provider, prior_id, ident_box, emitted_ident)
             self._set_state(
                 "verifying",
                 on_progress=on_progress,
@@ -412,7 +416,7 @@ class FlashStateMachine:
 
         res: FlashResult = _call_verify_rom(provider, connection, img, _ver_prog)
         self._check_cancelled()
-        final_id = _read_provider_ecu_identity(provider) or ident_box[0]
+        final_id = _resolve_final_ecu_identity(provider, prior_id, ident_box)
         ident_box[0] = final_id
         digest = res.sha256 or _sha256_hex(img)
         if res.ok:
@@ -474,7 +478,12 @@ class FlashStateMachine:
         ident_box: list[FlashEcuIdentity | None] = [None]
         try:
             return self._verify_rom_unlocked(
-                provider, connection, image, on_progress=on_progress, ident_box=ident_box
+                provider,
+                connection,
+                image,
+                on_progress=on_progress,
+                prior_id=prior_id,
+                ident_box=ident_box,
             )
         except FlashAbortedError as exc:
             err_id = _resolve_error_ecu_identity(provider, prior_id, ident_box)
@@ -500,6 +509,7 @@ class FlashStateMachine:
         *,
         block_size: int | None,
         on_progress: Callable[[FlashProgress], None] | None,
+        prior_id: FlashEcuIdentity | None,
         ident_box: list[FlashEcuIdentity | None],
     ) -> FlashSessionOutcome:
         img = bytes(image)
@@ -534,7 +544,7 @@ class FlashStateMachine:
         def _prog(done: int, total: int) -> None:
             self._check_cancelled()
             blk_idx, blk_total = _compute_block_progress(done, total, None, prog_caps)
-            prog_id = _poll_provider_ecu_identity(provider, ident_box, emitted_ident)
+            prog_id = _poll_provider_ecu_identity(provider, prior_id, ident_box, emitted_ident)
             self._set_state(
                 "verifying",
                 on_progress=on_progress,
@@ -554,7 +564,7 @@ class FlashStateMachine:
         self._check_cancelled()
         if not ecu_bytes:
             raise RuntimeError("ECU returned empty ROM image during compare")
-        final_id = _read_provider_ecu_identity(provider) or ident_box[0]
+        final_id = _resolve_final_ecu_identity(provider, prior_id, ident_box)
         ident_box[0] = final_id
         report = compare_rom_images(
             ecu_bytes,
@@ -624,6 +634,7 @@ class FlashStateMachine:
                 image,
                 block_size=block_size,
                 on_progress=on_progress,
+                prior_id=prior_id,
                 ident_box=ident_box,
             )
         except FlashAbortedError as exc:

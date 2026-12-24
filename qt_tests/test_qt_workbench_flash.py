@@ -667,7 +667,7 @@ class QtWorkbenchFlashTest(unittest.TestCase):
                     self.assertIn("10.75 V", dlg_keep.ecu_vbat_badge.text())
                     self.assertIn("#F87171", dlg_keep.ecu_vbat_badge.styleSheet())
 
-                    # Failed preflight identify (pf.ecu_identity=None) clears stale _last_identity.
+                    # Failed preflight with empty identity AND empty VBAT clears both stale badges.
                     dlg_keep._op_live_vbat = None
                     _apply_preflight_outcome(
                         dlg_keep,
@@ -680,30 +680,62 @@ class QtWorkbenchFlashTest(unittest.TestCase):
                                 operation="write",
                                 checks=(),
                                 ecu_identity=None,
-                                battery_voltage=12.2,
+                                battery_voltage=None,
                             ),
                         ),
                     )
                     self.assertIsNone(dlg_keep._last_identity)
+                    self.assertIsNone(dlg_keep._last_voltage)
                     self.assertEqual(dlg_keep.ecu_id_badge.text(), "ECU: Not probed")
+                    self.assertEqual(dlg_keep.ecu_vbat_badge.text(), "VBAT: --")
 
-                    # Switching provider or changing adapter channel clears previous ECU identity.
-                    self.assertTrue(dlg_keep.start_identify())
-                    self.assertIsNotNone(dlg_keep.wait_for_operation())
-                    self.assertIn("SYN01", dlg_keep.ecu_id_badge.text())
+                    # Switching provider clears identity, VBAT, and ECU-derived ROM baselines.
+                    self.assertTrue(dlg_keep.run_read().ok)
+                    self.assertIsNotNone(dlg_keep._ecu_baseline_bytes)
+                    self.assertIsNotNone(dlg_keep._last_read_bytes)
+                    self.assertIs(dlg_keep._reference_image, dlg_keep._ecu_baseline_bytes)
                     self.assertTrue(dlg_keep.select_provider("sim.two"))
                     self.assertIsNone(dlg_keep._last_identity)
+                    self.assertIsNone(dlg_keep._last_voltage)
+                    self.assertIsNone(dlg_keep._ecu_baseline_bytes)
+                    self.assertIsNone(dlg_keep._last_read_bytes)
+                    self.assertIsNone(dlg_keep._last_read_path)
+                    self.assertIsNone(dlg_keep._reference_image)
                     self.assertEqual(dlg_keep.ecu_id_badge.text(), "ECU: Not probed")
 
+                    # Changing channel or transport_options clears ECU state even if badges empty,
+                    # while preserving an independent local editor _reference_image.
                     self.assertTrue(dlg_keep.run_read().ok)
                     self.assertIn("SYN02", dlg_keep.ecu_id_badge.text())
                     dlg_keep.sync_connection_settings(
                         provider_id="gs_usb",
                         interface="can",
                         channel="128:9",
+                        transport_options={"bus": 1, "address": 3},
                     )
                     self.assertIsNone(dlg_keep._last_identity)
-                    self.assertEqual(dlg_keep.ecu_id_badge.text(), "ECU: Not probed")
+                    self.assertIsNone(dlg_keep._ecu_baseline_bytes)
+                    self.assertIsNone(dlg_keep._last_read_bytes)
+                    self.assertIsNone(dlg_keep._reference_image)
+
+                    local_ref_buf = bytearray(rom_img)
+                    local_ref_buf[0] ^= 0xFF
+                    local_ref = bytes(local_ref_buf)
+                    ecu_read = bytes(rom_img)
+                    dlg_keep._reference_image = local_ref
+                    dlg_keep._ecu_baseline_bytes = ecu_read
+                    dlg_keep._last_read_bytes = ecu_read
+                    dlg_keep._last_read_path = Path("ecu_read.bin")
+                    dlg_keep.sync_connection_settings(
+                        provider_id="gs_usb",
+                        interface="can",
+                        channel="128:9",
+                        transport_options={"bus": 1, "address": 4},
+                    )
+                    self.assertIsNone(dlg_keep._ecu_baseline_bytes)
+                    self.assertIsNone(dlg_keep._last_read_bytes)
+                    self.assertIsNone(dlg_keep._last_read_path)
+                    self.assertIs(dlg_keep._reference_image, local_ref)
                 finally:
                     dlg_keep.cleanup_signals()
                     dlg_keep.deleteLater()

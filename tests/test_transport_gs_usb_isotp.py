@@ -734,6 +734,12 @@ def test_legacy_python_can_gs_usb_migration_and_validation() -> None:
         ctrl.transport_provider = "j2534"
         ctrl.transport_interface = "can"
         assert _can_connection_status(bridge)["hardware_listen_only"] is False
+        ctrl.transport_provider = "sm2"
+        ctrl.transport_interface = "iso15765"
+        assert _can_connection_status(bridge)["hardware_listen_only"] is True
+        ctrl.transport_provider = "j2534"
+        ctrl.transport_interface = "iso15765"
+        assert _can_connection_status(bridge)["hardware_listen_only"] is False
     finally:
         bridge.close()
 
