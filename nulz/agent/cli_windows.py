@@ -12,7 +12,6 @@ from nulz.agent.cli_platform import (
     _GENERIC_APP_PATH_NAMES,
     ResolvedBinary,
     WindowsRegistryHint,
-    WindowsRegistryReader,
     WindowsWhereRunner,
     _clean_windows_registry_path,
     _env_get,
@@ -74,28 +73,53 @@ def _package_roots(family: str) -> list[Path]:
     return roots
 
 
-def resolve_desktop_helper(engine: str, env: Mapping[str, str]) -> ResolvedBinary | None:
+def _user_installed_helper(engine: str, local: Path) -> Path | None:
+    if engine == "claude":
+        # MSIX redirects the desktop app's roaming data into its per-user cache.
+        versions = local / "Packages/Claude_pzs8sxrjxfjjc/LocalCache/Roaming/Claude/claude-code"
+        for version in _safe_sorted_subdirs(versions):
+            if all(part.isdecimal() for part in version.name.split(".")) and _safe_is_file(
+                version / "claude.exe"
+            ):
+                return version / "claude.exe"
+    return None
+
+
+def resolve_desktop_helper(
+    engine: str, env: Mapping[str, str], registry_roots: Sequence[Path]
+) -> ResolvedBinary | None:
     """Check exact helper paths only after standalone CLI discovery has failed."""
+    local = _env_get(env, "LOCALAPPDATA", platform="win32")
+    local_root = Path(local) if local and Path(local).is_absolute() else None
+    user_helper = _user_installed_helper(engine, local_root) if local_root else None
+    if user_helper is not None:
+        return ResolvedBinary(path=str(user_helper), source="windows_known_dir")
     spec = _DESKTOP_HELPERS.get(engine)
     if spec is None:
         return None
     family, apps, relative = spec
-    local = _env_get(env, "LOCALAPPDATA", platform="win32")
+    registered = _installed_helper(registry_roots, relative)
+    if registered is not None:
+        return ResolvedBinary(path=str(registered), source="windows_registry")
     program_files = _env_get(env, "ProgramFiles", platform="win32")
-    roots = [Path(local) / "Programs"] if local else []
+    roots = [local_root / "Programs"] if local_root else []
     if program_files:
         roots.append(Path(program_files))
-    for root in roots:
-        if not root.is_absolute():
-            continue
-        for app in apps:
-            for subpath in (Path(relative), Path("app") / relative):
-                candidate = root / app / subpath
-                if _safe_is_file(candidate):
-                    return ResolvedBinary(path=str(candidate), source="windows_known_dir")
+    candidate = _installed_helper([root / app for root in roots for app in apps], relative)
+    if candidate is not None:
+        return ResolvedBinary(path=str(candidate), source="windows_known_dir")
     for root in _package_roots(family):
         if root.is_absolute() and _safe_is_file(root / "app" / relative):
             return ResolvedBinary(path=str(root / "app" / relative), source="windows_package")
+    return None
+
+
+def _installed_helper(roots: Sequence[Path], relative: str) -> Path | None:
+    for root in roots:
+        if root.is_absolute():
+            for path in (root / relative, root / "app" / relative):
+                if _safe_is_file(path):
+                    return path
     return None
 
 
@@ -258,18 +282,14 @@ def _expand_registry_dirs(
     return nested_dirs, root_dirs
 
 
-def _resolve_windows_registry(
-    engine: str,
-    names: tuple[str, ...],
-    env: Mapping[str, str],
-    *,
-    registry_reader: WindowsRegistryReader | None = None,
-) -> str | None:
-    reader = _default_windows_registry_reader if registry_reader is None else registry_reader
-    hint = reader(engine, names)
+def resolve_registry_cli(
+    engine: str, names: tuple[str, ...], env: Mapping[str, str], hint: WindowsRegistryHint
+) -> tuple[str | None, list[Path]]:
+    """Return a standalone CLI and retain install roots for the desktop fallback."""
     pathext = _windows_pathext(env)
     exact_names = set(names)
 
+    dirs = list(hint.dirs)
     for raw_file in hint.files:
         cleaned = _expand_windows_vars(_clean_windows_registry_path(raw_file), env)
         if not cleaned:
@@ -277,23 +297,24 @@ def _resolve_windows_registry(
         cand = Path(cleaned)
         if not cand.is_absolute():
             continue
+        if _safe_is_file(cand.parent / "resources/app.asar"):
+            # App Paths may register the Electron GUI under the lowercase CLI name.
+            dirs.append(str(cand.parent))
+            continue
         if cand.stem in exact_names or cand.name in exact_names:
             matched = _match_windows_file(cand, pathext, exact_case=True)
             if matched is not None:
-                return str(matched)
+                return str(matched), []
 
-    nested_dirs, root_dirs = _expand_registry_dirs(hint.dirs, env)
-    found_nested = _search_dirs_windows(nested_dirs, names, pathext)
-    if found_nested is not None and found_nested:
-        return found_nested
-    spec = _DESKTOP_HELPERS.get(engine)
-    if spec is not None:
-        _, _, relative = spec
-        for root in root_dirs:
-            helper = root / "app" / relative
-            if _safe_is_file(helper):
-                return str(helper)
-    return _search_dirs_windows(root_dirs, names, pathext, exact_case=True)
+    nested_dirs, root_dirs = _expand_registry_dirs(tuple(dirs), env)
+    if engine in _DESKTOP_HELPERS:
+        # A registry entry must not promote the bundled helper over a standalone CLI.
+        nested_dirs = [d for d in nested_dirs if d.name.lower() != "resources"]
+    found = _search_dirs_windows(nested_dirs, names, pathext)
+    if found is None:
+        cli_roots = [root for root in root_dirs if not _safe_is_file(root / "resources/app.asar")]
+        found = _search_dirs_windows(cli_roots, names, pathext, exact_case=True)
+    return found, root_dirs
 
 
 def _resolve_windows_where(

@@ -61,9 +61,7 @@ from nulz.agent.cli_platform import (
 from nulz.agent.cli_windows import (
     _default_windows_registry_reader,
     resolve_desktop_helper,
-)
-from nulz.agent.cli_windows import (
-    _resolve_windows_registry as _resolve_windows_registry_impl,
+    resolve_registry_cli,
 )
 from nulz.agent.cli_windows import _resolve_windows_where as _resolve_windows_where_impl
 
@@ -123,22 +121,6 @@ def _run_windows_where(name: str, env: Mapping[str, str]) -> Sequence[str]:
     if proc.returncode != 0 or not proc.stdout:
         return ()
     return tuple(str(line).strip() for line in proc.stdout.splitlines() if str(line).strip())
-
-
-def _resolve_windows_registry(
-    engine: str,
-    names: tuple[str, ...],
-    env: Mapping[str, str],
-    *,
-    registry_reader: WindowsRegistryReader | None = None,
-) -> str | None:
-    reader = _default_windows_registry_reader if registry_reader is None else registry_reader
-    return _resolve_windows_registry_impl(
-        engine,
-        names,
-        env,
-        registry_reader=reader,
-    )
 
 
 def _resolve_windows_where(
@@ -397,9 +379,8 @@ def _resolve_windows_native(  # noqa: PLR0913
     if found_where is not None:
         return ResolvedBinary(path=found_where, source="windows_where")
 
-    found_reg = _resolve_windows_registry(
-        engine, names, source_env, registry_reader=registry_reader
-    )
+    reader = _default_windows_registry_reader if registry_reader is None else registry_reader
+    found_reg, roots = resolve_registry_cli(engine, names, source_env, reader(engine, names))
     if found_reg is not None:
         return ResolvedBinary(path=found_reg, source="windows_registry")
 
@@ -408,14 +389,14 @@ def _resolve_windows_native(  # noqa: PLR0913
         return ResolvedBinary(path=found_apps, source="windows_apps")
 
     for candidate_path in _windows_engine_candidates(engine, source_env):
-        matched = _match_windows_file(candidate_path, pathext)
-        if matched is not None:
-            return ResolvedBinary(path=str(matched), source="windows_known_dir")
+        # These are complete filenames. PATHEXT applies only to bare commands.
+        if candidate_path.is_absolute() and _safe_is_file(candidate_path):
+            return ResolvedBinary(path=str(candidate_path), source="windows_known_dir")
 
     found_known = _search_dirs_windows(_windows_known_bin_dirs(source_env), names, pathext)
     if found_known is not None:
         return ResolvedBinary(path=found_known, source="windows_known_dir")
-    return resolve_desktop_helper(engine, source_env)
+    return resolve_desktop_helper(engine, source_env, roots)
 
 
 def _resolve_macos_native(  # noqa: PLR0913

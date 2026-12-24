@@ -132,3 +132,116 @@ def test_windows_registry_does_not_expand_generic_agent(tmp_path):
         where_runner=lambda *_: (),
     )
     assert result is None
+
+
+def _windows_lookup(engine, home):
+    return cli_discovery.resolve_engine_binary_info(
+        engine,
+        platform="win32",
+        env={
+            "USERPROFILE": str(home),
+            "LOCALAPPDATA": str(home / "Local"),
+            "APPDATA": str(home / "Roaming"),
+        },
+        registry_reader=lambda *_: cli_discovery.WindowsRegistryHint(),
+        where_runner=lambda *_: (),
+    )
+
+
+def test_claude_msix_versioned_cli_only(tmp_path):
+    package = tmp_path / "Local/Packages/Claude_pzs8sxrjxfjjc"
+    versions = package / "LocalCache/Roaming/Claude/claude-code"
+    _helper(package / "app/claude.exe")
+    _helper(versions / "staging/claude.exe")
+    assert _windows_lookup("claude", tmp_path) is None
+    _helper(versions / "2.1.9/claude.exe")
+    latest = _helper(versions / "2.1.10/claude.exe")
+    (versions / "2.1.11").mkdir()
+    assert _windows_lookup("claude", tmp_path) == cli_discovery.ResolvedBinary(
+        str(latest), "windows_known_dir"
+    )
+    standalone = _helper(tmp_path / ".local/bin/claude.exe")
+    assert _windows_lookup("claude", tmp_path) == cli_discovery.ResolvedBinary(
+        str(standalone), "windows_known_dir"
+    )
+
+
+@pytest.mark.parametrize(
+    ("engine", "relative"),
+    [
+        ("cursor", "Local/cursor-agent/cursor-agent.cmd"),
+        ("cursor", "Local/cursor-agent/agent.cmd"),
+        ("antigravity", "Local/agy/bin/agy.exe"),
+        ("opencode", "Roaming/ai.opencode.desktop/cli/1.2.3-x64/opencode-cli.exe"),
+        ("kimi", ".local/bin/kimi.exe"),
+    ],
+)
+def test_windows_agent_install_without_path(tmp_path, engine, relative):
+    helper = _helper(tmp_path / relative)
+    assert _windows_lookup(engine, tmp_path) == cli_discovery.ResolvedBinary(
+        str(helper), "windows_known_dir"
+    )
+
+
+@pytest.mark.parametrize("layout", ["app/resources", "resources"])
+def test_registry_desktop_is_fallback(tmp_path, layout):
+    app = tmp_path / "Codex"
+    helper = _helper(app / layout / "codex.exe")
+    standalone = _helper(tmp_path / ".local/bin/codex.exe")
+
+    def resolve():
+        return cli_discovery.resolve_engine_binary_info(
+            "codex",
+            platform="win32",
+            env={"USERPROFILE": str(tmp_path)},
+            registry_reader=lambda *_: cli_discovery.WindowsRegistryHint(dirs=(str(app),)),
+            where_runner=lambda *_: (),
+        )
+
+    assert resolve() == cli_discovery.ResolvedBinary(str(standalone), "windows_known_dir")
+    standalone.unlink()
+    assert resolve() == cli_discovery.ResolvedBinary(str(helper), "windows_registry")
+
+
+def test_macos_does_not_search_inside_another_app(tmp_path):
+    apps = tmp_path / "Applications"
+    _helper(apps / "Other.APP/Codex.app/Contents/Resources/codex")
+    assert (
+        cli_discovery.resolve_engine_binary_info(
+            "codex",
+            platform="darwin",
+            env={"HOME": str(tmp_path)},
+            macos_app_roots=(apps,),
+            macos_system_roots=(),
+            macos_login_path="",
+        )
+        is None
+    )
+
+
+def test_cursor_shim_beats_generic_windows_agent(tmp_path):
+    _helper(tmp_path / ".local/bin/agent.exe")
+    shim = _helper(tmp_path / "Local/cursor-agent/cursor-agent.cmd")
+    assert _windows_lookup("cursor", tmp_path) == cli_discovery.ResolvedBinary(
+        str(shim), "windows_known_dir"
+    )
+
+
+def test_windows_exact_launcher_never_expands_pathext(tmp_path):
+    _helper(tmp_path / "Local/cursor-agent/cursor-agent.exe.cmd")
+    assert _windows_lookup("cursor", tmp_path) is None
+
+
+def test_registry_electron_gui_does_not_shadow_helper(tmp_path):
+    app = tmp_path / "Codex"
+    gui = _helper(app / "codex.exe")
+    _helper(app / "resources/app.asar")
+    helper = _helper(app / "resources/codex.exe")
+    result = cli_discovery.resolve_engine_binary_info(
+        "codex",
+        platform="win32",
+        env={"USERPROFILE": str(tmp_path)},
+        registry_reader=lambda *_: cli_discovery.WindowsRegistryHint(files=(str(gui),)),
+        where_runner=lambda *_: (),
+    )
+    assert result == cli_discovery.ResolvedBinary(str(helper), "windows_registry")

@@ -447,6 +447,8 @@ def _windows_candidates_for_engine(
         "cursor": (
             Path("Programs/cursor/resources/app/bin/cursor-agent.cmd"),
             Path("cursor-agent/cursor-agent.exe"),
+            Path("cursor-agent/cursor-agent.cmd"),
+            Path("cursor-agent/agent.cmd"),
         ),
         "kimi": (Path("Programs/kimi/kimi.exe"),),
     }
@@ -484,7 +486,7 @@ def _discover_macos_bundles(engine: str, roots: tuple[Path, ...]) -> list[Path]:
         try:
             with os.scandir(root) as entries:
                 for child in sorted(entries, key=lambda e: e.name):
-                    if child.name.endswith(".app"):
+                    if child.name.lower().endswith(".app"):
                         if any(kw in child.name.lower() for kw in keywords):
                             bundles.append(Path(child.path))
                     elif not child.name.startswith(".") and child.is_dir(follow_symlinks=False):
