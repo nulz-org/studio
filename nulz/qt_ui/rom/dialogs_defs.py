@@ -70,9 +70,11 @@ class DefinitionManagerDialog(QDialog):
         self._default_packs_provider = default_packs_provider
         self._source_info_resolver = source_info_resolver
         self._updating_table = False
+        self._origin_column_user_resized = False
+        self._resizing_origin_column = False
 
         self.setWindowTitle("ROM Definition Manager")
-        self.resize(860, 440)
+        self.resize(980, 460)
 
         root = QVBoxLayout(self)
         root.setSpacing(8)
@@ -116,10 +118,11 @@ class DefinitionManagerDialog(QDialog):
         hdr = table.horizontalHeader()
         hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
         hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
         hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.sectionResized.connect(self._on_header_section_resized)
         table.verticalHeader().setVisible(False)
         table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
@@ -292,6 +295,21 @@ class DefinitionManagerDialog(QDialog):
             return self._source_info_resolver(path)
         return resolve_definition_source_display_info(path, plugin_sources=plugin_sources)
 
+    def _on_header_section_resized(self, logical_index: int, _old: int, _new: int) -> None:
+        if logical_index == 2 and not self._resizing_origin_column:
+            self._origin_column_user_resized = True
+
+    def _fit_origin_column(self) -> None:
+        if self._origin_column_user_resized:
+            return
+        self._resizing_origin_column = True
+        try:
+            self.table.resizeColumnToContents(2)
+            clamped = max(110, min(self.table.columnWidth(2), 300))
+            self.table.setColumnWidth(2, clamped)
+        finally:
+            self._resizing_origin_column = False
+
     def _reload_preview(self, *, select_row: int | None = None) -> None:
         pack, statuses = self._working_manager.load_all()
         plugin_sources = (
@@ -332,6 +350,7 @@ class DefinitionManagerDialog(QDialog):
         finally:
             self._updating_table = False
 
+        self._fit_origin_column()
         if select_row is not None and 0 <= select_row < self.table.rowCount():
             self.table.selectRow(select_row)
 
