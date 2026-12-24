@@ -101,6 +101,57 @@ class AudioCuePlayerTest(unittest.TestCase):
             self.assertEqual(player.resolve_choice("error"), ("synth", "error"))
             self.assertEqual(player.resolve_choice("flash_done"), ("synth", "flash_done"))
 
+    def test_windows_synth_plays_cached_wav_file_without_snd_memory_async(self):
+        from pathlib import Path
+        from types import SimpleNamespace
+
+        calls: list[tuple[object, int]] = []
+
+        class _FakeWinsound:
+            SND_FILENAME = 0x00020000
+            SND_ALIAS = 0x00010000
+            SND_MEMORY = 0x00000004
+            SND_ASYNC = 0x00000001
+            SND_NODEFAULT = 0x00000002
+
+            @classmethod
+            def PlaySound(cls, sound: object, flags: int) -> None:
+                if (flags & cls.SND_MEMORY) and (flags & cls.SND_ASYNC):
+                    raise RuntimeError("Cannot play asynchronously from memory")
+                calls.append((sound, flags))
+
+        fake_ws = SimpleNamespace(
+            SND_FILENAME=_FakeWinsound.SND_FILENAME,
+            SND_ALIAS=_FakeWinsound.SND_ALIAS,
+            SND_MEMORY=_FakeWinsound.SND_MEMORY,
+            SND_ASYNC=_FakeWinsound.SND_ASYNC,
+            SND_NODEFAULT=_FakeWinsound.SND_NODEFAULT,
+            PlaySound=_FakeWinsound.PlaySound,
+        )
+        with (
+            mock.patch("sys.platform", "win32"),
+            mock.patch.object(audio, "winsound", fake_ws),
+            mock.patch.dict("os.environ", {"QT_QPA_PLATFORM": ""}),
+        ):
+            player = audio.AudioCuePlayer(
+                enabled=True,
+                scheme="synth",
+                overrides={"error": "synth"},
+            )
+            self.assertTrue(player.play("connect"))
+            self.assertTrue(player.play("error"))
+
+        self.assertEqual(len(calls), 2)
+        expected_flags = (
+            _FakeWinsound.SND_FILENAME | _FakeWinsound.SND_ASYNC | _FakeWinsound.SND_NODEFAULT
+        )
+        for sound_arg, flags in calls:
+            self.assertEqual(flags, expected_flags)
+            self.assertIsInstance(sound_arg, str)
+            wav_path = Path(str(sound_arg))
+            self.assertTrue(wav_path.is_file())
+            self.assertEqual(wav_path.suffix, ".wav")
+
 
 if __name__ == "__main__":
     unittest.main()

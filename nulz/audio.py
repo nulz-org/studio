@@ -413,13 +413,13 @@ class AudioCuePlayer:
     def _play_windows_synth(self, cue: str) -> bool:
         if sys.platform != "win32" or winsound is None:
             return False
-        raw = self.wav_bytes(cue)
-        if raw is None:
+        path = self._wav_file(cue)
+        if path is None or not path.is_file():
             return False
         try:
             winsound.PlaySound(
-                raw,
-                winsound.SND_MEMORY | winsound.SND_ASYNC | winsound.SND_NODEFAULT,
+                str(path),
+                winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT,
             )
         except (OSError, RuntimeError):
             return False
