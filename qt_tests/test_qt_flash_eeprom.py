@@ -617,3 +617,72 @@ def test_flash_dialog_logs_consistent_sampled_blocks_for_read_compare_verify() -
     finally:
         dlg.cleanup_signals()
         dlg.close()
+
+
+def test_flash_dialog_read_and_eeprom_propose_rich_dot_free_filenames(tmp_path: Path) -> None:
+    """Read ROM and Read EEPROM save dialogs propose rich, dot-free default filenames."""
+    import re
+
+    from PySide6.QtWidgets import QFileDialog
+
+    from nulz.flashing.types import FlashEcuIdentity
+    from nulz.qt_ui.dialogs._flash_dialog_actions import (
+        on_read_clicked,
+        on_read_eeprom_clicked,
+    )
+
+    _ensure_qapp()
+    stock = bytes(_build_synthetic_rom())
+    reg = FlashRegistry()
+    prov = _CapabilityDrivenFlashProvider(stock, initial_eeprom=bytes(EEP_TOTAL_SIZE))
+    reg.register(prov)
+
+    captured_paths: list[str] = []
+
+    class _FakeFileDialog(QFileDialog):
+        @staticmethod
+        def getSaveFileName(  # type: ignore[override]
+            _parent=None, _title="", initial="", _flt="", *_args, **_kwargs
+        ):
+            captured_paths.append(str(initial))
+            return ("", "")
+
+    dlg = FlashDialog(
+        reg,
+        connection_factory=lambda _prov: object(),
+        get_dir=lambda _k: str(tmp_path),
+    )
+    try:
+        dlg.select_provider(CAPABLE_PROVIDER_ID)
+
+        # 1. Before Identify ECU: falls back to sanitized provider slug + known size + timestamp.
+        on_read_clicked(dlg, file_dialog_cls=_FakeFileDialog)
+        on_read_eeprom_clicked(dlg, file_dialog_cls=_FakeFileDialog)
+        assert len(captured_paths) == 2
+        rom_fallback_name = Path(captured_paths[0]).name
+        eep_fallback_name = Path(captured_paths[1]).name
+        assert re.fullmatch(r"sim_eeprom_capable_256KB_\d{8}-\d{6}_read\.bin", rom_fallback_name)
+        assert re.fullmatch(r"sim_eeprom_capable_4KB_\d{8}-\d{6}_eeprom\.bin", eep_fallback_name)
+        assert rom_fallback_name.count(".") == 1
+        assert eep_fallback_name.count(".") == 1
+
+        # 2. After Identify ECU: includes id, mcu, dot-free size (1_5MB), cal_id, and timestamp.
+        dlg._last_identity = FlashEcuIdentity(
+            ecu_id="ECU01",
+            rom_id="SYN.01",
+            mcu="SIM.32",
+            rom_size=1_572_864,
+            extra={"cal_id": "CAL.7B"},
+        )
+        captured_paths.clear()
+        on_read_clicked(dlg, file_dialog_cls=_FakeFileDialog)
+        on_read_eeprom_clicked(dlg, file_dialog_cls=_FakeFileDialog)
+        rom_ident_name = Path(captured_paths[0]).name
+        eep_ident_name = Path(captured_paths[1]).name
+        assert re.fullmatch(r"SYN_01_SIM_32_1_5MB_CAL_7B_\d{8}-\d{6}_read\.bin", rom_ident_name)
+        assert re.fullmatch(r"SYN_01_SIM_32_4KB_CAL_7B_\d{8}-\d{6}_eeprom\.bin", eep_ident_name)
+        assert rom_ident_name.count(".") == 1
+        assert eep_ident_name.count(".") == 1
+    finally:
+        dlg.cleanup_signals()
+        dlg.close()
