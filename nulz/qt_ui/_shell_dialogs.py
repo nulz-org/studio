@@ -329,10 +329,12 @@ class _ShellDialogsMixin:
         prev_demo = self._demo
         prev_demo_source = self._demo_source
         prev_conn = self._current_connection_snapshot()
+        persisted_conn = False
 
         def _persist_connection_live(conn: ConnectionSettingsValues) -> None:
-            nonlocal prev_demo, prev_demo_source, prev_conn
+            nonlocal prev_demo, prev_demo_source, prev_conn, persisted_conn
             self._apply_connection_settings(conn)
+            persisted_conn = True
             prev_demo = self._demo
             prev_demo_source = self._demo_source
             prev_conn = self._current_connection_snapshot()
@@ -394,7 +396,7 @@ class _ShellDialogsMixin:
             self._active_settings_dialog = None
             dlg.deleteLater()
         if not accepted or result_value is None or self.closed:
-            return False
+            return persisted_conn and not self.closed
         self._apply_settings_result(
             result_value,
             prev_demo=prev_demo,

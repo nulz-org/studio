@@ -428,6 +428,68 @@ class QtSettingsIndependentPersistenceTest(unittest.TestCase):
                 win.deleteLater()
                 self.app.processEvents()
 
+    def test_dtc_manager_syncs_after_partial_connection_save_and_settings_cancel(self) -> None:
+        """DtcManagerDialog syncs Connection when Apply saved Connection before plugin failure."""
+        from PySide6.QtWidgets import QLabel
+
+        from nulz.extensions import SettingsSectionSpec
+        from nulz.qt_ui.dialogs import DtcManagerDialog
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_path = Path(tmp) / "settings.json"
+            win = DashboardMainWindow(make_plan(settings_path))
+            try:
+                win._transport_provider = "python-can"
+                win._transport_interface = "pcan"
+                win._channel = "PCAN_USBBUS1"
+                win._bitrate = 500_000
+
+                def _fail_validate(_w: object) -> None:
+                    raise ValueError("Plugin option invalid")
+
+                win.settings_section_registry.register(
+                    SettingsSectionSpec(
+                        section_id="test.dtc_partial_fail",
+                        title="Failing Plugin",
+                        factory=lambda parent: QLabel("Fail", parent),
+                        validate=_fail_validate,
+                    )
+                )
+
+                observed_dtc_bitrate: list[int] = []
+                observed_changed: list[bool] = []
+
+                def _fake_settings_exec(sdlg: SettingsDialog) -> int:
+                    sdlg.bitrate_combo.setCurrentText("250000")
+                    sdlg._on_apply()
+                    self.assertIsNone(sdlg.result_value)
+                    self.assertFalse(sdlg.error_label.isHidden())
+                    sdlg.reject()
+                    return int(SettingsDialog.DialogCode.Rejected)
+
+                def _fake_dtc_exec(dtc_dlg: DtcManagerDialog) -> int:
+                    cb = dtc_dlg._on_open_connection_settings
+                    self.assertIsNotNone(cb)
+                    assert cb is not None
+                    observed_changed.append(bool(cb()))
+                    observed_dtc_bitrate.append(dtc_dlg._bitrate)
+                    return int(DtcManagerDialog.DialogCode.Accepted)
+
+                with (
+                    mock.patch.object(SettingsDialog, "exec", _fake_settings_exec),
+                    mock.patch.object(DtcManagerDialog, "exec", _fake_dtc_exec),
+                ):
+                    win.open_dtc_manager_dialog()
+
+                self.assertEqual(observed_changed, [True])
+                self.assertEqual(observed_dtc_bitrate, [250_000])
+                self.assertEqual(win._bitrate, 250_000)
+                self.assertEqual(settings.load(settings_path).connection.bitrate, 250_000)
+            finally:
+                win.shutdown()
+                win.deleteLater()
+                self.app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()
