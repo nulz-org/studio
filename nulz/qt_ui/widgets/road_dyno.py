@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (
 
 from nulz import units as dashboard_units
 from nulz.qt_ui.card_base import WidgetCardBase, WidgetRenderContext
-from nulz.qt_ui.theme import DARK_THEME, ThemeTokens
+from nulz.qt_ui.theme import DARK_THEME, MONO_FONT_FAMILIES, ThemeTokens
 from nulz.qt_ui.theme import scaled_px as ui_px
 from nulz.qt_ui.widgets._common import as_controller
 from nulz.road_dyno import (
@@ -38,7 +38,7 @@ if TYPE_CHECKING:
 
 
 def _mono_font(px: int, *, bold: bool = False) -> QFont:
-    font = QFont("Menlo")
+    font = QFont(MONO_FONT_FAMILIES[0])
     font.setStyleHint(QFont.StyleHint.Monospace)
     font.setPixelSize(max(8, int(px)))
     font.setBold(bold)
