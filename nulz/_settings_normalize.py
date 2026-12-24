@@ -339,8 +339,9 @@ def normalize_sound_overrides(raw: object) -> dict[str, str]:
             and len(v) <= 80
         ):
             cleaned_v = v.strip()
-            if cleaned_v.lower() != "default":
-                out[k.strip()] = cleaned_v
+            low_v = cleaned_v.lower()
+            if low_v != "default":
+                out[k.strip()] = low_v if low_v in {"off", "synth"} else cleaned_v
     return out
 
 

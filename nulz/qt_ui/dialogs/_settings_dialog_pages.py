@@ -139,6 +139,7 @@ class SettingsDialogResult:
     transport_options: dict[str, Any] = field(default_factory=dict)
     log_level: str = DEFAULT_LOG_LEVEL
     demo_source: str = "auto"
+    connection_updated: bool = True
 
 
 class SoundOverridesDialog(QDialog):
@@ -192,12 +193,20 @@ class SoundOverridesDialog(QDialog):
             for sname in sys_sounds:
                 combo.addItem(sname, sname)
 
-            cur = overrides.get(cue_key, "")
+            cur = str(overrides.get(cue_key, "") or "").strip()
+            cur_low = cur.lower()
             matched = next(
-                (idx for idx in range(combo.count()) if str(combo.itemData(idx) or "") == cur),
-                0,
+                (
+                    idx
+                    for idx in range(combo.count())
+                    if str(combo.itemData(idx) or "").strip().lower() == cur_low
+                ),
+                -1,
             )
-            combo.setCurrentIndex(matched)
+            if matched < 0 and cur and cur_low != "default":
+                combo.addItem(cur, cur)
+                matched = combo.count() - 1
+            combo.setCurrentIndex(max(0, matched))
             self._combos[cue_key] = combo
 
             play_btn = QPushButton("Play", self)
