@@ -33,7 +33,10 @@ if TYPE_CHECKING:
 def on_progress_threadsafe(dlg: FlashDialog, prog: FlashProgress) -> None:
     now = time.monotonic()
     is_boundary = (
-        prog.bytes_total <= 0 or prog.bytes_done <= 0 or prog.bytes_done >= prog.bytes_total
+        prog.bytes_total <= 0
+        or prog.bytes_done <= 0
+        or prog.bytes_done >= prog.bytes_total
+        or prog.ecu_identity is not None
     )
     with dlg._signal_lock:  # noqa: SLF001
         last = dlg._last_progress_emit  # noqa: SLF001
@@ -73,6 +76,7 @@ def begin_worker_op(
     dlg._transfer_state = None  # noqa: SLF001
     dlg._transfer_started_at = 0.0  # noqa: SLF001
     dlg._transfer_start_bytes = 0  # noqa: SLF001
+    dlg._op_live_vbat = None  # noqa: SLF001
     dlg.progress_bar.setFormat("%p%")
     dlg.progress_bar.setValue(0)
     if dlg._on_flashing_active_changed is not None:  # noqa: SLF001
@@ -437,18 +441,30 @@ def start_recovery_op(
 
 
 def _apply_preflight_outcome(dlg: FlashDialog, outcome: FlashSessionOutcome) -> None:
-    if outcome.preflight is None:
+    pf = outcome.preflight
+    live_vbat = dlg._op_live_vbat  # noqa: SLF001
+    if pf is not None:
+        if pf.ecu_identity is not None or pf.battery_voltage is not None or live_vbat is not None:
+            eff_v = live_vbat if live_vbat is not None else pf.battery_voltage
+            dlg._refresh_ecu_status_badges(pf.ecu_identity, eff_v)  # noqa: SLF001
+            dlg._run_local_image_audit()  # noqa: SLF001
+        for chk in pf.checks:
+            if chk.code == "rom_supersession":
+                status_tag = "OK" if chk.passed else "BLOCKED"
+                dlg._append_log(f"Supersession [{status_tag}]: {chk.detail}")  # noqa: SLF001
         return
-    if outcome.preflight.ecu_identity is not None or outcome.preflight.battery_voltage is not None:
-        dlg._refresh_ecu_status_badges(  # noqa: SLF001
-            outcome.preflight.ecu_identity,
-            outcome.preflight.battery_voltage,
+    if outcome.ecu_identity is not None:
+        eff_v = (
+            live_vbat
+            if live_vbat is not None
+            else (
+                outcome.ecu_identity.battery_voltage
+                if outcome.ecu_identity.battery_voltage is not None
+                else dlg._last_voltage  # noqa: SLF001
+            )
         )
+        dlg._refresh_ecu_status_badges(outcome.ecu_identity, eff_v)  # noqa: SLF001
         dlg._run_local_image_audit()  # noqa: SLF001
-    for chk in outcome.preflight.checks:
-        if chk.code == "rom_supersession":
-            status_tag = "OK" if chk.passed else "BLOCKED"
-            dlg._append_log(f"Supersession [{status_tag}]: {chk.detail}")  # noqa: SLF001
 
 
 def _apply_write_outcome(dlg: FlashDialog, outcome: FlashSessionOutcome) -> None:

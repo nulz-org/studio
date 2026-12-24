@@ -38,8 +38,10 @@ if _gs is not None:
     CAN_RTR_FLAG = _gs.CAN_RTR_FLAG
     CAN_SFF_MASK = _gs.CAN_SFF_MASK
     GS_CAN_FEATURE_BATCH_RX = _gs.GS_CAN_FEATURE_BATCH_RX
+    GS_CAN_FEATURE_LISTEN_ONLY = getattr(_gs, "GS_CAN_FEATURE_LISTEN_ONLY", 1 << 0)
     GS_CAN_FEATURE_PAD_PKTS_TO_MAX_PKT_SIZE = _gs.GS_CAN_FEATURE_PAD_PKTS_TO_MAX_PKT_SIZE
     GS_CAN_MODE_HW_TIMESTAMP = _gs.GS_CAN_MODE_HW_TIMESTAMP
+    GS_CAN_MODE_LISTEN_ONLY = getattr(_gs, "GS_CAN_MODE_LISTEN_ONLY", 1 << 0)
     GS_CAN_MODE_LOOP_BACK = _gs.GS_CAN_MODE_LOOP_BACK
     GS_CAN_MODE_NORMAL = _gs.GS_CAN_MODE_NORMAL
     GS_CAN_MODE_RESET = _gs.GS_CAN_MODE_RESET
@@ -130,6 +132,17 @@ if _gs is not None:
             except _GsUsbError as exc:
                 raise TransportError(str(exc)) from exc
 
+        def _configure_and_start(self, *, flags: int | None) -> None:
+            if (
+                flags is not None
+                and (int(flags) & GS_CAN_MODE_LISTEN_ONLY)
+                and not (int(self.capability.feature) & GS_CAN_FEATURE_LISTEN_ONLY)
+            ):
+                raise TransportError(
+                    "gs_usb adapter firmware does not support hardware listen-only mode"
+                )
+            super()._configure_and_start(flags=flags)
+
         def _recover_ep1_after_timeout(self) -> None:
             try:
                 super()._recover_ep1_after_timeout()
@@ -170,8 +183,10 @@ else:  # pragma: no cover - minimal Qt-only environments
     CAN_RTR_FLAG = 0x40000000
     CAN_SFF_MASK = 0x000007FF
     GS_CAN_FEATURE_BATCH_RX = 1 << 24
+    GS_CAN_FEATURE_LISTEN_ONLY = 1 << 0
     GS_CAN_FEATURE_PAD_PKTS_TO_MAX_PKT_SIZE = 1 << 7
     GS_CAN_MODE_HW_TIMESTAMP = 1 << 4
+    GS_CAN_MODE_LISTEN_ONLY = 1 << 0
     GS_CAN_MODE_LOOP_BACK = 1 << 1
     GS_CAN_MODE_NORMAL = 0
     GS_CAN_MODE_RESET = 0
@@ -311,8 +326,10 @@ __all__ = [
     "CAN_RTR_FLAG",
     "CAN_SFF_MASK",
     "GS_CAN_FEATURE_BATCH_RX",
+    "GS_CAN_FEATURE_LISTEN_ONLY",
     "GS_CAN_FEATURE_PAD_PKTS_TO_MAX_PKT_SIZE",
     "GS_CAN_MODE_HW_TIMESTAMP",
+    "GS_CAN_MODE_LISTEN_ONLY",
     "GS_CAN_MODE_LOOP_BACK",
     "GS_CAN_MODE_NORMAL",
     "GS_CAN_MODE_RESET",

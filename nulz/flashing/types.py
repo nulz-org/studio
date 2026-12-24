@@ -160,6 +160,7 @@ class FlashProgress:
     block_total: int | None = None
     message: str = ""
     battery_voltage: float | None = None
+    ecu_identity: FlashEcuIdentity | None = None
 
     @property
     def fraction(self) -> float:
@@ -206,6 +207,7 @@ class FlashSessionOutcome:
     backup_path: Path | None = None
     compare_report: FlashCompareReport | None = None
     preflight: FlashPreflightReport | None = None
+    ecu_identity: FlashEcuIdentity | None = None
     blocks_written: tuple[int, ...] = ()
     ecu_corrupted_possible: bool = False
     detail: str = ""

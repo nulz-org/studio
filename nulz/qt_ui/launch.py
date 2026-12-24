@@ -9,7 +9,7 @@ import signal
 import sys
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QTimer, qVersion
 from PySide6.QtWidgets import QApplication
 
 from nulz import BUNDLE_IDENTIFIER, PRODUCT_NAME, __version__
@@ -25,6 +25,86 @@ if TYPE_CHECKING:
 
 LOG = dashboard_log.logger()
 CLOSE_SIGNALS = (signal.SIGINT, signal.SIGTERM)
+_MACOS_AX_FIX_QT_VERSION: tuple[int, int, int] = (6, 12, 1)
+_MACOS_AX_GUARD_STATE: dict[str, object] = {"installed": False, "imp": None}
+
+
+def _parse_qt_version(raw: str) -> tuple[int, int, int] | None:
+    parts = (raw or "").strip().split(".")
+    if len(parts) < 2:
+        return None
+    nums: list[int] = []
+    for part in parts[:3]:
+        digits = ""
+        for ch in part:
+            if ch.isdigit():
+                digits += ch
+            else:
+                break
+        if not digits:
+            return None
+        nums.append(int(digits))
+    while len(nums) < 3:
+        nums.append(0)
+    return (nums[0], nums[1], nums[2])
+
+
+def _swizzle_macos_ax_selected_children() -> bool:
+    objc = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
+    objc.objc_getClass.argtypes = [ctypes.c_char_p]
+    objc.objc_getClass.restype = ctypes.c_void_p
+    objc.sel_registerName.argtypes = [ctypes.c_char_p]
+    objc.sel_registerName.restype = ctypes.c_void_p
+    objc.class_getInstanceMethod.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    objc.class_getInstanceMethod.restype = ctypes.c_void_p
+    objc.method_setImplementation.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    objc.method_setImplementation.restype = ctypes.c_void_p
+
+    cls = objc.objc_getClass(b"QMacAccessibilityElement")
+    method = (
+        objc.class_getInstanceMethod(cls, objc.sel_registerName(b"accessibilitySelectedChildren"))
+        if cls
+        else None
+    )
+    if not method:
+        return False
+
+    imp_proto = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
+    imp_cb = imp_proto(lambda _self, _cmd: None)
+    _MACOS_AX_GUARD_STATE["imp"] = imp_cb
+    objc.method_setImplementation(method, ctypes.cast(imp_cb, ctypes.c_void_p))
+    return True
+
+
+def _install_macos_qt_accessibility_guard(
+    platform_name: str,
+    *,
+    qt_version: str | None = None,
+) -> bool:
+    """Guard against QTBUG-149612 UAF crash in macOS Qt < 6.12.1 Cocoa accessibility.
+
+    ``-[QMacAccessibilityElement accessibilitySelectedChildren]`` dereferences freed
+    ``QAccessibleInterface`` pointers when macOS AX clients query item views.
+    Returning ``nil`` from that single selector preserves all other accessibility
+    functionality while preventing SIGSEGV until Qt 6.12.1+ ships.
+    """
+    if sys.platform != "darwin" or (platform_name or "").strip().lower() != "cocoa":
+        return False
+    ver_str = qVersion() if qt_version is None else qt_version
+    parsed = _parse_qt_version(ver_str)
+    if parsed is None or parsed >= _MACOS_AX_FIX_QT_VERSION:
+        return False
+    if _MACOS_AX_GUARD_STATE["installed"]:
+        return True
+    try:
+        installed = _swizzle_macos_ax_selected_children()
+    except (OSError, AttributeError, TypeError, ValueError):
+        LOG.debug("could not install macOS Qt accessibility guard", exc_info=True)
+        return False
+    if installed:
+        _MACOS_AX_GUARD_STATE["installed"] = True
+        LOG.debug("installed macOS Qt %s accessibilitySelectedChildren guard", ver_str)
+    return installed
 
 
 def _install_close_signals(app: QApplication, window: DashboardMainWindow) -> QTimer:
@@ -110,6 +190,7 @@ def launch_qt(plan: dashboard_cli.LaunchDashboard) -> int:
     platform_name = app.platformName()
     if plan.expect_qpa is not None and plan.expect_qpa not in {"", platform_name}:
         raise SystemExit(f"expected Qt QPA platform {plan.expect_qpa!r}, got {platform_name!r}")
+    _install_macos_qt_accessibility_guard(platform_name)
 
     unhandled_failed = {"value": False}
     previous_excepthook = sys.excepthook

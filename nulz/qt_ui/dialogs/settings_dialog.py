@@ -72,7 +72,10 @@ from nulz.transport import (
     default_transport_registry,
     format_sm2_channel_label,
 )
-from nulz.transport.python_can import _INTERFACE_DEFAULT_CHANNELS
+from nulz.transport.python_can import (
+    _INTERFACE_DEFAULT_CHANNELS,
+    LEGACY_GS_USB_MIGRATION_ERROR,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
@@ -672,6 +675,13 @@ class SettingsDialog(QDialog):
             if provider_id == "python-can"
             else ("kline" if provider_id == "serial-kline" else "can")
         )
+        if provider_id == "python-can" and interface == "gs_usb":
+            self._show_section_error(
+                self._conn_tab_index,
+                LEGACY_GS_USB_MIGRATION_ERROR,
+                self.interface_combo,
+            )
+            return None
         if provider_id != "python-can":
             try:
                 supported = self._transport_registry.get(provider_id).supported_interfaces()

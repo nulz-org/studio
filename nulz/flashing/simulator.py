@@ -51,6 +51,7 @@ class SimulatedFlashProvider:
         self.write_calls = 0
         self.recover_calls = 0
         self.last_written_blocks: tuple[int, ...] = ()
+        self.last_ecu_identity: FlashEcuIdentity | None = None
 
     @property
     def rom_bytes(self) -> bytes:
@@ -73,8 +74,7 @@ class SimulatedFlashProvider:
             ),
         )
 
-    def identify_ecu(self, connection: Any = None) -> FlashEcuIdentity:  # noqa: ANN401
-        _ = connection
+    def _build_identity(self) -> FlashEcuIdentity:
         return FlashEcuIdentity(
             ecu_id=self.ecu_id,
             rom_id=self.rom_id,
@@ -84,6 +84,12 @@ class SimulatedFlashProvider:
             battery_voltage=self.battery_voltage,
             in_bootloader=self.corrupted,
         )
+
+    def identify_ecu(self, connection: Any = None) -> FlashEcuIdentity:  # noqa: ANN401
+        _ = connection
+        ident = self._build_identity()
+        self.last_ecu_identity = ident
+        return ident
 
     def read_battery_voltage(self, connection: Any = None) -> float | None:  # noqa: ANN401
         _ = connection
@@ -97,6 +103,7 @@ class SimulatedFlashProvider:
     ) -> bytes:
         _ = connection
         self.read_calls += 1
+        self.last_ecu_identity = self._build_identity()
         total = len(self._memory)
         out = bytearray()
         for off in range(0, total, self.chunk_size):
@@ -250,6 +257,7 @@ class SimulatedFlashProvider:
         on_progress: Callable[[int, int], None] | None = None,
     ) -> FlashResult:
         _ = connection
+        self.last_ecu_identity = self._build_identity()
         if self.fail_verify:
             return FlashResult(ok=False, detail="simulated verification failure")
         total = len(self._memory)

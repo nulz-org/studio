@@ -327,6 +327,21 @@ class _ShellSessionsMixin:
         )
         return ok
 
+    @property
+    def hardware_listen_only_supported(self: DashboardMainWindow) -> bool:
+        """Return True when the active live CAN provider enforces hardware listen-only."""
+        ok, _err, norm_prov, norm_iface = self.controller.validate_live_can_transport(
+            self._transport_provider,
+            self._effective_live_interface(),
+        )
+        if not ok:
+            return False
+        try:
+            prov = self.controller.transport_registry.get(norm_prov)
+        except KeyError:
+            return False
+        return bool(prov.supports_hardware_listen_only(norm_iface))
+
     def _start_live_transport(self: DashboardMainWindow) -> bool:
         self._dismiss_connection_error_toast()
         ok = self.controller.start_pcan(

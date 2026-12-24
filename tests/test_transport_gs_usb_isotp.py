@@ -9,7 +9,12 @@ from unittest import mock
 import nulz_gsusb
 import pytest
 
+from nulz import settings as dashboard_settings
+from nulz import sources as dashboard_sources
+from nulz.controller import DashboardController
 from nulz.flashing import provider_capabilities
+from nulz.mcp.bridge import HeadlessWorkbenchBridge
+from nulz.mcp.tools_can import _can_connection_status
 from nulz.plugins.builtins import create_plugin_host
 from nulz.plugins.flashers.uds_flash import UdsFlashConfig, UdsFlashProvider
 from nulz.protocols.base import IsoTpRequestClient, ProtocolError
@@ -19,8 +24,13 @@ from nulz.transport import (
     GsUsbTransport,
     IsoTpError,
     IsoTpTimeoutError,
+    PythonCanConnection,
+    TransportCapabilities,
     TransportConfig,
+    TransportConnection,
     TransportError,
+    TransportProvider,
+    TransportRegistry,
     default_transport_registry,
 )
 from nulz.transport import gs_usb_defs as gs_usb_defs_mod
@@ -45,10 +55,16 @@ class _FakeCandleLightUsbDevice:
         max_pdu_size: int = 512,
         usb_mps: int = 32,
         product: str = "canable F072 gs_usb",
+        can_features: int = (
+            gs_usb_defs_mod.GS_CAN_FEATURE_LISTEN_ONLY
+            | nulz_gsusb.GS_CAN_MODE_HW_TIMESTAMP
+            | nulz_gsusb.GS_CAN_FEATURE_BATCH_RX
+        ),
     ) -> None:
         self.bus = 128
         self.address = 5
         self.product = product
+        self.can_features = can_features
         self.isotp_supported = isotp_supported
         self.isotp_features = isotp_features
         self.max_pdu_size = max_pdu_size
@@ -56,6 +72,7 @@ class _FakeCandleLightUsbDevice:
         self.isotp_active = False
         self.isotp_cfg_log: list[tuple[int, int, int]] = []
         self.ctrl_log: list[int] = []
+        self.mode_log: list[tuple[int, int]] = []
         self.isotp_cmds: list[tuple[int, int, bytes]] = []
         self.raw_reads: list[bytes] = []
         self.isotp_responses: list[tuple[int, bytes] | Exception] = []
@@ -68,7 +85,7 @@ class _FakeCandleLightUsbDevice:
         if bm == nulz_gsusb.USB_REQ_VENDOR_IFACE_IN and breq == nulz_gsusb.GS_USB_BREQ_BT_CONST:
             return struct.pack(
                 "<10I",
-                nulz_gsusb.GS_CAN_MODE_HW_TIMESTAMP | nulz_gsusb.GS_CAN_FEATURE_BATCH_RX,
+                self.can_features,
                 48_000_000,
                 1,
                 16,
@@ -103,7 +120,8 @@ class _FakeCandleLightUsbDevice:
             return len(raw)
         if bm == nulz_gsusb.USB_REQ_VENDOR_IFACE_OUT and breq == nulz_gsusb.GS_USB_BREQ_MODE:
             raw = bytes(data_or_len)
-            mode, _flags = struct.unpack("<II", raw)
+            mode, flags = struct.unpack("<II", raw)
+            self.mode_log.append((mode, flags))
             if mode == nulz_gsusb.GS_CAN_MODE_RESET:
                 self.isotp_active = False
             return len(raw)
@@ -204,11 +222,11 @@ def test_gs_usb_transport_registration_capabilities_and_discovery() -> None:
     assert prov.provider_id == "gs_usb"
     assert prov.capabilities.can_frames is True
     assert prov.capabilities.raw_tx is True
-    assert prov.capabilities.listen_only is False
+    assert prov.capabilities.listen_only is True
     assert prov.capabilities.isotp_native is True
     assert prov.supported_interfaces() == ("can",)
     assert prov.live_can_interfaces() == ("can",)
-    assert prov.supports_hardware_listen_only() is False
+    assert prov.supports_hardware_listen_only() is True
     assert prov.default_config().provider_id == "gs_usb"
     assert prov.default_config().interface == "can"
     assert prov.default_config().channel == "0"
@@ -582,3 +600,198 @@ def test_gs_usb_hung_ep0_propagates_to_bus_and_skips_release_on_close() -> None:
         assert released_arm == []
     finally:
         gate.set()
+
+
+def test_gs_usb_hardware_listen_only_flags_and_fail_closed() -> None:
+    lo_dev = _FakeCandleLightUsbDevice(isotp_supported=True)
+    lo_conn = _open_conn_with_fake_dev(lo_dev, listen_only=True)
+    try:
+        start_modes = [
+            flags for mode, flags in lo_dev.mode_log if mode == nulz_gsusb.GS_CAN_MODE_START
+        ]
+        assert start_modes
+        assert bool(start_modes[-1] & gs_usb_defs_mod.GS_CAN_MODE_LISTEN_ONLY)
+        assert bool(lo_conn.bus.device_flags & gs_usb_defs_mod.GS_CAN_MODE_LISTEN_ONLY)
+        with pytest.raises(TransportError, match="listen-only"):
+            lo_conn.send_frame(0x7E0, b"\x02\x3e\x00")
+    finally:
+        lo_conn.close()
+
+    # Firmware without GS_CAN_FEATURE_LISTEN_ONLY must fail closed and release USB handle.
+    released: list[bool] = []
+    no_lo_dev = _FakeCandleLightUsbDevice(
+        isotp_supported=False,
+        can_features=nulz_gsusb.GS_CAN_MODE_HW_TIMESTAMP,
+    )
+
+    def _no_lo_factory(*args, **kwargs):
+        kwargs["device"] = no_lo_dev
+        kwargs["macos_ep1_recover"] = False
+        kwargs["release_fn"] = lambda: released.append(True)
+        return gs_usb_defs_mod.NativeGsUsbBus(*args, **kwargs)
+
+    prov = GsUsbTransport(bus_factory=_no_lo_factory)
+    with pytest.raises(TransportError, match="hardware listen-only"):
+        prov.open(
+            TransportConfig(
+                provider_id="gs_usb",
+                interface="can",
+                channel="0",
+                bitrate=500_000,
+                listen_only=True,
+            )
+        )
+    assert released == [True]
+    # Must never send GS_CAN_MODE_START in active/ACK mode before rejecting listen_only=True.
+    assert not any(mode == nulz_gsusb.GS_CAN_MODE_START for mode, _ in no_lo_dev.mode_log)
+
+    # Custom bus_factory returning None/bool device_flags must also fail closed and shut down.
+    class _BadFlagsBus:
+        def __init__(self, flags_val: object, log: list[bool]) -> None:
+            self.device_flags = flags_val
+            self._log = log
+
+        def shutdown(self) -> None:
+            self._log.append(True)
+
+    for bad_flags in (None, True, "0x1"):
+        shut_calls: list[bool] = []
+        bad_prov = GsUsbTransport(
+            bus_factory=lambda _f=bad_flags, _l=shut_calls, **_kw: _BadFlagsBus(_f, _l)
+        )
+        with pytest.raises(TransportError, match="hardware listen-only"):
+            bad_prov.open(
+                TransportConfig(
+                    provider_id="gs_usb",
+                    interface="can",
+                    channel="0",
+                    bitrate=500_000,
+                    listen_only=True,
+                )
+            )
+        assert shut_calls == [True]
+
+    # Invalid numeric bus/address options must raise TransportError, not raw ValueError.
+    with pytest.raises(TransportError, match="gs_usb initialization failed"):
+        GsUsbConnection(
+            TransportConfig(
+                provider_id="gs_usb",
+                interface="can",
+                channel="0",
+                bitrate=500_000,
+                options={"bus": "not-an-int"},
+            ),
+            bus_factory=_make_bus_factory(lo_dev),
+        ).open()
+
+
+def test_legacy_python_can_gs_usb_migration_and_validation() -> None:
+    migrated = dashboard_settings.normalize(
+        {
+            "connection": {
+                "provider_id": "python-can",
+                "interface": "gs_usb",
+                "channel": "128:3",
+                "channel_label": "canable F072 gs_usb (128:3)",
+                "bitrate": 500_000,
+                "listen_only": True,
+            }
+        }
+    )
+    assert migrated.connection.provider_id == "gs_usb"
+    assert migrated.connection.interface == "can"
+    assert migrated.connection.channel == "128:3"
+    assert migrated.connection.channel_label == "canable F072 gs_usb (128:3)"
+    assert migrated.connection.listen_only is True
+
+    migrated_empty_pid = dashboard_settings.normalize(
+        {"connection": {"interface": "gs_usb", "channel": "0"}}
+    )
+    assert migrated_empty_pid.connection.provider_id == "gs_usb"
+    assert migrated_empty_pid.connection.interface == "can"
+
+    # Direct PythonCanConnection.open() with interface='gs_usb' raises migration guidance.
+    with pytest.raises(TransportError, match="native provider 'gs_usb'"):
+        PythonCanConnection(
+            TransportConfig(provider_id="python-can", interface="gs_usb", channel="0")
+        ).open()
+
+    ctrl = DashboardController(settings_path=None)
+    ok_old, err_old, _p_old, _i_old = ctrl.validate_live_can_transport("python-can", "gs_usb")
+    assert ok_old is False
+    assert "gs_usb" in err_old
+    ok_new, err_new, p_new, i_new = ctrl.validate_live_can_transport("gs_usb", "can")
+    assert ok_new is True
+    assert err_new == ""
+    assert (p_new, i_new) == ("gs_usb", "can")
+
+    # MCP status reports hardware_listen_only accurately per configured provider/interface.
+    bridge = HeadlessWorkbenchBridge(ctrl)
+    try:
+        ctrl.transport_provider = "gs_usb"
+        ctrl.transport_interface = "can"
+        assert _can_connection_status(bridge)["hardware_listen_only"] is True
+        ctrl.transport_provider = "j2534"
+        ctrl.transport_interface = "can"
+        assert _can_connection_status(bridge)["hardware_listen_only"] is False
+    finally:
+        bridge.close()
+
+    # sources._run_transport reports honest tx-disabled detail when provider lacks HW silent mode.
+    class _SoftOnlyConn(TransportConnection):
+        def open(self) -> None:
+            self._open = True
+
+        def close(self) -> None:
+            self._open = False
+
+        def recv_frame(self, timeout_s: float = 0.1) -> None:
+            del timeout_s
+
+        def send_frame(
+            self,
+            can_id: int,
+            data: bytes,
+            *,
+            is_extended_id: bool = False,
+            is_remote_frame: bool = False,
+            timeout_s: float = 0.1,
+        ) -> None:
+            del can_id, data, is_extended_id, is_remote_frame, timeout_s
+
+    class _SoftOnlyProv(TransportProvider):
+        provider_id = "softcan"
+        display_name = "Soft CAN"
+        capabilities = TransportCapabilities(can_frames=True, raw_tx=True, listen_only=False)
+
+        def supported_interfaces(self) -> tuple[str, ...]:
+            return ("can",)
+
+        def open(self, config: TransportConfig) -> TransportConnection:
+            c = _SoftOnlyConn(config)
+            c.open()
+            return c
+
+    stop_ev = threading.Event()
+    status_events: list[object] = []
+
+    def _emit(ev: object) -> None:
+        status_events.append(ev)
+        if getattr(ev, "state", None) == "connected":
+            stop_ev.set()
+
+    reg = TransportRegistry([_SoftOnlyProv()])
+    dashboard_sources._run_transport(
+        dashboard_sources.PcanConfiguration(
+            provider_id="softcan",
+            interface="can",
+            channel="0",
+            listen_only=True,
+        ),
+        stop_ev,
+        _emit,
+        None,
+        registry=reg,
+    )
+    conn_ev = next(e for e in status_events if getattr(e, "state", None) == "connected")
+    assert "tx-disabled (adapter ACKs)" in getattr(conn_ev, "detail", "")

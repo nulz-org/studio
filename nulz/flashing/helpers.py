@@ -88,6 +88,40 @@ def _probe_ecu_identity(
     return None, ""
 
 
+def _read_provider_ecu_identity(provider: Any) -> FlashEcuIdentity | None:  # noqa: ANN401
+    """Read cached ECU identity published by a provider without extra bus I/O."""
+    raw = getattr(provider, "last_ecu_identity", None)
+    return raw if isinstance(raw, FlashEcuIdentity) else None
+
+
+def _poll_provider_ecu_identity(
+    provider: Any,  # noqa: ANN401
+    ident_box: list[FlashEcuIdentity | None],
+    emitted_ident: list[FlashEcuIdentity | None],
+) -> FlashEcuIdentity | None:
+    """Capture updated provider identity and return it once per distinct value."""
+    cur_id = _read_provider_ecu_identity(provider)
+    if cur_id is None:
+        return None
+    ident_box[0] = cur_id
+    if cur_id != emitted_ident[0]:
+        emitted_ident[0] = cur_id
+        return cur_id
+    return None
+
+
+def _resolve_error_ecu_identity(
+    provider: Any,  # noqa: ANN401
+    prior_id: FlashEcuIdentity | None,
+    ident_box: list[FlashEcuIdentity | None],
+) -> FlashEcuIdentity | None:
+    """Return ECU identity captured during the current operation on error/abort."""
+    if ident_box[0] is not None:
+        return ident_box[0]
+    cur_id = _read_provider_ecu_identity(provider)
+    return cur_id if cur_id is not prior_id else None
+
+
 def _parse_finite_voltage(value: Any) -> tuple[float | None, str]:  # noqa: ANN401
     if value is None:
         return None, ""

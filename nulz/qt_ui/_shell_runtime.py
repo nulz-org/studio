@@ -410,6 +410,8 @@ class _ShellRuntimeMixin:
         loading_replay: ReplayProgress | None,
     ) -> None:
         t = self._theme
+        hw_listen_only = bool(getattr(self, "hardware_listen_only_supported", True))
+        badge_tip = ""
         if loading_replay is not None:
             src_label, dot_color, text_color = "LOADING", t.amber, t.amber
         elif in_replay:
@@ -420,8 +422,14 @@ class _ShellRuntimeMixin:
             src_label, dot_color, text_color = "DISCONNECTED", t.red, t.text
         elif self._ack:
             src_label, dot_color, text_color = "CONNECTED", t.green, t.text
-        else:
+        elif hw_listen_only:
             src_label, dot_color, text_color = "LISTEN-ONLY", t.amber, t.text
+        else:
+            src_label, dot_color, text_color = "TX DISABLED", t.amber, t.text
+            badge_tip = (
+                "Software TX block only: this adapter/interface may still ACK CAN frames on "
+                "the bus."
+            )
 
         badge_fs = scaled_px(11)
         src_html = (
@@ -436,13 +444,13 @@ class _ShellRuntimeMixin:
         if connected_ok and not getattr(self, "_last_source_connected_ok", False):
             self._dismiss_connection_error_toast()
         self._last_source_connected_ok = connected_ok
-        err_tip = (
+        tip = (
             self.controller.source_detail
             if (not connected and self.controller.source_state == "error")
-            else ""
+            else badge_tip
         )
-        if self.source_badge.toolTip() != err_tip:
-            self.source_badge.setToolTip(err_tip)
+        if self.source_badge.toolTip() != tip:
+            self.source_badge.setToolTip(tip)
 
     def _sync_replay_bar(
         self: DashboardMainWindow,

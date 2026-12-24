@@ -34,6 +34,11 @@ SUPPORTED_PYTHON_CAN_INTERFACES: tuple[str, ...] = (
     "virtual",
 )
 
+LEGACY_GS_USB_MIGRATION_ERROR = (
+    "Interface 'gs_usb' is now provided by native provider 'gs_usb' "
+    "(select provider 'gs_usb' with interface 'can')"
+)
+
 _TRANSIENT_PCAN_MARKERS: tuple[str, ...] = (
     "QOVERRUN",
     "OVERRUN",
@@ -180,6 +185,8 @@ class PythonCanConnection(TransportConnection):
         if self._open:
             return
         iface = (self.config.interface or "pcan").strip().lower()
+        if iface == "gs_usb":
+            raise TransportError(LEGACY_GS_USB_MIGRATION_ERROR)
         if not self.config.channel.strip():
             raise TransportError(f"{iface} channel is empty")
 

@@ -238,6 +238,11 @@ class FlashDialog(FlashDialogFields, QDialog):
         transport_options: Mapping[str, object] | None = None,
     ) -> None:
         """Apply updated adapter settings from the unified Settings -> Connection dialog."""
+        prev_conn = (
+            self._transport_provider.lower(),
+            self._transport_interface.lower(),
+            self._channel,
+        )
         self._transport_provider = provider_id.strip()
         self._transport_interface = interface.strip()
         self._channel = channel.strip()
@@ -246,6 +251,16 @@ class FlashDialog(FlashDialogFields, QDialog):
         self._channel_label = channel_label.strip() if self._channel else ""
         if transport_options is not None:
             self._transport_options = dict(transport_options)
+        new_conn = (
+            self._transport_provider.lower(),
+            self._transport_interface.lower(),
+            self._channel,
+        )
+        if new_conn != prev_conn and (
+            self._last_identity is not None or self._last_voltage is not None
+        ):
+            self._last_voltage = None
+            self._refresh_ecu_status_badges(None, None)
         self._refresh_bus_conflict_banner()
         self._refresh_connection_summary()
         self._run_local_image_audit()
@@ -340,6 +355,11 @@ class FlashDialog(FlashDialogFields, QDialog):
 
     def _on_provider_changed(self) -> None:
         prov = self.selected_provider()
+        new_pid = prov.provider_id.strip().lower() if prov is not None else ""
+        if self._active_provider_id and new_pid != self._active_provider_id:
+            self._last_voltage = None
+            self._refresh_ecu_status_badges(None, None)
+        self._active_provider_id = new_pid
         self._refresh_kline_baud_controls(prov)
         self._refresh_bus_conflict_banner()
         self._refresh_connection_summary()

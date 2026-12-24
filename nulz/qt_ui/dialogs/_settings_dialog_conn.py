@@ -292,6 +292,7 @@ def sync_connection_mode_ui(dlg: SettingsDialog) -> None:
         else:
             le.setPlaceholderText("e.g. PCAN_USBBUS1")
     live_can = False
+    hw_listen_only = True
     try:
         prov = dlg._transport_registry.get(pid)  # noqa: SLF001
         live_ifaces = prov.live_can_interfaces()
@@ -300,10 +301,28 @@ def sync_connection_mode_ui(dlg: SettingsDialog) -> None:
             or (bool(live_ifaces) and iface in live_ifaces)
             or (pid in {"j2534", "sm2"} and iface == "iso15765")
         )
+        eff_live_iface = "can" if (pid in {"j2534", "sm2"} and iface == "iso15765") else iface
+        hw_listen_only = bool(prov.supports_hardware_listen_only(eff_live_iface))
     except KeyError:
         live_can = pid == "python-can"
     dlg.passive_can_check.setVisible(live_can)
     dlg.passive_can_check.setEnabled(live_can)
+    if live_can:
+        if hw_listen_only:
+            dlg.passive_can_check.setText("Passive CAN mode (listen-only \u00b7 no ACK / no TX)")
+            dlg.passive_can_check.setToolTip(
+                "Open CAN adapter in hardware listen-only mode without sending frames or ACK "
+                "bits. Safe for passive bus sniffing; leave unchecked for bench or active "
+                "sessions."
+            )
+        else:
+            dlg.passive_can_check.setText(
+                "Passive CAN mode (TX disabled \u00b7 adapter still sends ACK)"
+            )
+            dlg.passive_can_check.setToolTip(
+                "Blocks CAN transmit requests in software. This adapter/interface does not "
+                "enforce hardware silent mode and may still ACK frames on the bus."
+            )
     if not live_can:
         dlg.conn_capability_label.setText(
             "Note: K-Line mode is used by ECU Flasher and K-Line diagnostics "

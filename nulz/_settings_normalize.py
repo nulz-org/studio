@@ -609,6 +609,10 @@ def normalize_connection(document: object) -> ConnectionSettings:
         if isinstance(raw_iface, str) and "\x00" not in raw_iface
         else ""
     )
+    # Migrate legacy pre-native gs_usb configs (python-can/gs_usb -> gs_usb/can).
+    if provider_id in {"", "python-can"} and interface == "gs_usb":
+        provider_id = "gs_usb"
+        interface = "can"
     channel = normalize_path_str(document.get("channel"))[:512]
     raw_label = document.get("channel_label")
     channel_label = (

@@ -33,6 +33,8 @@ class FlashProvider(Protocol):
     Optional extended capabilities/methods recognized by ``FlashStateMachine``:
     - ``capabilities() -> FlashCapabilities`` (or ``capabilities: FlashCapabilities`` attribute)
     - ``identify_ecu(connection) -> FlashEcuIdentity``
+    - ``last_ecu_identity: FlashEcuIdentity | None`` (optional non-intrusive identity cached
+      during read/verify)
     - ``read_battery_voltage(connection) -> float | None``
     - ``write_blocks(connection, image, blocks, *, confirmed=False, on_progress=None)
       -> FlashResult``

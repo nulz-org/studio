@@ -47,7 +47,7 @@ if TYPE_CHECKING:
     from nulz.cli import LaunchDashboard
     from nulz.extensions import DockRegistry, MenuRegistry, WidgetRegistry
     from nulz.qt_ui.agent.plugin import AgentWorkbenchPlugin
-    from nulz.qt_ui.dialogs import UpdateDialog
+    from nulz.qt_ui.dialogs import SettingsDialog, UpdateDialog
     from nulz.qt_ui.dialogs.flash_dialog import FlashDialog
     from nulz.qt_ui.rom.plugin import RomWorkbenchPlugin
     from nulz.workspace import WidgetSpec, Workspace
@@ -104,6 +104,7 @@ class DashboardMainWindow(
         self.rom_plugin: RomWorkbenchPlugin | None = None
         self.agent_plugin: AgentWorkbenchPlugin | None = None
         self._active_flash_dialog: FlashDialog | None = None
+        self._active_settings_dialog: SettingsDialog | None = None
         self._last_ecu_identity_sig: tuple[int] | None = None
         self._last_dock_catalog_sig: tuple[object, ...] | None = None
 

@@ -640,6 +640,20 @@ def handle_progress(dlg: FlashDialog, prog: FlashProgress) -> None:
     dlg._current_state = prog.state  # noqa: SLF001
     dlg.state_label.setText(f"State: {prog.state.upper()}")
     if prog.battery_voltage is not None:
+        dlg._op_live_vbat = prog.battery_voltage  # noqa: SLF001
+    if prog.ecu_identity is not None:
+        eff_v = (
+            dlg._op_live_vbat  # noqa: SLF001
+            if dlg._op_live_vbat is not None  # noqa: SLF001
+            else (
+                prog.ecu_identity.battery_voltage
+                if prog.ecu_identity.battery_voltage is not None
+                else dlg._last_voltage  # noqa: SLF001
+            )
+        )
+        dlg._refresh_ecu_status_badges(prog.ecu_identity, eff_v)  # noqa: SLF001
+        dlg._run_local_image_audit()  # noqa: SLF001
+    elif prog.battery_voltage is not None:
         update_vbat_badge(dlg, prog.battery_voltage)
     _update_progress_bar(dlg, prog)
     if prog.message:

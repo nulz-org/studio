@@ -177,13 +177,32 @@ class _ShellDialogsMixin:
             else:
                 self.controller.stop_source()
 
+    def _reveal_active_settings_dialog(
+        self: DashboardMainWindow,
+        section: str | int | None,
+    ) -> bool:
+        existing = self._active_settings_dialog
+        if existing is None:
+            return False
+        try:
+            if isinstance(section, int):
+                existing.select_section(section)
+            elif isinstance(section, str) and section.strip():
+                existing.select_section_by_key(section)
+            existing.raise_()
+            existing.activateWindow()
+        except RuntimeError:
+            self._active_settings_dialog = None
+            return False
+        return True
+
     def open_settings_dialog(
         self: DashboardMainWindow,
         *,
         section: str | int | None = None,
         parent: QWidget | None = None,
     ) -> bool:
-        if self._flashing_active:
+        if self._reveal_active_settings_dialog(section) or self._flashing_active:
             return False
         prev_ui_scale = self.controller.settings.ui_scale
         dlg_ref: list[SettingsDialog] = []
@@ -256,10 +275,19 @@ class _ShellDialogsMixin:
             tuple(sorted(self._transport_options.items())),
         )
         dlg_ref.append(dlg)
-        if dlg.exec() != dlg.DialogCode.Accepted or dlg.result_value is None or self.closed:
+        self._active_settings_dialog = dlg
+        accepted = False
+        result_value: SettingsDialogResult | None = None
+        try:
+            accepted = dlg.exec() == dlg.DialogCode.Accepted
+            result_value = dlg.result_value
+        finally:
+            self._active_settings_dialog = None
+            dlg.deleteLater()
+        if not accepted or result_value is None or self.closed:
             return False
         self._apply_settings_result(
-            dlg.result_value,
+            result_value,
             prev_demo=prev_demo,
             prev_conn=prev_conn,
         )
@@ -331,6 +359,7 @@ class _ShellDialogsMixin:
             self.controller,
             channel=self._format_channel_display() or self._channel,
             ack=self._ack,
+            hardware_listen_only=self.hardware_listen_only_supported,
             bitrate=self._bitrate,
             on_open_settings=_open_conn,
             plugin_contributors=tuple(self._protocol_info_contributors),

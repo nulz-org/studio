@@ -228,6 +228,10 @@ class _ControllerSourcesMixin(_ControllerHost):
         )
         norm_iface = (interface or default_iface).strip().lower() or default_iface
         norm_proto = (protocol or "").strip().lower()
+        if norm_provider == "python-can" and norm_iface == "gs_usb":
+            from nulz.transport.python_can import LEGACY_GS_USB_MIGRATION_ERROR  # noqa: PLC0415
+
+            return False, LEGACY_GS_USB_MIGRATION_ERROR, norm_provider, norm_iface
         if not prov.capabilities.can_frames or not live_ifaces:
             return (
                 False,
