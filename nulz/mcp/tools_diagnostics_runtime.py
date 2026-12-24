@@ -221,12 +221,28 @@ def _compatibility_reason(
     return reason
 
 
+def _provider_capabilities(
+    adapter: _DiagAdapterInfo,
+    transport_reg: TransportRegistry | None,
+) -> object:
+    if transport_reg is None or not adapter.provider_id:
+        return None
+    try:
+        prov = transport_reg.get(adapter.provider_id)
+    except KeyError:
+        return None
+    return getattr(prov, "capabilities", None)
+
+
 def _compatible_targets_for_scan(
     targets: list[DiagnosticTargetSpec],
     adapter: _DiagAdapterInfo,
     transport_reg: TransportRegistry | None,
 ) -> list[DiagnosticTargetSpec]:
-    cur_kind = _transport_kind_for(adapter.provider_id, adapter.interface)
+    caps = _provider_capabilities(adapter, transport_reg)
+    cur_kind = (
+        "" if caps is not None else _transport_kind_for(adapter.provider_id, adapter.interface)
+    )
     out: list[DiagnosticTargetSpec] = []
     for tgt in targets:
         if _compatibility_reason(tgt, adapter, transport_reg):

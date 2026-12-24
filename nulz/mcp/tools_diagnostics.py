@@ -88,19 +88,44 @@ def _handle_list_diagnostic_targets(bridge: WorkbenchBridge) -> dict[str, Any]:
     }
 
 
+_MCP_SCAN_IO_ERRORS = (ProtocolError, TransportError, IsoTpError, TimeoutError, OSError)
+
+
+@dataclass
+class _McpScanState:
+    dtcs_out: list[dict[str, Any]]
+    responded: list[str]
+    no_response: list[str]
+    multi_bus: bool = False
+    opened_any: bool = False
+    first_open_error: Exception | None = None
+
+
 def _scan_one_target(
     tgt: DiagnosticTargetSpec,
     snap: _DiagnosticsSnapshot,
     params: _ReadDtcsParams,
     shared_conn: TransportConnection | None,
-) -> list[dict[str, Any]]:
+    *,
+    state: _McpScanState | None = None,
+) -> list[dict[str, Any]] | None:
     if snap.proto_reg is None:
         raise McpToolError("No protocol registry configured.")
     conn = shared_conn
     owns = False
+    multi_bus = bool(state.multi_bus) if state is not None else False
     if conn is None:
-        conn = _open_target_connection(tgt, snap.adapter, snap.transport_reg)
+        try:
+            conn = _open_target_connection(tgt, snap.adapter, snap.transport_reg)
+        except _MCP_SCAN_IO_ERRORS as exc:
+            if state is not None and state.first_open_error is None:
+                state.first_open_error = exc
+            if not multi_bus and (state is None or not state.opened_any):
+                raise
+            return None
         owns = True
+        if state is not None:
+            state.opened_any = True
     try:
         proto_prov = snap.proto_reg.get(tgt.protocol_id)
         sess = proto_prov.create_session(conn, **dict(tgt.protocol_options or {}))
@@ -112,22 +137,24 @@ def _scan_one_target(
                 timeout_s=min(params.timeout_s, 1.0),
             )
         return [_serialize_dtc(e, module_name=tgt.name, target_id=tgt.target_id) for e in entries]
+    except _MCP_SCAN_IO_ERRORS:
+        if shared_conn is not None and not getattr(shared_conn, "is_open", True):
+            raise
+        return None
     finally:
         if owns:
             _close_connection_quietly(conn)
 
 
-def _run_scan_loop(
-    compat: list[DiagnosticTargetSpec],
+def _scan_mcp_group(
+    group: list[DiagnosticTargetSpec],
     snap: _DiagnosticsSnapshot,
     params: _ReadDtcsParams,
-) -> tuple[list[dict[str, Any]], list[str], list[str]]:
-    dtcs_out: list[dict[str, Any]] = []
-    responded: list[str] = []
-    no_response: list[str] = []
+    state: _McpScanState,
+) -> None:
     can_share = (
-        len(compat) >= 2
-        and {(t.transport_hint or "").strip().lower() for t in compat} == {"can"}
+        len(group) >= 2
+        and {(t.transport_hint or "").strip().lower() for t in group} == {"can"}
         and not (
             snap.adapter.provider_id in ("j2534", "sm2") and snap.adapter.interface == "iso15765"
         )
@@ -135,20 +162,48 @@ def _run_scan_loop(
     shared_conn: TransportConnection | None = None
     try:
         if can_share:
-            shared_conn = _open_target_connection(compat[0], snap.adapter, snap.transport_reg)
-        for tgt in compat:
             try:
-                rows = _scan_one_target(tgt, snap, params, shared_conn)
-                responded.append(tgt.target_id)
-                dtcs_out.extend(rows)
-            except (ProtocolError, TransportError, IsoTpError, TimeoutError, OSError):
-                if shared_conn is not None and not getattr(shared_conn, "is_open", True):
+                shared_conn = _open_target_connection(group[0], snap.adapter, snap.transport_reg)
+            except _MCP_SCAN_IO_ERRORS as exc:
+                if state.first_open_error is None:
+                    state.first_open_error = exc
+                if not state.multi_bus:
                     raise
-                no_response.append(tgt.target_id)
+                state.no_response.extend(t.target_id for t in group)
+                return
+            state.opened_any = True
+        for tgt in group:
+            rows = _scan_one_target(
+                tgt,
+                snap,
+                params,
+                shared_conn,
+                state=state,
+            )
+            if rows is not None:
+                state.responded.append(tgt.target_id)
+                state.dtcs_out.extend(rows)
+            else:
+                state.no_response.append(tgt.target_id)
     finally:
         if shared_conn is not None:
             _close_connection_quietly(shared_conn)
-    return dtcs_out, responded, no_response
+
+
+def _run_scan_loop(
+    compat: list[DiagnosticTargetSpec],
+    snap: _DiagnosticsSnapshot,
+    params: _ReadDtcsParams,
+) -> tuple[list[dict[str, Any]], list[str], list[str]]:
+    can_targets = [t for t in compat if (t.transport_hint or "").strip().lower() == "can"]
+    other_targets = [t for t in compat if (t.transport_hint or "").strip().lower() != "can"]
+    groups = [g for g in (can_targets, other_targets) if g]
+    state = _McpScanState(dtcs_out=[], responded=[], no_response=[], multi_bus=len(groups) > 1)
+    for group in groups:
+        _scan_mcp_group(group, snap, params, state)
+    if not state.opened_any and state.first_open_error is not None:
+        raise state.first_open_error
+    return state.dtcs_out, state.responded, state.no_response
 
 
 def _scan_all_dtcs(
