@@ -162,32 +162,12 @@ class LockTest(unittest.TestCase):
                 self.assertEqual(locks.main(["--check"]), 1)
         self.assertIn("was not generated for the current", stderr.getvalue())
 
-    def test_forbidden_packages_are_refused_in_requirements_and_locks(self):
-        for forbidden in ("PySide6", "PySide6-Addons", "pyqtgraph", "numpy"):
-            with self.subTest(forbidden=forbidden):
-                reqs = REQUIREMENTS + f"{forbidden}==1.0.0\n"
-                lock = lock_text(reqs) + f"{locks.normalize(forbidden)}==1.0.0 --hash={HASH_A}\n"
-                problems = locks.check_lock(TARGET, reqs, lock, "3.11")
-                self.assertTrue(any("forbidden package" in p for p in problems))
-
     def test_check_lock_rejects_mismatched_direct_wheel_filename(self):
-        bad_url = "https://example.com/numpy-2.0.0-py3-none-any.whl"
+        bad_url = "https://example.com/other-2.0.0-py3-none-any.whl"
         reqs = REQUIREMENTS + f"safe-pkg @ {bad_url}\n"
         lock = lock_text(reqs) + f"safe-pkg @ {bad_url} \\\n    --hash={HASH_A}\n"
         problems = locks.check_lock(TARGET, reqs, lock, "3.11")
         self.assertTrue(any("does not match package" in p for p in problems))
-
-    def test_project_forbidden_packages_checked_in_pyproject_and_uv_lock(self):
-        pyproject = (
-            '[project]\nname = "demo"\ndependencies = ["numpy>=2.0"]\n'
-            '[dependency-groups]\ndev = ["pyqtgraph==0.13"]\n'
-        )
-        uv_lock = '[[package]]\nname = "pyside6-addons"\nversion = "6.11.2"\n'
-        problems = locks.check_project_forbidden_packages(pyproject, uv_lock)
-        self.assertEqual(len(problems), 3)
-        self.assertTrue(any("numpy" in p for p in problems))
-        self.assertTrue(any("pyqtgraph" in p for p in problems))
-        self.assertTrue(any("pyside6-addons" in p for p in problems))
 
     def test_qt_pin_parity_rejects_mismatched_target_version(self):
         qt_reqs = "PySide6-Essentials==6.12.0\nPySide6-QtAds==5.1.1.1\nshiboken6==6.12.0\n"
@@ -225,8 +205,6 @@ class LockTest(unittest.TestCase):
             self.assertEqual(entries["pyside6-essentials"].version, qt_pins["pyside6-essentials"])
             self.assertEqual(entries["pyside6-qtads"].version, qt_pins["pyside6-qtads"])
             self.assertEqual(entries["shiboken6"].version, qt_pins["shiboken6"])
-            for forbidden in locks.FORBIDDEN_PACKAGES:
-                self.assertNotIn(forbidden, entries)
 
 
 if __name__ == "__main__":

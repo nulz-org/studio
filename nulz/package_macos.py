@@ -96,8 +96,6 @@ EXCLUDED_MODULES = (
     "PySide6.QtTextToSpeech",
     "PySide6.QtWebSockets",
     "PySide6.QtXml",
-    "numpy",
-    "pyqtgraph",
 )
 
 
