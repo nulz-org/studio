@@ -3,12 +3,21 @@
 from __future__ import annotations
 
 import contextlib
+import datetime as dt
 import hashlib
 import os
+import re
 import tempfile
 from pathlib import Path
+from typing import TYPE_CHECKING, Literal
 
 from nulz.flashing.types import FlashSafetyError
+
+if TYPE_CHECKING:
+    from nulz.flashing.types import FlashEcuIdentity
+
+_SEGMENT_UNSAFE_RE = re.compile(r"[^A-Za-z0-9-]+")
+_MULTI_UNDERSCORE_RE = re.compile(r"_+")
 
 
 def _build_crc16_reflected_table() -> tuple[int, ...]:
@@ -141,7 +150,97 @@ def save_atomic_backup(
     return target
 
 
+def sanitize_filename_segment(raw: str) -> str:
+    """Sanitize a single filename stem segment so it contains no dots or unsafe characters."""
+    cleaned = _SEGMENT_UNSAFE_RE.sub("_", raw.strip())
+    cleaned = _MULTI_UNDERSCORE_RE.sub("_", cleaned)
+    return cleaned.strip("_-")
+
+
+def _format_filename_size(num_bytes: int) -> str:
+    """Format an image byte count into a compact, dot-free token (e.g. '1_5MB', '4KB')."""
+    if num_bytes <= 0:
+        return ""
+    if num_bytes >= 1024 * 1024 and (num_bytes % (1024 * 64) == 0):
+        if num_bytes % (1024 * 1024) == 0:
+            return f"{num_bytes // (1024 * 1024)}MB"
+        mb = num_bytes / (1024 * 1024)
+        mb_str = f"{mb:.1f}" if abs(mb * 10 - round(mb * 10)) < 1e-6 else f"{mb:.2f}"
+        mb_str = mb_str.rstrip("0").rstrip(".")
+        return f"{mb_str.replace('.', '_')}MB"
+    if num_bytes >= 1024 and (num_bytes % 1024 == 0):
+        return f"{num_bytes // 1024}KB"
+    return f"{num_bytes}B"
+
+
+def _resolve_filename_timestamp(timestamp: dt.datetime | str | None) -> str:
+    if isinstance(timestamp, dt.datetime):
+        return timestamp.strftime("%Y%m%d-%H%M%S")
+    if isinstance(timestamp, str):
+        cleaned = sanitize_filename_segment(timestamp)
+        if cleaned:
+            return cleaned
+    return dt.datetime.now(tz=dt.UTC).astimezone().strftime("%Y%m%d-%H%M%S")
+
+
+def default_readback_filename(  # noqa: PLR0913
+    identity: FlashEcuIdentity | None = None,
+    *,
+    kind: Literal["rom", "eeprom"] = "rom",
+    provider_id: str = "",
+    provider_name: str = "",
+    image_size: int = 0,
+    timestamp: dt.datetime | str | None = None,
+) -> str:
+    """Build a descriptive, dot-free default filename for ROM or EEPROM readbacks.
+
+    Template: ``{id}_{mcu}_{size}_{cal_id}_{YYYYMMDD-HHMMSS}_{read|eeprom}.bin``.
+    Unavailable segments are omitted, duplicate ``cal_id`` is dropped, and every
+    stem segment has dots and punctuation replaced so only the trailing ``.bin``
+    extension contains a dot.
+    """
+    raw_id = ""
+    if identity is not None:
+        raw_id = (identity.rom_id or "").strip() or (identity.ecu_id or "").strip()
+    id_seg = sanitize_filename_segment(raw_id)
+    if not id_seg:
+        id_seg = (
+            sanitize_filename_segment(provider_id)
+            or sanitize_filename_segment(provider_name)
+            or "ecu"
+        )
+
+    parts: list[str] = [id_seg]
+
+    mcu_seg = sanitize_filename_segment(identity.mcu) if identity is not None else ""
+    if mcu_seg and mcu_seg.casefold() != id_seg.casefold():
+        parts.append(mcu_seg)
+
+    eff_size = (
+        int(identity.rom_size)
+        if kind == "rom" and identity is not None and int(identity.rom_size) > 0
+        else int(image_size)
+    )
+    size_seg = _format_filename_size(eff_size)
+    if size_seg:
+        parts.append(size_seg)
+
+    raw_cal = ""
+    if identity is not None and identity.extra:
+        raw_cal = str(identity.extra.get("cal_id") or "").strip()
+    cal_seg = sanitize_filename_segment(raw_cal)
+    if cal_seg and cal_seg.casefold() not in {p.casefold() for p in parts}:
+        parts.append(cal_seg)
+
+    parts.append(_resolve_filename_timestamp(timestamp))
+    suffix = "eeprom" if kind == "eeprom" else "read"
+    parts.append(suffix)
+    return f"{'_'.join(parts)}.bin"
+
+
 __all__ = [
     "crc16_ccitt_reflected",
+    "default_readback_filename",
+    "sanitize_filename_segment",
     "save_atomic_backup",
 ]

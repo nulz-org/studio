@@ -15,7 +15,9 @@ from nulz.flashing import (
     FlashOperation,
     FlashPolicy,
     FlashStateMachine,
+    default_readback_filename,
     provider_capabilities,
+    sanitize_filename_segment,
 )
 from nulz.flashing.engine import _format_size
 from nulz.qt_ui.dialogs._flash_confirm_dialogs import (
@@ -432,13 +434,20 @@ def build_current_policy(
 
 
 def on_read_clicked(dlg: FlashDialog, file_dialog_cls: type[QFileDialog] = QFileDialog) -> None:
-    if dlg.selected_provider() is None:
+    prov = dlg.selected_provider()
+    if prov is None:
         dlg._append_log("Read aborted: no flasher provider selected.")  # noqa: SLF001
         return
     start_dir = dlg._get_dir("rom") if dlg._get_dir is not None else ""  # noqa: SLF001
     ident = dlg._last_identity  # noqa: SLF001
-    default_name = (
-        f"{ident.display_id}_read.bin" if ident is not None and ident.display_id else "ecu_rom.bin"
+    caps = provider_capabilities(prov)
+    fallback_size = caps.expected_rom_sizes[0] if len(caps.expected_rom_sizes) == 1 else 0
+    default_name = default_readback_filename(
+        ident,
+        kind="rom",
+        provider_id=prov.provider_id,
+        provider_name=prov.display_name,
+        image_size=fallback_size,
     )
     initial = str(Path(start_dir) / default_name) if start_dir else default_name
     chosen, _ = file_dialog_cls.getSaveFileName(
@@ -469,10 +478,12 @@ def on_read_eeprom_clicked(
     )
     start_dir = dlg._get_dir("rom") if dlg._get_dir is not None else ""  # noqa: SLF001
     ident = dlg._last_identity  # noqa: SLF001
-    default_name = (
-        f"{ident.display_id}_eeprom.bin"
-        if ident is not None and ident.display_id
-        else "ecu_eeprom.bin"
+    default_name = default_readback_filename(
+        ident,
+        kind="eeprom",
+        provider_id=prov.provider_id,
+        provider_name=prov.display_name,
+        image_size=eep_size,
     )
     initial = str(Path(start_dir) / default_name) if start_dir else default_name
     chosen, _ = file_dialog_cls.getSaveFileName(
@@ -526,7 +537,8 @@ def on_write_eeprom_clicked(
         QMessageBox.warning(dlg, "Invalid EEPROM Image", detail)
         return
     ident = dlg._last_identity  # noqa: SLF001
-    prefix = ident.display_id if ident is not None and ident.display_id else in_path.stem
+    raw_prefix = ident.display_id if ident is not None and ident.display_id else in_path.stem
+    prefix = sanitize_filename_segment(raw_prefix) or "ecu"
     stamp = dt.datetime.now(tz=dt.UTC).astimezone().strftime("%Y%m%d-%H%M%S")
     default_bkp = in_path.parent / f"{prefix}_eeprom_backup_{stamp}.bin"
     confirm_dlg = dlg.build_eeprom_write_confirm_dialog(

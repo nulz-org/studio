@@ -28,6 +28,8 @@ from nulz.flashing.types import (
 )
 from nulz.flashing.utils import (
     crc16_ccitt_reflected,
+    default_readback_filename,
+    sanitize_filename_segment,
     save_atomic_backup,
 )
 
@@ -50,10 +52,12 @@ __all__ = [
     "SimulatedFlashProvider",
     "compare_rom_images",
     "crc16_ccitt_reflected",
+    "default_readback_filename",
     "expected_confirmation_token",
     "is_active_flash_state",
     "is_point_of_no_return_state",
     "provider_capabilities",
+    "sanitize_filename_segment",
     "save_atomic_backup",
     "write_atomic_backup",
 ]
