@@ -155,27 +155,45 @@ def _read_zip_member_bytes(
     return raw
 
 
+def _is_ignored_zip_member(member: str) -> bool:
+    norm = member.replace("\\", "/")
+    if norm.endswith("/"):
+        return True
+    if norm.startswith("__MACOSX/") or "/__MACOSX/" in norm:
+        return True
+    return norm.rsplit("/", 1)[-1].startswith("._")
+
+
 def _read_zip_json_name(
     zf: zipfile.ZipFile,
     names: Sequence[str],
     budget: list[int],
 ) -> str:
-    for target_name in (DEFAULT_INDEX_NAME, DEFAULT_PACK_NAME):
-        for member in names:
-            if budget[0] <= 0:
-                return ""
-            norm = member.replace("\\", "/")
-            if norm != target_name and not norm.endswith(f"/{target_name}"):
-                continue
-            raw = _read_zip_member_bytes(zf, member, budget)
-            if raw is None:
-                continue
-            with suppress(UnicodeError, json.JSONDecodeError):
-                doc = json.loads(raw.decode("utf-8"))
-                if isinstance(doc, dict):
-                    found = _extract_name_from_mapping(doc)
-                    if found:
-                        return found
+    candidates: list[tuple[int, int, str]] = []
+    for member in names:
+        norm = member.replace("\\", "/")
+        basename = norm.rsplit("/", 1)[-1]
+        if basename == DEFAULT_INDEX_NAME:
+            kind_rank = 0
+        elif basename == DEFAULT_PACK_NAME:
+            kind_rank = 1
+        else:
+            continue
+        candidates.append((norm.count("/"), kind_rank, member))
+    candidates.sort()
+
+    for _depth, _rank, member in candidates:
+        if budget[0] <= 0:
+            return ""
+        raw = _read_zip_member_bytes(zf, member, budget)
+        if raw is None:
+            continue
+        with suppress(UnicodeError, json.JSONDecodeError):
+            doc = json.loads(raw.decode("utf-8"))
+            if isinstance(doc, dict):
+                found = _extract_name_from_mapping(doc)
+                if found:
+                    return found
     return ""
 
 
@@ -211,7 +229,10 @@ def _read_zip_pack_name(zip_path: Path) -> str:
             raw_names = zf.namelist()
             if len(raw_names) > MAX_DEF_ZIP_ENTRIES:
                 return ""
-            names = sorted(raw_names, key=lambda n: (n.replace("\\", "/").count("/"), n))
+            names = sorted(
+                (name for name in raw_names if not _is_ignored_zip_member(name)),
+                key=lambda n: (n.replace("\\", "/").count("/"), n),
+            )
             budget = [_MAX_TOTAL_META_BYTES]
             return _read_zip_toml_name(zf, names, budget) or _read_zip_json_name(zf, names, budget)
     except (OSError, zipfile.BadZipFile):

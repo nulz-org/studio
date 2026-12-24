@@ -236,6 +236,53 @@ class RomDefMetadataTest(unittest.TestCase):
             self.assertEqual(exhausted_info.display_name, "multi_meta.zip")
             self.assertEqual([m for m, _mf, _rem in recorded], ["a/pack.toml", "b/pack.toml"])
 
+    def test_zip_metadata_ignores_macos_artifacts_and_preserves_json_depth_priority(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # __MACOSX entries, AppleDouble ._ files, and directory entries are ignored.
+            macos_toml_zip = root / "macos_toml.zip"
+            with zipfile.ZipFile(macos_toml_zip, "w") as zf:
+                zf.writestr("pack.toml/", "")
+                zf.writestr("__MACOSX/pack.toml", '[pack]\nname = "Garbage"\n')
+                zf.writestr("a/__MACOSX/pack.toml", '[pack]\nname = "Nested Garbage"\n')
+                zf.writestr("._pack.toml", '[pack]\nname = "AppleDouble"\n')
+                zf.writestr("data/pack.toml", '[pack]\nname = "Real Pack"\n')
+            self.assertEqual(
+                resolve_definition_source_display_info(macos_toml_zip).display_name,
+                "Real Pack",
+            )
+
+            macos_json_zip = root / "macos_json.zip"
+            with zipfile.ZipFile(macos_json_zip, "w") as zf:
+                zf.writestr("__MACOSX/index.json", json.dumps({"name": "Garbage JSON"}))
+                zf.writestr("._index.json", json.dumps({"name": "AppleDouble JSON"}))
+                zf.writestr("data/index.json", json.dumps({"name": "Real JSON Pack"}))
+            self.assertEqual(
+                resolve_definition_source_display_info(macos_json_zip).display_name,
+                "Real JSON Pack",
+            )
+
+            # Shallower rom-defs.json beats deeper index.json.
+            root_defs_zip = root / "root_defs.zip"
+            with zipfile.ZipFile(root_defs_zip, "w") as zf:
+                zf.writestr("rom-defs.json", json.dumps({"name": "Root ROM Defs"}))
+                zf.writestr("examples/index.json", json.dumps({"name": "Examples Index"}))
+            self.assertEqual(
+                resolve_definition_source_display_info(root_defs_zip).display_name,
+                "Root ROM Defs",
+            )
+
+            # At the same depth, index.json still takes precedence over rom-defs.json.
+            same_depth_zip = root / "same_depth.zip"
+            with zipfile.ZipFile(same_depth_zip, "w") as zf:
+                zf.writestr("a/rom-defs.json", json.dumps({"name": "Folder ROM Defs"}))
+                zf.writestr("z/index.json", json.dumps({"name": "Folder Index"}))
+            self.assertEqual(
+                resolve_definition_source_display_info(same_depth_zip).display_name,
+                "Folder Index",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
