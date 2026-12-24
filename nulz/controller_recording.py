@@ -50,6 +50,7 @@ class _ControllerRecordingMixin(_ControllerHost):
         self._live_mlg_path = mlg_path
         self._live_trc_path = trc_path
         self._live_event_detector.reset()
+        self._live_events_owned_by_recording = True
         self.live_events = []
         self._live_manual_markers = []
         self._live_marker_renames = {}
@@ -569,7 +570,7 @@ class _ControllerRecordingMixin(_ControllerHost):
         if self._live_time_origin is None:
             self._live_time_origin = now
         sample_time = max(0.0, now - self._live_time_origin)
-        if self.recorder is None:
+        if self.recorder is None and not self._live_events_owned_by_recording:
             detected = self._live_event_detector.observe(sample_time, self.model)
             if detected:
                 self.live_events.extend(detected)

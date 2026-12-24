@@ -4,23 +4,41 @@ from __future__ import annotations
 
 import inspect
 import logging
+import math
+import threading
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING
+from weakref import WeakKeyDictionary
 
 from nulz._sources_control import SourceStatus, _cancel_queued_on_exit
 from nulz.model import DemoGenerator, FrameRecord, SnapshotRecord
 from nulz.raw_log import BusRecording
 
 if TYPE_CHECKING:
-    import threading
     from collections.abc import Callable
 
     from nulz.channels import ChannelCatalog
     from nulz.plugins.api_runtime import DemoSourceProvider
 
 LOG = logging.getLogger(__name__)
+
+_PROVIDER_LOCKS_GUARD = threading.Lock()
+_PROVIDER_LOCKS: WeakKeyDictionary[object, threading.Lock] = WeakKeyDictionary()
+_FALLBACK_PROVIDER_LOCK = threading.Lock()
+
+
+def _provider_lock(provider: object) -> threading.Lock:
+    with _PROVIDER_LOCKS_GUARD:
+        try:
+            lock = _PROVIDER_LOCKS.get(provider)
+            if lock is None:
+                lock = threading.Lock()
+                _PROVIDER_LOCKS[provider] = lock
+        except TypeError:
+            return _FALLBACK_PROVIDER_LOCK
+        return lock
 
 
 def _invoke_provider_reset(provider: DemoSourceProvider, scenario: str | None) -> None:
@@ -155,13 +173,14 @@ def _emit_provider_snapshot(
     )
 
 
-def _plugin_demo_loop(
+def _plugin_demo_loop(  # noqa: PLR0913
     provider: DemoSourceProvider,
     stop_event: threading.Event,
     sink: _DemoFrameSink,
     *,
     step: float,
     started: float,
+    prov_lock: threading.Lock,
 ) -> str | None:
     source_id = str(getattr(provider, "source_id", "plugin") or "plugin").strip()
     display_name = str(getattr(provider, "display_name", source_id) or source_id).strip()
@@ -176,7 +195,10 @@ def _plugin_demo_loop(
         dt = 0.0 if prev_elapsed is None else max(0.0, elapsed - prev_elapsed)
         prev_elapsed = elapsed
         try:
-            produced = provider.step(elapsed, dt)
+            with prov_lock:
+                if stop_event.is_set():
+                    break
+                produced = provider.step(elapsed, dt)
             sink.emit_step(produced, elapsed, now)
         except Exception as exc:
             LOG.warning("DemoSourceProvider %r step failed: %s", source_id, exc, exc_info=True)
@@ -185,6 +207,25 @@ def _plugin_demo_loop(
         if now - deadline > 0.25:
             deadline = now + step
     return None
+
+
+def _resolve_provider_step(
+    provider: DemoSourceProvider,
+    interval_seconds: float | None,
+) -> float:
+    raw_interval = (
+        interval_seconds
+        if interval_seconds is not None
+        else getattr(provider, "interval_seconds", None)
+    )
+    if raw_interval is None:
+        return 0.02
+    if isinstance(raw_interval, bool):
+        raise TypeError("interval_seconds must be a positive finite number")
+    raw_step = float(raw_interval)
+    if not math.isfinite(raw_step) or raw_step <= 0.0:
+        raise ValueError(f"interval_seconds must be finite and positive, got {raw_interval!r}")
+    return max(0.005, raw_step)
 
 
 def _run_plugin_demo(  # noqa: PLR0913
@@ -206,16 +247,28 @@ def _run_plugin_demo(  # noqa: PLR0913
         emit(SourceStatus("error", msg, at=time.monotonic()))
         return
 
-    raw_step = (
-        float(interval_seconds)
-        if interval_seconds is not None
-        else float(getattr(provider, "interval_seconds", 0.02))
-    )
-    step = max(0.005, raw_step)
-    eff_scenario = scenario if scenario is not None else getattr(provider, "default_scenario", None)
-
     try:
-        _invoke_provider_reset(provider, eff_scenario)
+        step = _resolve_provider_step(provider, interval_seconds)
+        eff_scenario = (
+            scenario if scenario is not None else getattr(provider, "default_scenario", None)
+        )
+    except Exception as exc:
+        LOG.warning(
+            "DemoSourceProvider %r configuration invalid: %s", source_id, exc, exc_info=True
+        )
+        msg = f"demo source {display_name} configuration failed: {exc}"
+        _cancel_queued_on_exit(control_requests, emit, msg)
+        emit(SourceStatus("error", msg, at=time.monotonic()))
+        return
+
+    prov_lock = _provider_lock(provider)
+    try:
+        with prov_lock:
+            if stop_event.is_set():
+                _cancel_queued_on_exit(control_requests, emit, "demo source stopped")
+                emit(SourceStatus("stopped", "demo source stopped", at=time.monotonic()))
+                return
+            _invoke_provider_reset(provider, eff_scenario)
     except Exception as exc:
         LOG.warning("DemoSourceProvider %r reset failed: %s", source_id, exc, exc_info=True)
         msg = f"demo source {display_name} initialization failed: {exc}"
@@ -234,6 +287,7 @@ def _run_plugin_demo(  # noqa: PLR0913
         _DemoFrameSink(emit, capture, mode=mode),
         step=step,
         started=started,
+        prov_lock=prov_lock,
     )
     if terminal_error is not None:
         _cancel_queued_on_exit(control_requests, emit, terminal_error)
@@ -251,6 +305,7 @@ def run_demo(  # noqa: PLR0913
     control_requests: object = None,
     provider: DemoSourceProvider | None = None,
     catalog: ChannelCatalog | None = None,
+    catalog_getter: Callable[[], ChannelCatalog | None] | None = None,
     capture: object = None,
     scenario: str | None = None,
 ) -> None:
@@ -270,7 +325,8 @@ def run_demo(  # noqa: PLR0913
     generator = DemoGenerator()
     step = max(0.005, float(0.02 if interval_seconds is None else interval_seconds))
     started = time.monotonic()
-    detail = "universal semantic demo" if catalog is not None else "deterministic demo source"
+    has_catalog = catalog is not None or catalog_getter is not None
+    detail = "universal semantic demo" if has_catalog else "deterministic demo source"
     emit(SourceStatus("connected", detail, at=started))
     deadline = started
     while not stop_event.is_set():
@@ -279,9 +335,10 @@ def run_demo(  # noqa: PLR0913
             stop_event.wait(deadline - now)
             continue
         elapsed = max(0.0, now - started)
+        active_catalog = catalog_getter() if catalog_getter is not None else catalog
         snapshot = SnapshotRecord(
             timestamp=elapsed,
-            values=generator.sample(elapsed, catalog=catalog),
+            values=generator.sample(elapsed, catalog=active_catalog),
             received_monotonic=now,
             decoded=True,
         )

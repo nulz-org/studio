@@ -155,6 +155,30 @@ _DISPLAY_LABEL: dict[str, str] = {
     "lb/hr": "lb/hr",
 }
 
+# Equivalence groups for units outside affine conversion families (e.g. RPM, %, V, crank deg).
+# ATDC is intentionally excluded from the deg/BTDC group because its sign is inverted.
+_DIMENSIONLESS_EQUIV: dict[str, str] = {
+    "rpm": "rpm",
+    "1/min": "rpm",
+    "rev/min": "rpm",
+    "%": "pct",
+    "pct": "pct",
+    "percent": "pct",
+    "v": "volt",
+    "volt": "volt",
+    "volts": "volt",
+    "deg": "deg",
+    "deg btdc": "deg",
+    "degbtdc": "deg",
+    "deg crk": "deg",
+    "degcrk": "deg",
+    "deg ca": "deg",
+    "degca": "deg",
+    "\u00b0": "deg",
+    "\u00b0btdc": "deg",
+    "\u00b0 btdc": "deg",
+}
+
 # Metric <-> Imperial default pairing for global unit_system switching.
 _IMPERIAL_FOR_METRIC: dict[str, str] = {
     "degc": "degf",
@@ -383,6 +407,30 @@ def convert_value(
     if conv is None:
         return fval
     return conv.apply(fval)
+
+
+def unit_projection_affine(
+    from_unit: str | None,
+    to_unit: str | None,
+) -> tuple[float, float] | None:
+    """Return affine ``(scale, offset)`` mapping ``from_unit`` to ``to_unit``, or None.
+
+    Accepts exact matches, affine conversions from ``conversion_between()``,
+    and dimensionless unit synonyms in ``_DIMENSIONLESS_EQUIV``; returns
+    ``(1.0, 0.0)`` when ``to_unit`` is empty.
+    """
+    src_raw = " ".join(str(from_unit or "").strip().lower().split())
+    dst_raw = " ".join(str(to_unit or "").strip().lower().split())
+    if not dst_raw or src_raw == dst_raw:
+        return 1.0, 0.0
+    conv = conversion_between(from_unit, to_unit)
+    if conv is not None:
+        return conv.scale, conv.offset
+    src_eq = _DIMENSIONLESS_EQUIV.get(src_raw)
+    dst_eq = _DIMENSIONLESS_EQUIV.get(dst_raw)
+    if src_eq is not None and src_eq == dst_eq:
+        return 1.0, 0.0
+    return None
 
 
 def _system_conversion(

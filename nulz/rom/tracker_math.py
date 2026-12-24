@@ -10,6 +10,9 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
+from nulz import units as dashboard_units
+from nulz.channels import UNIVERSAL_SEMANTIC_PRIORITY
+
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
@@ -379,6 +382,68 @@ def _resolve_registry_axis_binding(
     return ch, float(r_scale), None
 
 
+def _axis_unit_for_binding(axis: AxisDef, scaling: ScalingDef | None) -> str:
+    if scaling is not None and scaling.units:
+        return str(scaling.units).strip()
+    if axis.scaling.units:
+        return str(axis.scaling.units).strip()
+    return ""
+
+
+def _semantic_specs_for_tag(catalog: _CatalogLike, tag: str) -> tuple[object, ...]:
+    by_sem = getattr(catalog, "by_semantic", None)
+    if callable(by_sem):
+        items = by_sem(tag)
+        if isinstance(items, (tuple, list)):
+            return tuple(items)
+    found = catalog.find_by_semantic(tag)
+    return (found,) if found is not None else ()
+
+
+def _fallback_semantic_channel(
+    axis: AxisDef,
+    scaling: ScalingDef | None,
+    catalog: _CatalogLike,
+    *,
+    scale: float,
+    scale_expr: str | None,
+) -> str | None:
+    axis_unit = _axis_unit_for_binding(axis, scaling)
+    check_units = bool(axis_unit) and scale == 1.0 and (scale_expr is None or not scale_expr)
+    for tag in axis.semantics:
+        for spec in _semantic_specs_for_tag(catalog, tag):
+            if int(getattr(spec, "semantic_priority", 100)) < UNIVERSAL_SEMANTIC_PRIORITY:
+                continue
+            spec_key = getattr(spec, "key", None)
+            if not spec_key:
+                continue
+            key_str = str(spec_key)
+            if check_units:
+                chan_unit = (
+                    catalog.base_unit_for(key_str)
+                    if hasattr(catalog, "base_unit_for")
+                    else str(getattr(spec, "base_unit", "") or getattr(spec, "unit", ""))
+                )
+                if (
+                    chan_unit
+                    and dashboard_units.unit_projection_affine(chan_unit, axis_unit) is None
+                ):
+                    continue
+            return key_str
+    return None
+
+
+def _primary_semantic_channel(axis: AxisDef, catalog: _CatalogLike) -> str | None:
+    for tag in axis.semantics:
+        spec = catalog.find_by_semantic(tag)
+        if (
+            spec is not None
+            and int(getattr(spec, "semantic_priority", 100)) < UNIVERSAL_SEMANTIC_PRIORITY
+        ):
+            return str(spec.key)
+    return None
+
+
 def _infer_axis_binding_with_expr(
     axis: AxisDef | None,
     scaling: ScalingDef | None = None,
@@ -390,16 +455,34 @@ def _infer_axis_binding_with_expr(
     if axis is None:
         return None, 1.0, None
     scale, scale_expr = _normalize_scale_expr(axis.scale_expr)
+    sem_catalog = (
+        catalog
+        if (axis.semantics and catalog is not None and hasattr(catalog, "find_by_semantic"))
+        else None
+    )
+    direct_ch: str | None = None
     if axis.channel_key is not None and axis.channel_key:
-        return axis.channel_key, scale, scale_expr
-    if axis.semantics and catalog is not None and hasattr(catalog, "find_by_semantic"):
-        for tag in axis.semantics:
-            spec = catalog.find_by_semantic(tag)
-            if spec is not None:
-                return str(spec.key), scale, scale_expr
-    if axis.logparam is not None and axis.logparam.strip():
-        return axis.logparam.strip(), scale, scale_expr
-    return _resolve_registry_axis_binding(axis, scaling, axis_bindings)
+        direct_ch = axis.channel_key
+    elif sem_catalog is not None:
+        direct_ch = _primary_semantic_channel(axis, sem_catalog)
+    if direct_ch is None and axis.logparam is not None and axis.logparam.strip():
+        direct_ch = axis.logparam.strip()
+    if direct_ch is not None:
+        return direct_ch, scale, scale_expr
+    reg_ch, reg_scale, reg_expr = _resolve_registry_axis_binding(axis, scaling, axis_bindings)
+    if reg_ch is not None:
+        return reg_ch, reg_scale, reg_expr
+    if sem_catalog is not None:
+        fallback_ch = _fallback_semantic_channel(
+            axis,
+            scaling,
+            sem_catalog,
+            scale=scale,
+            scale_expr=scale_expr,
+        )
+        if fallback_ch is not None:
+            return fallback_ch, scale, scale_expr
+    return None, 1.0, None
 
 
 def _infer_axis_binding(

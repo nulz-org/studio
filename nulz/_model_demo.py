@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import threading
 import time
 from typing import TYPE_CHECKING
 from weakref import WeakKeyDictionary
@@ -73,27 +74,9 @@ _DEMO_SECONDARY_SEMANTICS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("stft_pct", ("total_fuel_trim_b1", "total_fuel_trim_b2")),
 )
 
-# Equivalence groups for units outside nulz.units affine conversion families.
-_DIMENSIONLESS_EQUIV: dict[str, str] = {
-    "rpm": "rpm",
-    "1/min": "rpm",
-    "rev/min": "rpm",
-    "%": "pct",
-    "pct": "pct",
-    "percent": "pct",
-    "v": "volt",
-    "volt": "volt",
-    "volts": "volt",
-    "deg": "deg",
-    "deg btdc": "deg",
-    "deg crk": "deg",
-    "\u00b0": "deg",
-    "\u00b0btdc": "deg",
-    "\u00b0 btdc": "deg",
-}
-
 # Tuple of (target_key, source_key, scale, offset, digits, sum_with_key)
 _ProjectionStep = tuple[str, str, float, float, int, str | None]
+_PROJECTION_CACHE_LOCK = threading.Lock()
 _PROJECTION_CACHE: WeakKeyDictionary[ChannelCatalog, tuple[_ProjectionStep, ...]] = (
     WeakKeyDictionary()
 )
@@ -101,22 +84,12 @@ _PROJECTION_CACHE: WeakKeyDictionary[ChannelCatalog, tuple[_ProjectionStep, ...]
 
 def _unit_projection(src_unit: str, dst_unit: str) -> tuple[float, float] | None:
     """Return affine ``(scale, offset)`` mapping ``src_unit`` to ``dst_unit``, or None."""
-    src_raw = " ".join(str(src_unit or "").strip().lower().split())
-    dst_raw = " ".join(str(dst_unit or "").strip().lower().split())
-    if not dst_raw or src_raw == dst_raw:
-        return 1.0, 0.0
-    conv = dashboard_units.conversion_between(src_unit, dst_unit)
-    if conv is not None:
-        return conv.scale, conv.offset
-    src_eq = _DIMENSIONLESS_EQUIV.get(src_raw)
-    dst_eq = _DIMENSIONLESS_EQUIV.get(dst_raw)
-    if src_eq is not None and src_eq == dst_eq:
-        return 1.0, 0.0
-    return None
+    return dashboard_units.unit_projection_affine(src_unit, dst_unit)
 
 
 def _compile_projection_plan(catalog: ChannelCatalog) -> tuple[_ProjectionStep, ...]:
-    cached = _PROJECTION_CACHE.get(catalog)
+    with _PROJECTION_CACHE_LOCK:
+        cached = _PROJECTION_CACHE.get(catalog)
     if cached is not None:
         return cached
 
@@ -157,7 +130,8 @@ def _compile_projection_plan(catalog: ChannelCatalog) -> tuple[_ProjectionStep, 
     _add_targets(_DEMO_SECONDARY_SEMANTICS, is_total_trim=True)
 
     compiled = tuple(plan)
-    _PROJECTION_CACHE[catalog] = compiled
+    with _PROJECTION_CACHE_LOCK:
+        _PROJECTION_CACHE[catalog] = compiled
     return compiled
 
 

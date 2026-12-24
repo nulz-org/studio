@@ -448,9 +448,7 @@ class _ShellRuntimeMixin:
             self.controller.source_detail
             if (not connected and self.controller.source_state == "error")
             else (
-                self.controller.active_demo_source_name
-                if (self._demo and connected)
-                else badge_tip
+                self.controller.active_demo_source_name if (self._demo and connected) else badge_tip
             )
         )
         if self.source_badge.toolTip() != tip:
