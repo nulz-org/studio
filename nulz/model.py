@@ -23,7 +23,7 @@ from nulz._model_core import (
     _trim_window,
     _window_rate,
 )
-from nulz._model_demo import DEMO_CHANNEL_KEYS, DemoGenerator
+from nulz._model_demo import DEMO_CHANNEL_KEYS, DemoGenerator, project_demo_sample
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -489,4 +489,5 @@ __all__ = [
     "_finite",
     "_trim_window",
     "_window_rate",
+    "project_demo_sample",
 ]

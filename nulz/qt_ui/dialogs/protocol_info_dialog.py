@@ -88,10 +88,15 @@ class ProtocolInfoDialog(QDialog):
         ctrl = self.controller
         model = ctrl.model
         stats = model.stats(ctrl.clock.monotonic())
+        demo_label = (
+            f"Demo ({ctrl.active_demo_source_name or 'Universal Semantic Demo'})"
+            if ctrl.demo_source
+            else ""
+        )
         mode = (
             "Replay file"
             if ctrl.player is not None
-            else "Deterministic demo"
+            else demo_label
             if ctrl.demo_source
             else "Active ACK"
             if self._ack
@@ -123,6 +128,16 @@ class ProtocolInfoDialog(QDialog):
             if eff_bitrate >= 50_000 and eff_bitrate % 1000 == 0
             else f"{eff_bitrate} baud"
         )
+        if ctrl.demo_source:
+            rows.append(
+                (
+                    "Demo source",
+                    (
+                        f"{ctrl.active_demo_source_name or 'Universal Semantic Demo'} "
+                        f"[{ctrl.demo_source_selection}]"
+                    ),
+                )
+            )
         rows.extend(
             [
                 ("Transport adapter", f"{self._channel} \u00b7 {bitrate_txt}"),

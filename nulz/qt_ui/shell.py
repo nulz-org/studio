@@ -98,6 +98,10 @@ class DashboardMainWindow(
         self._bitrate: int = int(plan.bitrate)
         self._ack: bool = not plan.listen_only
         self._demo: bool = bool(plan.demo)
+        raw_demo_src = getattr(plan, "demo_source", None)
+        self._demo_source: str = (
+            str(raw_demo_src).strip().lower() or "auto" if raw_demo_src is not None else "auto"
+        )
         self._channel_display_labels: dict[tuple[str, str], str] = {}
         self._session_started_mono: float | None = None
         self._record_started_mono: float | None = None
@@ -275,6 +279,7 @@ class DashboardMainWindow(
         else:
             self.controller = controller
         self.plugin_host = self.controller.plugin_host
+        self.controller.set_demo_source_selection(self._demo_source)
         self.plugin_host.set_plugin_settings_store(
             self._get_plugin_settings,
             self._set_plugin_settings,
@@ -440,6 +445,10 @@ class DashboardMainWindow(
     @property
     def demo_enabled(self) -> bool:
         return self._demo
+
+    @property
+    def demo_source_selection(self) -> str:
+        return self._demo_source
 
     @property
     def flashing_active(self) -> bool:

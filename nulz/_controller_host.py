@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from nulz.events import EventDetector, EventRecord, TimeSeriesBuffer
     from nulz.inbox import Inbox, Notice, NoticeKind, NoticeSeverity, Origin, ProducerPort
     from nulz.model import FrameClock, FrameRecord, SnapshotRecord, TelemetryModel
+    from nulz.plugins.api_runtime import DemoSourceProvider
     from nulz.plugins.host import PluginHost
     from nulz.protocols import (
         LoggerXmlDefinition,
@@ -110,6 +111,10 @@ class _ControllerHost:
         control_status: str
         _last_raw_status_at: float
         demo_source: bool
+        demo_source_selection: str
+        active_demo_source_id: str | None
+        active_demo_source_name: str
+        active_demo_scenario: str | None
 
         transport_registry: TransportRegistry
         log_format_registry: object
@@ -190,6 +195,7 @@ class _ControllerHost:
         history: TimeSeriesBuffer
         _live_time_origin: float | None
         _live_event_detector: EventDetector
+        _event_rules_sig: tuple[object, ...]
         live_events: list[EventRecord]
         _live_manual_markers: list[EventRecord]
         _live_marker_renames: dict[str, str]
@@ -226,6 +232,12 @@ class _ControllerHost:
         def _notify_record_state(self) -> None: ...
         def _set_replay_note(self, text: str) -> None: ...
         def new_model(self) -> None: ...
+        def available_demo_sources(self) -> tuple[tuple[str, str, str], ...]: ...
+        def set_demo_source_selection(self, source_id: str | None) -> str: ...
+        def resolve_demo_source(
+            self,
+            source_id: str | None = None,
+        ) -> tuple[DemoSourceProvider | None, str, str]: ...
         def allocate_source_port(self) -> ProducerPort: ...
         def _spawn_source_worker(
             self,

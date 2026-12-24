@@ -177,6 +177,9 @@ def _connection_section(ctrl: DashboardController) -> dict[str, Any]:
         "schema_crc16": f"0x{raw_crc:04X}" if raw_crc is not None else None,
         "active_protocols": active_protocols,
         "loaded_plugins": loaded_plugins,
+        "demo_source_selection": getattr(ctrl, "demo_source_selection", "auto"),
+        "demo_source_id": getattr(ctrl, "active_demo_source_id", None),
+        "demo_source_name": getattr(ctrl, "active_demo_source_name", "") or None,
     }
 
 
@@ -512,6 +515,12 @@ def _handle_get_protocol_info(bridge: WorkbenchBridge) -> dict[str, Any]:
             "active_external_sensors": active_external_sensors,
             "registered_protocols": registered_protocols,
             "loaded_plugins": loaded_plugins,
+            "demo_sources": [
+                {"source_id": sid, "display_name": name, "mode": mode}
+                for sid, name, mode in (
+                    ctrl.available_demo_sources() if hasattr(ctrl, "available_demo_sources") else ()
+                )
+            ],
         }
 
     return bridge.invoke(_collect)

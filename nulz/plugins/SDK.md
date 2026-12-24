@@ -108,6 +108,7 @@ class MyPlugin:
 | `register_transport(provider)` | `transport` | CAN / J2534 / K-Line / external sensor backend |
 | `register_protocol(provider)` | `protocol` | Live polling, DTC, ECU ID, or DBC decoding protocol |
 | `register_can_decoder(provider)` | `can_decoder` | Live/replay CAN frame decoder and stream control |
+| `register_demo_source(provider)` | `demo_source` | RX-only synthetic CAN frame or snapshot demo telemetry generator |
 | `register_rom_format(provider)` | `rom_format` | ROM definition loader (JSON, XML, custom) |
 | `register_rom_definition_source(path)` | `rom_definition_source` | Bundled ROM definition pack (`.json`, `.xml`, `.zip`, or split folder) |
 | `register_checksum(provider)` | `checksum` | ECU checksum verification and recalculation |

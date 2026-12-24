@@ -569,6 +569,12 @@ class _ControllerRecordingMixin(_ControllerHost):
         if self._live_time_origin is None:
             self._live_time_origin = now
         sample_time = max(0.0, now - self._live_time_origin)
+        if self.recorder is None:
+            detected = self._live_event_detector.observe(sample_time, self.model)
+            if detected:
+                self.live_events.extend(detected)
+                if len(self.live_events) > 2000:
+                    del self.live_events[:-2000]
         last_hist = self.history.latest_time
         need_history = (
             last_hist is None or sample_time < last_hist or (sample_time - last_hist) >= 0.030

@@ -51,6 +51,8 @@ from nulz._channels_coloring import (
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator, Mapping
 
+UNIVERSAL_SEMANTIC_PRIORITY: int = 200
+
 EXPLICIT_ALIASES: dict[str, str] = {
     "engine_rpm": "rpm",
     "vehicle_speed_kmh": "vss",
@@ -97,11 +99,38 @@ def universal_channels(
     extra_descriptions: Mapping[str, str] | None = None,
 ) -> tuple[ChannelSpec, ...]:
     """Return the built-in universal engine/vehicle/performance telemetry channels."""
-    core: tuple[tuple[str, str, str, str, int, bool, str], ...] = (
-        ("engine_rpm", "Engine speed", "Engine", "RPM", 0, True, "telemetry"),
-        ("vehicle_speed_kmh", "Vehicle speed", "Vehicle", "km/h", 1, True, "telemetry"),
-        ("throttle_pct", "Throttle position", "Engine", "%", 1, True, "telemetry"),
-        ("coolant_temp_c", "Coolant temperature", "Temperatures", "degC", 1, True, "telemetry"),
+    core: tuple[tuple[str, str, str, str, int, bool, str, tuple[str, ...]], ...] = (
+        ("engine_rpm", "Engine speed", "Engine", "RPM", 0, True, "telemetry", ("engine_speed",)),
+        (
+            "vehicle_speed_kmh",
+            "Vehicle speed",
+            "Vehicle",
+            "km/h",
+            1,
+            True,
+            "telemetry",
+            ("vehicle_speed",),
+        ),
+        (
+            "throttle_pct",
+            "Throttle position",
+            "Engine",
+            "%",
+            1,
+            True,
+            "telemetry",
+            ("throttle_pos",),
+        ),
+        (
+            "coolant_temp_c",
+            "Coolant temperature",
+            "Temperatures",
+            "degC",
+            1,
+            True,
+            "telemetry",
+            ("coolant_temp",),
+        ),
         (
             "intake_air_temp_c",
             "Intake air temperature",
@@ -110,20 +139,75 @@ def universal_channels(
             1,
             True,
             "telemetry",
+            ("intake_air_temp",),
         ),
-        ("engine_load_pct", "Engine load", "Engine", "%", 1, True, "telemetry"),
-        ("ignition_timing_deg", "Ignition timing", "Ignition", "deg", 1, True, "telemetry"),
-        ("afr", "Air-fuel ratio", "Fuel & Air", "AFR", 2, True, "telemetry"),
-        ("stft_pct", "Short-term fuel trim", "Fuel & Air", "%", 2, True, "telemetry"),
-        ("ltft_pct", "Long-term fuel trim", "Fuel & Air", "%", 2, True, "telemetry"),
-        ("battery_v", "Battery voltage", "Supply", "V", 2, True, "telemetry"),
-        ("manifold_kpa", "Manifold pressure", "Fuel & Air", "kPa", 1, True, "telemetry"),
-        ("oil_temp_c", "Oil temperature", "Temperatures", "degC", 1, True, "telemetry"),
-        ("zero_to_100_s", "0-100 km/h", "Performance", "s", 2, True, "observer"),
-        ("hundred_to_200_s", "100-200 km/h", "Performance", "s", 2, True, "observer"),
-        ("gps_lat", "GPS latitude", "Context", "deg", 6, True, "gps"),
-        ("gps_lon", "GPS longitude", "Context", "deg", 6, True, "gps"),
-        ("gps_status", "GPS source", "Context", "", 0, False, "gps"),
+        ("engine_load_pct", "Engine load", "Engine", "%", 1, True, "telemetry", ("engine_load",)),
+        (
+            "ignition_timing_deg",
+            "Ignition timing",
+            "Ignition",
+            "deg",
+            1,
+            True,
+            "telemetry",
+            ("ignition_timing",),
+        ),
+        ("afr", "Air-fuel ratio", "Fuel & Air", "AFR", 2, True, "telemetry", ("afr_b1",)),
+        (
+            "stft_pct",
+            "Short-term fuel trim",
+            "Fuel & Air",
+            "%",
+            2,
+            True,
+            "telemetry",
+            ("stft_b1",),
+        ),
+        (
+            "ltft_pct",
+            "Long-term fuel trim",
+            "Fuel & Air",
+            "%",
+            2,
+            True,
+            "telemetry",
+            ("ltft_b1",),
+        ),
+        (
+            "battery_v",
+            "Battery voltage",
+            "Supply",
+            "V",
+            2,
+            True,
+            "telemetry",
+            ("battery_voltage",),
+        ),
+        (
+            "manifold_kpa",
+            "Manifold pressure",
+            "Fuel & Air",
+            "kPa",
+            1,
+            True,
+            "telemetry",
+            ("manifold_pressure",),
+        ),
+        (
+            "oil_temp_c",
+            "Oil temperature",
+            "Temperatures",
+            "degC",
+            1,
+            True,
+            "telemetry",
+            ("oil_temp",),
+        ),
+        ("zero_to_100_s", "0-100 km/h", "Performance", "s", 2, True, "observer", ()),
+        ("hundred_to_200_s", "100-200 km/h", "Performance", "s", 2, True, "observer", ()),
+        ("gps_lat", "GPS latitude", "Context", "deg", 6, True, "gps", ()),
+        ("gps_lon", "GPS longitude", "Context", "deg", 6, True, "gps", ()),
+        ("gps_status", "GPS source", "Context", "", 0, False, "gps", ()),
     )
     return tuple(
         ChannelSpec(
@@ -136,8 +220,10 @@ def universal_channels(
             description=descriptions.describe(key, extra_descriptions),
             source=source,
             raw_name=key,
+            semantics=semantics,
+            semantic_priority=UNIVERSAL_SEMANTIC_PRIORITY if semantics else 100,
         )
-        for key, label, group, unit, digits, numeric, source in core
+        for key, label, group, unit, digits, numeric, source, semantics in core
     )
 
 
@@ -584,6 +670,7 @@ __all__ = [
     "RANGE_ALERT_OPS",
     "RESERVED_FORMULA_IDENTIFIERS",
     "SIGNIFICANT_UNITS",
+    "UNIVERSAL_SEMANTIC_PRIORITY",
     "AlertRule",
     "ChannelCatalog",
     "ChannelSpec",

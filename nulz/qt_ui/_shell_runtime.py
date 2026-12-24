@@ -194,7 +194,7 @@ class _ShellRuntimeMixin:
             div.setStyleSheet(f"background-color: {t.line}; border: none;")
 
     def _start_demo_checked(self: DashboardMainWindow) -> bool:
-        if self.controller.start_demo():
+        if self.controller.start_demo(source_id=self._demo_source):
             return True
         self._demo = False
         self.toasts.push(self.controller.source_detail or "Demo source unavailable")
@@ -447,7 +447,11 @@ class _ShellRuntimeMixin:
         tip = (
             self.controller.source_detail
             if (not connected and self.controller.source_state == "error")
-            else badge_tip
+            else (
+                self.controller.active_demo_source_name
+                if (self._demo and connected)
+                else badge_tip
+            )
         )
         if self.source_badge.toolTip() != tip:
             self.source_badge.setToolTip(tip)
@@ -550,7 +554,13 @@ class _ShellRuntimeMixin:
             self._last_dock_refresh_mono = now
             self.channel_dock.refresh_values(self.controller)
         source_short = (
-            "Trace" if in_replay else ("Demo" if self._demo else self._format_channel_display())
+            "Trace"
+            if in_replay
+            else (
+                (self.controller.active_demo_source_name or "Demo")
+                if self._demo
+                else self._format_channel_display()
+            )
         )
         plugin_segments: list[tuple[str, str]] = []
         for contributor in tuple(self._status_bar_contributors):

@@ -81,6 +81,7 @@ class LaunchDashboard:
     replay_loop: bool
     no_auto_connect: bool
     record: Path | None
+    demo_source: str | None = None
     expect_qpa: str | None = None
     plugin_dirs: tuple[Path, ...] = ()
     enabled_plugins: tuple[str, ...] = ()
@@ -98,6 +99,7 @@ class LaunchDashboard:
             listen_only=self.listen_only,
             reset_channel=self.reset_channel,
             demo=self.demo,
+            demo_source=self.demo_source,
             smoke_test=self.smoke_test,
             settings=self.settings,
             log_file=self.log_file,
@@ -191,7 +193,15 @@ def build_parser(
     parser.add_argument(
         "--demo",
         action="store_true",
-        help="run with the built-in universal synthetic telemetry generator",
+        help="run with the synthetic telemetry demo source (plugin or universal semantic)",
+    )
+    parser.add_argument(
+        "--demo-source",
+        default=None,
+        help=(
+            "select synthetic demo source ('auto', 'universal', or plugin source_id; "
+            "implies --demo, never persisted)"
+        ),
     )
     parser.add_argument(
         "--smoke-test",
@@ -285,6 +295,7 @@ def _validate_exclusive_modes(
         args.record is not None
         or args.replay is not None
         or args.demo
+        or args.demo_source is not None
         or args.pcan_driver_check
         or args.smoke_test
     )
@@ -309,7 +320,7 @@ def _validate_exclusive_modes(
 def _resolve_paths(
     args: argparse.Namespace,
 ) -> tuple[bool, bool, Path | None, Path | None, bool]:
-    demo = bool(args.demo)
+    demo = bool(args.demo or args.demo_source is not None)
     no_auto_connect = bool(args.no_auto_connect)
     settings: Path | None = args.settings if isinstance(args.settings, Path) else None
     no_log_file = bool(args.no_log_file)
@@ -366,6 +377,10 @@ def parse_cli(
     channel_explicit = args.channel is not None
     transport_explicit = args.transport is not None
     bitrate_explicit = args.bitrate is not None
+    raw_demo_source = getattr(args, "demo_source", None)
+    demo_source = (
+        str(raw_demo_source).strip().lower() or None if raw_demo_source is not None else None
+    )
     return LaunchDashboard(
         channel=args.channel if channel_explicit else "PCAN_USBBUS1",
         bitrate=bitrate,
@@ -374,6 +389,7 @@ def parse_cli(
         listen_only=args.listen_only,
         reset_channel=args.reset_channel,
         demo=demo,
+        demo_source=demo_source,
         smoke_test=args.smoke_test,
         settings=settings,
         log_file=log_file,

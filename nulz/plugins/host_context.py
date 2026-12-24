@@ -22,6 +22,7 @@ if TYPE_CHECKING:
         AxisBindingRule,
         CanFrameDecoderProvider,
         ChecksumProvider,
+        DemoSourceProvider,
         DiagnosticsExtensionProvider,
         EventRuleProvider,
         FlashProvider,
@@ -67,6 +68,46 @@ def record_key(plugin_id: str) -> str:
 
 def copy_settings_mapping(value: object) -> dict[str, Any]:
     return dict(value) if isinstance(value, Mapping) else {}
+
+
+def build_duplicate_record(
+    records: Mapping[str, PluginRecord],
+    pid: str,
+    *,
+    manifest: PluginManifest | None,
+    source: str,
+    source_path: str,
+) -> PluginRecord:
+    """Build a deterministic failure record when a duplicate plugin_id is discovered."""
+    base_key = f"{pid}@{source}"
+    dup_key = base_key
+    base_norm = record_key(base_key)
+    existing_same = None
+    for rec_key, existing_rec in records.items():
+        if (
+            (rec_key == base_norm or rec_key.startswith(f"{base_norm}#"))
+            and existing_rec.source == source
+            and existing_rec.source_path == source_path
+        ):
+            existing_same = existing_rec.plugin_id
+            break
+    if existing_same is not None:
+        dup_key = existing_same
+    elif record_key(dup_key) in records:
+        suffix = 2
+        while record_key(f"{base_key}#{suffix}") in records:
+            suffix += 1
+        dup_key = f"{base_key}#{suffix}"
+    existing_rec = records.get(pid)
+    existing_src = existing_rec.source if existing_rec is not None else "unknown"
+    return PluginRecord(
+        plugin_id=dup_key,
+        manifest=manifest,
+        state="failed",
+        source=source,
+        error=f"duplicate plugin_id {pid!r} already registered from {existing_src}",
+        source_path=source_path,
+    )
 
 
 @dataclass(frozen=True)
@@ -251,6 +292,13 @@ class PluginContext:
             raise ValueError("CanFrameDecoderProvider.decoder_id cannot be empty")
         self._host.can_decoders.register(provider, replace=False)
         self._own.track("can_decoder", did, lambda d=did: self._host.can_decoders.unregister(d))
+
+    def register_demo_source(self, provider: DemoSourceProvider) -> None:
+        sid = str(getattr(provider, "source_id", "") or "").strip().lower()
+        if not sid:
+            raise ValueError("DemoSourceProvider.source_id cannot be empty")
+        self._host.demo_sources.register(provider, replace=False)
+        self._own.track("demo_source", sid, lambda s=sid: self._host.demo_sources.unregister(s))
 
     def register_dynamic_watch(self, provider: DynamicWatchProvider) -> None:
         pid = str(getattr(provider, "provider_id", "") or "").strip().lower()
@@ -518,6 +566,7 @@ __all__ = [
     "PluginState",
     "UiPluginContext",
     "_ScopedOwnership",
+    "build_duplicate_record",
     "copy_settings_mapping",
     "is_plugin_disabled",
     "record_key",

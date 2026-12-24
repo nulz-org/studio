@@ -23,6 +23,7 @@ from nulz.plugins.api import (
     AxisBindingRegistry,
     CanFrameDecoderRegistry,
     ChecksumRegistry,
+    DemoSourceRegistry,
     DiagnosticsRegistry,
     DynoPresetRegistry,
     EventRuleRegistry,
@@ -49,6 +50,7 @@ from nulz.plugins.host_context import (
 from nulz.plugins.host_context import (
     CoreLoadSpec as _CoreLoadSpec,
 )
+from nulz.plugins.host_context import build_duplicate_record as _build_duplicate_record
 from nulz.plugins.host_context import (
     copy_settings_mapping as _copy_settings_mapping,
 )
@@ -122,6 +124,7 @@ class PluginHost:
         flash_providers: FlashRegistry | None = None,
         live_tuning_providers: LiveTuningRegistry | None = None,
         can_decoders: CanFrameDecoderRegistry | None = None,
+        demo_sources: DemoSourceRegistry | None = None,
         dynamic_watch: DynamicWatchRegistry | None = None,
         logparam_aliases: LogParamAliasRegistry | None = None,
         dyno_presets: DynoPresetRegistry | None = None,
@@ -154,6 +157,7 @@ class PluginHost:
             live_tuning_providers if live_tuning_providers is not None else LiveTuningRegistry()
         )
         self.can_decoders = can_decoders if can_decoders is not None else CanFrameDecoderRegistry()
+        self.demo_sources = demo_sources if demo_sources is not None else DemoSourceRegistry()
         self.dynamic_watch = dynamic_watch if dynamic_watch is not None else DynamicWatchRegistry()
         self.logparam_aliases = (
             logparam_aliases if logparam_aliases is not None else LogParamAliasRegistry()
@@ -299,33 +303,11 @@ class PluginHost:
         source: str,
         source_path: str,
     ) -> PluginRecord:
-        base_key = f"{pid}@{source}"
-        dup_key = base_key
-        base_norm = _record_key(base_key)
-        existing_same = None
-        for rec_key, existing_rec in self._records.items():
-            if (
-                (rec_key == base_norm or rec_key.startswith(f"{base_norm}#"))
-                and existing_rec.source == source
-                and existing_rec.source_path == source_path
-            ):
-                existing_same = existing_rec.plugin_id
-                break
-        if existing_same is not None:
-            dup_key = existing_same
-        elif _record_key(dup_key) in self._records:
-            suffix = 2
-            while _record_key(f"{base_key}#{suffix}") in self._records:
-                suffix += 1
-            dup_key = f"{base_key}#{suffix}"
-        existing_rec = self._records.get(pid)
-        existing_src = existing_rec.source if existing_rec is not None else "unknown"
-        rec = PluginRecord(
-            plugin_id=dup_key,
+        rec = _build_duplicate_record(
+            self._records,
+            pid,
             manifest=manifest,
-            state="failed",
             source=source,
-            error=f"duplicate plugin_id {pid!r} already registered from {existing_src}",
             source_path=source_path,
         )
         self._record_status(rec)

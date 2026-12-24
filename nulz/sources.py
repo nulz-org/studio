@@ -46,11 +46,10 @@ from nulz._sources_control import (
     _SimpleCanModuleShim,
     _TransportBusShim,
 )
+from nulz._sources_demo import run_demo
 from nulz.model import (
     DEFAULT_BITRATE,
-    DemoGenerator,
     FrameRecord,
-    SnapshotRecord,
 )
 from nulz.raw_log import BusRecording
 from nulz.transport import TransportRegistry, default_transport_registry
@@ -710,36 +709,3 @@ def _run_pcan(  # noqa: PLR0913, PLR0917
             emit(SourceStatus("error", terminal_error, at=time.monotonic()))
         else:
             emit(SourceStatus("stopped", "PCAN channel closed", at=time.monotonic()))
-
-
-def run_demo(
-    stop_event: threading.Event,
-    emit: Callable[[object], object],
-    *,
-    interval_seconds: float = 0.02,
-    control_requests: object = None,
-) -> None:
-    """Emit deterministic universal engine telemetry snapshots from ``DemoGenerator``."""
-    generator = DemoGenerator()
-    step = max(0.005, float(interval_seconds))
-    started = time.monotonic()
-    emit(SourceStatus("connected", "deterministic demo source", at=started))
-    deadline = started
-    while not stop_event.is_set():
-        now = time.monotonic()
-        if now < deadline:
-            stop_event.wait(deadline - now)
-            continue
-        elapsed = max(0.0, now - started)
-        snapshot = SnapshotRecord(
-            timestamp=elapsed,
-            values=generator.sample(elapsed),
-            received_monotonic=now,
-            decoded=True,
-        )
-        emit(snapshot)
-        deadline += step
-        if now - deadline > 0.25:
-            deadline = now + step
-    _cancel_queued_on_exit(control_requests, emit, "demo source stopped")
-    emit(SourceStatus("stopped", "demo source stopped", at=time.monotonic()))

@@ -39,6 +39,7 @@ from nulz.qt_ui.dialogs._settings_dialog_conn import (
     KLINE_BAUDRATE_OPTIONS,
     PROTOCOL_DISPLAY_LABELS,
     _display_label_for_device,
+    build_connection_mode_rows,
     collect_provider_options,
     format_interface_label,
     init_channel_combo,
@@ -62,7 +63,7 @@ from nulz.settings import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
 
     from nulz.qt_ui.dialogs.settings_dialog import SettingsDialog
 
@@ -131,6 +132,7 @@ class SettingsDialogResult:
     channel_label: str = ""
     transport_options: dict[str, Any] = field(default_factory=dict)
     log_level: str = DEFAULT_LOG_LEVEL
+    demo_source: str = "auto"
 
 
 class SoundOverridesDialog(QDialog):
@@ -476,6 +478,8 @@ def build_connection_page(  # noqa: PLR0913
     bitrate: int,
     ack: bool,
     demo: bool,
+    demo_source: str = "auto",
+    demo_source_options: Sequence[tuple[str, str]] = (),
     auto_connect: bool,
 ) -> QWidget:
     if (provider_id or "python-can").strip().lower() in {"", "python-can"} and (
@@ -536,23 +540,16 @@ def build_connection_page(  # noqa: PLR0913
     sync_bitrate_options_ui(dlg, preferred_bitrate=init_bitrate)
     dlg.interface_combo.currentTextChanged.connect(dlg._on_interface_changed)  # noqa: SLF001
 
-    dlg.passive_can_check = QCheckBox(
-        "Passive CAN mode (listen-only \u00b7 no ACK / no TX)", conn_tab
+    build_connection_mode_rows(
+        dlg,
+        conn_tab,
+        form,
+        ack=ack,
+        demo=demo,
+        demo_source=demo_source,
+        demo_source_options=demo_source_options,
+        auto_connect=auto_connect,
     )
-    dlg.passive_can_check.setToolTip(
-        "Open CAN adapter in hardware listen-only mode without sending frames or ACK bits. "
-        "Safe for passive bus sniffing; leave unchecked for bench or active sessions."
-    )
-    dlg.passive_can_check.setChecked(not bool(ack))
-    form.addRow("", dlg.passive_can_check)
-
-    dlg.demo_check = QCheckBox("DEMO \u00b7 deterministic software source", conn_tab)
-    dlg.demo_check.setChecked(bool(demo))
-    form.addRow("", dlg.demo_check)
-
-    dlg.auto_connect_check = QCheckBox("Auto-connect to adapter on startup", conn_tab)
-    dlg.auto_connect_check.setChecked(bool(auto_connect))
-    form.addRow("", dlg.auto_connect_check)
     conn_outer.addLayout(form)
     conn_outer.addStretch(1)
     return conn_tab

@@ -1083,10 +1083,10 @@ class ControllerLiveTuningHooksTest(unittest.TestCase):
         fake_ctrl = _FakeCtrl(ChannelCatalog.default())
         tracker = RomLiveTracker(sess)
         tracker.attach_controller(fake_ctrl)
-        # Initially no channel carries engine_speed semantic.
-        self.assertIsNone(tracker.binding_for("fuel_map").x_channel)
+        # Initially falls back to the universal channel carrying engine_speed (priority 200).
+        self.assertEqual(tracker.binding_for("fuel_map").x_channel, "engine_rpm")
 
-        # Updating controller.catalog must auto-refresh semantic axis bindings.
+        # Updating controller.catalog with a higher-priority plugin channel auto-refreshes bindings.
         fake_ctrl.catalog = fake_ctrl.catalog.with_channels(
             (
                 ChannelSpec(

@@ -11,7 +11,7 @@ from nulz.model import DEFAULT_BITRATE
 from nulz.transport import DiscoveredDevice, format_sm2_channel_label
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Mapping, Sequence
 
     from nulz.qt_ui.dialogs.settings_dialog import SettingsDialog
 
@@ -365,6 +365,54 @@ def repopulate_discovered_channels(
         elif cur_text and not stale_pcan:
             dlg.channel_combo.addItem(cur_text, preserved_data)
             dlg.channel_combo.setCurrentText(cur_text)
+
+
+def build_connection_mode_rows(  # noqa: PLR0913
+    dlg: SettingsDialog,
+    conn_tab: QWidget,
+    form: QFormLayout,
+    *,
+    ack: bool,
+    demo: bool,
+    demo_source: str,
+    demo_source_options: Sequence[tuple[str, str]],
+    auto_connect: bool,
+) -> None:
+    """Append Passive CAN, DEMO toggle, session-only Demo source selector, and Auto-connect rows."""
+    dlg.passive_can_check = QCheckBox(
+        "Passive CAN mode (listen-only \u00b7 no ACK / no TX)", conn_tab
+    )
+    dlg.passive_can_check.setToolTip(
+        "Open CAN adapter in hardware listen-only mode without sending frames or ACK bits. "
+        "Safe for passive bus sniffing; leave unchecked for bench or active sessions."
+    )
+    dlg.passive_can_check.setChecked(not bool(ack))
+    form.addRow("", dlg.passive_can_check)
+
+    dlg.demo_check = QCheckBox("DEMO \u00b7 synthetic software source", conn_tab)
+    dlg.demo_check.setChecked(bool(demo))
+    form.addRow("", dlg.demo_check)
+
+    dlg.demo_source_combo = QComboBox(conn_tab)
+    dlg.demo_source_combo.setToolTip(
+        "Session-only synthetic demo source (never persisted to settings.json)."
+    )
+    choices = tuple(demo_source_options) or (
+        ("auto", "Auto (Universal Semantic Demo)"),
+        ("universal", "Universal Semantic Demo"),
+    )
+    sel_demo = str(demo_source or "auto").strip().lower() or "auto"
+    matched_demo_idx = 0
+    for idx, (sid, lbl) in enumerate(choices):
+        dlg.demo_source_combo.addItem(lbl, sid)
+        if sid == sel_demo:
+            matched_demo_idx = idx
+    dlg.demo_source_combo.setCurrentIndex(matched_demo_idx)
+    form.addRow("Demo source:", dlg.demo_source_combo)
+
+    dlg.auto_connect_check = QCheckBox("Auto-connect to adapter on startup", conn_tab)
+    dlg.auto_connect_check.setChecked(bool(auto_connect))
+    form.addRow("", dlg.auto_connect_check)
 
 
 def collect_provider_options(dlg: SettingsDialog) -> dict[str, Any]:
