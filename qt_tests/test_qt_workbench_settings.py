@@ -93,23 +93,34 @@ class QtWorkbenchSettingsAndUpdateTest(unittest.TestCase):
                 )
                 # Direct navigation to Connection section via initial_section="connection".
                 self.assertEqual(dlg.nav_list.currentRow(), dlg._conn_tab_index)
-                # Unified Connection dialog includes ALL ECU/bus adapters (including serial-kline).
+                # Unified Connection dialog includes ALL ECU/bus adapters (including serial-kline)
+                # and removes the ambiguous non-CAN protocol banner.
                 self.assertGreaterEqual(dlg.provider_combo.findData("serial-kline"), 0)
+                self.assertFalse(hasattr(dlg, "conn_capability_label"))
                 self.assertTrue(dlg.browse_dll_btn.isHidden())
+                self.assertFalse(dlg.interface_combo.isHidden())
+                self.assertFalse(dlg.bitrate_combo.isHidden())
+                can_rates = [
+                    dlg.bitrate_combo.itemData(i) for i in range(dlg.bitrate_combo.count())
+                ]
+                self.assertEqual(can_rates, [500_000, 250_000, 125_000, 1_000_000])
                 # Switch to J2534 provider: stale PCAN channel cleared, Browse... shown,
-                # and all J2534 protocols (CAN, ISO15765, ISO9141, ISO14230) selectable.
+                # protocol selector hidden (ECU Flasher / diagnostics select protocol per target).
                 j_idx = dlg.provider_combo.findData("j2534")
                 self.assertGreaterEqual(j_idx, 0)
                 dlg.provider_combo.setCurrentIndex(j_idx)
                 self.assertEqual(dlg.channel_combo.currentText(), "")
                 self.assertFalse(dlg.browse_dll_btn.isHidden())
+                self.assertTrue(dlg.interface_combo.isHidden())
                 self.assertEqual(dlg._selected_interface_id(), "can")
+                self.assertLess(dlg.interface_combo.findData("iso15765"), 0)
+                self.assertLess(dlg.interface_combo.findData("iso14230"), 0)
+                self.assertLess(dlg.interface_combo.findData("iso9141"), 0)
+                self.assertFalse(dlg.bitrate_combo.isHidden())
                 self.assertEqual(
-                    dlg.interface_combo.currentText(), "CAN (Live / Diagnostics / Flash)"
+                    [dlg.bitrate_combo.itemData(i) for i in range(dlg.bitrate_combo.count())],
+                    [500_000, 250_000, 125_000, 1_000_000],
                 )
-                self.assertGreaterEqual(dlg.interface_combo.findData("iso15765"), 0)
-                self.assertGreaterEqual(dlg.interface_combo.findData("iso14230"), 0)
-                self.assertFalse(dlg.interface_combo.isEditable())
                 # Empty J2534 channel is rejected cleanly without substituting PCAN_USBBUS1.
                 dlg._on_apply()
                 self.assertIsNone(dlg.result_value)
@@ -121,18 +132,30 @@ class QtWorkbenchSettingsAndUpdateTest(unittest.TestCase):
                 self.assertEqual(dlg.channel_combo.currentText(), "Tactrix OpenPort 2.0 (Tactrix)")
                 self.assertIn("[32-bit]", dlg.channel_combo.itemText(1))
 
-                # Switch to serial-kline: scan discovers serial port and switches baud to 10400.
+                # Switch to serial-kline: scan discovers serial port; backend and live CAN
+                # telemetry rows (CAN bitrate + Passive CAN) stay hidden.
                 sk_idx = dlg.provider_combo.findData("serial-kline")
                 dlg.provider_combo.setCurrentIndex(sk_idx)
                 self.assertTrue(dlg.browse_dll_btn.isHidden())
+                self.assertTrue(dlg.interface_combo.isHidden())
+                self.assertTrue(dlg.bitrate_combo.isHidden())
+                self.assertTrue(dlg.passive_can_check.isHidden())
+                self.assertEqual(dlg._selected_interface_id(), "kline")
                 self.assertEqual(dlg.scan_adapters()[0].channel, "/dev/ttyUSB0")
                 self.assertEqual(dlg.channel_combo.currentText(), "/dev/ttyUSB0")
+                conn_kline = dlg._validate_connection_inputs()
+                self.assertIsNotNone(conn_kline)
+                assert conn_kline is not None
+                self.assertEqual(conn_kline[:3], ("serial-kline", "kline", "/dev/ttyUSB0"))
 
                 # Switching back to python-can must NOT carry over K-Line or J2534 channel
                 # and must NOT inject nonexistent PCAN_USBBUS1..4 presets into the dropdown.
                 py_idx = dlg.provider_combo.findData("python-can")
                 self.assertGreaterEqual(py_idx, 0)
                 dlg.provider_combo.setCurrentIndex(py_idx)
+                self.assertFalse(dlg.interface_combo.isHidden())
+                self.assertFalse(dlg.bitrate_combo.isHidden())
+                self.assertFalse(dlg.passive_can_check.isHidden())
                 self.assertTrue(dlg.interface_combo.isEditable())
                 self.assertEqual(dlg.interface_combo.currentText(), "pcan")
                 self.assertEqual(dlg.channel_combo.currentText(), "")
@@ -175,20 +198,13 @@ class QtWorkbenchSettingsAndUpdateTest(unittest.TestCase):
                 dlg.interface_combo.setCurrentText("pcan")
                 self.assertEqual(dlg.channel_combo.currentText(), "PCAN_USBBUS1")
 
-                # Switch back to J2534, select iso14230 (auto-adjusts baud to 10400), scan, and
-                # verify picking a 32-bit driver that supports iso14230 preserves the protocol.
+                # Switch back to J2534, scan, select the 32-bit driver, and apply CAN bitrate.
                 dlg.provider_combo.setCurrentIndex(j_idx)
-                idx_iso14230 = dlg.interface_combo.findData("iso14230")
-                self.assertGreaterEqual(idx_iso14230, 0)
-                dlg.interface_combo.setCurrentIndex(idx_iso14230)
-                self.assertEqual(dlg._parse_bitrate(), 10_400)
+                self.assertEqual(dlg._selected_interface_id(), "can")
+                self.assertEqual(dlg._parse_bitrate(), 500_000)
                 dlg.scan_adapters()
                 dlg.channel_combo.setCurrentIndex(1)
-                self.assertEqual(dlg._selected_interface_id(), "iso14230")
-                idx_can = dlg.interface_combo.findData("can")
-                self.assertGreaterEqual(idx_can, 0)
-                dlg.interface_combo.setCurrentIndex(idx_can)
-                self.assertEqual(dlg._parse_bitrate(), 500_000)
+                self.assertEqual(dlg._selected_interface_id(), "can")
                 dlg.bitrate_combo.setCurrentText("250000")
                 dlg._on_apply()
                 self.assertIsNotNone(dlg.result_value)

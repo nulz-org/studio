@@ -620,6 +620,22 @@ def normalize_connection(document: object) -> ConnectionSettings:
     )
     raw_br = document.get("bitrate")
     bitrate = raw_br if type(raw_br) is int and 1_200 <= raw_br <= 8_000_000 else 0
+    # Decouple global adapter settings from target-specific K-Line/ISO-TP protocols:
+    # J2534 and SM2 persist live CAN settings; ECU Flasher and diagnostics pick
+    # ISO15765 / ISO9141 / ISO14230 and K-Line baud rates per target automatically.
+    if provider_id in {"j2534", "sm2"} and interface in {
+        "iso15765",
+        "iso9141",
+        "iso14230",
+        "kline",
+        "kwp2000",
+        "ssm",
+    }:
+        interface = "can"
+        if bitrate < 20_000 or bitrate in {38_400, 57_600}:
+            bitrate = 0
+    elif provider_id == "serial-kline" and interface in {"ssm", "iso9141", "kwp2000"}:
+        interface = "kline"
     listen_only = document.get("listen_only") is True
     options = normalize_connection_options(document.get("options"))
     return ConnectionSettings(

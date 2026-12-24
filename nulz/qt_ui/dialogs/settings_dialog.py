@@ -42,11 +42,15 @@ from nulz.qt_ui.dialogs._settings_dialog_pages import (
     build_recording_page,
     build_updates_page,
     collect_provider_options,
-    format_interface_label,
     make_sm2_channel_device,
     open_directory_in_file_manager,
+    parse_can_bitrate,
+    populate_interfaces_for_provider,
+    provider_live_can_interfaces,
+    provider_shows_backend_selector,
     repopulate_discovered_channels,
     resolve_app_logs_dir,
+    resolve_connection_bitrate,
     sync_bitrate_options_ui,
     sync_connection_mode_ui,
     sync_provider_options_ui,
@@ -121,7 +125,7 @@ class SettingsDialog(QDialog):
     browse_dll_btn: QPushButton
     scan_status_label: QLabel
     bitrate_combo: QComboBox
-    conn_capability_label: QLabel
+    _live_can_header: QLabel
     _conn_tab: QWidget
     _conn_form: QFormLayout
     _provider_option_widgets: dict[str, QWidget]
@@ -482,38 +486,10 @@ class SettingsDialog(QDialog):
         sync_connection_mode_ui(self)
 
     def _populate_interfaces_for_provider(self, *, preferred_interface: str = "") -> None:
-        pid = self._selected_provider_id()
-        pref = preferred_interface.strip().lower()
-        prev_id = pref or self._selected_interface_id()
-        if pid == "sm2" and prev_id == "iso15765":
-            prev_id = "can"
-        with QSignalBlocker(self.interface_combo):
-            self.interface_combo.setEditable(pid == "python-can")
-            self.interface_combo.clear()
-            try:
-                prov = self._transport_registry.get(pid)
-                ifaces = prov.supported_interfaces() or prov.live_can_interfaces()
-            except KeyError:
-                ifaces = ("pcan",)
-            if pid == "sm2":
-                # SM2 flashers select hardware ISO 15765 automatically; keep Settings on bus mode.
-                ifaces = tuple(i for i in ifaces if i != "iso15765")
-            for name in ifaces:
-                self.interface_combo.addItem(format_interface_label(pid, name), name)
-            matched_idx = self.interface_combo.findData(prev_id) if prev_id else -1
-            if matched_idx >= 0:
-                self.interface_combo.setCurrentIndex(matched_idx)
-            elif pref and pid == "python-can":
-                # Preserve custom python-can backend names (e.g. ixxat, canalystii) across reopen,
-                # without carrying another provider's interface across provider switches.
-                self.interface_combo.addItem(pref, pref)
-                self.interface_combo.setCurrentText(pref)
-            elif ifaces:
-                self.interface_combo.setCurrentIndex(0)
+        populate_interfaces_for_provider(self, preferred_interface=preferred_interface)
 
     def _on_interface_changed(self, _text: str = "") -> None:
         self._sync_connection_mode_ui()
-        sync_bitrate_options_ui(self)
         pid = self._selected_provider_id()
         iface = self._selected_interface_id()
         if pid != "python-can":
@@ -602,15 +578,11 @@ class SettingsDialog(QDialog):
         pid = self._selected_provider_id()
         if dev.provider_id != pid:
             return
-        if pid in {"j2534", "sm2", "gs_usb"} and self._selected_interface_id():
+        if not provider_shows_backend_selector(self):
             self._sync_connection_mode_ui()
             return
-        try:
-            prov = self._transport_registry.get(pid)
-            supported = prov.supported_interfaces()
-        except KeyError:
-            supported = ()
-        if not supported or dev.interface in supported or pid == "python-can":
+        live_ifaces = provider_live_can_interfaces(self)
+        if not live_ifaces or dev.interface in live_ifaces or pid == "python-can":
             with QSignalBlocker(self.interface_combo):
                 idx_iface = self.interface_combo.findData(dev.interface)
                 if idx_iface >= 0:
@@ -618,22 +590,9 @@ class SettingsDialog(QDialog):
                 else:
                     self.interface_combo.setCurrentText(dev.interface)
             self._sync_connection_mode_ui()
-            sync_bitrate_options_ui(self)
 
     def _parse_bitrate(self) -> int:
-        idx = self.bitrate_combo.currentIndex()
-        if idx >= 0 and self.bitrate_combo.currentText() == self.bitrate_combo.itemText(idx):
-            data = self.bitrate_combo.itemData(idx)
-            if isinstance(data, int) and data > 0:
-                return data
-        raw = self.bitrate_combo.currentText().strip()
-        try:
-            val = int(raw, 0)
-        except ValueError as exc:
-            raise ValueError(f"Invalid bitrate/baud rate: {raw!r}") from exc
-        if not (1_200 <= val <= 8_000_000):
-            raise ValueError(f"Bitrate/baud rate out of range (1200..8000000): {val}")
-        return val
+        return parse_can_bitrate(self)
 
     def select_section(self, index: int) -> None:
         if 0 <= index < self.nav_list.count():
@@ -670,7 +629,7 @@ class SettingsDialog(QDialog):
 
     def _validate_connection_inputs(self) -> tuple[str, str, str, str, int] | None:
         try:
-            bitrate = self._parse_bitrate()
+            bitrate = resolve_connection_bitrate(self)
         except ValueError as error:
             self._show_section_error(self._conn_tab_index, str(error), self.bitrate_combo)
             return None

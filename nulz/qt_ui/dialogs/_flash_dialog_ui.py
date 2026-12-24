@@ -453,7 +453,7 @@ def canonical_transport_options(options: Mapping[str, object]) -> str:
 
 
 def reset_ecu_session_state(dlg: FlashDialog) -> None:
-    """Clear ECU identity, VBAT, and ECU-derived ROM baselines after adapter/provider change."""
+    """Clear ECU identity, VBAT, supersession opt-in, and ECU baselines on target/adapter change."""
     if dlg._reference_image is not None and (  # noqa: SLF001
         dlg._reference_image is dlg._ecu_baseline_bytes  # noqa: SLF001
         or dlg._reference_image is dlg._last_read_bytes  # noqa: SLF001
@@ -463,6 +463,8 @@ def reset_ecu_session_state(dlg: FlashDialog) -> None:
     dlg._last_read_bytes = None  # noqa: SLF001
     dlg._last_read_path = None  # noqa: SLF001
     dlg._last_voltage = None  # noqa: SLF001
+    with QSignalBlocker(dlg.allow_supersession_checkbox):
+        dlg.allow_supersession_checkbox.setChecked(False)
     dlg._refresh_ecu_status_badges(None, None)  # noqa: SLF001
 
 

@@ -1,11 +1,11 @@
-"""Connection-tab helpers for SettingsDialog: protocols, bitrates, labels, and provider options."""
+"""Connection-tab helpers for SettingsDialog: adapter selection, live CAN bitrates, and options."""
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
 from PySide6.QtCore import QSignalBlocker
-from PySide6.QtWidgets import QCheckBox, QComboBox, QFormLayout, QLineEdit, QWidget
+from PySide6.QtWidgets import QCheckBox, QComboBox, QFormLayout, QLabel, QLineEdit, QWidget
 
 from nulz.model import DEFAULT_BITRATE
 from nulz.transport import DiscoveredDevice, format_sm2_channel_label
@@ -22,47 +22,138 @@ CAN_BITRATE_OPTIONS: tuple[tuple[str, int], ...] = (
     ("1000 kbit/s (CAN)", 1_000_000),
 )
 
-KLINE_BAUDRATE_OPTIONS: tuple[tuple[str, int], ...] = (
-    ("10400 baud (ISO 9141 / KWP2000)", 10_400),
-    ("9600 baud (K-Line)", 9_600),
-    ("4800 baud (SSM K-Line)", 4_800),
-    ("38400 baud (K-Line High)", 38_400),
-    ("57600 baud (K-Line High)", 57_600),
-)
+BITRATE_OPTIONS: tuple[tuple[str, int], ...] = CAN_BITRATE_OPTIONS
 
-BITRATE_OPTIONS: tuple[tuple[str, int], ...] = (
-    *CAN_BITRATE_OPTIONS,
-    *KLINE_BAUDRATE_OPTIONS,
-)
-
-PROTOCOL_DISPLAY_LABELS: dict[str, str] = {
-    "can": "CAN (Live / Diagnostics / Flash)",
-    "iso15765": "ISO 15765 (Force HW ISO-TP)",
-    "iso9141": "ISO 9141 (K-Line 5-baud)",
-    "iso14230": "ISO 14230 (KWP2000 K-Line)",
-    "kline": "K-LINE (Serial K-Line)",
-}
-
-_KLINE_INTERFACES: frozenset[str] = frozenset({"iso9141", "iso14230", "kline"})
-_CAN_KNOWN_RATES: frozenset[int] = frozenset(v for _, v in CAN_BITRATE_OPTIONS)
-_KLINE_KNOWN_RATES: frozenset[int] = frozenset(v for _, v in KLINE_BAUDRATE_OPTIONS)
+MIN_CAN_BITRATE = 20_000
+MAX_CAN_BITRATE = 8_000_000
+_LEGACY_KLINE_RATES: frozenset[int] = frozenset({4_800, 9_600, 10_400, 19_200, 38_400, 57_600})
 _CORE_CONN_OPTION_KEYS: frozenset[str] = frozenset({"interface", "channel", "bitrate"})
 
 
 def format_interface_label(provider_id: str, iface: str) -> str:
-    """Return user-facing combo label for a transport interface/protocol."""
+    """Return user-facing combo label for a live CAN backend."""
     pid = (provider_id or "").strip().lower()
     norm = (iface or "").strip().lower()
     if pid == "python-can":
         return iface
-    return PROTOCOL_DISPLAY_LABELS.get(norm, norm.upper() if norm else iface)
+    return norm.upper() if norm else iface
 
 
-def is_kline_mode(provider_id: str, iface: str) -> bool:
-    """Return True when ``(provider_id, iface)`` selects a K-Line protocol."""
-    return (provider_id or "").strip().lower() == "serial-kline" or (
-        iface or ""
-    ).strip().lower() in _KLINE_INTERFACES
+def is_valid_live_can_bitrate(rate: int) -> bool:
+    """Return True when ``rate`` is a valid live CAN bitrate (excluding legacy K-Line bauds)."""
+    return MIN_CAN_BITRATE <= rate <= MAX_CAN_BITRATE and rate not in _LEGACY_KLINE_RATES
+
+
+def provider_live_can_interfaces(dlg: SettingsDialog) -> tuple[str, ...]:
+    """Return live CAN interface identifiers advertised by the selected provider."""
+    pid = dlg._selected_provider_id()  # noqa: SLF001
+    try:
+        prov = dlg._transport_registry.get(pid)  # noqa: SLF001
+        return tuple(prov.live_can_interfaces())
+    except KeyError:
+        return ("pcan",) if pid == "python-can" else ()
+
+
+def provider_shows_backend_selector(dlg: SettingsDialog) -> bool:
+    """Return True only when the selected provider exposes multiple live CAN backends."""
+    pid = dlg._selected_provider_id()  # noqa: SLF001
+    return pid == "python-can" or len(provider_live_can_interfaces(dlg)) > 1
+
+
+def provider_supports_live_can(dlg: SettingsDialog) -> tuple[bool, bool]:
+    """Return ``(supports_live_can, supports_hardware_listen_only)`` for the selected provider."""
+    pid = dlg._selected_provider_id()  # noqa: SLF001
+    iface = dlg._selected_interface_id()  # noqa: SLF001
+    live_can = False
+    hw_listen_only = True
+    try:
+        prov = dlg._transport_registry.get(pid)  # noqa: SLF001
+        live_ifaces = prov.live_can_interfaces()
+        live_can = bool(prov.capabilities.can_frames) and (
+            pid == "python-can" or (bool(live_ifaces) and iface in live_ifaces)
+        )
+        hw_listen_only = bool(prov.supports_hardware_listen_only(iface))
+    except KeyError:
+        live_can = pid == "python-can"
+    return live_can, hw_listen_only
+
+
+def set_form_row_visible(form: QFormLayout, field: QWidget, visible: bool) -> None:  # noqa: FBT001
+    """Show or hide a QFormLayout row (both label and field widget)."""
+    if hasattr(form, "setRowVisible"):
+        form.setRowVisible(field, visible)
+    else:
+        field.setVisible(visible)
+        lbl = form.labelForField(field)
+        if lbl is not None:
+            lbl.setVisible(visible)
+
+
+def populate_interfaces_for_provider(
+    dlg: SettingsDialog,
+    *,
+    preferred_interface: str = "",
+) -> None:
+    """Populate ``interface_combo`` with live CAN backends (or canonical non-CAN interface)."""
+    pid = dlg._selected_provider_id()  # noqa: SLF001
+    pref = preferred_interface.strip().lower()
+    prev_id = pref or dlg._selected_interface_id()  # noqa: SLF001
+    live_ifaces = provider_live_can_interfaces(dlg)
+    if live_ifaces:
+        ifaces = live_ifaces
+    elif pid == "serial-kline":
+        ifaces = ("kline",)
+    else:
+        try:
+            supported = dlg._transport_registry.get(pid).supported_interfaces()  # noqa: SLF001
+        except KeyError:
+            supported = ()
+        ifaces = (supported[0],) if supported else ()
+    with QSignalBlocker(dlg.interface_combo):
+        dlg.interface_combo.setEditable(pid == "python-can")
+        dlg.interface_combo.clear()
+        for name in ifaces:
+            dlg.interface_combo.addItem(format_interface_label(pid, name), name)
+        matched_idx = dlg.interface_combo.findData(prev_id) if prev_id else -1
+        if matched_idx >= 0:
+            dlg.interface_combo.setCurrentIndex(matched_idx)
+        elif pref and pid == "python-can":
+            # Preserve custom python-can backend names (e.g. ixxat, canalystii) across reopen,
+            # without carrying another provider's interface across provider switches.
+            dlg.interface_combo.addItem(pref, pref)
+            dlg.interface_combo.setCurrentText(pref)
+        elif ifaces:
+            dlg.interface_combo.setCurrentIndex(0)
+
+
+def parse_can_bitrate(dlg: SettingsDialog) -> int:
+    """Parse and validate the live CAN bitrate from ``bitrate_combo``."""
+    idx = dlg.bitrate_combo.currentIndex()
+    if idx >= 0 and dlg.bitrate_combo.currentText() == dlg.bitrate_combo.itemText(idx):
+        data = dlg.bitrate_combo.itemData(idx)
+        if isinstance(data, int) and data > 0:
+            return data
+    raw = dlg.bitrate_combo.currentText().strip()
+    try:
+        val = int(raw, 0)
+    except ValueError as exc:
+        raise ValueError(f"Invalid CAN bitrate: {raw!r}") from exc
+    if not (MIN_CAN_BITRATE <= val <= MAX_CAN_BITRATE):
+        raise ValueError(
+            f"CAN bitrate out of range ({MIN_CAN_BITRATE}..{MAX_CAN_BITRATE} bit/s): {val}"
+        )
+    return val
+
+
+def resolve_connection_bitrate(dlg: SettingsDialog) -> int:
+    """Return validated live CAN bitrate, or DEFAULT_BITRATE when live CAN controls are hidden."""
+    live_can, _hw = provider_supports_live_can(dlg)
+    if live_can:
+        return parse_can_bitrate(dlg)
+    try:
+        return parse_can_bitrate(dlg)
+    except ValueError:
+        return DEFAULT_BITRATE
 
 
 def _display_label_for_device(dev: DiscoveredDevice) -> str:
@@ -119,10 +210,15 @@ def init_channel_combo(
     channel_label: str,
 ) -> None:
     """Populate initial channel text or discovered-device item in ``channel_combo``."""
+    eff_iface = (
+        "can"
+        if init_prov in {"sm2", "j2534", "gs_usb"}
+        else ("kline" if init_prov == "serial-kline" else (init_iface or "can"))
+    )
     if init_prov == "sm2" and channel:
         friendly_ch, init_dev = make_sm2_channel_device(
             channel,
-            interface=init_iface or "can",
+            interface=eff_iface,
             channel_label=channel_label,
         )
         dlg.channel_combo.addItem(friendly_ch, init_dev)
@@ -135,10 +231,10 @@ def init_channel_combo(
         lbl_prefix = "J2534" if init_prov == "j2534" else "gs_usb"
         init_dev = DiscoveredDevice(
             provider_id=init_prov,
-            interface=init_iface or "can",
+            interface=eff_iface,
             channel=channel,
             label=f"{lbl_prefix}: {friendly_ch}",
-            protocol_hint=init_iface or "can",
+            protocol_hint=eff_iface,
         )
         dlg.channel_combo.addItem(friendly_ch, init_dev)
         idx_init = dlg.channel_combo.count() - 1
@@ -155,33 +251,26 @@ def sync_bitrate_options_ui(
     *,
     preferred_bitrate: int | None = None,
 ) -> None:
-    """Populate ``bitrate_combo`` with CAN or K-Line rates matching the active protocol."""
-    pid = dlg._selected_provider_id()  # noqa: SLF001
-    iface = dlg._selected_interface_id()  # noqa: SLF001
-    kline = is_kline_mode(pid, iface)
-    options = KLINE_BAUDRATE_OPTIONS if kline else CAN_BITRATE_OPTIONS
-    default_rate = 10_400 if kline else DEFAULT_BITRATE
-
+    """Populate ``bitrate_combo`` strictly with valid live CAN bitrates."""
     if preferred_bitrate is not None and preferred_bitrate > 0:
-        target_rate = preferred_bitrate
+        target_rate = (
+            preferred_bitrate if is_valid_live_can_bitrate(preferred_bitrate) else DEFAULT_BITRATE
+        )
     else:
         try:
             cur_rate: int | None = dlg._parse_bitrate()  # noqa: SLF001
         except ValueError:
             cur_rate = None
-        if cur_rate is not None:
-            if kline:
-                rate_matches_mode = cur_rate not in _CAN_KNOWN_RATES and cur_rate < 125_000
-            else:
-                rate_matches_mode = cur_rate not in _KLINE_KNOWN_RATES and cur_rate >= 62_500
-            target_rate = cur_rate if rate_matches_mode else default_rate
-        else:
-            target_rate = default_rate
+        target_rate = (
+            cur_rate
+            if (cur_rate is not None and is_valid_live_can_bitrate(cur_rate))
+            else DEFAULT_BITRATE
+        )
 
     with QSignalBlocker(dlg.bitrate_combo):
         dlg.bitrate_combo.clear()
         matched_idx = -1
-        for idx, (blbl, bval) in enumerate(options):
+        for idx, (blbl, bval) in enumerate(CAN_BITRATE_OPTIONS):
             dlg.bitrate_combo.addItem(blbl, bval)
             if bval == target_rate:
                 matched_idx = idx
@@ -260,7 +349,7 @@ def sync_provider_options_ui(
     if not specs or pid == "serial-kline":
         return
 
-    pos = form.getWidgetPosition(dlg.conn_capability_label)
+    pos = form.getWidgetPosition(dlg.scan_status_label)
     anchor_row = int(pos[0]) if isinstance(pos, tuple) and pos else -1
     insert_at = anchor_row + 1 if anchor_row >= 0 else form.rowCount()
     opts = dict(initial_options or {})
@@ -277,9 +366,9 @@ def sync_provider_options_ui(
 
 
 def sync_connection_mode_ui(dlg: SettingsDialog) -> None:
-    """Update connection form controls (placeholder, passive CAN visibility, mode note)."""
+    """Update adapter placeholders, backend visibility, and live CAN telemetry controls."""
     pid = dlg._selected_provider_id()  # noqa: SLF001
-    iface = dlg._selected_interface_id()  # noqa: SLF001
+    form = dlg._conn_form  # noqa: SLF001
     dlg.browse_dll_btn.setVisible(pid == "j2534")
     le = dlg.channel_combo.lineEdit()
     if le is not None:
@@ -291,21 +380,13 @@ def sync_connection_mode_ui(dlg: SettingsDialog) -> None:
             le.setPlaceholderText("e.g. COM4 or /dev/ttyUSB0")
         else:
             le.setPlaceholderText("e.g. PCAN_USBBUS1")
-    live_can = False
-    hw_listen_only = True
-    try:
-        prov = dlg._transport_registry.get(pid)  # noqa: SLF001
-        live_ifaces = prov.live_can_interfaces()
-        live_can = bool(prov.capabilities.can_frames) and (
-            pid == "python-can"
-            or (bool(live_ifaces) and iface in live_ifaces)
-            or (pid in {"j2534", "sm2"} and iface == "iso15765")
-        )
-        eff_live_iface = "can" if (pid in {"j2534", "sm2"} and iface == "iso15765") else iface
-        hw_listen_only = bool(prov.supports_hardware_listen_only(eff_live_iface))
-    except KeyError:
-        live_can = pid == "python-can"
-    dlg.passive_can_check.setVisible(live_can)
+
+    set_form_row_visible(form, dlg.interface_combo, provider_shows_backend_selector(dlg))
+
+    live_can, hw_listen_only = provider_supports_live_can(dlg)
+    set_form_row_visible(form, dlg.bitrate_combo, live_can)
+    dlg.bitrate_combo.setEnabled(live_can)
+    set_form_row_visible(form, dlg.passive_can_check, live_can)
     dlg.passive_can_check.setEnabled(live_can)
     if live_can:
         if hw_listen_only:
@@ -323,14 +404,6 @@ def sync_connection_mode_ui(dlg: SettingsDialog) -> None:
                 "Blocks CAN transmit requests in software. This adapter/interface does not "
                 "enforce hardware silent mode and may still ACK frames on the bus."
             )
-    if not live_can:
-        dlg.conn_capability_label.setText(
-            "Note: K-Line mode is used by ECU Flasher and K-Line diagnostics "
-            "(live CAN telemetry requires a CAN interface)."
-        )
-        dlg.conn_capability_label.show()
-    else:
-        dlg.conn_capability_label.hide()
 
 
 def repopulate_discovered_channels(
@@ -378,7 +451,15 @@ def build_connection_mode_rows(  # noqa: PLR0913
     demo_source_options: Sequence[tuple[str, str]],
     auto_connect: bool,
 ) -> None:
-    """Append Passive CAN, DEMO toggle, session-only Demo source selector, and Auto-connect rows."""
+    """Append Live CAN Telemetry settings: CAN bitrate, Passive CAN, DEMO, and Auto-connect."""
+    dlg._live_can_header = QLabel("Live CAN Telemetry", conn_tab)  # noqa: SLF001
+    dlg._live_can_header.setStyleSheet("font-weight: 600; padding-top: 6px;")  # noqa: SLF001
+    form.addRow(dlg._live_can_header)  # noqa: SLF001
+
+    dlg.bitrate_combo = QComboBox(conn_tab)
+    dlg.bitrate_combo.setEditable(True)
+    form.addRow("CAN bitrate:", dlg.bitrate_combo)
+
     dlg.passive_can_check = QCheckBox(
         "Passive CAN mode (listen-only \u00b7 no ACK / no TX)", conn_tab
     )

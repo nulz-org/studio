@@ -253,6 +253,9 @@ class DtcManagerDialog(QDialog):
             if self._transport_interface
             else (self._transport_provider or "none")
         )
+        if self._transport_provider == "serial-kline":
+            self.adapter_label.setText(f"Adapter: {proto} · {ch_disp}")
+            return
         br_txt = (
             f"{self._bitrate // 1000} kbps" if self._bitrate >= 50_000 else f"{self._bitrate} baud"
         )

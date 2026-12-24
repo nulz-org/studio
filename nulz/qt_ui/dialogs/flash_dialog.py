@@ -357,7 +357,11 @@ class FlashDialog(FlashDialogFields, QDialog):
     def _on_provider_changed(self) -> None:
         prov = self.selected_provider()
         new_pid = prov.provider_id.strip().lower() if prov is not None else ""
-        if self._active_provider_id and new_pid != self._active_provider_id:
+        if new_pid != self._active_provider_id and (
+            self._active_provider_id
+            or self._last_identity is not None
+            or self._last_voltage is not None
+        ):
             reset_ecu_session_state(self)
         self._active_provider_id = new_pid
         self._refresh_kline_baud_controls(prov)

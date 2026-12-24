@@ -367,9 +367,12 @@ def test_dtc_dialog_supports_sm2_transport_options() -> None:
         dlg.close()
 
 
-def test_settings_dialog_preserves_kline_baud_switching_j2534_to_sm2() -> None:
+def test_settings_dialog_decouples_live_can_and_migrates_legacy_protocols() -> None:
     _ensure_qapp()
+    from PySide6.QtWidgets import QLabel
+
     reg = TransportRegistry((J2534Transport(), Sm2Transport(discover_fn=list)))
+    # Opening Settings with legacy j2534/iso14230 + 10400 baud migrates cleanly to live CAN.
     dlg = SettingsDialog(
         theme="dark",
         channel="fake.dll",
@@ -382,43 +385,46 @@ def test_settings_dialog_preserves_kline_baud_switching_j2534_to_sm2() -> None:
         transport_registry=reg,
     )
     try:
-        idx_sm2 = dlg.provider_combo.findData("sm2")
-        assert idx_sm2 >= 0
-        dlg.provider_combo.setCurrentIndex(idx_sm2)
-        assert dlg._selected_interface_id() == "iso14230"
-        assert dlg.interface_combo.currentText() == "ISO 14230 (KWP2000 K-Line)"
-        assert dlg.channel_combo.currentText() == "Scanmatik 2 / 2 Pro (Auto)"
-        assert dlg._parse_bitrate() == 10_400
-        # Passive CAN checkbox is completely hidden on non-CAN (K-Line) protocols.
-        assert dlg.passive_can_check.isHidden() is True
-        # K-Line protocol shows only K-Line baud rates (no CAN bitrates mixed in).
-        kline_rates = [dlg.bitrate_combo.itemData(i) for i in range(dlg.bitrate_combo.count())]
-        assert 10_400 in kline_rates
-        assert 500_000 not in kline_rates
-
-        # Switching from 57600 baud K-Line to CAN resets to 500 kbit/s (does not carry 57600 over).
-        idx_57k = dlg.bitrate_combo.findData(57_600)
-        assert idx_57k >= 0
-        dlg.bitrate_combo.setCurrentIndex(idx_57k)
-        assert dlg._parse_bitrate() == 57_600
-
-        # Switching to CAN shows uppercase protocol label with description and CAN bitrates only.
-        # SM2 hides ISO 15765 in Settings (flashers request hardware ISO-TP automatically).
+        assert dlg._selected_interface_id() == "can"
+        assert dlg.interface_combo.isHidden() is True
         assert dlg.interface_combo.findData("iso15765") < 0
-        idx_can = dlg.interface_combo.findData("can")
-        assert idx_can >= 0
-        dlg.interface_combo.setCurrentIndex(idx_can)
-        assert dlg.interface_combo.currentText() == "CAN (Live / Diagnostics / Flash)"
+        assert dlg.interface_combo.findData("iso14230") < 0
+        assert dlg.interface_combo.findData("iso9141") < 0
         assert dlg.passive_can_check.isHidden() is False
         assert dlg._parse_bitrate() == 500_000
         can_rates = [dlg.bitrate_combo.itemData(i) for i in range(dlg.bitrate_combo.count())]
-        assert 500_000 in can_rates
-        assert 10_400 not in can_rates
-        assert 4_800 not in can_rates
+        assert can_rates == [500_000, 250_000, 125_000, 1_000_000]
+        assert not hasattr(dlg, "conn_capability_label")
+        conn_texts = " ".join(lbl.text() for lbl in dlg._conn_tab.findChildren(QLabel))
+        assert "ECU Flasher" in conn_texts
+        assert "Note: this adapter/protocol" not in conn_texts
+        assert "Note: K-Line mode" not in conn_texts
+
+        # Switching to SM2 keeps live CAN settings and hides protocol switching.
+        idx_sm2 = dlg.provider_combo.findData("sm2")
+        assert idx_sm2 >= 0
+        dlg.provider_combo.setCurrentIndex(idx_sm2)
+        assert dlg._selected_interface_id() == "can"
+        assert dlg.interface_combo.isHidden() is True
+        assert dlg.channel_combo.currentText() == "Scanmatik 2 / 2 Pro (Auto)"
+        assert dlg.passive_can_check.isHidden() is False
+        assert dlg._parse_bitrate() == 500_000
+        assert [dlg.bitrate_combo.itemData(i) for i in range(dlg.bitrate_combo.count())] == [
+            500_000,
+            250_000,
+            125_000,
+            1_000_000,
+        ]
+
+        # Entering a K-Line baud rate in the live CAN bitrate combo is rejected on Apply.
+        dlg.bitrate_combo.setCurrentText("10400")
+        dlg._on_apply()
+        assert dlg.result_value is None
+        assert not dlg.error_label.isHidden()
     finally:
         dlg.close()
 
-    # Opening Settings with a custom non-default rate preserves it instead of overwriting it.
+    # Custom valid CAN bitrates (e.g. 83333 or 100000) are preserved; legacy K-Line bauds reset.
     dlg_custom_br = SettingsDialog(
         theme="dark",
         channel="0",
@@ -426,14 +432,31 @@ def test_settings_dialog_preserves_kline_baud_switching_j2534_to_sm2() -> None:
         demo=False,
         record_trc=False,
         provider_id="sm2",
-        interface="iso14230",
-        bitrate=115_200,
+        interface="can",
+        bitrate=100_000,
         transport_registry=reg,
     )
     try:
-        assert dlg_custom_br._parse_bitrate() == 115_200
+        assert dlg_custom_br._parse_bitrate() == 100_000
     finally:
         dlg_custom_br.close()
+
+    dlg_legacy_kline_br = SettingsDialog(
+        theme="dark",
+        channel="0",
+        ack=False,
+        demo=False,
+        record_trc=False,
+        provider_id="sm2",
+        interface="iso14230",
+        bitrate=57_600,
+        transport_registry=reg,
+    )
+    try:
+        assert dlg_legacy_kline_br._selected_interface_id() == "can"
+        assert dlg_legacy_kline_br._parse_bitrate() == 500_000
+    finally:
+        dlg_legacy_kline_br.close()
 
     # Opening Settings with legacy sm2/iso15765 + raw bus:addr migrates cleanly to CAN + label.
     dlg_raw = SettingsDialog(
@@ -448,8 +471,8 @@ def test_settings_dialog_preserves_kline_baud_switching_j2534_to_sm2() -> None:
         transport_registry=reg,
     )
     try:
+        assert dlg_raw.interface_combo.isHidden() is True
         assert dlg_raw.interface_combo.findData("iso15765") < 0
-        assert dlg_raw.interface_combo.currentText() == "CAN (Live / Diagnostics / Flash)"
         assert dlg_raw.channel_combo.currentText() == "Scanmatik 2 / 2 Pro (USB 128:1)"
         dlg_raw._on_apply()
         assert dlg_raw.result_value is not None
@@ -458,6 +481,72 @@ def test_settings_dialog_preserves_kline_baud_switching_j2534_to_sm2() -> None:
         assert dlg_raw.result_value.interface == "can"
     finally:
         dlg_raw.close()
+
+
+def test_flash_dialog_kline_target_resolves_protocol_and_read_baud_from_live_can_adapter() -> None:
+    """K-Line targets select iso14230 and Read Baud independently of global CAN settings."""
+    _ensure_qapp()
+    opened_cfgs: list[TransportConfig] = []
+
+    class _MockSm2Provider(Sm2Transport):
+        def open(self, config: TransportConfig) -> Any:
+            conn = _StubSm2Conn(config, vbatt=12.65)
+            conn.open()
+            opened_cfgs.append(config)
+            return conn
+
+    class _StubKlineTcmFlashProvider(_StubSm2FlashProvider):
+        provider_id = "stub.kline.tcm"
+        display_name = "Stub K-Line TCM Flasher"
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.read_baudrate = 10_400
+
+        def read_baud_options(self) -> tuple[tuple[str, int], ...]:
+            return (("10400 bps (Standard)", 10_400), ("57600 bps (High)", 57_600))
+
+        def set_read_baudrate(self, baud: int) -> None:
+            self.read_baudrate = int(baud)
+
+        def preferred_transport_config(self, transport_id: str, channel: str) -> TransportConfig:
+            return TransportConfig(
+                provider_id=transport_id,
+                interface="iso14230",
+                protocol="iso14230",
+                channel=channel,
+                bitrate=self.read_baudrate,
+            )
+
+    treg = TransportRegistry((_MockSm2Provider(),))
+    freg = FlashRegistry((_StubKlineTcmFlashProvider(),))
+    dlg = FlashDialog(
+        freg,
+        transport_registry=treg,
+        default_transport_provider="sm2",
+        default_interface="can",
+        default_channel="20:5",
+        default_bitrate=500_000,
+    )
+    try:
+        assert not dlg.kline_baud_combo.isHidden()
+        dlg.start_identify()
+        dlg.wait_for_operation(timeout_s=5.0)
+        assert opened_cfgs[-1].interface == "iso14230"
+        assert opened_cfgs[-1].protocol == "iso14230"
+        assert opened_cfgs[-1].bitrate == 10_400
+
+        idx_57k = dlg.kline_baud_combo.findData(57_600)
+        assert idx_57k >= 0
+        dlg.kline_baud_combo.setCurrentIndex(idx_57k)
+        assert "57600 bps" in dlg.connection_summary_label.text()
+        dlg.start_identify()
+        dlg.wait_for_operation(timeout_s=5.0)
+        assert opened_cfgs[-1].protocol == "iso14230"
+        assert opened_cfgs[-1].bitrate == 57_600
+    finally:
+        dlg.cleanup_signals()
+        dlg.close()
 
 
 def test_flash_dialog_transfer_rate_live_vbat_and_notifications(tmp_path: object) -> None:
