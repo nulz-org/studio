@@ -1,4 +1,4 @@
-"""Windows Registry and where.exe discovery helpers for agent CLI binaries."""
+"""Windows package, Registry and where.exe discovery helpers for agent CLI binaries."""
 
 from __future__ import annotations
 
@@ -10,12 +10,16 @@ from typing import TYPE_CHECKING, Any
 from nulz.agent.cli_platform import (
     _ENGINE_APP_KEYWORDS,
     _GENERIC_APP_PATH_NAMES,
+    ResolvedBinary,
     WindowsRegistryHint,
     WindowsRegistryReader,
     WindowsWhereRunner,
     _clean_windows_registry_path,
+    _env_get,
     _expand_windows_vars,
     _match_windows_file,
+    _natural_version_key,
+    _safe_is_file,
     _safe_resolve,
     _safe_sorted_subdirs,
     _search_dirs_windows,
@@ -26,6 +30,73 @@ from nulz.agent.cli_platform import (
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
+
+
+# Package family names are stable across Store updates and CPU architectures.
+_DESKTOP_HELPERS = {
+    "codex": (
+        "OpenAI.Codex_2p2nqsd0c76g0",
+        ("Codex", "OpenAI/Codex"),
+        "resources/codex.exe",
+    ),
+}
+_ERROR_INSUFFICIENT_BUFFER = 122
+
+
+def _package_roots(family: str) -> list[Path]:
+    """Ask AppModel for the current user's installations without listing WindowsApps."""
+    if sys.platform != "win32":
+        return []
+    import ctypes  # noqa: PLC0415
+
+    try:
+        kernel = ctypes.windll.kernel32
+        packages = kernel.GetPackagesByPackageFamily
+        get_path = kernel.GetPackagePathByFullName
+        count, size = ctypes.c_uint32(), ctypes.c_uint32()
+        args = (family, ctypes.byref(count))
+        if packages(*args, None, ctypes.byref(size), None) != _ERROR_INSUFFICIENT_BUFFER:
+            return []
+        names = (ctypes.c_wchar_p * count.value)()
+        buffer = ctypes.create_unicode_buffer(size.value)
+        if packages(*args, names, ctypes.byref(size), buffer):
+            return []
+        roots = []
+        for name in sorted(filter(None, names), key=_natural_version_key, reverse=True):
+            length = ctypes.c_uint32()
+            if get_path(name, ctypes.byref(length), None) != _ERROR_INSUFFICIENT_BUFFER:
+                continue
+            path = ctypes.create_unicode_buffer(length.value)
+            if get_path(name, ctypes.byref(length), path) == 0:
+                roots.append(Path(path.value))
+    except (AttributeError, OSError):
+        return []
+    return roots
+
+
+def resolve_desktop_helper(engine: str, env: Mapping[str, str]) -> ResolvedBinary | None:
+    """Check exact helper paths only after standalone CLI discovery has failed."""
+    spec = _DESKTOP_HELPERS.get(engine)
+    if spec is None:
+        return None
+    family, apps, relative = spec
+    local = _env_get(env, "LOCALAPPDATA", platform="win32")
+    program_files = _env_get(env, "ProgramFiles", platform="win32")
+    roots = [Path(local) / "Programs"] if local else []
+    if program_files:
+        roots.append(Path(program_files))
+    for root in roots:
+        if not root.is_absolute():
+            continue
+        for app in apps:
+            for subpath in (Path(relative), Path("app") / relative):
+                candidate = root / app / subpath
+                if _safe_is_file(candidate):
+                    return ResolvedBinary(path=str(candidate), source="windows_known_dir")
+    for root in _package_roots(family):
+        if root.is_absolute() and _safe_is_file(root / "app" / relative):
+            return ResolvedBinary(path=str(root / "app" / relative), source="windows_package")
+    return None
 
 
 def _query_app_paths(
@@ -215,6 +286,13 @@ def _resolve_windows_registry(
     found_nested = _search_dirs_windows(nested_dirs, names, pathext)
     if found_nested is not None and found_nested:
         return found_nested
+    spec = _DESKTOP_HELPERS.get(engine)
+    if spec is not None:
+        _, _, relative = spec
+        for root in root_dirs:
+            helper = root / "app" / relative
+            if _safe_is_file(helper):
+                return str(helper)
     return _search_dirs_windows(root_dirs, names, pathext, exact_case=True)
 
 

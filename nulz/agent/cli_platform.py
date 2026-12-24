@@ -40,7 +40,7 @@ _ENGINE_APP_KEYWORDS: dict[str, tuple[str, ...]] = {
 
 # Known macOS .app bundle names (checked first before general keyword scan).
 _MACOS_APP_NAMES: dict[str, tuple[str, ...]] = {
-    "codex": ("Codex.app", "OpenAI Codex.app"),
+    "codex": ("Codex.app", "OpenAI Codex.app", "ChatGPT.app"),
     "claude": ("Claude.app", "Claude Code.app"),
     "antigravity": ("Antigravity.app", "Google Antigravity.app"),
     "cursor": ("Cursor.app",),
@@ -57,6 +57,7 @@ DISCOVERY_SOURCE_LABELS: dict[str, str] = {
     "windows_registry": "Windows Registry",
     "windows_where": "Windows where.exe",
     "windows_apps": "WindowsApps",
+    "windows_package": "Windows desktop package",
     "windows_known_dir": "Windows app directory",
     "linux_xdg": "Linux XDG / package shim",
     "known_dir": "user / package directory",
@@ -441,7 +442,6 @@ def _windows_candidates_for_engine(
         "codex": (
             Path("Programs/OpenAI/Codex/bin/codex.exe"),
             Path("Programs/Codex/bin/codex.exe"),
-            Path("Programs/OpenAI/Codex/resources/codex.exe"),
         ),
         "claude": (Path("Programs/claude-code/claude.exe"),),
         "cursor": (
@@ -477,35 +477,21 @@ def _windows_candidates_for_engine(
 
 
 def _discover_macos_bundles(engine: str, roots: tuple[Path, ...]) -> list[Path]:
-    bundles: list[Path] = []
-    seen_bundles: set[str] = set()
-
-    def _add_bundle(bundle: Path) -> None:
-        key = str(bundle)
-        if key not in seen_bundles and _safe_is_dir(bundle):
-            seen_bundles.add(key)
-            bundles.append(bundle)
-
-    for root in roots:
-        for app_name in _MACOS_APP_NAMES.get(engine, ()):
-            _add_bundle(root / app_name)
-
+    app_names = _MACOS_APP_NAMES.get(engine, ())
+    bundles = [root / name for root in roots for name in app_names]
     keywords = tuple(kw.lower() for kw in _ENGINE_APP_KEYWORDS.get(engine, (engine,)))
     for root in roots:
-        if not _safe_is_dir(root):
-            continue
         try:
-            children = sorted(root.iterdir())
+            with os.scandir(root) as entries:
+                for child in sorted(entries, key=lambda e: e.name):
+                    if child.name.endswith(".app"):
+                        if any(kw in child.name.lower() for kw in keywords):
+                            bundles.append(Path(child.path))
+                    elif not child.name.startswith(".") and child.is_dir(follow_symlinks=False):
+                        bundles.extend(Path(child.path) / name for name in app_names)
         except OSError:
             continue
-        for child in children:
-            if (
-                child.name.endswith(".app")
-                and _safe_is_dir(child)
-                and any(kw in child.stem.lower() for kw in keywords)
-            ):
-                _add_bundle(child)
-    return bundles
+    return [bundle for bundle in dict.fromkeys(bundles) if _safe_is_dir(bundle)]
 
 
 def _macos_app_bundle_dirs(
