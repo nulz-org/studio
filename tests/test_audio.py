@@ -52,6 +52,55 @@ class AudioCuePlayerTest(unittest.TestCase):
             ("system", "Ping"),
         )
 
+    def test_windows_sound_preferences_and_overrides_settings_roundtrip(self):
+        import tempfile
+        from pathlib import Path
+
+        from nulz import settings
+
+        overrides = {
+            "connect": "Hardware Insert",
+            "disconnect": "Notify Messaging",
+            "rec_start": "Chimes",
+            "marker": "OFF",
+            "error": "SYNTH",
+            "stream_start": "default",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_path = Path(tmp) / "settings.json"
+            original = settings.Settings(
+                sound_effects=False,
+                sound_scheme="synth",
+                sound_overrides=overrides,
+            )
+            settings.save(settings_path, original)
+            reloaded = settings.load(settings_path)
+
+        self.assertFalse(reloaded.sound_effects)
+        self.assertEqual(reloaded.sound_scheme, "synth")
+        self.assertEqual(
+            reloaded.sound_overrides,
+            {
+                "connect": "Hardware Insert",
+                "disconnect": "Notify Messaging",
+                "rec_start": "Chimes",
+                "marker": "off",
+                "error": "synth",
+            },
+        )
+        with mock.patch("sys.platform", "win32"):
+            player = audio.AudioCuePlayer(
+                enabled=True,
+                scheme=reloaded.sound_scheme,
+                overrides=reloaded.sound_overrides,
+            )
+            self.assertEqual(player.resolve_choice("connect"), ("system", "Hardware Insert"))
+            self.assertEqual(player.resolve_choice("disconnect"), ("system", "Notify Messaging"))
+            self.assertEqual(player.resolve_choice("rec_start"), ("system", "Chimes"))
+            self.assertEqual(player.resolve_choice("marker"), ("off", ""))
+            self.assertEqual(player.resolve_choice("error"), ("synth", "error"))
+            self.assertEqual(player.resolve_choice("flash_done"), ("synth", "flash_done"))
+
 
 if __name__ == "__main__":
     unittest.main()

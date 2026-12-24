@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -25,6 +26,15 @@ from PySide6.QtWidgets import (
 )
 
 from nulz.model import DEFAULT_BITRATE
+from nulz.qt_ui.dialogs._settings_dialog_apply import (
+    GeneralSettingsValues,
+    InitialConnectionState,
+    apply_settings_dialog,
+    collect_general_settings,
+    default_channel_for,
+    snapshot_connection_ui,
+    validate_connection_inputs_quiet,
+)
 from nulz.qt_ui.dialogs._settings_dialog_pages import (
     BITRATE_OPTIONS,
     LOG_LEVEL_OPTIONS,
@@ -41,7 +51,6 @@ from nulz.qt_ui.dialogs._settings_dialog_pages import (
     build_connection_page,
     build_recording_page,
     build_updates_page,
-    collect_provider_options,
     make_sm2_channel_device,
     open_directory_in_file_manager,
     parse_can_bitrate,
@@ -50,7 +59,6 @@ from nulz.qt_ui.dialogs._settings_dialog_pages import (
     provider_shows_backend_selector,
     repopulate_discovered_channels,
     resolve_app_logs_dir,
-    resolve_connection_bitrate,
     sync_bitrate_options_ui,
     sync_connection_mode_ui,
     sync_provider_options_ui,
@@ -61,12 +69,10 @@ from nulz.settings import (
     DEFAULT_UI_RATE,
     DEFAULT_UPDATE_CHANNEL,
     default_logs_dir,
-    normalize_log_level,
     normalize_skipped_version,
     normalize_sound_overrides,
     normalize_sound_scheme,
     normalize_theme,
-    normalize_toolbar_button_style,
     normalize_ui_scale,
     normalize_update_channel,
 )
@@ -74,12 +80,8 @@ from nulz.transport import (
     DiscoveredDevice,
     TransportRegistry,
     default_transport_registry,
-    format_sm2_channel_label,
 )
-from nulz.transport.python_can import (
-    _INTERFACE_DEFAULT_CHANNELS,
-    LEGACY_GS_USB_MIGRATION_ERROR,
-)
+from nulz.transport.python_can import _INTERFACE_DEFAULT_CHANNELS
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
@@ -187,6 +189,8 @@ class SettingsDialog(QDialog):
         on_check_updates: Callable[[], None] | None = None,
         on_preview_theme: Callable[[str], None] | None = None,
         on_preview_appearance: Callable[[str, float], None] | None = None,
+        on_persist_sound_settings: Callable[[bool, str, dict[str, str]], None] | None = None,
+        on_persist_general_settings: Callable[[GeneralSettingsValues], None] | None = None,
         plugin_sections: Sequence[object] = (),
         initial_section: str | int | None = None,
         parent: QWidget | None = None,
@@ -202,6 +206,8 @@ class SettingsDialog(QDialog):
         self._last_previewed: tuple[str, float] = (self._initial_theme, self._initial_scale)
         self._on_preview_theme = on_preview_theme
         self._on_preview_appearance = on_preview_appearance
+        self._on_persist_sound_settings = on_persist_sound_settings
+        self._on_persist_general_settings = on_persist_general_settings
         self._audio_player = audio_player
         self._sound_overrides: dict[str, str] = normalize_sound_overrides(sound_overrides or {})
         self._skipped_version: str = normalize_skipped_version(skipped_version)
@@ -288,13 +294,57 @@ class SettingsDialog(QDialog):
 
         self._mount_plugin_sections(plugin_sections)
         self._select_initial_section(initial_section)
+        self._capture_initial_section_state(
+            provider_id=provider_id,
+            interface=interface,
+            channel=channel,
+            channel_label=channel_label,
+            bitrate=bitrate,
+            ack=ack,
+            demo=demo,
+            demo_source=demo_source,
+            auto_connect=auto_connect,
+            transport_options=transport_options,
+        )
 
+        self._build_footer(root)
+
+    def _build_footer(self, root: QVBoxLayout) -> None:
         self.error_label = QLabel("")
         self.error_label.setProperty("role", "error")
         self.error_label.setWordWrap(True)
         self.error_label.hide()
         root.addWidget(self.error_label)
         root.addWidget(self._build_dialog_buttons())
+
+    def _capture_initial_section_state(  # noqa: PLR0913
+        self,
+        *,
+        provider_id: str,
+        interface: str,
+        channel: str,
+        channel_label: str,
+        bitrate: int,
+        ack: bool,
+        demo: bool,
+        demo_source: str,
+        auto_connect: bool,
+        transport_options: Mapping[str, Any] | None,
+    ) -> None:
+        self._initial_conn_state = InitialConnectionState(
+            provider_id=(provider_id or "python-can").strip().lower(),
+            interface=(interface or "").strip().lower(),
+            channel=channel.strip(),
+            channel_label=channel_label.strip(),
+            bitrate=int(bitrate or DEFAULT_BITRATE),
+            ack=bool(ack),
+            demo=bool(demo),
+            demo_source=str(demo_source or "auto").strip().lower() or "auto",
+            auto_connect=bool(auto_connect),
+            transport_options=dict(transport_options or {}),
+        )
+        self._initial_conn_ui_snapshot = snapshot_connection_ui(self)
+        self._initial_general_values = collect_general_settings(self)
 
     def _add_page(self, widget: QWidget, title: str, key: str = "") -> int:
         idx = self.pages_stack.addWidget(widget)
@@ -403,7 +453,24 @@ class SettingsDialog(QDialog):
             parent=self,
         )
         if dlg.exec() == dlg.DialogCode.Accepted:
-            self._sound_overrides = dict(dlg.result_overrides)
+            self.commit_sound_overrides(dlg.result_overrides)
+
+    def commit_sound_overrides(self, overrides: Mapping[str, str]) -> None:
+        """Adopt confirmed per-event sound overrides, sync AudioCuePlayer, and persist."""
+        cleaned = normalize_sound_overrides(overrides)
+        self._sound_overrides = dict(cleaned)
+        enabled = self.sound_check.isChecked()
+        scheme = normalize_sound_scheme(self.sound_scheme_combo.currentData())
+        if self._audio_player is not None:
+            self._audio_player.configure(enabled=enabled, scheme=scheme, overrides=cleaned)
+        if self._on_persist_sound_settings is not None:
+            self._on_persist_sound_settings(enabled, scheme, dict(cleaned))
+        self._initial_general_values = replace(
+            self._initial_general_values,
+            sound_effects=enabled,
+            sound_scheme=scheme,
+            sound_overrides=dict(cleaned),
+        )
 
     def _browse_logs_dir(self) -> None:
         start = self.logs_dir_edit.text().strip() or str(default_logs_dir())
@@ -643,64 +710,13 @@ class SettingsDialog(QDialog):
 
     @staticmethod
     def _default_channel_for(provider_id: str, interface: str) -> tuple[str, str]:
-        if provider_id == "python-can":
-            return _INTERFACE_DEFAULT_CHANNELS.get(interface, ""), ""
-        if provider_id == "sm2":
-            return "0", format_sm2_channel_label("0")
-        if provider_id == "gs_usb":
-            return "0", ""
-        return "", ""
+        return default_channel_for(provider_id, interface)
 
     def _validate_connection_inputs(self) -> tuple[str, str, str, str, int] | None:
-        try:
-            bitrate = resolve_connection_bitrate(self)
-        except ValueError as error:
-            self._show_section_error(self._conn_tab_index, str(error), self.bitrate_combo)
-            return None
-        provider_id = self._selected_provider_id()
-        interface = self._selected_interface_id() or (
-            "pcan"
-            if provider_id == "python-can"
-            else ("kline" if provider_id == "serial-kline" else "can")
-        )
-        if provider_id == "python-can" and interface == "gs_usb":
-            self._show_section_error(
-                self._conn_tab_index,
-                LEGACY_GS_USB_MIGRATION_ERROR,
-                self.interface_combo,
-            )
-            return None
-        if provider_id != "python-can":
-            try:
-                supported = self._transport_registry.get(provider_id).supported_interfaces()
-            except KeyError:
-                supported = ()
-            if supported and interface not in supported:
-                allowed = ", ".join(supported)
-                self._show_section_error(
-                    self._conn_tab_index,
-                    f"Interface {interface!r} is not supported on {provider_id} "
-                    f"(supported: {allowed})",
-                    self.interface_combo,
-                )
-                return None
-        cur_ch_data = self._current_channel_item_data()
-        if isinstance(cur_ch_data, DiscoveredDevice):
-            channel = cur_ch_data.channel.strip()
-            channel_label = _display_label_for_device(cur_ch_data)
-        else:
-            channel = self.channel_combo.currentText().strip()
-            channel_label = format_sm2_channel_label(channel) if provider_id == "sm2" else ""
-        if not channel:
-            channel, channel_label = self._default_channel_for(provider_id, interface)
-            if not channel and not self.demo_check.isChecked():
-                self._show_section_error(
-                    self._conn_tab_index,
-                    f"Channel / DLL path is required for {provider_id}/{interface}",
-                    self.channel_combo,
-                )
-                return None
-        return provider_id, interface, channel, channel_label, bitrate
+        conn, err, focus_w = validate_connection_inputs_quiet(self)
+        if conn is None:
+            self._show_section_error(self._conn_tab_index, err, focus_w)
+        return conn
 
     def _apply_plugin_sections(self) -> bool:
         for section, widget, tab_idx in self._plugin_sections_bound:
@@ -728,44 +744,7 @@ class SettingsDialog(QDialog):
         return True
 
     def _on_apply(self) -> None:
-        conn = self._validate_connection_inputs()
-        if conn is None or not self._apply_plugin_sections():
-            return
-        provider_id, interface, channel, channel_label, bitrate = conn
-        self.error_label.hide()
-        self.result_value = SettingsDialogResult(
-            theme=self._selected_theme(),
-            logs_dir=self.logs_dir_edit.text().strip(),
-            show_fps_overlay=self.fps_check.isChecked(),
-            channel=channel,
-            can_id=self._initial_can_id,
-            ack=not self.passive_can_check.isChecked(),
-            demo=self.demo_check.isChecked(),
-            record_trc=self.trc_check.isChecked(),
-            ui_rate=DEFAULT_UI_RATE,
-            ui_scale=self._selected_scale(),
-            sound_effects=self.sound_check.isChecked(),
-            sound_scheme=normalize_sound_scheme(self.sound_scheme_combo.currentData()),
-            sound_overrides=dict(self._sound_overrides),
-            provider_id=provider_id,
-            interface=interface,
-            bitrate=bitrate,
-            auto_connect=self.auto_connect_check.isChecked(),
-            unit_system=str(self.unit_system_combo.currentData() or "metric"),
-            auto_check_updates=self.auto_update_check.isChecked(),
-            update_channel=normalize_update_channel(self.update_channel_combo.currentData()),
-            skipped_version=self._skipped_version,
-            toolbar_button_style=normalize_toolbar_button_style(
-                self.toolbar_style_combo.currentData()
-            ),
-            dock_hover_open=self.dock_hover_check.isChecked(),
-            channel_label=(channel_label if provider_id in {"gs_usb", "j2534", "sm2"} else ""),
-            transport_options=collect_provider_options(self),
-            log_level=normalize_log_level(self.log_level_combo.currentData()),
-            demo_source=str(self.demo_source_combo.currentData() or "auto"),
-        )
-        self._committed = True
-        self.accept()
+        apply_settings_dialog(self)
 
     def reject(self) -> None:
         if not self._committed and self._last_previewed != (

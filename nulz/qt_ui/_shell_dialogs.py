@@ -26,14 +26,81 @@ from nulz.qt_ui.dialogs import (
 from nulz.workspace import SessionPreset, TabSpec, WidgetSpec, Workspace, find_free_rect
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from PySide6.QtWidgets import QWidget
 
+    from nulz.qt_ui.dialogs._settings_dialog_apply import GeneralSettingsValues
     from nulz.qt_ui.dialogs.settings_dialog import SettingsDialogResult
     from nulz.qt_ui.shell import DashboardMainWindow
 
 
 class _ShellDialogsMixin:
     """Settings, ECU diagnostics, plugins, presets, widget editor, and color dialogs."""
+
+    def _persist_sound_settings(
+        self: DashboardMainWindow,
+        sound_effects: bool,  # noqa: FBT001
+        sound_scheme: str,
+        sound_overrides: Mapping[str, str],
+    ) -> None:
+        norm_scheme = dashboard_settings.normalize_sound_scheme(sound_scheme)
+        norm_overrides = dashboard_settings.normalize_sound_overrides(sound_overrides)
+        self.controller.store_settings(
+            sound_effects=bool(sound_effects),
+            sound_scheme=norm_scheme,
+            sound_overrides=norm_overrides,
+        )
+        self.controller.flush_settings(timeout=1.5)
+        self.audio.configure(
+            enabled=bool(sound_effects),
+            scheme=norm_scheme,
+            overrides=norm_overrides,
+        )
+
+    def _apply_general_settings(
+        self: DashboardMainWindow,
+        general: GeneralSettingsValues,
+    ) -> None:
+        prev_log_level = self.controller.settings.log_level
+        new_log_level = dashboard_settings.normalize_log_level(general.log_level)
+        norm_scheme = dashboard_settings.normalize_sound_scheme(general.sound_scheme)
+        norm_overrides = dashboard_settings.normalize_sound_overrides(general.sound_overrides)
+        self.controller.store_settings(
+            theme=general.theme,
+            logs_dir=general.logs_dir,
+            log_level=new_log_level,
+            show_fps_overlay=general.show_fps_overlay,
+            record_trc=general.record_trc,
+            ui_scale=general.ui_scale,
+            unit_system=general.unit_system,
+            sound_effects=bool(general.sound_effects),
+            sound_scheme=norm_scheme,
+            sound_overrides=norm_overrides,
+            auto_check_updates=general.auto_check_updates,
+            update_channel=general.update_channel,
+            skipped_version=general.skipped_version,
+            toolbar_button_style=general.toolbar_button_style,
+            dock_hover_open=general.dock_hover_open,
+        )
+        self.controller.flush_settings(timeout=1.5)
+        self._apply_log_level(prev_log_level, new_log_level)
+        self._apply_toolbar_button_style(general.toolbar_button_style)
+        self.dock_host.set_hover_open(general.dock_hover_open)
+        self._reconcile_available_update()
+        self.controller.sync_workspace_runtime()
+        self._sync_workspace_ui()
+        self._last_widget_paint_sig = None
+        self.audio.configure(
+            enabled=bool(general.sound_effects),
+            scheme=norm_scheme,
+            overrides=norm_overrides,
+        )
+        self.apply_theme_name(general.theme, ui_scale=general.ui_scale)
+        self.fps_overlay.setVisible(general.show_fps_overlay)
+        if general.show_fps_overlay:
+            self.fps_overlay.reposition()
+        self._sync_menu_states(force=True)
 
     def _apply_settings_result(
         self: DashboardMainWindow,
@@ -44,53 +111,57 @@ class _ShellDialogsMixin:
         prev_demo_source: str | None = None,
     ) -> None:
         eff_prev_demo_source = self._demo_source if prev_demo_source is None else prev_demo_source
-        self._transport_provider = res.provider_id
-        self._transport_interface = res.interface
-        self._transport_options = dict(res.transport_options)
-        self._channel = res.channel
-        if res.channel_label and res.provider_id in {"j2534", "sm2", "gs_usb"}:
-            self._set_channel_display_label(res.provider_id, res.channel, res.channel_label)
-        self._bitrate = res.bitrate
-        self._ack = res.ack
-        self._demo = res.demo
-        self._demo_source = self.controller.set_demo_source_selection(res.demo_source)
+        conn_updated = bool(getattr(res, "connection_updated", True))
+        if conn_updated:
+            self._transport_provider = res.provider_id
+            self._transport_interface = res.interface
+            self._transport_options = dict(res.transport_options)
+            self._channel = res.channel
+            if res.channel_label and res.provider_id in {"j2534", "sm2", "gs_usb"}:
+                self._set_channel_display_label(res.provider_id, res.channel, res.channel_label)
+            self._bitrate = res.bitrate
+            self._ack = res.ack
+            self._demo = res.demo
+            self._demo_source = self.controller.set_demo_source_selection(res.demo_source)
 
-        if self._active_flash_dialog is not None:
-            try:
-                self._active_flash_dialog.sync_connection_settings(
-                    provider_id=self._transport_provider,
-                    interface=self._transport_interface,
-                    channel=self._channel,
-                    bitrate=self._bitrate,
-                    channel_label=self._cached_channel_display_label(),
-                    transport_options=dict(self._transport_options),
-                )
-            except RuntimeError:
-                self._active_flash_dialog = None
+            if self._active_flash_dialog is not None:
+                try:
+                    self._active_flash_dialog.sync_connection_settings(
+                        provider_id=self._transport_provider,
+                        interface=self._transport_interface,
+                        channel=self._channel,
+                        bitrate=self._bitrate,
+                        channel_label=self._cached_channel_display_label(),
+                        transport_options=dict(self._transport_options),
+                    )
+                except RuntimeError:
+                    self._active_flash_dialog = None
 
         prev_log_level = self.controller.settings.log_level
         new_log_level = dashboard_settings.normalize_log_level(res.log_level)
 
-        # Persist display/recording preferences and adapter settings (never Vprog or demo).
-        self.controller.store_settings(
-            theme=res.theme,
-            logs_dir=res.logs_dir,
-            log_level=new_log_level,
-            show_fps_overlay=res.show_fps_overlay,
-            record_trc=res.record_trc,
-            ui_rate=res.ui_rate,
-            ui_scale=res.ui_scale,
-            unit_system=res.unit_system,
-            sound_effects=res.sound_effects,
-            sound_scheme=res.sound_scheme,
-            sound_overrides=dict(res.sound_overrides),
-            auto_connect=res.auto_connect,
-            auto_check_updates=res.auto_check_updates,
-            update_channel=res.update_channel,
-            skipped_version=res.skipped_version,
-            toolbar_button_style=res.toolbar_button_style,
-            dock_hover_open=res.dock_hover_open,
-            connection=dashboard_settings.ConnectionSettings(
+        # Persist display/recording preferences and (when updated) adapter settings.
+        store_kwargs: dict[str, object] = {
+            "theme": res.theme,
+            "logs_dir": res.logs_dir,
+            "log_level": new_log_level,
+            "show_fps_overlay": res.show_fps_overlay,
+            "record_trc": res.record_trc,
+            "ui_rate": res.ui_rate,
+            "ui_scale": res.ui_scale,
+            "unit_system": res.unit_system,
+            "sound_effects": res.sound_effects,
+            "sound_scheme": res.sound_scheme,
+            "sound_overrides": dict(res.sound_overrides),
+            "auto_check_updates": res.auto_check_updates,
+            "update_channel": res.update_channel,
+            "skipped_version": res.skipped_version,
+            "toolbar_button_style": res.toolbar_button_style,
+            "dock_hover_open": res.dock_hover_open,
+        }
+        if conn_updated:
+            store_kwargs["auto_connect"] = res.auto_connect
+            store_kwargs["connection"] = dashboard_settings.ConnectionSettings(
                 provider_id=res.provider_id,
                 interface=res.interface,
                 channel=res.channel,
@@ -98,8 +169,9 @@ class _ShellDialogsMixin:
                 bitrate=res.bitrate,
                 listen_only=not res.ack,
                 options=dict(res.transport_options),
-            ),
-        )
+            )
+        self.controller.store_settings(**store_kwargs)
+        self.controller.flush_settings(timeout=1.5)
         self._apply_log_level(prev_log_level, new_log_level)
         self._apply_toolbar_button_style(res.toolbar_button_style)
         self.dock_host.set_hover_open(res.dock_hover_open)
@@ -118,12 +190,13 @@ class _ShellDialogsMixin:
         if res.show_fps_overlay:
             self.fps_overlay.reposition()
 
-        self._reconnect_after_settings_change(
-            prev_demo=prev_demo,
-            prev_demo_source=eff_prev_demo_source,
-            prev_conn=prev_conn,
-        )
-        self._sync_controller_adapter_config()
+        if conn_updated:
+            self._reconnect_after_settings_change(
+                prev_demo=prev_demo,
+                prev_demo_source=eff_prev_demo_source,
+                prev_conn=prev_conn,
+            )
+            self._sync_controller_adapter_config()
         self._sync_menu_states(force=True)
         scale_pct = round(res.ui_scale * 100)
         self.toasts.push(
@@ -276,6 +349,8 @@ class _ShellDialogsMixin:
             dock_hover_open=bool(self.controller.settings.dock_hover_open),
             on_check_updates=_check_updates_from_settings,
             on_preview_appearance=lambda th, sc: self.apply_theme_name(th, ui_scale=sc),
+            on_persist_sound_settings=self._persist_sound_settings,
+            on_persist_general_settings=self._apply_general_settings,
             plugin_sections=self.settings_section_registry.all(),
             initial_section=section,
             parent=parent or self,
