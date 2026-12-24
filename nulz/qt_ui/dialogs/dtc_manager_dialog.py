@@ -22,6 +22,7 @@ from nulz.diagnostics import (
     format_diagnostic_error,
     format_target_tooltip,
 )
+from nulz.model import format_bitrate_label
 from nulz.protocols.base import DtcEntry, ProtocolSession
 from nulz.qt_ui.dialogs._dtc_dialog_ops import (
     clear_dtcs_sync,
@@ -256,9 +257,7 @@ class DtcManagerDialog(QDialog):
         if self._transport_provider == "serial-kline":
             self.adapter_label.setText(f"Adapter: {proto} · {ch_disp}")
             return
-        br_txt = (
-            f"{self._bitrate // 1000} kbps" if self._bitrate >= 50_000 else f"{self._bitrate} baud"
-        )
+        br_txt = format_bitrate_label(self._bitrate, can_unit="kbps")
         self.adapter_label.setText(f"Adapter: {proto} · {ch_disp} · {br_txt}")
 
     def _available_targets(self) -> list[DiagnosticTargetSpec]:

@@ -500,6 +500,8 @@ def build_connection_page(  # noqa: PLR0913
             dlg._transport_registry.get("gs_usb")  # noqa: SLF001
             provider_id = "gs_usb"
             interface = "can"
+    dlg._initial_provider = (provider_id or "python-can").strip().lower()  # noqa: SLF001
+    dlg._initial_bitrate = int(bitrate)  # noqa: SLF001
     conn_tab = QWidget(dlg.pages_stack)
     conn_outer = QVBoxLayout(conn_tab)
     conn_outer.setContentsMargins(6, 4, 6, 4)

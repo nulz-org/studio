@@ -147,6 +147,8 @@ class SettingsDialog(QDialog):
     _skipped_row: QWidget
     skipped_version_label: QLabel
     clear_skipped_btn: QPushButton
+    _initial_provider: str
+    _initial_bitrate: int
 
     def __init__(  # noqa: PLR0913
         self,

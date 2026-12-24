@@ -13,6 +13,9 @@ from nulz._model_core import (
     BASE_TICK_SECONDS,
     DEFAULT_BITRATE,
     FRAME_CLOCK_TOLERANCE_SECONDS,
+    LEGACY_KLINE_BAUDRATES,
+    MAX_CAN_BITRATE,
+    MIN_CAN_BITRATE,
     RATE_WINDOW_SECONDS,
     DriveObserver,
     FrameClock,
@@ -22,6 +25,8 @@ from nulz._model_core import (
     _finite,
     _trim_window,
     _window_rate,
+    format_bitrate_label,
+    is_valid_live_can_bitrate,
 )
 from nulz._model_demo import DEMO_CHANNEL_KEYS, DemoGenerator, project_demo_sample
 
@@ -477,6 +482,9 @@ __all__ = [
     "DEFAULT_BITRATE",
     "DEMO_CHANNEL_KEYS",
     "FRAME_CLOCK_TOLERANCE_SECONDS",
+    "LEGACY_KLINE_BAUDRATES",
+    "MAX_CAN_BITRATE",
+    "MIN_CAN_BITRATE",
     "RATE_WINDOW_SECONDS",
     "DashboardModel",
     "DemoGenerator",
@@ -489,5 +497,7 @@ __all__ = [
     "_finite",
     "_trim_window",
     "_window_rate",
+    "format_bitrate_label",
+    "is_valid_live_can_bitrate",
     "project_demo_sample",
 ]

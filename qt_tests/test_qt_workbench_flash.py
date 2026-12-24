@@ -503,7 +503,8 @@ class QtWorkbenchFlashTest(unittest.TestCase):
                         "SM2 USB (Scanmatik) [32-bit]", dlg.connection_summary_label.text()
                     )
 
-                    # CAN bitrate guard (10400 -> 500000), socketcan inference, reset_channel.
+                    # CAN bitrate guard (10400/57600 -> 500000, 33333 preserved), socketcan
+                    # inference, reset_channel.
                     prov = dlg.selected_provider()
                     assert prov is not None
                     dlg._open_connection(prov, transport_id="python-can", channel="can0")
@@ -511,9 +512,18 @@ class QtWorkbenchFlashTest(unittest.TestCase):
                     self.assertEqual(opened_cfgs[-1].bitrate, 500_000)
                     self.assertTrue(opened_cfgs[-1].reset_channel)
 
+                    dlg.sync_connection_settings(
+                        provider_id="j2534", interface="can", channel="Tactrix", bitrate=57_600
+                    )
                     dlg._open_connection(prov, transport_id="j2534", channel="Tactrix")
                     self.assertEqual(opened_cfgs[-1].interface, "can")
                     self.assertEqual(opened_cfgs[-1].bitrate, 500_000)
+
+                    dlg.sync_connection_settings(
+                        provider_id="j2534", interface="can", channel="Tactrix", bitrate=33_333
+                    )
+                    dlg._open_connection(prov, transport_id="j2534", channel="Tactrix")
+                    self.assertEqual(opened_cfgs[-1].bitrate, 33_333)
 
                     with self.assertRaises(RuntimeError):
                         dlg._open_connection(prov, transport_id="nonexistent", channel="can0")

@@ -579,13 +579,35 @@ class DiagnosticFormattingAndMcpTest(unittest.TestCase):
             ctrl.worker = None
 
     def test_mcp_scan_all_dual_bus_j2534_includes_kline_and_survives_can_only_dll(self):
+        from nulz.mcp.tools_diagnostics_runtime import (
+            _build_target_transport_config,
+            _DiagAdapterInfo,
+        )
         from nulz.transport.base import TransportError
+        from nulz.transport.j2534_defs import (
+            J2534_ERR_DEVICE_NOT_CONNECTED,
+            J2534_ERR_NOT_SUPPORTED,
+            J2534Error,
+        )
+
+        # Bitrate boundary alignment: 33_333 is valid CAN (not K-Line), 57_600 is K-Line (not CAN).
+        can_tgt = DiagnosticTargetSpec(
+            target_id="t.can", name="CAN", protocol_id="obd2", transport_hint="can"
+        )
+        kline_tgt = DiagnosticTargetSpec(
+            target_id="t.kline", name="K-Line", protocol_id="mock_kline", transport_hint="kline"
+        )
+        sw_adapter = _DiagAdapterInfo("j2534", "can", "C:\\fake.dll", 33_333, False, "", 0)
+        self.assertEqual(_build_target_transport_config(can_tgt, sw_adapter).bitrate, 33_333)
+        self.assertEqual(_build_target_transport_config(kline_tgt, sw_adapter).bitrate, 10_400)
+        kl_adapter = _DiagAdapterInfo("j2534", "can", "C:\\fake.dll", 57_600, False, "", 0)
+        self.assertEqual(_build_target_transport_config(can_tgt, kl_adapter).bitrate, 500_000)
 
         server, _bridge, ctrl, cleared_log = self._build_server(
             confirmer=lambda _req: CanTxApprovalDecision("approve_session_ids", "ok")
         )
         opened_protos: list[str] = []
-        fail_kline = [False]
+        kline_mode = ["ok"]
 
         class _DualBusTransport(TransportProvider):
             provider_id = "j2534"
@@ -597,8 +619,11 @@ class DiagnosticFormattingAndMcpTest(unittest.TestCase):
 
             def open(self, config: TransportConfig) -> TransportConnection:
                 opened_protos.append(config.protocol)
-                if fail_kline[0] and config.protocol in ("iso14230", "iso9141", "kline"):
-                    raise TransportError("PassThruConnect(ISO14230): ERR_NOT_SUPPORTED")
+                if config.protocol in ("iso14230", "iso9141", "kline"):
+                    if kline_mode[0] == "unsupported":
+                        raise J2534Error("PassThruConnect", J2534_ERR_NOT_SUPPORTED)
+                    if kline_mode[0] == "disconnect":
+                        raise J2534Error("PassThruOpen", J2534_ERR_DEVICE_NOT_CONNECTED)
                 return _DummyConn(config)
 
         class _DualProto(ProtocolProvider):
@@ -659,13 +684,66 @@ class DiagnosticFormattingAndMcpTest(unittest.TestCase):
         self.assertEqual([d["code"] for d in data_dual["dtcs"]], ["P1089", "P0700"])
         self.assertIn("iso14230", opened_protos)
 
-        # CAN-only J2534 DLL failing ISO14230 open preserves CAN DTCs instead of aborting scan.
-        fail_kline[0] = True
+        # CAN-only J2534 DLL failing PassThruConnect(ISO14230) with ERR_NOT_SUPPORTED
+        # preserves CAN DTCs instead of aborting scan.
+        kline_mode[0] = "unsupported"
         r_can_only = self._call(server, "read_dtcs", {"scan_all": True}, read_only=False)
         data_can_only = json.loads(r_can_only["result"]["content"][0]["text"])
         self.assertEqual(data_can_only["modules_responded"], ["mock.ecm"])
         self.assertEqual(data_can_only["no_response"], ["mock.tcm_kline"])
         self.assertEqual([d["code"] for d in data_can_only["dtcs"]], ["P1089"])
+
+        # Fatal adapter disconnect mid-scan on second bus must surface as an error, not no_response.
+        kline_mode[0] = "disconnect"
+        r_disc = self._call(server, "read_dtcs", {"scan_all": True}, read_only=False)
+        self.assertTrue(r_disc["result"]["isError"])
+        self.assertIn("ERR_DEVICE_NOT_CONNECTED", r_disc["result"]["content"][0]["text"])
+
+        # Single-bus per-target scan (iso15765) must surface fatal open errors on 2nd target.
+        open_calls = [0]
+
+        class _SingleBusFailSecond(TransportProvider):
+            provider_id = "j2534"
+            display_name = "Mock J2534 Single-Bus"
+            kind = "can"
+            capabilities = TransportCapabilities(can_frames=True, isotp_native=True)
+
+            def open(self, config: TransportConfig) -> TransportConnection:
+                open_calls[0] += 1
+                if open_calls[0] >= 2:
+                    raise TransportError("adapter unplugged mid-scan")
+                return _DummyConn(config)
+
+        class _TwoCanDiagExt(DiagnosticsExtensionProvider):
+            provider_id = "mock.diag"
+            display_name = "Mock Two CAN Targets"
+
+            def diagnostic_targets(self):
+                return (
+                    DiagnosticTargetSpec(
+                        target_id="mock.ecm",
+                        name="Mock ECM",
+                        protocol_id="mock_ncs",
+                        transport_hint="can",
+                        protocol_options={"tx_id": 0x7E0, "rx_id": 0x7E8},
+                        order=20,
+                    ),
+                    DiagnosticTargetSpec(
+                        target_id="mock.abs",
+                        name="Mock ABS",
+                        protocol_id="mock_ncs",
+                        transport_hint="can",
+                        protocol_options={"tx_id": 0x7B0, "rx_id": 0x7B8},
+                        order=30,
+                    ),
+                )
+
+        ctrl.transport_registry.register(_SingleBusFailSecond())
+        ctrl.plugin_host.diagnostics.register(_TwoCanDiagExt(), replace=True)
+        ctrl.transport_interface = "iso15765"
+        r_mid = self._call(server, "read_dtcs", {"scan_all": True}, read_only=False)
+        self.assertTrue(r_mid["result"]["isError"])
+        self.assertIn("adapter unplugged mid-scan", r_mid["result"]["content"][0]["text"])
 
 
 if __name__ == "__main__":

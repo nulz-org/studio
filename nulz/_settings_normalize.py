@@ -13,6 +13,7 @@ from nulz.extensions import (
     WidgetRegistry,
     default_dock_registry,
 )
+from nulz.model import is_valid_live_can_bitrate
 from nulz.workspace import (
     MAX_PRESETS,
     SessionPreset,
@@ -621,13 +622,17 @@ def normalize_connection(document: object) -> ConnectionSettings:
     raw_br = document.get("bitrate")
     bitrate = raw_br if type(raw_br) is int and 1_200 <= raw_br <= 8_000_000 else 0
     # Decouple global adapter settings from target-specific K-Line/ISO-TP protocols.
-    if provider_id in {"j2534", "sm2"}:
-        if interface in {"iso15765", "iso9141", "iso14230", "kline", "kwp2000", "ssm"}:
-            interface = "can"
-        if bitrate < 20_000 or bitrate in {38_400, 57_600}:
-            bitrate = 0
+    legacy_can_ifaces = {"iso15765", "iso9141", "iso14230", "kline", "kwp2000", "ssm"}
+    if provider_id in {"j2534", "sm2"} and interface in legacy_can_ifaces:
+        interface = "can"
     elif provider_id == "serial-kline" and interface in {"ssm", "iso9141", "iso14230", "kwp2000"}:
         interface = "kline"
+    if (
+        provider_id in {"", "python-can", "gs_usb", "j2534", "sm2"}
+        and bitrate > 0
+        and not is_valid_live_can_bitrate(bitrate)
+    ):
+        bitrate = 0
     listen_only = document.get("listen_only") is True
     options = normalize_connection_options(document.get("options"))
     return ConnectionSettings(

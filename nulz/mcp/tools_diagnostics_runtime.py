@@ -16,6 +16,7 @@ from nulz.diagnostics import (
 )
 from nulz.mcp.bridge import CanTxConfirmationRequest
 from nulz.mcp.errors import McpToolError
+from nulz.model import DEFAULT_BITRATE, is_valid_live_can_bitrate
 from nulz.protocols.base import DtcEntry, ProtocolSession
 from nulz.transport.base import TransportConfig, TransportConnection
 
@@ -294,14 +295,14 @@ def _build_target_transport_config(
             iface = "iso14230"
         elif adapter.provider_id == "serial-kline" and not iface:
             iface = "kline"
-        if bitrate >= 50_000 or bitrate <= 0:
+        if bitrate <= 0 or is_valid_live_can_bitrate(bitrate):
             bitrate = 10_400
         protocol = iface if iface in ("iso14230", "iso9141") else "kline"
     elif hint == "can":
         if adapter.provider_id in ("j2534", "sm2") and iface in ("iso14230", "iso9141"):
             iface = "can"
-        if bitrate < 50_000:
-            bitrate = 500_000
+        if not is_valid_live_can_bitrate(bitrate):
+            bitrate = DEFAULT_BITRATE
         protocol = (
             "iso15765"
             if (adapter.provider_id in ("j2534", "sm2") and iface == "iso15765")

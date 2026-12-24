@@ -276,7 +276,20 @@ class NormalizeTest(unittest.TestCase):
         self.assertNotIn("programming_voltage_mv", doc["connection"]["options"])
 
     def test_connection_migrates_legacy_kline_and_isotp_protocols(self):
-        # J2534/SM2 K-Line protocols and stale K-Line baud rates migrate cleanly to live CAN.
+        from nulz.model import format_bitrate_label, is_valid_live_can_bitrate
+
+        # Shared CAN bitrate predicate & non-truncating label formatter.
+        self.assertTrue(is_valid_live_can_bitrate(33_333))
+        self.assertTrue(is_valid_live_can_bitrate(83_333))
+        self.assertFalse(is_valid_live_can_bitrate(10_400))
+        self.assertFalse(is_valid_live_can_bitrate(38_400))
+        self.assertFalse(is_valid_live_can_bitrate(57_600))
+        self.assertEqual(format_bitrate_label(500_000), "500 kbit/s")
+        self.assertEqual(format_bitrate_label(33_333), "33.333 kbit/s")
+        self.assertEqual(format_bitrate_label(33_333, can_unit="kbps"), "33.333 kbps")
+        self.assertEqual(format_bitrate_label(10_400), "10400 baud")
+
+        # CAN providers drop stale K-Line baud rates and J2534/SM2 K-Line protocols migrate to CAN.
         for pid, legacy_iface, legacy_br in (
             ("j2534", "iso14230", 10400),
             ("j2534", "iso9141", 4800),
@@ -285,6 +298,11 @@ class NormalizeTest(unittest.TestCase):
             ("sm2", "iso14230", 57600),
             ("sm2", "iso9141", 10400),
             ("sm2", "can", 10400),
+            ("gs_usb", "can", 10400),
+            ("gs_usb", "can", 57600),
+            ("python-can", "pcan", 4800),
+            ("python-can", "socketcan", 38400),
+            ("", "pcan", 10400),
         ):
             parsed = settings.normalize(
                 {
@@ -298,8 +316,24 @@ class NormalizeTest(unittest.TestCase):
                 }
             )
             self.assertEqual(parsed.connection.provider_id, pid)
-            self.assertEqual(parsed.connection.interface, "can" if legacy_iface else "")
+            expected_iface = "can" if pid in {"j2534", "sm2"} and legacy_iface else legacy_iface
+            self.assertEqual(parsed.connection.interface, expected_iface)
             self.assertEqual(parsed.connection.bitrate, 0)
+
+        # Valid low-speed CAN bitrate (e.g. 33333 SW-CAN) is preserved across CAN providers.
+        for pid, iface in (("gs_usb", "can"), ("python-can", "pcan"), ("sm2", "can")):
+            parsed_sw = settings.normalize(
+                {
+                    "version": 2,
+                    "connection": {
+                        "provider_id": pid,
+                        "interface": iface,
+                        "channel": "fake",
+                        "bitrate": 33333,
+                    },
+                }
+            )
+            self.assertEqual(parsed_sw.connection.bitrate, 33333)
 
         # J2534/SM2 iso15765 migrates to CAN while preserving valid CAN bitrates.
         for pid in ("j2534", "sm2"):
@@ -317,7 +351,7 @@ class NormalizeTest(unittest.TestCase):
             self.assertEqual(parsed.connection.interface, "can")
             self.assertEqual(parsed.connection.bitrate, 250000)
 
-        # Serial K-Line sub-protocols normalize to canonical "kline".
+        # Serial K-Line sub-protocols normalize to canonical "kline" and preserve K-Line baud.
         for legacy_sk_iface in ("iso9141", "iso14230", "ssm", "kwp2000"):
             parsed_sk = settings.normalize(
                 {
@@ -326,10 +360,12 @@ class NormalizeTest(unittest.TestCase):
                         "provider_id": "serial-kline",
                         "interface": legacy_sk_iface,
                         "channel": "/dev/ttyUSB0",
+                        "bitrate": 4800,
                     },
                 }
             )
             self.assertEqual(parsed_sk.connection.interface, "kline")
+            self.assertEqual(parsed_sk.connection.bitrate, 4800)
 
     def test_effective_workspace_uses_builtin_preset_only_when_none(self):
         default_ws = settings.effective_workspace(settings.Settings())

@@ -14,6 +14,8 @@ from nulz.transport.base import (
     TransportOptionSpec,
     TransportProvider,
     TransportRegistry,
+    UnsupportedProtocolError,
+    is_unsupported_protocol_error,
 )
 from nulz.transport.external_sensors import (
     AEM_XSERIES_DEFAULT_CAN_ID,
@@ -226,6 +228,7 @@ __all__ = [
     "TransportProvider",
     "TransportRegistry",
     "UdpJsonSensorParser",
+    "UnsupportedProtocolError",
     "create_external_parser",
     "default_transport_registry",
     "discover_j2534_devices",
@@ -235,6 +238,7 @@ __all__ = [
     "format_gs_usb_label",
     "format_sm2_channel_label",
     "is_transient_pcan_error",
+    "is_unsupported_protocol_error",
     "parse_flow_control",
     "parse_st_min",
     "read_pe_bitness",
