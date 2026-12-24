@@ -180,6 +180,62 @@ class RomDefMetadataTest(unittest.TestCase):
             big_info = resolve_definition_source_display_info(big_zip)
             self.assertEqual(big_info.display_name, "oversized_meta.zip")
 
+    def test_zip_metadata_decrements_total_budget_across_candidates(self) -> None:
+        from unittest import mock
+
+        from nulz.rom import def_metadata
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            multi_zip = root / "multi_meta.zip"
+            a_bytes = b'[pack]\nid = "a"\n'
+            b_bytes = b'[pack]\nid = "b"\n'
+            c_bytes = b'[pack]\nrom_defs_name = "Third Pack"\n'
+            with zipfile.ZipFile(multi_zip, "w") as zf:
+                zf.writestr("a/pack.toml", a_bytes)
+                zf.writestr("b/pack.toml", b_bytes)
+                zf.writestr("c/pack.toml", c_bytes)
+
+            recorded: list[tuple[str, int, int]] = []
+            orig_reader = def_metadata.safe_read_zip_member
+
+            def _spy_reader(
+                archive: zipfile.ZipFile,
+                member: str,
+                *,
+                max_file_bytes: int,
+                remaining_total_bytes: int,
+            ) -> bytes:
+                recorded.append((member, max_file_bytes, remaining_total_bytes))
+                return orig_reader(
+                    archive,
+                    member,
+                    max_file_bytes=max_file_bytes,
+                    remaining_total_bytes=remaining_total_bytes,
+                )
+
+            with mock.patch.object(def_metadata, "safe_read_zip_member", side_effect=_spy_reader):
+                info = resolve_definition_source_display_info(multi_zip)
+
+            self.assertEqual(info.display_name, "Third Pack")
+            total = def_metadata._MAX_TOTAL_META_BYTES
+            self.assertEqual(
+                [rem for _m, _mf, rem in recorded],
+                [total, total - len(a_bytes), total - len(a_bytes) - len(b_bytes)],
+            )
+
+            # Once total budget reaches 0, subsequent candidates are skipped without reading.
+            recorded.clear()
+            tight_budget = len(a_bytes) + len(b_bytes)
+            with (
+                mock.patch.object(def_metadata, "_MAX_TOTAL_META_BYTES", tight_budget),
+                mock.patch.object(def_metadata, "safe_read_zip_member", side_effect=_spy_reader),
+            ):
+                exhausted_info = resolve_definition_source_display_info(multi_zip)
+
+            self.assertEqual(exhausted_info.display_name, "multi_meta.zip")
+            self.assertEqual([m for m, _mf, _rem in recorded], ["a/pack.toml", "b/pack.toml"])
+
 
 if __name__ == "__main__":
     unittest.main()
