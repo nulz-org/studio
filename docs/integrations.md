@@ -117,6 +117,7 @@ make locks-check       # Verify all lockfiles match requirements and forbid heav
 make locks-write       # Re-resolve all 4 lockfiles with SHA-256 hashes via uv pip compile
 make package-macos     # Build, codesign, verify Mach-O closure & smoke-test macOS arm64 .zip
 make package-windows   # Build, validate Qt allowlist, smoke-test & compile Windows x64 Inno Setup .exe
+make release-complete-macos TAG=vX.Y.Z  # Complete & publish a local-draft release from macOS arm64
 ```
 
 ### CI & Release Automation
@@ -125,11 +126,11 @@ make package-windows   # Build, validate Qt allowlist, smoke-test & compile Wind
   1. `checks`: `scripts/check_hygiene.py` (version parity, brand ownership, lock checks, zero vendor tails, toolkit-free AST boundary).
   2. `tests-unit`: Toolkit-free unit suite (`pytest -n auto tests`) on Python 3.11.
   3. `tests-qt`: Isolated hash-locked Qt venv on `ubuntu-24.04`, running `QT_QPA_PLATFORM=offscreen pytest -q qt_tests` and `python -m nulz --smoke-test --expect-qpa offscreen`.
-- **`.github/workflows/release.yml`**: Triggered on SemVer tags `v*.*.*` or manual `workflow_dispatch` (with `bump` auto-increment `rc`/`patch`/`minor`/`major` or explicit `tag` override):
+- **`.github/workflows/release.yml`**: Triggered on SemVer tags `v*.*.*` or manual `workflow_dispatch` (with `bump` auto-increment `rc`/`patch`/`minor`/`major`, explicit `tag` override, and `macos_runner` selection `macos-26` / `macos-15` / `local-draft`):
   1. `preflight`: Resolves and validates the release SemVer tag fail-fast via `scripts/release_version.py`, then runs hygiene, unit, and offscreen Qt gates.
   2. `package-windows` (`windows-2025`): Builds `nulz-v<ver>-windows-x64-setup.exe`, runs full E2E silent install -> native `windows` and `offscreen` smoke tests -> silent uninstall verification.
-  3. `package-macos` (`macos-26`): Installs SHA-256 verified MacCAN `PCBUSB v0.13`, builds `nulz-v<ver>-macos-arm64.zip`, and verifies `arm64` architecture, Qt plugin allowlist, Mach-O `LC_RPATH` closure, ad-hoc codesign, `--pcan-driver-check`, and `offscreen` smoke test.
-  4. `publish-release`: Generates structured Markdown release notes and `SHA256SUMS.txt` via `scripts/release_notes.py` and publishes the GitHub Release idempotently.
+  3. `package-macos` (`macos-26` default, `macos-15` selectable, skipped for `local-draft`): Installs SHA-256 verified MacCAN `PCBUSB v0.13`, builds `nulz-v<ver>-macos-arm64.zip`, and verifies `arm64` architecture, Qt plugin allowlist, Mach-O `LC_RPATH` closure, ad-hoc codesign, `--pcan-driver-check`, and `offscreen` smoke test.
+  4. `publish-release`: In full CI mode, generates structured Markdown release notes and `SHA256SUMS.txt` via `scripts/release_notes.py` and publishes the GitHub Release idempotently. In `local-draft` mode, stages the Windows x64 installer into a draft GitHub Release (without partial `SHA256SUMS.txt`), to be completed and published atomically from a local macOS arm64 machine via `make release-complete-macos TAG=vX.Y.Z` (`scripts/release_complete_macos.py`).
 
 ---
 

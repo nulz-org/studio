@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import os
 import re
 import shutil
 import subprocess
@@ -30,6 +31,20 @@ COMMIT_TYPES = {
     "refactor": HEADINGS[2],
 }
 CONVENTIONAL_SUBJECT = re.compile(r"^([a-z]+)(?:\(([^()]+)\))?: (.+)$")
+_GIT_REPO_ENV_VARS = frozenset(
+    {
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    }
+)
+
+
+def _clean_git_env() -> dict[str, str]:
+    return {k: v for k, v in os.environ.items() if k not in _GIT_REPO_ENV_VARS}
 
 
 def _git_binary() -> str:
@@ -43,6 +58,7 @@ def _git(root: Path, *arguments: str) -> str:
     return subprocess.check_output(
         [_git_binary(), *arguments],
         cwd=root,
+        env=_clean_git_env(),
         encoding="utf-8",
     ).strip()
 
@@ -63,6 +79,7 @@ def previous_release_tag(root: Path, commit: str) -> str | None:
             commit,
         ],
         cwd=root,
+        env=_clean_git_env(),
         capture_output=True,
         encoding="utf-8",
         check=False,
