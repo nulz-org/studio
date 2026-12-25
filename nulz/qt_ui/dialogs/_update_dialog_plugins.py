@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 
 from PySide6.QtCore import Qt, QUrl
 from PySide6.QtGui import QDesktopServices
-from PySide6.QtWidgets import QTableWidgetItem
+from PySide6.QtWidgets import QTableWidgetItem, QVBoxLayout
 
 from nulz.plugins.catalog import (
     PluginCatalogCancelledError,
@@ -151,6 +151,9 @@ def sync_plugin_selection_ui(dlg: UpdateDialog) -> None:
     if info is None:
         dlg.plugin_notes_browser.clear()
         dlg.plugin_notes_browser.hide()
+        root_layout = dlg.layout()
+        if isinstance(root_layout, QVBoxLayout):
+            root_layout.setStretchFactor(dlg.plugin_section, 0)
         dlg.plugin_release_page_btn.hide()
         dlg.plugin_skip_btn.hide()
         dlg.plugin_update_btn.setEnabled(False)
@@ -177,6 +180,13 @@ def sync_plugin_selection_ui(dlg: UpdateDialog) -> None:
     else:
         dlg.plugin_notes_browser.clear()
         dlg.plugin_notes_browser.hide()
+
+    root_layout = dlg.layout()
+    if isinstance(root_layout, QVBoxLayout):
+        root_layout.setStretchFactor(
+            dlg.plugin_section,
+            2 if not dlg.plugin_notes_browser.isHidden() else 0,
+        )
 
     has_url = bool(is_updatable and info.release is not None and info.release.html_url)
     dlg.plugin_release_page_btn.setVisible(has_url)

@@ -68,45 +68,56 @@ def _format_bytes(num_bytes: int) -> str:
     return f"{n / (1024.0 * 1024.0):.1f} MB"
 
 
-def _build_installed_actions(dlg: PluginManagerDialog, installed_tab: QWidget) -> QHBoxLayout:
-    actions = QHBoxLayout()
+def _build_installed_actions(dlg: PluginManagerDialog, installed_tab: QWidget) -> QVBoxLayout:
+    box = QVBoxLayout()
+    box.setContentsMargins(0, 0, 0, 0)
+    box.setSpacing(6)
+
+    lifecycle_row = QHBoxLayout()
+    lifecycle_row.setSpacing(8)
     dlg.toggle_btn = QPushButton("Disable", installed_tab)
     dlg.toggle_btn.clicked.connect(dlg._on_toggle_selected)  # noqa: SLF001
-    actions.addWidget(dlg.toggle_btn)
+    lifecycle_row.addWidget(dlg.toggle_btn)
 
+    dlg.remove_btn = QPushButton("Uninstall", installed_tab)
+    dlg.remove_btn.clicked.connect(dlg._on_remove_selected)  # noqa: SLF001
+    lifecycle_row.addWidget(dlg.remove_btn)
+
+    lifecycle_row.addStretch(1)
+
+    dlg.install_zip_btn = QPushButton("Install .zip...", installed_tab)
+    dlg.install_zip_btn.clicked.connect(dlg._on_install_zip)  # noqa: SLF001
+    lifecycle_row.addWidget(dlg.install_zip_btn)
+
+    dlg.install_dir_btn = QPushButton("Install Folder...", installed_tab)
+    dlg.install_dir_btn.clicked.connect(dlg._on_install_dir)  # noqa: SLF001
+    lifecycle_row.addWidget(dlg.install_dir_btn)
+    box.addLayout(lifecycle_row)
+
+    updates_row = QHBoxLayout()
+    updates_row.setSpacing(8)
     dlg.check_updates_btn = QPushButton("Check Plugin Updates", installed_tab)
     dlg.check_updates_btn.clicked.connect(dlg._on_check_updates)  # noqa: SLF001
-    actions.addWidget(dlg.check_updates_btn)
+    updates_row.addWidget(dlg.check_updates_btn)
 
     dlg.update_selected_btn = QPushButton("Update", installed_tab)
     dlg.update_selected_btn.setEnabled(False)
     dlg.update_selected_btn.clicked.connect(dlg._on_update_selected)  # noqa: SLF001
-    actions.addWidget(dlg.update_selected_btn)
+    updates_row.addWidget(dlg.update_selected_btn)
 
     dlg.update_all_btn = QPushButton("Update All", installed_tab)
     dlg.update_all_btn.setEnabled(False)
     dlg.update_all_btn.clicked.connect(dlg._on_update_all)  # noqa: SLF001
-    actions.addWidget(dlg.update_all_btn)
+    updates_row.addWidget(dlg.update_all_btn)
+
+    updates_row.addStretch(1)
 
     dlg.open_updates_btn = QPushButton("Software Updates...", installed_tab)
     dlg.open_updates_btn.clicked.connect(dlg._on_open_software_updates)  # noqa: SLF001
     dlg.open_updates_btn.setVisible(dlg._on_open_software_updates_cb is not None)  # noqa: SLF001
-    actions.addWidget(dlg.open_updates_btn)
-
-    actions.addStretch(1)
-
-    dlg.install_zip_btn = QPushButton("Install .zip...", installed_tab)
-    dlg.install_zip_btn.clicked.connect(dlg._on_install_zip)  # noqa: SLF001
-    actions.addWidget(dlg.install_zip_btn)
-
-    dlg.install_dir_btn = QPushButton("Install Folder...", installed_tab)
-    dlg.install_dir_btn.clicked.connect(dlg._on_install_dir)  # noqa: SLF001
-    actions.addWidget(dlg.install_dir_btn)
-
-    dlg.remove_btn = QPushButton("Uninstall", installed_tab)
-    dlg.remove_btn.clicked.connect(dlg._on_remove_selected)  # noqa: SLF001
-    actions.addWidget(dlg.remove_btn)
-    return actions
+    updates_row.addWidget(dlg.open_updates_btn)
+    box.addLayout(updates_row)
+    return box
 
 
 def build_installed_tab(dlg: PluginManagerDialog) -> QWidget:
