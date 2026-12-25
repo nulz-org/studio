@@ -7,12 +7,16 @@ from typing import TYPE_CHECKING, Protocol
 
 from PySide6.QtCore import QObject, Qt, QUrl, Signal
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QCheckBox,
     QComboBox,
+    QFrame,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QProgressBar,
     QPushButton,
+    QTableWidget,
     QTextBrowser,
     QVBoxLayout,
     QWidget,
@@ -54,10 +58,15 @@ class _SafeNotesBrowser(QTextBrowser):
 class _UpdateWorkerSignals(QObject):
     check_finished = Signal(int, object)
     check_failed = Signal(int, str)
+    plugin_check_finished = Signal(int, object, str)
     download_progress = Signal(int, object, object)
     download_finished = Signal(int, object)
     download_failed = Signal(int, str)
     download_cancelled = Signal(int)
+    plugin_download_progress = Signal(int, str, str, object, object)
+    plugin_download_finished = Signal(int, str, object)
+    plugin_download_failed = Signal(int, str, str)
+    plugin_download_cancelled = Signal(int)
 
 
 def install_button_label(
@@ -174,6 +183,10 @@ class UpdateDialogWidgets:
         self.asset_label.hide()
         root.addWidget(self.asset_label)
 
+        self.plugin_section = self._build_plugins_section(parent)
+        self.plugin_section.hide()
+        root.addWidget(self.plugin_section, 1)
+
         self.progress_bar = QProgressBar(parent)
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
@@ -213,6 +226,66 @@ class UpdateDialogWidgets:
         header_row.addWidget(ch_lbl)
         header_row.addWidget(self.channel_combo)
         return header_row
+
+    def _build_plugins_section(self, parent: QWidget) -> QWidget:
+        section = QWidget(parent)
+        layout = QVBoxLayout(section)
+        layout.setContentsMargins(0, 4, 0, 0)
+        layout.setSpacing(6)
+
+        sep = QFrame(section)
+        sep.setFrameShape(QFrame.Shape.HLine)
+        sep.setFrameShadow(QFrame.Shadow.Sunken)
+        layout.addWidget(sep)
+
+        self.plugin_header_label = QLabel("Installed Plugin Updates", section)
+        self.plugin_header_label.setTextFormat(Qt.TextFormat.PlainText)
+        layout.addWidget(self.plugin_header_label)
+
+        self.plugin_table = QTableWidget(0, 4, section)
+        self.plugin_table.setHorizontalHeaderLabels(["Plugin", "Installed", "Available", "Status"])
+        self.plugin_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.plugin_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.plugin_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.plugin_table.verticalHeader().setVisible(False)
+        self.plugin_table.setMinimumHeight(90)
+        self.plugin_table.setMaximumHeight(160)
+        hdr = self.plugin_table.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        for col in (1, 2, 3):
+            hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
+        layout.addWidget(self.plugin_table)
+
+        self.plugin_notes_browser = _SafeNotesBrowser(section)
+        self.plugin_notes_browser.setReadOnly(True)
+        self.plugin_notes_browser.setOpenExternalLinks(False)
+        self.plugin_notes_browser.setOpenLinks(False)
+        self.plugin_notes_browser.setMinimumHeight(110)
+        self.plugin_notes_browser.hide()
+        layout.addWidget(self.plugin_notes_browser, 1)
+
+        p_btns = QHBoxLayout()
+        p_btns.setSpacing(8)
+        self.plugin_release_page_btn = QPushButton("Release Page", section)
+        self.plugin_release_page_btn.hide()
+        p_btns.addWidget(self.plugin_release_page_btn)
+
+        self.plugin_skip_btn = QPushButton("Skip Plugin Update", section)
+        self.plugin_skip_btn.hide()
+        p_btns.addWidget(self.plugin_skip_btn)
+
+        p_btns.addStretch(1)
+
+        self.plugin_update_btn = QPushButton("Update Plugin", section)
+        self.plugin_update_btn.setProperty("accent", "true")
+        self.plugin_update_btn.setEnabled(False)
+        p_btns.addWidget(self.plugin_update_btn)
+
+        self.plugin_update_all_btn = QPushButton("Update All Plugins", section)
+        self.plugin_update_all_btn.setEnabled(False)
+        p_btns.addWidget(self.plugin_update_all_btn)
+        layout.addLayout(p_btns)
+        return section
 
     def _build_buttons(self, parent: QWidget) -> QHBoxLayout:
         btn_row = QHBoxLayout()

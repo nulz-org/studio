@@ -1,10 +1,10 @@
-"""Plugin Manager UI dialog: built-in/external lifecycle, 1-click catalog installer, and updater."""
+"""Plugin Manager UI dialog: built-in/external lifecycle, catalog installs, and updates."""
 
 from __future__ import annotations
 
 import inspect
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -12,9 +12,11 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
+    QHBoxLayout,
     QLabel,
     QMessageBox,
     QProgressBar,
+    QPushButton,
     QTabWidget,
     QVBoxLayout,
     QWidget,
@@ -23,15 +25,30 @@ from PySide6.QtWidgets import (
 from nulz.plugins.api import validate_plugin_id
 from nulz.plugins.catalog import (
     CatalogEntry,
-    PluginCatalogError,
     PluginInstallResult,
     PluginUpdateInfo,
+    ReleaseETagCache,
+    VerifiedPluginPackage,
+    apply_verified_plugin,
     check_plugin_updates,
-    install_from_catalog,
+    download_and_verify_plugin,
     load_bundled_catalog,
-    update_installed_plugin,
+    resolve_installed_plugin_entry,
 )
-from nulz.plugins.sdk import ContractReport, uninstall_plugin_package
+from nulz.plugins.sdk import uninstall_plugin_package
+from nulz.qt_ui.dialogs._plugins_dialog_async import (
+    advance_update_queue,
+    apply_verified_package_transactional,
+    finish_update_queue,
+    on_catalog_download_finished,
+    on_plugin_update_downloaded,
+    on_update_check_finished,
+    on_worker_progress,
+    start_background_catalog_refresh,
+    start_catalog_install_flow,
+    start_check_updates_flow,
+    start_update_plugins_flow,
+)
 from nulz.qt_ui.dialogs._plugins_dialog_local import (
     browse_install_dir,
     browse_install_zip,
@@ -39,14 +56,10 @@ from nulz.qt_ui.dialogs._plugins_dialog_local import (
     refresh_dialog_tables,
     sync_catalog_details,
     sync_selection_details,
-    verify_selected_plugin_flow,
 )
 from nulz.qt_ui.dialogs._plugins_dialog_ui import (
     _CORE_PROTECTED_PLUGIN_ID,
-    _STAGE_LABELS,
     _CatalogWorkerSignals,
-    _format_bytes,
-    _safe_emit,
     build_catalog_tab,
     build_installed_tab,
 )
@@ -54,7 +67,7 @@ from nulz.qt_ui.ui_ids import set_ui_id, set_ui_ids
 
 if TYPE_CHECKING:
     from PySide6.QtGui import QCloseEvent
-    from PySide6.QtWidgets import QPlainTextEdit, QPushButton, QTableWidget
+    from PySide6.QtWidgets import QPlainTextEdit, QTableWidget
 
     from nulz.plugins.host import PluginHost, PluginRecord
     from nulz.qt_ui.services import DialogService
@@ -71,14 +84,15 @@ class PluginManagerDialog(QDialog):
     check_updates_btn: QPushButton
     update_selected_btn: QPushButton
     update_all_btn: QPushButton
+    open_updates_btn: QPushButton
     install_zip_btn: QPushButton
     install_dir_btn: QPushButton
-    verify_btn: QPushButton
     remove_btn: QPushButton
     catalog_hint_label: QLabel
     catalog_table: QTableWidget
     catalog_details_box: QPlainTextEdit
     install_catalog_btn: QPushButton
+    cancel_btn: QPushButton
 
     def __init__(  # noqa: PLR0913
         self,
@@ -92,6 +106,14 @@ class PluginManagerDialog(QDialog):
         on_disabled_changed: Callable[[tuple[str, ...]], None] | None = None,
         on_toggle_state_changed: Callable[[tuple[str, ...], tuple[str, ...]], None] | None = None,
         on_reload_plugins: Callable[..., None] | None = None,
+        on_apply_verified_plugin: (
+            Callable[..., tuple[bool, PluginInstallResult | None, str]] | None
+        ) = None,
+        on_open_software_updates: Callable[[], object] | None = None,
+        on_update_info_changed: Callable[[dict[str, PluginUpdateInfo]], None] | None = None,
+        on_refresh_catalog: Callable[[threading.Event], Sequence[CatalogEntry]] | None = None,
+        initial_update_info: Mapping[str, PluginUpdateInfo] | None = None,
+        etag_cache: ReleaseETagCache | None = None,
         safety_check: Callable[[], Sequence[str] | str | bool | None] | None = None,
         catalog_entries: Sequence[CatalogEntry] | None = None,
         urlopen_fn: Callable[..., Any] | None = None,
@@ -125,37 +147,63 @@ class PluginManagerDialog(QDialog):
         self._on_disabled_changed = on_disabled_changed
         self._on_toggle_state_changed = on_toggle_state_changed
         self._on_reload_plugins = on_reload_plugins
+        self._on_apply_verified_plugin = on_apply_verified_plugin
+        self._on_open_software_updates_cb = on_open_software_updates
+        self._on_update_info_changed = on_update_info_changed
+        self._on_refresh_catalog = on_refresh_catalog
+        self._etag_cache = etag_cache
         self._safety_check = safety_check
         self._urlopen_fn = urlopen_fn
         self._get_dir = get_dir
         self._remember_dir = remember_dir
-        self._records: list[PluginRecord] = []
-        self._catalog: tuple[CatalogEntry, ...] = (
-            tuple(catalog_entries) if catalog_entries is not None else self._load_catalog_safe()
-        )
-        self._available_entries: list[CatalogEntry] = []
-        self._update_info_by_id: dict[str, PluginUpdateInfo] = {}
-        self._busy = False
-        self._closed = False
-        self._op_seq = 0
-
-        self._signals = _CatalogWorkerSignals()
-        self._signals.progress.connect(self._on_worker_progress, Qt.ConnectionType.QueuedConnection)
-        self._signals.install_finished.connect(
-            self._on_catalog_install_finished, Qt.ConnectionType.QueuedConnection
-        )
-        self._signals.update_check_finished.connect(
-            self._on_update_check_finished, Qt.ConnectionType.QueuedConnection
-        )
-        self._signals.update_finished.connect(
-            self._on_plugin_update_finished, Qt.ConnectionType.QueuedConnection
-        )
+        self._init_runtime_state(catalog_entries, initial_update_info)
+        self._connect_worker_signals()
 
         self.setWindowTitle("Plugin Manager")
         self.setMinimumSize(860, 580)
         set_ui_id(self, "dialog.plugins")
         self._build_ui()
         self.refresh()
+        if self._on_refresh_catalog is not None:
+            start_background_catalog_refresh(self)
+
+    def _init_runtime_state(
+        self,
+        catalog_entries: Sequence[CatalogEntry] | None,
+        initial_update_info: Mapping[str, PluginUpdateInfo] | None,
+    ) -> None:
+        self._records: list[PluginRecord] = []
+        self._catalog: tuple[CatalogEntry, ...] = (
+            tuple(catalog_entries) if catalog_entries is not None else self._load_catalog_safe()
+        )
+        self._available_entries: list[CatalogEntry] = []
+        self._update_info_by_id: dict[str, PluginUpdateInfo] = {
+            str(pid).strip().lower(): info
+            for pid, info in (initial_update_info or {}).items()
+            if isinstance(info, PluginUpdateInfo)
+        }
+        self._busy = False
+        self._applying = False
+        self._closed = False
+        self._op_seq = 0
+        self._cancel_event = threading.Event()
+        self._catalog_refresh_cancel = threading.Event()
+        self._catalog_refresh_seq = 0
+        self._update_queue: list[str] = []
+        self._update_results: list[PluginInstallResult] = []
+        self._update_errors: list[str] = []
+
+    def _connect_worker_signals(self) -> None:
+        queued = Qt.ConnectionType.QueuedConnection
+        self._signals = _CatalogWorkerSignals()
+        self._signals.progress.connect(self._on_worker_progress, queued)
+        self._signals.install_downloaded.connect(self._on_catalog_download_finished, queued)
+        self._signals.install_cancelled.connect(self._on_async_cancelled, queued)
+        self._signals.update_check_finished.connect(self._on_update_check_finished, queued)
+        self._signals.update_check_cancelled.connect(self._on_async_cancelled, queued)
+        self._signals.update_downloaded.connect(self._on_plugin_update_downloaded, queued)
+        self._signals.update_cancelled.connect(self._on_plugin_update_cancelled, queued)
+        self._signals.catalog_refreshed.connect(self._on_catalog_refreshed, queued)
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -181,26 +229,58 @@ class PluginManagerDialog(QDialog):
         self.status_label.setProperty("role", "muted")
         root.addWidget(self.status_label)
 
+        footer = QHBoxLayout()
+        self.cancel_btn = QPushButton("Cancel", self)
+        self.cancel_btn.clicked.connect(self.cancel_active_operation)
+        self.cancel_btn.hide()
+        footer.addWidget(self.cancel_btn)
+        footer.addStretch(1)
+
         self.close_box = QDialogButtonBox(QDialogButtonBox.StandardButton.Close, self)
         self.close_box.rejected.connect(self.accept)
-        root.addWidget(self.close_box)
+        footer.addWidget(self.close_box)
+        root.addLayout(footer)
         set_ui_ids(
             (
                 (self.tabs, "dialog.plugins.tabs"),
                 (self.progress_bar, "dialog.plugins.progress"),
                 (self.status_label, "dialog.plugins.status"),
+                (self.cancel_btn, "dialog.plugins.cancel_btn"),
                 (self.close_box, "dialog.plugins.close_box"),
             )
         )
 
-    def closeEvent(self, event: QCloseEvent) -> None:
+    def _on_catalog_refreshed(self, seq: int, entries_obj: object) -> None:
+        if self._closed or seq != self._catalog_refresh_seq:
+            return
+        if isinstance(entries_obj, tuple) and entries_obj:
+            self._catalog = tuple(e for e in entries_obj if isinstance(e, CatalogEntry))
+            self.refresh()
+
+    def cancel_active_operation(self) -> None:
+        self._cancel_event.set()
+        self._update_queue = []
+        if self._busy and not self._applying:
+            self.status_label.setText("Cancelling operation...")
+            self.cancel_btn.setEnabled(False)
+
+    def _cancel_all_on_close(self) -> None:
         self._closed = True
         self._op_seq += 1
+        self._cancel_event.set()
+        self._catalog_refresh_cancel.set()
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        if self._applying:
+            event.ignore()
+            return
+        self._cancel_all_on_close()
         super().closeEvent(event)
 
     def done(self, result: int) -> None:
-        self._closed = True
-        self._op_seq += 1
+        if self._applying:
+            return
+        self._cancel_all_on_close()
         super().done(result)
 
     @staticmethod
@@ -228,6 +308,10 @@ class PluginManagerDialog(QDialog):
             self._on_toggle_state_changed(disabled_tuple, enabled_tuple)
         elif self._on_disabled_changed is not None:
             self._on_disabled_changed(disabled_tuple)
+
+    def _notify_update_info_changed(self) -> None:
+        if self._on_update_info_changed is not None:
+            self._on_update_info_changed(dict(self._update_info_by_id))
 
     def _invoke_reload_callback(self) -> None:
         disabled_tuple = self.disabled_plugins
@@ -286,16 +370,19 @@ class PluginManagerDialog(QDialog):
             return self._available_entries[row]
         return None
 
-    def _set_busy(self, *, busy: bool, message: str = "") -> None:
+    def _set_busy(self, *, busy: bool, message: str = "", cancellable: bool = True) -> None:
         self._busy = bool(busy)
         if busy:
             self.progress_bar.setRange(0, 0)
             self.progress_bar.show()
+            self.cancel_btn.setVisible(cancellable and not self._applying)
+            self.cancel_btn.setEnabled(cancellable and not self._applying)
             if message:
                 self.status_label.setText(message)
         else:
             self.progress_bar.setRange(0, 100)
             self.progress_bar.hide()
+            self.cancel_btn.hide()
         self._sync_selection_details()
         self._sync_catalog_details()
 
@@ -309,6 +396,7 @@ class PluginManagerDialog(QDialog):
         self.update_all_btn.setText(
             f"Update All ({updatable_count})" if updatable_count > 0 else "Update All"
         )
+        self.open_updates_btn.setEnabled(not self._busy)
         self.install_zip_btn.setEnabled(not self._busy)
         self.install_dir_btn.setEnabled(not self._busy)
 
@@ -323,6 +411,28 @@ class PluginManagerDialog(QDialog):
 
     def _reload_host(self) -> None:
         self._invoke_reload_callback()
+
+    def _on_open_software_updates(self) -> None:
+        if self._busy or self._on_open_software_updates_cb is None:
+            return
+        cb = self._on_open_software_updates_cb
+        self.accept()
+        cb()
+
+    def _apply_verified_package_transactional(
+        self,
+        verified: VerifiedPluginPackage,
+        *,
+        overwrite: bool,
+        enable_on_fresh: bool,
+    ) -> tuple[bool, PluginInstallResult | None, str]:
+        return apply_verified_package_transactional(
+            self,
+            verified,
+            overwrite=overwrite,
+            enable_on_fresh=enable_on_fresh,
+            apply_fn=apply_verified_plugin,
+        )
 
     def _finalize_enable_plugin(
         self,
@@ -415,26 +525,18 @@ class PluginManagerDialog(QDialog):
         self.set_plugin_enabled(rec.plugin_id, enabled=(rec.state == "disabled"))
 
     # ------------------------------------------------------------------
-    # Catalog 1-click install & background updater
+    # Catalog 1-click install & background updater (two-phase + cancel)
     # ------------------------------------------------------------------
 
     def _on_worker_progress(self, seq: int, stage: str, done: int, total: int) -> None:
+        on_worker_progress(self, seq, stage, done, total)
+
+    def _on_async_cancelled(self, seq: int) -> None:
         if self._closed or seq != self._op_seq:
             return
-        label = _STAGE_LABELS.get(stage, stage or "Working...")
-        if total > 0:
-            pct = max(0, min(100, (done * 100) // total))
-            self.progress_bar.setRange(0, 100)
-            self.progress_bar.setValue(pct)
-            if stage == "download":
-                self.status_label.setText(
-                    f"{label} {_format_bytes(done)} / {_format_bytes(total)} ({pct}%)"
-                )
-            else:
-                self.status_label.setText(f"{label} ({pct}%)")
-        else:
-            self.progress_bar.setRange(0, 0)
-            self.status_label.setText(label)
+        self._set_busy(busy=False)
+        self.status_label.setText("Operation cancelled.")
+        self.refresh()
 
     def _on_install_from_catalog(self) -> None:
         if self._busy:
@@ -445,81 +547,16 @@ class PluginManagerDialog(QDialog):
         self.start_catalog_install(entry)
 
     def start_catalog_install(self, entry: CatalogEntry) -> bool:
-        """Download, verify SHA-256 + contract, install, enable, and reload a catalog plugin."""
-        if self._busy:
-            return False
-        self._op_seq += 1
-        seq = self._op_seq
-        signals = self._signals
-        plugins_dir = self._plugins_dir
-        host_api = self._host.api_version
-        include_pre = self._include_prereleases
-        urlopen_fn = self._urlopen_fn
-        self._set_busy(busy=True, message=f"Resolving latest release for {entry.name}...")
+        """Phase A download + Phase B transactional install and reload of a catalog plugin."""
+        return start_catalog_install_flow(
+            self,
+            entry,
+            download_fn=download_and_verify_plugin,
+            warn_fn=QMessageBox.warning,
+        )
 
-        def _progress(stage: str, done: int, total: int) -> None:
-            _safe_emit(signals.progress, seq, stage, int(done), int(total))
-
-        def _worker() -> None:
-            try:
-                res = install_from_catalog(
-                    entry,
-                    plugins_dir,
-                    verify_contract=True,
-                    urlopen_fn=urlopen_fn,
-                    progress_cb=_progress,
-                    include_prereleases=include_pre,
-                    host_api_version=host_api,
-                )
-            except (PluginCatalogError, Exception) as exc:  # noqa: BLE001
-                _safe_emit(signals.install_finished, seq, None, str(exc))
-                return
-            _safe_emit(signals.install_finished, seq, res, "")
-
-        threading.Thread(
-            target=_worker,
-            name=f"nulz-plugin-install-{entry.plugin_id}",
-            daemon=True,
-        ).start()
-        return True
-
-    def _on_catalog_install_finished(self, seq: int, result_obj: object, err_text: str) -> None:
-        if self._closed or seq != self._op_seq:
-            return
-        self._set_busy(busy=False)
-        if err_text or not isinstance(result_obj, PluginInstallResult):
-            msg = f"Catalog install failed: {err_text or 'unknown error'}"
-            self.status_label.setText(msg)
-            QMessageBox.warning(self, "Plugin Install Failed", msg)
-            self.refresh()
-            return
-
-        pid = result_obj.plugin_id
-        self._disabled.discard(pid)
-        self._enabled.add(pid)
-        self._update_info_by_id.pop(pid, None)
-        self._host.unload_plugin(pid)
-        self._persist_toggle_state()
-        self._reload_host()
-        rec = self._host.status(pid)
-        if rec is not None and rec.state == "loaded":
-            if rec.ui_error:
-                msg = (
-                    f"Installed {result_obj.manifest.name} v{result_obj.version}, "
-                    f"but UI failed: {rec.ui_error}"
-                )
-            else:
-                msg = f"Installed and enabled {result_obj.manifest.name} v{result_obj.version}."
-        elif rec is not None:
-            msg = (
-                f"Installed {pid!r} v{result_obj.version} "
-                f"(state={rec.state}: {rec.error or rec.ui_error})."
-            )
-        else:
-            msg = result_obj.detail or f"Installed {pid!r} v{result_obj.version}."
-        self.status_label.setText(msg)
-        self.refresh(select_id=pid)
-        self.tabs.setCurrentIndex(0)
+    def _on_catalog_download_finished(self, seq: int, verified_obj: object, err_text: str) -> None:
+        on_catalog_download_finished(self, seq, verified_obj, err_text, warn_fn=QMessageBox.warning)
 
     def _on_check_updates(self) -> None:
         if self._busy:
@@ -528,68 +565,10 @@ class PluginManagerDialog(QDialog):
 
     def start_check_updates(self) -> bool:
         """Query GitHub Releases in a background thread for installed external plugin updates."""
-        if self._busy:
-            return False
-        self._op_seq += 1
-        seq = self._op_seq
-        signals = self._signals
-        plugins_dir = self._plugins_dir
-        catalog = self._catalog
-        host_api = self._host.api_version
-        include_pre = self._include_prereleases
-        urlopen_fn = self._urlopen_fn
-        self._set_busy(busy=True, message="Checking installed plugins for updates...")
-
-        def _worker() -> None:
-            try:
-                infos = check_plugin_updates(
-                    plugins_dir,
-                    catalog,
-                    urlopen_fn=urlopen_fn,
-                    include_prereleases=include_pre,
-                    host_api_version=host_api,
-                )
-            except Exception as exc:  # noqa: BLE001
-                _safe_emit(signals.update_check_finished, seq, [], str(exc))
-                return
-            _safe_emit(signals.update_check_finished, seq, infos, "")
-
-        threading.Thread(
-            target=_worker,
-            name="nulz-plugin-update-check",
-            daemon=True,
-        ).start()
-        return True
+        return start_check_updates_flow(self, check_fn=check_plugin_updates)
 
     def _on_update_check_finished(self, seq: int, infos_obj: object, err_text: str) -> None:
-        if self._closed or seq != self._op_seq:
-            return
-        self._set_busy(busy=False)
-        if err_text:
-            msg = f"Plugin update check failed: {err_text}"
-            self.status_label.setText(msg)
-            self.refresh()
-            return
-        infos = [
-            x
-            for x in (infos_obj if isinstance(infos_obj, list) else [])
-            if isinstance(x, PluginUpdateInfo)
-        ]
-        self._update_info_by_id = {info.plugin_id.strip().lower(): info for info in infos}
-        avail = [i for i in infos if i.status == "update_available"]
-        errs = [i for i in infos if i.status == "error"]
-        if avail:
-            self.status_label.setText(
-                f"Updates available for {len(avail)} plugin(s): "
-                + ", ".join(f"{i.plugin_id} (v{i.latest_version})" for i in avail)
-            )
-        elif errs:
-            self.status_label.setText(f"Update check completed with {len(errs)} error(s).")
-        elif infos:
-            self.status_label.setText(f"All {len(infos)} external plugin(s) are up to date.")
-        else:
-            self.status_label.setText("No update-tracked external plugins installed.")
-        self.refresh()
+        on_update_check_finished(self, seq, infos_obj, err_text)
 
     def _evaluate_safety_blockers(self) -> str:
         if self._safety_check is None:
@@ -620,103 +599,35 @@ class PluginManagerDialog(QDialog):
             for info in self._update_info_by_id.values()
             if info.status == "update_available"
         ]
-        if not pids:
-            return
-        self.start_update_plugins(pids)
+        if pids:
+            self.start_update_plugins(pids)
 
     def start_update_plugins(self, plugin_ids: Sequence[str]) -> bool:
-        """Safely upgrade one or more installed plugins in a background thread and reload live."""
-        if self._busy:
-            return False
-        ids = [str(p).strip().lower() for p in plugin_ids if str(p).strip()]
-        if not ids:
-            return False
-        blocker = self._evaluate_safety_blockers()
-        if blocker:
-            msg = f"Plugin update blocked while active: {blocker}."
-            self.status_label.setText(msg)
-            QMessageBox.warning(self, "Plugin Update Blocked", msg)
-            return False
+        """Upgrade installed plugins sequentially via Phase A download + Phase B GUI apply."""
+        return start_update_plugins_flow(self, plugin_ids, warn_fn=QMessageBox.warning)
 
-        self._op_seq += 1
-        seq = self._op_seq
-        signals = self._signals
-        plugins_dir = self._plugins_dir
-        catalog = self._catalog
-        host_api = self._host.api_version
-        include_pre = self._include_prereleases
-        safety_fn = self._safety_check
-        urlopen_fn = self._urlopen_fn
-        self._set_busy(busy=True, message=f"Updating {len(ids)} plugin(s): {', '.join(ids)}...")
+    def _advance_update_queue(self) -> None:
+        advance_update_queue(
+            self,
+            resolve_fn=resolve_installed_plugin_entry,
+            download_fn=download_and_verify_plugin,
+        )
 
-        def _progress(stage: str, done: int, total: int) -> None:
-            _safe_emit(signals.progress, seq, stage, int(done), int(total))
+    def _on_plugin_update_downloaded(
+        self, seq: int, pid: str, verified_obj: object, err_text: str
+    ) -> None:
+        on_plugin_update_downloaded(self, seq, pid, verified_obj, err_text)
 
-        def _worker() -> None:
-            updated: list[PluginInstallResult] = []
-            errors: list[str] = []
-            for pid in ids:
-                try:
-                    res = update_installed_plugin(
-                        pid,
-                        plugins_dir,
-                        catalog,
-                        safety_check=safety_fn,
-                        verify_contract=True,
-                        urlopen_fn=urlopen_fn,
-                        progress_cb=_progress,
-                        include_prereleases=include_pre,
-                        host_api_version=host_api,
-                    )
-                    updated.append(res)
-                except Exception as exc:  # noqa: BLE001
-                    errors.append(f"{pid}: {exc}")
-            _safe_emit(signals.update_finished, seq, updated, "; ".join(errors))
-
-        threading.Thread(
-            target=_worker,
-            name="nulz-plugin-update",
-            daemon=True,
-        ).start()
-        return True
-
-    def _on_plugin_update_finished(self, seq: int, results_obj: object, err_text: str) -> None:
+    def _on_plugin_update_cancelled(self, seq: int) -> None:
         if self._closed or seq != self._op_seq:
             return
-        self._set_busy(busy=False)
-        results = [
-            r
-            for r in (results_obj if isinstance(results_obj, list) else [])
-            if isinstance(r, PluginInstallResult)
-        ]
-        last_pid: str | None = None
-        for res in results:
-            last_pid = res.plugin_id
-            self._host.unload_plugin(res.plugin_id)
-            self._update_info_by_id[res.plugin_id] = PluginUpdateInfo(
-                plugin_id=res.plugin_id,
-                installed_version=res.version,
-                latest_version=res.version,
-                status="up_to_date",
-                github_repo=res.meta.github_repo,
-            )
-        if results:
-            self._reload_host()
-        if err_text and not results:
-            msg = f"Plugin update failed: {err_text}"
-            self.status_label.setText(msg)
-            QMessageBox.warning(self, "Plugin Update Failed", msg)
-        elif err_text:
-            msg = f"Updated {len(results)} plugin(s), with errors: {err_text}"
-            self.status_label.setText(msg)
-            QMessageBox.warning(self, "Partial Plugin Update", msg)
-        elif results:
-            summary = ", ".join(f"{r.plugin_id} v{r.version}" for r in results)
-            self.status_label.setText(f"Updated and reloaded: {summary}.")
-        self.refresh(select_id=last_pid)
+        self._finish_update_queue(cancelled=True)
+
+    def _finish_update_queue(self, *, cancelled: bool) -> None:
+        finish_update_queue(self, cancelled=cancelled, warn_fn=QMessageBox.warning)
 
     # ------------------------------------------------------------------
-    # Local file / folder install, verify, uninstall
+    # Local file / folder install and uninstall
     # ------------------------------------------------------------------
 
     def install_from_path(self, source: Path | str, *, overwrite: bool = False) -> tuple[bool, str]:
@@ -728,14 +639,6 @@ class PluginManagerDialog(QDialog):
 
     def _on_install_dir(self) -> None:
         browse_install_dir(self)
-
-    def verify_selected_plugin(self) -> ContractReport | None:
-        return verify_selected_plugin_flow(self)
-
-    def _on_verify_selected(self) -> None:
-        if self._busy:
-            return
-        self.verify_selected_plugin()
 
     def remove_plugin(self, plugin_id: str) -> bool:
         """Unload and delete an external plugin installed inside ``self._plugins_dir``."""
@@ -755,6 +658,7 @@ class PluginManagerDialog(QDialog):
         self._disabled.discard(pid_norm)
         self._enabled.discard(pid_norm)
         self._update_info_by_id.pop(pid_norm, None)
+        self._notify_update_info_changed()
         self._persist_toggle_state()
         if self._on_reload_plugins is not None:
             self._invoke_reload_callback()

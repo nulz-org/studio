@@ -1,8 +1,9 @@
-"""Background update checking, update dialog coordination, and About dialog."""
+"""Coordinated background app + plugin update checking, notifications, and Software Updates."""
 
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import html
 import sys
 import threading
@@ -15,6 +16,14 @@ from PySide6.QtWidgets import QApplication, QDialog, QMessageBox, QWidget
 from nulz import PRODUCT_NAME, __version__
 from nulz import logfile as dashboard_log
 from nulz import settings as dashboard_settings
+from nulz.plugins.catalog import (
+    CatalogEntry,
+    PluginInstallResult,
+    PluginUpdateInfo,
+    VerifiedPluginPackage,
+    check_plugin_updates,
+    is_plugin_release_skipped,
+)
 from nulz.qt_ui.dialogs import SettingsDialog, UpdateDialog
 from nulz.updater import (
     InstallSafetyState,
@@ -26,6 +35,10 @@ from nulz.updater import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+    from pathlib import Path
+
+    from nulz.plugins.catalog import ReleaseETagCache
     from nulz.qt_ui.shell import DashboardMainWindow
 
 LOG = dashboard_log.logger()
@@ -39,8 +52,148 @@ class _BackgroundUpdateBridge(QObject):
     check_finished = Signal(object)
 
 
+def _run_background_plugin_check(  # noqa: PLR0913
+    *,
+    plugins_dir: Path,
+    catalog_svc: object,
+    host_api: str,
+    include_pre: bool,
+    cancel_ev: threading.Event,
+    etag_cache: ReleaseETagCache | None,
+    skipped_plugins: dict[str, str],
+) -> list[PluginUpdateInfo] | None:
+    if cancel_ev.is_set():
+        return None
+    try:
+        if not _has_installed_external_plugins(plugins_dir):
+            return []
+        refresher = getattr(catalog_svc, "refresh_remote_entries", None)
+        if callable(refresher):
+            raw_entries: object = refresher(cancel_event=cancel_ev, etag_cache=etag_cache)
+            entries: tuple[CatalogEntry, ...] = (
+                tuple(e for e in raw_entries if isinstance(e, CatalogEntry))
+                if isinstance(raw_entries, (list, tuple))
+                else ()
+            )
+        else:
+            loader = getattr(catalog_svc, "load_entries", None)
+            raw_local: object = loader() if callable(loader) else ()
+            entries = (
+                tuple(e for e in raw_local if isinstance(e, CatalogEntry))
+                if isinstance(raw_local, (list, tuple))
+                else ()
+            )
+        return check_plugin_updates(
+            plugins_dir,
+            entries,
+            urlopen_fn=getattr(catalog_svc, "urlopen_fn", None),
+            include_prereleases=include_pre,
+            host_api_version=host_api,
+            cancel_event=cancel_ev,
+            etag_cache=etag_cache,
+            skipped_releases=skipped_plugins,
+        )
+    except Exception:
+        LOG.debug("background plugin update check failed", exc_info=True)
+        return None
+
+
+def _has_open_plugin_settings_dialog(win: DashboardMainWindow) -> bool:
+    settings_dlg = getattr(win, "_active_settings_dialog", None)
+    if settings_dlg is not None:
+        with contextlib.suppress(RuntimeError):
+            if settings_dlg.isVisible() and bool(
+                getattr(settings_dlg, "plugin_section_widgets", None)
+            ):
+                return True
+    app = QApplication.instance()
+    if isinstance(app, QApplication):
+        for widget in app.topLevelWidgets():
+            if not isinstance(widget, SettingsDialog):
+                continue
+            with contextlib.suppress(RuntimeError):
+                if widget.isVisible() and bool(getattr(widget, "plugin_section_widgets", None)):
+                    return True
+    return False
+
+
+def _has_installed_external_plugins(plugins_dir: Path | None) -> bool:
+    if plugins_dir is None or not plugins_dir.is_dir():
+        return False
+    try:
+        for child in plugins_dir.iterdir():
+            if child.name.startswith(".") or not child.is_dir():
+                continue
+            if (child / "plugin.toml").is_file() or (child / ".install-meta.json").is_file():
+                return True
+    except OSError:
+        return False
+    return False
+
+
+def _format_unified_update_notice(
+    app_ver: str,
+    plugin_updates: Sequence[PluginUpdateInfo],
+) -> tuple[str, str, str]:
+    """Return ``(toast_text, desktop_title, desktop_body)`` for available updates."""
+    plugin_count = len(plugin_updates)
+    if app_ver and plugin_count > 0:
+        noun = "plugin update" if plugin_count == 1 else "plugin updates"
+        toast = f"Update v{app_ver} and {plugin_count} {noun} available"
+        title = f"{PRODUCT_NAME} v{app_ver} + {plugin_count} {noun} available"
+        body = "Click to view changelogs and install updates."
+        return toast, title, body
+    if app_ver:
+        return (
+            f"Update v{app_ver} available",
+            f"{PRODUCT_NAME} v{app_ver} available",
+            "Click to view and install the update.",
+        )
+    if plugin_count == 1:
+        upd = plugin_updates[0]
+        label = upd.display_name or upd.plugin_id
+        tag_suffix = (
+            f" ({upd.release.tag_name})"
+            if (
+                upd.installed_version == upd.latest_version
+                and upd.release is not None
+                and upd.release.tag_name
+            )
+            else ""
+        )
+        toast = f"Plugin update available: {label} v{upd.latest_version}{tag_suffix}"
+        return (
+            toast,
+            f"Plugin update available: {label}",
+            f"v{upd.latest_version}{tag_suffix} is ready in Software Updates.",
+        )
+    toast = f"{plugin_count} plugin updates available"
+    return (
+        toast,
+        f"{plugin_count} plugin updates available",
+        "Click to view changelogs and update installed plugins.",
+    )
+
+
+def _reconcile_plugin_info_skipped(
+    info: PluginUpdateInfo,
+    skipped_map: Mapping[str, str],
+) -> PluginUpdateInfo:
+    if info.status != "update_available" or info.release is None:
+        return info
+    now_skipped = is_plugin_release_skipped(
+        info.plugin_id,
+        info.release.version,
+        info.release.tag_name,
+        skipped_map,
+    )
+    if now_skipped == info.skipped:
+        return info
+    return dataclasses.replace(info, skipped=now_skipped)
+
+
 class _ShellUpdatesMixin:
-    """About dialog, install-safety checks, background update polling, and update dialog."""
+    """About dialog, install-safety checks, background app + plugin polling, and update dialog."""
 
     def open_about_dialog(self: DashboardMainWindow) -> None:
         """Show the native About dialog with version and runtime details."""
@@ -68,7 +221,7 @@ class _ShellUpdatesMixin:
         )
 
     def install_safety_state(self: DashboardMainWindow) -> InstallSafetyState:
-        """Return active recording/flashing/live-session flags for update safety gating."""
+        """Return active recording/flashing/live/live-tuning/settings flags for safety gating."""
         pending = tuple(getattr(self.controller, "_pending_resources", ()))
         pending_recording_io = any(
             getattr(origin, "resource", "") in {"mlg", "trc", "excerpt"} for origin in pending
@@ -93,12 +246,21 @@ class _ShellUpdatesMixin:
         retiring_live = bool(getattr(self.controller, "active_retiring_live_workers", tuple)())
         live_protocols = bool(self.controller.active_protocol_sessions())
         live_sensors = bool(self.controller.active_external_sensors())
+
+        rom_plugin = getattr(self, "rom_plugin", None)
+        lt_mgr = getattr(rom_plugin, "live_tuning", None) if rom_plugin is not None else None
+        live_tuning_armed = bool(getattr(lt_mgr, "armed", False))
+
+        plugin_settings_open = _has_open_plugin_settings_dialog(self)
+
         return InstallSafetyState(
             recording=recording,
             flashing=flashing,
             live_connected=(
                 live_can or retiring_live or live_protocols or live_sensors or pending_live_io
             ),
+            live_tuning_armed=live_tuning_armed,
+            plugin_settings_dialog_open=plugin_settings_open,
         )
 
     def _effective_qpa_platform(
@@ -113,13 +275,43 @@ class _ShellUpdatesMixin:
                 return name
         return None
 
+    def _load_catalog_entries_local_safe(self: DashboardMainWindow) -> tuple[CatalogEntry, ...]:
+        try:
+            return tuple(self.services.plugin_catalog.load_entries())
+        except Exception:  # noqa: BLE001
+            return ()
+
+    def _refresh_catalog_entries_worker(
+        self: DashboardMainWindow,
+        cancel_ev: threading.Event,
+    ) -> tuple[CatalogEntry, ...]:
+        svc = self.services.plugin_catalog
+        refresher = getattr(svc, "refresh_remote_entries", None)
+        if callable(refresher):
+            try:
+                raw: object = refresher(
+                    cancel_event=cancel_ev,
+                    etag_cache=self._release_etag_cache,
+                )
+                if isinstance(raw, (list, tuple)):
+                    return tuple(e for e in raw if isinstance(e, CatalogEntry))
+            except Exception:
+                LOG.debug("background remote catalog refresh failed", exc_info=True)
+        return self._load_catalog_entries_local_safe()
+
     def _maybe_start_background_update_check(
         self: DashboardMainWindow,
         *,
         qpa_platform: str | None = None,
     ) -> bool:
-        """Run a non-blocking startup or periodic update check when allowed."""
-        if self.closed or self._active_update_dialog is not None or self._bg_update_in_flight:
+        """Run a non-blocking startup or periodic app + plugin update check when allowed."""
+        if (
+            self.closed
+            or self._active_update_dialog is not None
+            or self._active_plugins_dialog is not None
+            or self._plugin_apply_in_flight
+            or self._bg_update_in_flight
+        ):
             return False
         s = self.controller.settings
         if not should_run_background_check(
@@ -132,29 +324,45 @@ class _ShellUpdatesMixin:
         self._bg_update_in_flight = True
         channel = s.update_channel
         skipped = s.skipped_version
+        skipped_plugins = dict(s.skipped_plugin_releases)
+        plugins_dir = self._plugins_dir
+        host_api = self.plugin_host.api_version
+        include_pre = channel == "prerelease"
         cancel_ev = self._update_cancel_event
+        etag_cache = self._release_etag_cache
         client_factory = self.services.updates.create_client
+        catalog_svc = self.services.plugin_catalog
         bridge = self._update_bridge
 
         def _worker() -> None:
-            result: UpdateCheckResult | None = None
+            app_result: UpdateCheckResult | None = None
+            plugin_results: list[PluginUpdateInfo] | None = None
             try:
-                client = client_factory()
-                result = client.check_for_updates(
-                    channel=channel,
-                    skipped_version=skipped,
-                    cancel_event=cancel_ev,
+                try:
+                    client = client_factory()
+                    app_result = client.check_for_updates(
+                        channel=channel,
+                        skipped_version=skipped,
+                        cancel_event=cancel_ev,
+                        etag_cache=etag_cache,
+                    )
+                except Exception:
+                    LOG.debug("background app update check failed", exc_info=True)
+                    app_result = None
+
+                plugin_results = _run_background_plugin_check(
+                    plugins_dir=plugins_dir,
+                    catalog_svc=catalog_svc,
+                    host_api=host_api,
+                    include_pre=include_pre,
+                    cancel_ev=cancel_ev,
+                    etag_cache=etag_cache,
+                    skipped_plugins=skipped_plugins,
                 )
-            except Exception:
-                LOG.debug("background update check failed", exc_info=True)
-                result = None
             finally:
                 if not cancel_ev.is_set():
                     with contextlib.suppress(RuntimeError):
-                        bridge.check_finished.emit(result)
-            if result is not None and not cancel_ev.is_set() and result.should_notify:
-                with contextlib.suppress(RuntimeError):
-                    bridge.update_found.emit(result)
+                        bridge.check_finished.emit((app_result, plugin_results, channel))
 
         try:
             threading.Thread(
@@ -167,41 +375,136 @@ class _ShellUpdatesMixin:
             return False
         return True
 
+    def _notifiable_plugin_updates(self: DashboardMainWindow) -> list[PluginUpdateInfo]:
+        skipped_map = self.controller.settings.skipped_plugin_releases
+        notifiable: list[PluginUpdateInfo] = []
+        for pid, info in sorted(self._available_plugin_updates.items()):
+            reconciled = _reconcile_plugin_info_skipped(info, skipped_map)
+            self._available_plugin_updates[pid] = reconciled
+            if reconciled.should_notify:
+                notifiable.append(reconciled)
+        return notifiable
+
+    def _current_notify_key(
+        self: DashboardMainWindow,
+    ) -> tuple[str, list[PluginUpdateInfo], tuple[object, ...] | None]:
+        s = self.controller.settings
+        app_ver = ""
+        if (
+            self._available_update is not None
+            and self._available_update.should_notify
+            and self._available_update.latest is not None
+            and self._available_update.channel == s.update_channel
+            and not (
+                s.skipped_version
+                and versions_equal(self._available_update.latest.version, s.skipped_version)
+            )
+        ):
+            app_ver = self._available_update.latest.version
+        plugin_updates = self._notifiable_plugin_updates()
+        if not app_ver and not plugin_updates:
+            return "", [], None
+        plugin_key = tuple(
+            (u.plugin_id, u.latest_version, u.release.tag_name if u.release is not None else "")
+            for u in plugin_updates
+        )
+        return app_ver, plugin_updates, (s.update_channel, app_ver, plugin_key)
+
+    def _maybe_push_unified_update_notification(self: DashboardMainWindow) -> None:
+        s = self.controller.settings
+        app_ver, plugin_updates, notify_key = self._current_notify_key()
+        self._sync_menu_states(force=True)
+        if notify_key is None:
+            self._notified_update_key = None
+            self.toasts.dismiss(UPDATE_TOAST_KEY)
+            return
+        if not s.auto_check_updates or check_install_safety(self.install_safety_state()):
+            return
+        if self._notified_update_key == notify_key:
+            return
+        self._notified_update_key = notify_key
+        toast_text, desktop_title, desktop_body = _format_unified_update_notice(
+            app_ver, plugin_updates
+        )
+        self.toasts.push(
+            toast_text,
+            persistent=True,
+            toast_key=UPDATE_TOAST_KEY,
+            action_label="Update",
+            on_action=self._on_update_notification_clicked,
+            dismiss_on_action=False,
+        )
+        self.notifier.notify(
+            desktop_title,
+            desktop_body,
+            enabled=bool(self.controller.settings.agent.desktop_notifications),
+            only_when_inactive=True,
+            is_surface_visible=True,
+            on_click=self._on_update_notification_clicked,
+        )
+
+    def _apply_app_update_check_result(
+        self: DashboardMainWindow,
+        app_res: object,
+    ) -> None:
+        if not isinstance(app_res, UpdateCheckResult):
+            return
+        if not app_res.update_available or app_res.latest is None:
+            self._available_update = None
+        elif app_res.should_notify:
+            self._available_update = app_res
+
     def _on_background_check_finished(self: DashboardMainWindow, result: object) -> None:
         self._bg_update_in_flight = False
         if (
             self.closed
             or self._active_update_dialog is not None
-            or not isinstance(result, UpdateCheckResult)
+            or self._active_plugins_dialog is not None
+            or self._plugin_apply_in_flight
         ):
             return
         s = self.controller.settings
-        if result.channel != s.update_channel:
+        if isinstance(result, UpdateCheckResult):
+            if result.channel != s.update_channel:
+                return
+            self._apply_app_update_check_result(result)
+        elif isinstance(result, tuple) and len(result) == 3:
+            app_res, plugin_res, checked_channel = result
+            if checked_channel != s.update_channel:
+                return
+            self._apply_app_update_check_result(app_res)
+            if isinstance(plugin_res, list):
+                self._available_plugin_updates = {
+                    info.plugin_id.strip().lower(): _reconcile_plugin_info_skipped(
+                        info, s.skipped_plugin_releases
+                    )
+                    for info in plugin_res
+                    if isinstance(info, PluginUpdateInfo)
+                }
+        else:
             return
-        if (not result.update_available or result.latest is None) and (
-            self._available_update is not None or self.toasts.has_toast(UPDATE_TOAST_KEY)
-        ):
-            self._available_update = None
-            self._notified_update_key = None
-            self.toasts.dismiss(UPDATE_TOAST_KEY)
-            self._sync_menu_states(force=True)
+        self._reconcile_available_update()
+        self._maybe_push_unified_update_notification()
 
     def _reconcile_available_update(self: DashboardMainWindow) -> None:
-        if self._available_update is None:
-            self.toasts.dismiss(UPDATE_TOAST_KEY)
-            self._notified_update_key = None
-            return
-        latest = self._available_update.latest
         s = self.controller.settings
-        if (
-            latest is None
-            or not self._available_update.should_notify
-            or self._available_update.channel != s.update_channel
-            or (s.skipped_version and versions_equal(latest.version, s.skipped_version))
-        ):
-            self._available_update = None
-            self._notified_update_key = None
+        if self._available_update is not None:
+            latest = self._available_update.latest
+            if (
+                latest is None
+                or not self._available_update.should_notify
+                or self._available_update.channel != s.update_channel
+                or (s.skipped_version and versions_equal(latest.version, s.skipped_version))
+            ):
+                self._available_update = None
+        for pid, info in list(self._available_plugin_updates.items()):
+            self._available_plugin_updates[pid] = _reconcile_plugin_info_skipped(
+                info, s.skipped_plugin_releases
+            )
+        _app_ver, _plugins, notify_key = self._current_notify_key()
+        if notify_key is None:
             self.toasts.dismiss(UPDATE_TOAST_KEY)
+            self._notified_update_key = None
 
     def _on_update_notification_clicked(self: DashboardMainWindow) -> None:
         if self.closed:
@@ -218,6 +521,8 @@ class _ShellUpdatesMixin:
         if (
             self.closed
             or self._active_update_dialog is not None
+            or self._active_plugins_dialog is not None
+            or self._plugin_apply_in_flight
             or not isinstance(result, UpdateCheckResult)
         ):
             return
@@ -231,28 +536,7 @@ class _ShellUpdatesMixin:
         if check_install_safety(self.install_safety_state()):
             return
         self._available_update = result
-        self._sync_menu_states(force=True)
-        ver = result.latest.version
-        notify_key = (result.channel, ver)
-        if self._notified_update_key == notify_key:
-            return
-        self._notified_update_key = notify_key
-        self.toasts.push(
-            f"Update v{ver} available",
-            persistent=True,
-            toast_key=UPDATE_TOAST_KEY,
-            action_label="Update",
-            on_action=self._on_update_notification_clicked,
-            dismiss_on_action=False,
-        )
-        self.notifier.notify(
-            f"{PRODUCT_NAME} v{ver} available",
-            "Click to view and install the update.",
-            enabled=bool(self.controller.settings.agent.desktop_notifications),
-            only_when_inactive=True,
-            is_surface_visible=True,
-            on_click=self._on_update_notification_clicked,
-        )
+        self._maybe_push_unified_update_notification()
 
     def _save_update_preferences(
         self: DashboardMainWindow,
@@ -268,10 +552,62 @@ class _ShellUpdatesMixin:
         self._reconcile_available_update()
         self._sync_menu_states(force=True)
 
+    def _save_skipped_plugin_releases(
+        self: DashboardMainWindow,
+        skipped_releases: Mapping[str, str],
+    ) -> None:
+        norm = dashboard_settings.normalize_skipped_plugin_releases(skipped_releases)
+        self.controller.store_settings(skipped_plugin_releases=norm)
+        self._reconcile_available_update()
+        self._sync_menu_states(force=True)
+
+    def _sync_plugin_updates_from_dialog(
+        self: DashboardMainWindow,
+        updates: Mapping[str, PluginUpdateInfo],
+    ) -> None:
+        skipped_map = self.controller.settings.skipped_plugin_releases
+        self._available_plugin_updates = {
+            pid.strip().lower(): _reconcile_plugin_info_skipped(info, skipped_map)
+            for pid, info in updates.items()
+        }
+        self._reconcile_available_update()
+        self._sync_menu_states(force=True)
+
+    def _mark_plugin_updated_in_cache(
+        self: DashboardMainWindow,
+        result: PluginInstallResult,
+    ) -> None:
+        pid = result.plugin_id.strip().lower()
+        existing = self._available_plugin_updates.get(pid)
+        display_name = result.manifest.name or (existing.display_name if existing else pid)
+        self._available_plugin_updates[pid] = PluginUpdateInfo(
+            plugin_id=pid,
+            installed_version=result.version,
+            latest_version=result.version,
+            status="up_to_date",
+            github_repo=result.meta.github_repo,
+            installed_tag=result.meta.release_tag,
+            installed_sha256=result.sha256,
+            display_name=display_name,
+        )
+        self._reconcile_available_update()
+        self._sync_menu_states(force=True)
+
+    def _apply_plugin_update_from_dialog(
+        self: DashboardMainWindow,
+        verified: VerifiedPluginPackage,
+    ) -> tuple[bool, PluginInstallResult | None, str]:
+        return self.apply_verified_plugin_live(
+            verified,
+            overwrite=True,
+            enable_on_fresh=False,
+            allow_existing_disabled=True,
+        )
+
     def confirm_close_for_update(self: DashboardMainWindow) -> bool:
         """Run window close-guards and unsaved-work prompts before spawning an update installer."""
         self._pending_discard_workspace = False
-        if self.closed or self._flashing_active:
+        if self.closed or self._flashing_active or self._plugin_apply_in_flight:
             return False
         for guard in tuple(self._close_guards):
             if not guard():
@@ -321,22 +657,26 @@ class _ShellUpdatesMixin:
             self._update_quit_approved = False
 
     def _sync_available_update_after_dialog(
-        self: DashboardMainWindow, res: UpdateCheckResult | None
+        self: DashboardMainWindow,
+        res: UpdateCheckResult | None,
+        plugin_updates: Mapping[str, PluginUpdateInfo] | None = None,
     ) -> None:
-        if res is None or res.channel != self.controller.settings.update_channel:
+        if res is not None and res.channel == self.controller.settings.update_channel:
+            if (
+                res.should_notify
+                and res.latest is not None
+                and not versions_equal(res.latest.version, self.controller.settings.skipped_version)
+            ):
+                self._available_update = res
+            elif not res.update_available or res.latest is None:
+                self._available_update = None
+        if plugin_updates is not None:
+            self._sync_plugin_updates_from_dialog(plugin_updates)
+        else:
+            self._reconcile_available_update()
             self._sync_menu_states(force=True)
-            return
-        if (
-            res.should_notify
-            and res.latest is not None
-            and not versions_equal(res.latest.version, self.controller.settings.skipped_version)
-        ):
-            self._available_update = res
-            self._notified_update_key = (res.channel, res.latest.version)
-        elif not res.update_available or res.latest is None:
-            self._available_update = None
-            self._notified_update_key = None
-        self._sync_menu_states(force=True)
+        _app_ver, _plugins, notify_key = self._current_notify_key()
+        self._notified_update_key = notify_key
 
     def open_update_dialog(
         self: DashboardMainWindow,
@@ -346,7 +686,7 @@ class _ShellUpdatesMixin:
         initial_preferences: tuple[bool, str, str] | None = None,
         parent: QWidget | None = None,
     ) -> tuple[bool, bool]:
-        """Open the operator-confirmed GitHub Releases update dialog."""
+        """Open the unified operator-confirmed Software Updates dialog (app + plugins)."""
         if self._active_update_dialog is not None:
             try:
                 self._active_update_dialog.raise_()
@@ -373,8 +713,14 @@ class _ShellUpdatesMixin:
             and auto_check is not True
         ):
             initial = self._available_update
-        should_start_check = (initial is None) if auto_check is None else bool(auto_check)
+        has_cached_plugins = bool(self._available_plugin_updates) and auto_check is not True
+        should_start_check = (
+            (initial is None and not has_cached_plugins) if auto_check is None else bool(auto_check)
+        )
 
+        can_refresh_remote = callable(
+            getattr(self.services.plugin_catalog, "refresh_remote_entries", None)
+        )
         dlg = UpdateDialog(
             auto_check_updates=bool(auto_upd),
             update_channel=channel,
@@ -387,6 +733,19 @@ class _ShellUpdatesMixin:
             on_confirm_quit=self.confirm_close_for_update,
             on_request_quit=None,
             install_popen_fn=self.services.updates.popen_fn,
+            etag_cache=self._release_etag_cache,
+            plugins_dir=self._plugins_dir,
+            catalog_entries=self._load_catalog_entries_local_safe(),
+            catalog_refresher=(
+                self._refresh_catalog_entries_worker if can_refresh_remote else None
+            ),
+            plugin_urlopen_fn=self.services.plugin_catalog.urlopen_fn,
+            host_api_version=self.plugin_host.api_version,
+            initial_plugin_updates=self._available_plugin_updates,
+            skipped_plugin_releases=s.skipped_plugin_releases,
+            on_save_skipped_plugin_releases=self._save_skipped_plugin_releases,
+            on_apply_verified_plugin=self._apply_plugin_update_from_dialog,
+            on_plugin_updates_changed=self._sync_plugin_updates_from_dialog,
             parent=self if parent is None else parent,
         )
         self.toasts.dismiss(UPDATE_TOAST_KEY)
@@ -398,7 +757,11 @@ class _ShellUpdatesMixin:
             prefs_modified = bool(dlg.preferences_modified)
             quit_requested = bool(dlg.quit_requested)
             if not self.closed and not quit_requested:
-                self._sync_available_update_after_dialog(dlg.current_result)
+                dlg_plugin_updates = getattr(dlg, "plugin_updates", None)
+                self._sync_available_update_after_dialog(
+                    dlg.current_result,
+                    dlg_plugin_updates if isinstance(dlg_plugin_updates, dict) else None,
+                )
         finally:
             self._active_update_dialog = None
             dlg.deleteLater()

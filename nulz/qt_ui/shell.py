@@ -12,6 +12,7 @@ from PySide6.QtWidgets import QApplication, QMainWindow, QMenu, QWidget
 
 from nulz import PLUGIN_DIR_NAME
 from nulz import settings as dashboard_settings
+from nulz._github_releases import ReleaseETagCache
 from nulz.audio import AudioCuePlayer
 from nulz.controller import DashboardController, ViewSnapshot
 from nulz.plugins import PluginHost, create_plugin_host
@@ -47,9 +48,11 @@ if TYPE_CHECKING:
 
     from nulz.cli import LaunchDashboard
     from nulz.extensions import DockRegistry, MenuRegistry, WidgetRegistry
+    from nulz.plugins.catalog import PluginUpdateInfo
     from nulz.qt_ui.agent.plugin import AgentWorkbenchPlugin
     from nulz.qt_ui.dialogs import SettingsDialog, UpdateDialog
     from nulz.qt_ui.dialogs.flash_dialog import FlashDialog
+    from nulz.qt_ui.dialogs.plugins_dialog import PluginManagerDialog
     from nulz.qt_ui.rom.plugin import RomWorkbenchPlugin
     from nulz.qt_ui.services import DialogService, PluginCatalogService, UpdateService
     from nulz.updater import UpdateCheckResult
@@ -162,6 +165,9 @@ class DashboardMainWindow(
         for _token, layer in self._service_overrides:
             eff = eff.with_overrides(**layer)
         self._services = eff
+        etag_cache = getattr(self, "_release_etag_cache", None)
+        if etag_cache is not None:
+            etag_cache.clear()
 
     def configure_services(self, services: WorkbenchServices) -> None:
         """Replace the base injectable UI-layer services bundle used by this window."""
@@ -449,10 +455,14 @@ class DashboardMainWindow(
         self.notifier = DesktopNotifier(self)
         self._last_audio_connected: bool | None = None
         self._last_audio_streaming: bool | None = None
+        self._release_etag_cache = ReleaseETagCache()
         self._available_update: UpdateCheckResult | None = None
-        self._notified_update_key: tuple[str, str] | None = None
+        self._available_plugin_updates: dict[str, PluginUpdateInfo] = {}
+        self._notified_update_key: tuple[object, ...] | None = None
         self._bg_update_in_flight: bool = False
         self._active_update_dialog: UpdateDialog | None = None
+        self._active_plugins_dialog: PluginManagerDialog | None = None
+        self._plugin_apply_in_flight: bool = False
         self._update_quit_approved: bool = False
         self._pending_discard_workspace: bool = False
         self._flashing_active: bool = False
@@ -542,6 +552,14 @@ class DashboardMainWindow(
         return self._available_update
 
     @property
+    def available_plugin_updates(self) -> dict[str, PluginUpdateInfo]:
+        return dict(self._available_plugin_updates)
+
+    @property
+    def release_etag_cache(self) -> ReleaseETagCache:
+        return self._release_etag_cache
+
+    @property
     def menu_state_listeners(self) -> tuple[Callable[[dict[str, QAction]], None], ...]:
         return tuple(self._menu_state_listeners)
 
@@ -599,6 +617,11 @@ class DashboardMainWindow(
             if self._flashing_active:
                 if hasattr(self, "toasts"):
                     self.toasts.push("Cannot close while ECU flashing is active.")
+                event.ignore()
+                return
+            if self._plugin_apply_in_flight:
+                if hasattr(self, "toasts"):
+                    self.toasts.push("Cannot close while a plugin update is being applied.")
                 event.ignore()
                 return
             if self._update_quit_approved:

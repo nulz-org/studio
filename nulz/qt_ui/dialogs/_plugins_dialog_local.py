@@ -1,4 +1,4 @@
-"""Local plugin installation, contract verification, and table refresh helpers."""
+"""Local plugin installation and table refresh helpers for PluginManagerDialog."""
 
 from __future__ import annotations
 
@@ -8,13 +8,8 @@ from typing import TYPE_CHECKING
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QMessageBox, QTableWidgetItem
 
-from nulz.plugins.api import PLUGIN_API_VERSION, is_api_compatible
-from nulz.plugins.sdk import (
-    ContractReport,
-    inspect_plugin_package,
-    install_plugin_package,
-    verify_plugin_contract,
-)
+from nulz.plugins.api import PLUGIN_API_VERSION
+from nulz.plugins.catalog import prepare_local_plugin_package
 from nulz.qt_ui.dialogs._plugins_dialog_ui import (
     _CORE_PROTECTED_PLUGIN_ID,
     format_catalog_details,
@@ -109,7 +104,6 @@ def sync_selection_details(dlg: PluginManagerDialog) -> None:
     if rec is None:
         dlg.details_box.clear()
         dlg.toggle_btn.setEnabled(False)
-        dlg.verify_btn.setEnabled(False)
         dlg.remove_btn.setEnabled(False)
         dlg.update_selected_btn.setEnabled(False)
         return
@@ -128,10 +122,6 @@ def sync_selection_details(dlg: PluginManagerDialog) -> None:
     )
     dlg.toggle_btn.setEnabled(can_toggle)
     dlg.toggle_btn.setText("Enable" if rec.state == "disabled" else "Disable")
-    dlg.verify_btn.setEnabled(
-        (not dlg._busy)  # noqa: SLF001
-        and (bool(rec.source_path) or dlg._host.get_plugin(rec.plugin_id) is not None)  # noqa: SLF001
-    )
     dlg.remove_btn.setEnabled((not dlg._busy) and dlg._is_managed_external(rec))  # noqa: SLF001
     can_update = (
         (not dlg._busy)  # noqa: SLF001
@@ -182,24 +172,6 @@ def _format_local_install_status(
     return f"Installed {name} v{version}."
 
 
-def _validate_local_manifest(dlg: PluginManagerDialog, src: Path) -> str:
-    inspected_manifest, _ = inspect_plugin_package(src)
-    if (
-        inspected_manifest.plugin_id == _CORE_PROTECTED_PLUGIN_ID
-        or dlg._host.is_builtin_plugin(inspected_manifest.plugin_id)  # noqa: SLF001
-    ):
-        raise ValueError(
-            f"plugin ID {inspected_manifest.plugin_id!r} is reserved by a built-in plugin"
-        )
-    if not is_api_compatible(inspected_manifest.api_version, dlg._host.api_version):  # noqa: SLF001
-        raise ValueError(
-            f"plugin {inspected_manifest.plugin_id!r} requires Plugin API "
-            f"{inspected_manifest.api_version}, incompatible with host API "
-            f"{dlg._host.api_version}"  # noqa: SLF001
-        )
-    return inspected_manifest.plugin_id
-
-
 def install_from_path_flow(
     dlg: PluginManagerDialog,
     source: Path | str,
@@ -207,35 +179,37 @@ def install_from_path_flow(
     overwrite: bool = False,
 ) -> tuple[bool, str]:
     src = Path(source)
-    unloaded_before_install = False
+    blocker = dlg._evaluate_safety_blockers()  # noqa: SLF001
+    if blocker:
+        msg = f"Plugin install blocked while active: {blocker}."
+        dlg.status_label.setText(msg)
+        dlg.refresh()
+        return False, msg
+
     try:
-        inspected_id = _validate_local_manifest(dlg, src)
-        if overwrite and dlg._host.get_plugin(inspected_id) is not None:  # noqa: SLF001
-            dlg._host.unload_plugin(inspected_id)  # noqa: SLF001
-            unloaded_before_install = True
-        installed_path, manifest = install_plugin_package(
-            src,
-            dlg._plugins_dir,  # noqa: SLF001
-            overwrite=overwrite,
-            api_version=dlg._host.api_version,  # noqa: SLF001
-        )
+        verified = prepare_local_plugin_package(src, host_api_version=dlg._host.api_version)  # noqa: SLF001
     except Exception as exc:  # noqa: BLE001
-        if unloaded_before_install:
-            dlg._reload_host()  # noqa: SLF001
         msg = f"Plugin install rejected: {exc}"
         dlg.status_label.setText(msg)
         dlg.refresh()
         return False, msg
 
-    pid = str(getattr(manifest, "plugin_id", ""))
-    dlg._disabled.discard(pid)  # noqa: SLF001
-    dlg._enabled.add(pid)  # noqa: SLF001
+    ok, result, err = dlg._apply_verified_package_transactional(  # noqa: SLF001
+        verified,
+        overwrite=overwrite,
+        enable_on_fresh=True,
+    )
+    if not ok or result is None:
+        msg = f"Plugin install rejected: {err or 'install failed'}"
+        dlg.status_label.setText(msg)
+        dlg.refresh()
+        return False, msg
+
+    pid = result.plugin_id
     dlg._update_info_by_id.pop(pid, None)  # noqa: SLF001
-    dlg._host.unload_plugin(pid)  # noqa: SLF001
-    dlg._persist_toggle_state()  # noqa: SLF001
-    dlg._reload_host()  # noqa: SLF001
+    dlg._notify_update_info_changed()  # noqa: SLF001
     rec = dlg._host.status(pid)  # noqa: SLF001
-    msg = _format_local_install_status(dlg, manifest, installed_path.name, rec)
+    msg = _format_local_install_status(dlg, result.manifest, result.install_path.name, rec)
     dlg.status_label.setText(msg)
     dlg.refresh(select_id=pid)
     return True, msg
@@ -287,26 +261,3 @@ def browse_install_dir(dlg: PluginManagerDialog) -> None:
     if dlg._remember_dir is not None:  # noqa: SLF001
         dlg._remember_dir("plugins", chosen)  # noqa: SLF001
     interactive_install_path(dlg, Path(chosen))
-
-
-def verify_selected_plugin_flow(dlg: PluginManagerDialog) -> ContractReport | None:
-    rec = dlg.selected_record()
-    if rec is None:
-        return None
-    target = rec.source_path or dlg._host.get_plugin(rec.plugin_id)  # noqa: SLF001
-    if target is None:
-        return None
-    report = verify_plugin_contract(target, api_version=dlg._host.api_version)  # noqa: SLF001
-    status = "PASS" if report.passed else "FAIL"
-    summary = (
-        f"Contract verification for {report.plugin_id}: {status} "
-        f"({len(report.errors)} error(s), {len(report.warnings)} warning(s))"
-    )
-    if report.issues:
-        detail_lines = [
-            summary,
-            *(f"- [{i.severity}] {i.code}: {i.message}" for i in report.issues),
-        ]
-        dlg.details_box.setPlainText("\n".join(detail_lines))
-    dlg.status_label.setText(summary)
-    return report

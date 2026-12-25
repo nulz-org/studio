@@ -33,8 +33,7 @@ _STAGE_LABELS: dict[str, str] = {
     "checksums": "Fetching SHA256SUMS...",
     "download": "Downloading plugin archive...",
     "verify_sha256": "Verifying SHA-256 checksum...",
-    "verify_contract": "Verifying Plugin API contract...",
-    "install": "Installing plugin...",
+    "install": "Applying plugin...",
 }
 
 
@@ -51,9 +50,13 @@ class _CatalogWorkerSignals(QObject):
     """Unparented signal bridge forwarding background catalog/updater results to the GUI thread."""
 
     progress = Signal(int, str, int, int)
-    install_finished = Signal(int, object, str)
+    install_downloaded = Signal(int, object, str)
+    install_cancelled = Signal(int)
     update_check_finished = Signal(int, object, str)
-    update_finished = Signal(int, object, str)
+    update_check_cancelled = Signal(int)
+    update_downloaded = Signal(int, str, object, str)
+    update_cancelled = Signal(int)
+    catalog_refreshed = Signal(int, object)
 
 
 def _format_bytes(num_bytes: int) -> str:
@@ -85,6 +88,11 @@ def _build_installed_actions(dlg: PluginManagerDialog, installed_tab: QWidget) -
     dlg.update_all_btn.clicked.connect(dlg._on_update_all)  # noqa: SLF001
     actions.addWidget(dlg.update_all_btn)
 
+    dlg.open_updates_btn = QPushButton("Software Updates...", installed_tab)
+    dlg.open_updates_btn.clicked.connect(dlg._on_open_software_updates)  # noqa: SLF001
+    dlg.open_updates_btn.setVisible(dlg._on_open_software_updates_cb is not None)  # noqa: SLF001
+    actions.addWidget(dlg.open_updates_btn)
+
     actions.addStretch(1)
 
     dlg.install_zip_btn = QPushButton("Install .zip...", installed_tab)
@@ -94,10 +102,6 @@ def _build_installed_actions(dlg: PluginManagerDialog, installed_tab: QWidget) -
     dlg.install_dir_btn = QPushButton("Install Folder...", installed_tab)
     dlg.install_dir_btn.clicked.connect(dlg._on_install_dir)  # noqa: SLF001
     actions.addWidget(dlg.install_dir_btn)
-
-    dlg.verify_btn = QPushButton("Verify Contract", installed_tab)
-    dlg.verify_btn.clicked.connect(dlg._on_verify_selected)  # noqa: SLF001
-    actions.addWidget(dlg.verify_btn)
 
     dlg.remove_btn = QPushButton("Uninstall", installed_tab)
     dlg.remove_btn.clicked.connect(dlg._on_remove_selected)  # noqa: SLF001
@@ -144,9 +148,9 @@ def build_installed_tab(dlg: PluginManagerDialog) -> QWidget:
             (dlg.check_updates_btn, "dialog.plugins.check_updates_btn"),
             (dlg.update_selected_btn, "dialog.plugins.update_selected_btn"),
             (dlg.update_all_btn, "dialog.plugins.update_all_btn"),
+            (dlg.open_updates_btn, "dialog.plugins.open_updates_btn"),
             (dlg.install_zip_btn, "dialog.plugins.install_zip_btn"),
             (dlg.install_dir_btn, "dialog.plugins.install_dir_btn"),
-            (dlg.verify_btn, "dialog.plugins.verify_btn"),
             (dlg.remove_btn, "dialog.plugins.remove_btn"),
         )
     )
@@ -161,7 +165,7 @@ def build_catalog_tab(dlg: PluginManagerDialog) -> QWidget:
 
     dlg.catalog_hint_label = QLabel(
         "Install verified external plugins from the catalog with automatic SHA-256 "
-        "and Plugin API contract verification.",
+        "verification and transactional hot-reload.",
         catalog_tab,
     )
     dlg.catalog_hint_label.setWordWrap(True)
@@ -222,6 +226,8 @@ def format_update_cell(upd: PluginUpdateInfo | None) -> str:
         return f"v{upd.latest_version} available"
     if upd.status == "up_to_date":
         return "Up to date"
+    if upd.status == "incompatible":
+        return "Incompatible API"
     return "Check error"
 
 
@@ -308,6 +314,8 @@ def _append_update_lines(lines: list[str], upd: PluginUpdateInfo | None) -> None
             lines.append(f"Update available: v{upd.installed_version} -> v{upd.latest_version}")
     elif upd.status == "up_to_date":
         lines.append(f"Update status: Up to date (v{upd.installed_version})")
+    elif upd.status == "incompatible":
+        lines.append(f"Update status: {upd.error or 'Requires newer application API'}")
     elif upd.error:
         lines.append(f"Update check error: {upd.error}")
 
