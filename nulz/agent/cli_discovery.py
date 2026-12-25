@@ -9,7 +9,7 @@ import sys
 import threading
 from contextlib import suppress
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import TYPE_CHECKING, Any
 
 from nulz.agent.cli_platform import (
@@ -60,8 +60,10 @@ from nulz.agent.cli_platform import (
 )
 from nulz.agent.cli_windows import (
     _default_windows_registry_reader,
+    _windows_node_search_dirs,
     resolve_desktop_helper,
     resolve_registry_cli,
+    unwrap_windows_node_cmd_shim,
 )
 from nulz.agent.cli_windows import _resolve_windows_where as _resolve_windows_where_impl
 
@@ -516,13 +518,51 @@ def resolve_engine_binary(
     return info.path if info is not None else None
 
 
-def build_cli_command(binary: str, args: Sequence[str]) -> list[str]:
+def is_windows_cmd_wrapper_command(
+    cmd: Sequence[str],
+    *,
+    platform: str | None = None,
+) -> bool:
+    """Return True when ``cmd`` invokes Windows ``cmd.exe /c`` to run a wrapper shim."""
+    eff_platform = sys.platform if platform is None else platform
+    return (
+        eff_platform == "win32"
+        and len(cmd) >= 3
+        and PureWindowsPath(cmd[0]).name.lower() in {"cmd", "cmd.exe"}
+        and cmd[1].lower() == "/c"
+    )
+
+
+def command_has_cmd_unsafe_args(
+    cmd: Sequence[str],
+    *,
+    platform: str | None = None,
+) -> bool:
+    """Return True when a ``cmd.exe /c`` command passes newline-containing arguments."""
+    if not is_windows_cmd_wrapper_command(cmd, platform=platform):
+        return False
+    return any("\n" in arg or "\r" in arg for arg in cmd[3:])
+
+
+def build_cli_command(
+    binary: str,
+    args: Sequence[str],
+    *,
+    env: Mapping[str, str] | None = None,
+    platform: str | None = None,
+) -> list[str]:
     """Construct an argv list handling Python scripts and Windows ``.cmd``/``.bat`` shims."""
+    eff_platform = sys.platform if platform is None else platform
     path = Path(binary)
     if path.suffix.lower() == ".py":
         return [sys.executable, str(path), *args]
-    if sys.platform == "win32" and path.suffix.lower() in {".cmd", ".bat"}:
-        comspec = os.environ.get("COMSPEC", "cmd.exe")
+    if eff_platform == "win32" and path.suffix.lower() in {".cmd", ".bat"}:
+        eff_env = os.environ if env is None else env
+        search_dirs = _windows_node_search_dirs(eff_env)
+        unwrapped = unwrap_windows_node_cmd_shim(path, env=eff_env, search_dirs=search_dirs)
+        if unwrapped is not None:
+            return [*unwrapped, *args]
+        comspec = _env_get(eff_env, "COMSPEC", platform="win32") or "cmd.exe"
         return [comspec, "/c", str(path), *args]
     return [str(binary), *args]
 
@@ -641,7 +681,9 @@ __all__ = [
     "augmented_path",
     "build_cli_command",
     "build_subprocess_env",
+    "command_has_cmd_unsafe_args",
     "invalidate_discovery_cache",
+    "is_windows_cmd_wrapper_command",
     "resolve_engine_binary",
     "resolve_engine_binary_info",
     "source_label",

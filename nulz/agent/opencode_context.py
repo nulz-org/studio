@@ -57,8 +57,10 @@ class OpenCodeHttpHelper:
             ):
                 return self._url
             self._close_locked()
-            cmd = build_cli_command(binary, ["serve", "--hostname", "127.0.0.1", "--port", "0"])
             env = build_subprocess_env(extra_env=extra_env)
+            cmd = build_cli_command(
+                binary, ["serve", "--hostname", "127.0.0.1", "--port", "0"], env=env
+            )
             proc = spawn_cli_process(cmd, cwd=cwd, env=env)
             found_url: list[str] = []
             ready = threading.Event()

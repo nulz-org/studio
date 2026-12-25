@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import os
+import re
 import sys
 from contextlib import suppress
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING, Any
 
 from nulz.agent.cli_platform import (
@@ -24,6 +26,7 @@ from nulz.agent.cli_platform import (
     _search_dirs_windows,
     _split_path_entries,
     _windows_display_icon_parent,
+    _windows_known_bin_dirs,
     _windows_pathext,
 )
 
@@ -347,3 +350,203 @@ def _resolve_windows_where(
                 continue
             return str(matched)
     return None
+
+
+_MAX_CMD_SHIM_BYTES = 16 * 1024
+_NODE_SCRIPT_SUFFIXES: frozenset[str] = frozenset({".js", ".cjs", ".mjs"})
+_CMD_SHIM_ENDLOCAL_PREFIX_RE = re.compile(
+    r"^\s*@?endlocal\s*&\s*goto\s+#_undefined_#\s+2>\s*nul\s*\|\|\s*title\s+%comspec%\s*&\s*",
+    re.IGNORECASE,
+)
+_SET_STMT_RE = re.compile(
+    r'^\s*@?set\s+(?:"(?P<qname>[A-Za-z_][A-Za-z0-9_]*)=(?P<qval>[^"]*)"|'
+    r"(?P<uname>[A-Za-z_][A-Za-z0-9_]*)=(?P<uval>.*))\s*$",
+    re.IGNORECASE,
+)
+_NODE_PROG_VALUE_RE = re.compile(
+    r"^(?:node(?:\.exe)?|(?:%dp0%|%~dp0)[\\/]node\.exe|%~dp0node\.exe)$",
+    re.IGNORECASE,
+)
+_EXEC_LINE_RE = re.compile(
+    r'^(?P<prog>"%_prog%"|%_prog%|node(?:\.exe)?|"(?:%dp0%|%~dp0)[\\/]node\.exe"|"%~dp0node\.exe")'
+    r'(?P<flags>(?:\s+[^"\s]+)*)'
+    r'\s+"(?P<rel>(?:%dp0%[\\/]|%~dp0[\\/]?)(?P<tail>[^"]+))"'
+    r"\s+%\*\s*$",
+    re.IGNORECASE,
+)
+_SAFE_NODE_FLAG_RE = re.compile(r'^-[^%!&|<>^"\'\s]+$')
+_IF_EXIST_NODE_RE = re.compile(
+    r'^@?if\s+exist\s+"(?:%dp0%|%~dp0)[\\/]node\.exe"\s*\($|^@?if\s+exist\s+"%~dp0node\.exe"\s*\($',
+    re.IGNORECASE,
+)
+_BOILERPLATE_RE = re.compile(
+    r"^(?:@?echo\s+off|@?goto\s+:?[A-Za-z0-9_#-]+|:[A-Za-z0-9_#-]+|@?exit\s+/b"
+    r"|@?setlocal|@?call\s+:find_dp0|\)\s*else\s*\(|\))$",
+    re.IGNORECASE,
+)
+
+
+def _windows_node_search_dirs(env: Mapping[str, str]) -> list[str]:
+    """Return Windows PATH entries followed by known bin directories, deduplicated."""
+    dirs: list[str] = []
+    seen: set[str] = set()
+    raw_path = _env_get(env, "PATH", platform="win32")
+    for entry in (
+        *_split_path_entries(raw_path, platform="win32", env=env),
+        *(str(d) for d in _windows_known_bin_dirs(env)),
+    ):
+        key = entry.lower()
+        if entry and key not in seen:
+            seen.add(key)
+            dirs.append(entry)
+    return dirs
+
+
+def _is_safe_node_flag(token: str) -> bool:
+    return bool(_SAFE_NODE_FLAG_RE.match(token)) and not any(
+        ord(ch) < 0x20 or ord(ch) == 0x7F for ch in token
+    )
+
+
+def _resolve_shim_script_path(shim_dir: Path, raw_tail: str) -> Path | None:
+    if not raw_tail:
+        return None
+    if any(ch in raw_tail for ch in ("%", "!", '"')) or any(
+        ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_tail
+    ):
+        return None
+    rel_norm = raw_tail.replace("\\", "/")
+    if (
+        not rel_norm
+        or rel_norm.startswith("/")
+        or PureWindowsPath(rel_norm).is_absolute()
+        or (len(rel_norm) >= 2 and rel_norm[1] == ":")
+    ):
+        return None
+    if PurePosixPath(rel_norm).suffix.lower() not in _NODE_SCRIPT_SUFFIXES:
+        return None
+    candidate = Path(os.path.normpath(shim_dir / rel_norm))
+    return candidate if _safe_is_file(candidate) else None
+
+
+def _parse_shim_set_statement(stripped: str, prog_values: list[str]) -> bool | None:
+    """Validate a ``SET`` line; return None if not a SET, True if allowed, False to reject."""
+    match = _SET_STMT_RE.match(stripped)
+    if match is None:
+        return None
+    name = (match.group("qname") or match.group("uname") or "").lower()
+    raw_val = match.group("qval") if match.group("qname") is not None else match.group("uval")
+    val = str(raw_val).strip() if isinstance(raw_val, str) else ""
+    if name == "dp0":
+        return val.lower() == "%~dp0"
+    if name == "pathext":
+        return val.lower() == "%pathext:;.js;=;%"
+    if name == "_prog":
+        if not _NODE_PROG_VALUE_RE.match(val):
+            return False
+        prog_values.append(val)
+        return True
+    return False
+
+
+def _parse_shim_exec_line(stripped: str) -> tuple[bool, tuple[str, ...], str] | None:
+    exec_candidate = _CMD_SHIM_ENDLOCAL_PREFIX_RE.sub("", stripped, count=1).lstrip()
+    if exec_candidate.startswith("@"):
+        exec_candidate = exec_candidate[1:].lstrip()
+    exec_match = _EXEC_LINE_RE.match(exec_candidate)
+    if exec_match is None:
+        return None
+    raw_flags = exec_match.group("flags")
+    flags = tuple(raw_flags.split()) if isinstance(raw_flags, str) else ()
+    if not all(_is_safe_node_flag(tok) for tok in flags):
+        return None
+    raw_prog = exec_match.group("prog")
+    uses_prog = isinstance(raw_prog, str) and raw_prog.lower() in {'"%_prog%"', "%_prog%"}
+    raw_tail = exec_match.group("tail")
+    if not isinstance(raw_tail, str):
+        return None
+    return uses_prog, flags, raw_tail
+
+
+def _parse_node_cmd_shim(shim_text: str) -> tuple[tuple[str, ...], str] | None:
+    """Parse a standard npm ``cmd-shim`` or direct Node wrapper into ``(flags, rel_script)``."""
+    prog_values: list[str] = []
+    parsed_exec: tuple[tuple[str, ...], str] | None = None
+    uses_prog = False
+
+    for raw_line in shim_text.splitlines():
+        stripped = raw_line.strip()
+        lower = stripped.lower()
+        if (
+            not stripped
+            or lower.startswith(("::", "rem "))
+            or lower == "rem"
+            or _BOILERPLATE_RE.match(stripped)
+            or _IF_EXIST_NODE_RE.match(stripped)
+        ):
+            continue
+        set_ok = _parse_shim_set_statement(stripped, prog_values)
+        if set_ok is not None:
+            if not set_ok:
+                return None
+            continue
+        parsed_line = _parse_shim_exec_line(stripped)
+        if parsed_line is None:
+            return None
+        line_uses_prog, flags, tail = parsed_line
+        uses_prog = uses_prog or line_uses_prog
+        current = (flags, tail)
+        if parsed_exec is not None and parsed_exec != current:
+            return None
+        parsed_exec = current
+
+    if parsed_exec is None or (uses_prog and not prog_values):
+        return None
+    return parsed_exec
+
+
+def _read_cmd_shim_text(shim_path: Path) -> str | None:
+    if not _safe_is_file(shim_path):
+        return None
+    try:
+        if shim_path.stat().st_size > _MAX_CMD_SHIM_BYTES:
+            return None
+        with shim_path.open("rb") as fh:
+            raw = fh.read(_MAX_CMD_SHIM_BYTES + 1)
+    except OSError:
+        return None
+    if not raw or len(raw) > _MAX_CMD_SHIM_BYTES or b"\x00" in raw:
+        return None
+    return raw.decode("utf-8", errors="replace")
+
+
+def unwrap_windows_node_cmd_shim(
+    shim_path: Path,
+    *,
+    env: Mapping[str, str] | None = None,
+    search_dirs: Sequence[Path | str] | None = None,
+) -> list[str] | None:
+    """Resolve a standard npm or direct Node ``.cmd`` shim to ``[node.exe, *flags, script]``.
+
+    Only wrappers without environment mutations (such as npm's standard ``cmd-shim``) are
+    unwrapped; wrappers that mutate variables like ``NODE_PATH`` return ``None``.
+    """
+    shim_text = _read_cmd_shim_text(shim_path)
+    parsed = _parse_node_cmd_shim(shim_text) if shim_text is not None else None
+    if parsed is None:
+        return None
+    node_flags, raw_tail = parsed
+    script_path = _resolve_shim_script_path(shim_path.parent, raw_tail)
+    if script_path is None:
+        return None
+
+    sibling_node = shim_path.parent / "node.exe"
+    if _safe_is_file(sibling_node):
+        node_exe: str | None = str(sibling_node)
+    else:
+        eff_env = os.environ if env is None else env
+        eff_dirs = _windows_node_search_dirs(eff_env) if search_dirs is None else search_dirs
+        node_exe = _search_dirs_windows(eff_dirs, ("node",), (".exe",))
+    if node_exe is None:
+        return None
+    return [node_exe, *node_flags, str(script_path)]
