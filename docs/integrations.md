@@ -111,6 +111,8 @@ Desktop builds never resolve unpinned dependencies at build time. Four platform 
 | `macos-build` | `nulz/requirements-macos-build.txt` | `nulz/requirements-macos-build.lock` | `aarch64-apple-darwin` |
 | `qt-test-linux` | `nulz/requirements-qt.txt` | `nulz/requirements-qt-test-linux.lock` | `x86_64-manylinux_2_34` |
 
+The local workspace SDK package (`packages/nulz-studio-sdk`) is installed separately with `--no-deps` (verified via `uv pip check`) rather than listed in `nulz/requirements-*.lock`.
+
 Commands:
 ```bash
 make locks-check       # Verify all lockfiles match requirements and forbid heavy Qt/plot packages
@@ -122,10 +124,11 @@ make release-complete-macos TAG=vX.Y.Z  # Complete & publish a local-draft relea
 
 ### CI & Release Automation
 
-- **`.github/workflows/verify.yml`**: Runs on every push and pull request across three parallel jobs:
-  1. `checks`: `scripts/check_hygiene.py` (version parity, brand ownership, lock checks, zero vendor tails, toolkit-free AST boundary).
-  2. `tests-unit`: Toolkit-free unit suite (`pytest -n auto tests`) on Python 3.11.
-  3. `tests-qt`: Isolated hash-locked Qt venv on `ubuntu-24.04`, running `QT_QPA_PLATFORM=offscreen pytest -q qt_tests` and `python -m nulz --smoke-test --expect-qpa offscreen`.
+- **`.github/workflows/verify.yml`**: Runs on every push and pull request across parallel jobs:
+  1. `checks`: `scripts/check_hygiene.py` (version parity, brand ownership, lock checks, zero vendor tails, toolkit-free and SDK AST boundaries), full static analysis, and standalone `nulz-studio-sdk` wheel/sdist tests outside the repository root.
+  2. `tests-unit`: Toolkit-free unit and SDK suite (`pytest -n auto tests packages/nulz-studio-sdk/tests`) on Python 3.11.
+  3. `tests-qt`: Isolated hash-locked Qt venv + local `nulz-studio-sdk` on `ubuntu-24.04`, running `QT_QPA_PLATFORM=offscreen pytest -q qt_tests` and `python -m nulz --smoke-test --expect-qpa offscreen`.
+- **`.github/workflows/release-sdk.yml`**: Triggered on `sdk-v*` tags (or manual `workflow_dispatch` dry-runs); builds `nulz-studio-sdk`, verifies the standalone wheel against Python 3.11–3.13 outside the repo root, and publishes to PyPI via OIDC Trusted Publishing (no GitHub Release in `nulz-org/studio`).
 - **`.github/workflows/release.yml`**: Triggered on SemVer tags `v*.*.*` or manual `workflow_dispatch` (with `bump` auto-increment `rc`/`patch`/`minor`/`major`, explicit `tag` override, and `macos_runner` selection `macos-26` / `macos-15` / `local-draft`):
   1. `preflight`: Resolves and validates the release SemVer tag fail-fast via `scripts/release_version.py`, then runs hygiene, unit, and offscreen Qt gates.
   2. `package-windows` (`windows-2025`): Builds `nulz-v<ver>-windows-x64-setup.exe`, runs full E2E silent install -> native `windows` and `offscreen` smoke tests -> silent uninstall verification.

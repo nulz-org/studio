@@ -92,6 +92,7 @@ class MacosPackageTest(unittest.TestCase):
         self.assertIn('"nulz_studio_sdk"', spec)
         self.assertIn('collect_submodules("nulz_studio_sdk")', spec)
         self.assertNotIn('"nulz.sdk"', spec)
+        self.assertNotIn("packages/nulz-studio-sdk/src", spec)
         self.assertIn("nulz.protocols", spec)
         self.assertIn("nulz.transport", spec)
         self.assertIn("j2534_bridge", spec)

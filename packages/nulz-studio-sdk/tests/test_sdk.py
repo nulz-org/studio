@@ -299,11 +299,78 @@ class VerifyPluginContractBoundariesTest(unittest.TestCase):
                     any(i.code == "runtime_qt_import" for i in report.errors),
                     msg=str(report.issues),
                 )
+                # Even when PySide6 is ALREADY present in sys.modules (e.g. desktop Qt process),
+                # runtime import tracing must still catch Qt imports executed inside register_core.
+                importlib.import_module("PySide6")
+                self.assertIn("PySide6", sys.modules)
+                report_preloaded = verify_plugin_contract(_RuntimeQtPlugin())
+                self.assertFalse(report_preloaded.passed)
+                self.assertTrue(
+                    any(i.code == "runtime_qt_import" for i in report_preloaded.errors),
+                    msg=str(report_preloaded.issues),
+                )
             finally:
                 sys.path.remove(str(fake_site))
                 sys.modules.pop("PySide6", None)
                 if had_qt and prev_mod is not None:
                     sys.modules["PySide6"] = prev_mod
+
+    def test_rejects_nulz_qt_ui_by_default_and_honors_opt_in(self) -> None:
+        code = (
+            "from nulz_studio_sdk import PluginManifest\n"
+            "class _P:\n"
+            "    manifest = PluginManifest(\n"
+            "        plugin_id='acme.ui_hook', name='UiHook', version='1.0.0'\n"
+            "    )\n"
+            "    def register_core(self, ctx): pass\n"
+            "    def register_ui(self, ctx):\n"
+            "        from nulz.qt_ui.services import QtDialogService\n"
+            "        del ctx, QtDialogService\n"
+            "def create_plugin(): return _P()\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            pdir = _write_plugin_dir(
+                Path(td) / "ui_hook",
+                plugin_id="acme.ui_hook",
+                code=code,
+                capabilities="[]",
+            )
+            default_report = verify_plugin_contract(pdir)
+            self.assertFalse(default_report.passed)
+            self.assertTrue(
+                any(i.code == "forbidden_nulz_import" for i in default_report.errors),
+                msg=str(default_report.issues),
+            )
+            opt_in_report = verify_plugin_contract(pdir, allow_internal_ui_imports=True)
+            self.assertTrue(opt_in_report.passed, msg=str(opt_in_report.issues))
+
+    def test_rejects_dynamic_nulz_import_inside_register_core(self) -> None:
+        code = (
+            "import importlib\n"
+            "from nulz_studio_sdk import PluginManifest\n"
+            "class _P:\n"
+            "    manifest = PluginManifest(plugin_id='acme.dyn', name='Dyn', version='1.0.0')\n"
+            "    def register_core(self, ctx):\n"
+            "        del ctx\n"
+            "        try:\n"
+            "            importlib.import_module('nulz' + '.brand')\n"
+            "        except ModuleNotFoundError:\n"
+            "            pass\n"
+            "def create_plugin(): return _P()\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            pdir = _write_plugin_dir(
+                Path(td) / "dyn_nulz",
+                plugin_id="acme.dyn",
+                code=code,
+                capabilities="[]",
+            )
+            report = verify_plugin_contract(pdir)
+            self.assertFalse(report.passed)
+            self.assertTrue(
+                any(i.code == "forbidden_nulz_import" for i in report.errors),
+                msg=str(report.issues),
+            )
 
 
 if __name__ == "__main__":

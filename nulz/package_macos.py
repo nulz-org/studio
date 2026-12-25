@@ -18,10 +18,8 @@ from typing import TYPE_CHECKING
 
 ROOT = Path(__file__).resolve().parents[1]
 SDK_PACKAGE_DIR = ROOT / "packages/nulz-studio-sdk"
-SDK_SRC_DIR = SDK_PACKAGE_DIR / "src"
-for _path in (str(SDK_SRC_DIR), str(ROOT)):
-    if _path not in sys.path:
-        sys.path.insert(0, _path)
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 from nulz import BUNDLE_IDENTIFIER, PRODUCT_NAME, PRODUCT_SLUG, __version__  # noqa: E402
 from nulz._package_macos_validate import (  # noqa: E402
@@ -222,7 +220,7 @@ datas = {datas!r}
 
 a = Analysis(
     [{str(ENTRY_POINT)!r}],
-    pathex=[{str(ROOT)!r}, {str(SDK_SRC_DIR)!r}],
+    pathex=[{str(ROOT)!r}],
     binaries=binaries,
     datas=datas,
     hiddenimports=hiddenimports,
@@ -358,6 +356,7 @@ def prepare_environment(path: str | Path) -> Path:
     env = {**os.environ, "MACOSX_DEPLOYMENT_TARGET": MACOSX_DEPLOYMENT_TARGET}
     for command in install_commands(interpreter, bootstrap):
         _run(command, env=env)
+    _run(("uv", "pip", "check", "--no-config", "--python", str(interpreter)), env=env)
     return interpreter
 
 
