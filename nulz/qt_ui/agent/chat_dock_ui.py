@@ -33,7 +33,6 @@ from nulz.qt_ui.agent.chat_widgets import (
     plain_notification_preview,
 )
 from nulz.qt_ui.icons import render_icon
-from nulz.qt_ui.services import resolve_dialog_service
 from nulz.qt_ui.theme import MONO_CSS, ThemeTokens, scaled_px
 from nulz.qt_ui.ui_ids import set_ui_ids
 
@@ -644,7 +643,8 @@ def prompt_rename_session(parent: QWidget, agent: ChatAgent) -> bool:
 
 
 def prompt_export_session(parent: QWidget, window: DashboardMainWindow, agent: ChatAgent) -> None:
-    chosen, _ = resolve_dialog_service(parent, getattr(parent, "_dialogs", None)).save_file(
+    dialogs = getattr(parent, "_dialogs", None) or window.services.dialogs
+    chosen, _ = dialogs.save_file(
         parent,
         "Export Chat Session",
         f"{agent.active_session_id}.tar.gz",
@@ -656,7 +656,7 @@ def prompt_export_session(parent: QWidget, window: DashboardMainWindow, agent: C
 
 
 def prompt_import_session(parent: QWidget, window: DashboardMainWindow, agent: ChatAgent) -> bool:
-    dialogs = resolve_dialog_service(parent, getattr(parent, "_dialogs", None))
+    dialogs = getattr(parent, "_dialogs", None) or window.services.dialogs
     chosen, _ = dialogs.open_file(parent, "Import Chat Session", "", "Archives (*.tar.gz)")
     if not chosen:
         return False

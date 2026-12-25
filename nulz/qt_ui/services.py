@@ -1,4 +1,10 @@
-"""Injectable UI-layer service abstractions for nulz workbench windows and dialogs."""
+"""Injectable Qt UI-layer service abstractions for nulz workbench windows and dialogs.
+
+``WorkbenchServices`` owns only thin external OS/network/UI-dialog boundaries
+(file/color pickers, plugin catalog transport, update client/installer) and is
+held by the composition root (``DashboardMainWindow``). Individual dialogs and
+widgets depend only on the narrow protocol they require.
+"""
 
 from __future__ import annotations
 
@@ -7,16 +13,16 @@ from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from PySide6.QtWidgets import QColorDialog, QFileDialog
 
-from nulz.updater import UpdateClient
+from nulz.services import (
+    DefaultPluginCatalogService,
+    DefaultUpdateService,
+    PluginCatalogService,
+    UpdateService,
+)
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
-
     from PySide6.QtGui import QColor
     from PySide6.QtWidgets import QWidget
-
-    from nulz.plugins.catalog import CatalogEntry
-    from nulz.updater import InstallSafetyState, LaunchInstallResult, VerifiedDownload
 
 __all__ = [
     "DefaultPluginCatalogService",
@@ -161,52 +167,6 @@ class QtDialogService:
                 options=QColorDialog.ColorDialogOption.DontUseNativeDialog,
             )
         return self.color_dialog_cls.getColor(initial, parent, title)
-
-
-@runtime_checkable
-class PluginCatalogService(Protocol):
-    """Provides plugin catalog entries and the HTTP opener for catalog operations."""
-
-    def load_entries(self) -> Sequence[CatalogEntry] | None: ...
-
-    @property
-    def urlopen_fn(self) -> Callable[..., Any] | None: ...
-
-
-@dataclass(frozen=True)
-class DefaultPluginCatalogService:
-    """Default plugin catalog service using the bundled catalog and standard HTTPS opener."""
-
-    catalog_entries: Sequence[CatalogEntry] | None = None
-    urlopen_fn: Callable[..., Any] | None = None
-
-    def load_entries(self) -> Sequence[CatalogEntry] | None:
-        return self.catalog_entries
-
-
-@runtime_checkable
-class UpdateService(Protocol):
-    """Creates UpdateClient instances and optionally handles verified install execution."""
-
-    def create_client(self) -> UpdateClient: ...
-
-    @property
-    def install_verified(
-        self,
-    ) -> Callable[[VerifiedDownload, InstallSafetyState], LaunchInstallResult] | None: ...
-
-
-@dataclass(frozen=True)
-class DefaultUpdateService:
-    """Default software-update service backed by GitHub Releases UpdateClient."""
-
-    client_factory: Callable[[], UpdateClient] = UpdateClient
-    install_verified: (
-        Callable[[VerifiedDownload, InstallSafetyState], LaunchInstallResult] | None
-    ) = None
-
-    def create_client(self) -> UpdateClient:
-        return self.client_factory()
 
 
 @dataclass(frozen=True)

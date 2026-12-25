@@ -377,6 +377,12 @@ class UiPluginContext:
         self.window = window
         self._own = ownership
 
+    @property
+    def dialogs(self) -> Any:  # noqa: ANN401
+        """Return the active DialogService exposed by the workbench window, if available."""
+        services = getattr(self.window, "services", None)
+        return getattr(services, "dialogs", None)
+
     def register_widget(self, spec: WidgetTypeSpec) -> None:
         self._host.widgets.register(spec, replace=False)
         self._own.track("widget", spec.type_id, lambda: self._host.widgets.unregister(spec.type_id))

@@ -48,6 +48,9 @@ from nulz.qt_ui.theme import MONO_CSS, ThemeTokens, scaled_px
 from nulz.qt_ui.widgets._common import clipboard_image, opt_scrollbar
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from nulz.qt_ui.services import DialogService
     from nulz.workspace import WidgetSpec
 
 MAX_NOTE_IMAGE_EDGE = 1600
@@ -235,8 +238,15 @@ class _NoteEditor(QPlainTextEdit):
 class NoteWidgetCard(WidgetCardBase):
     """Dashboard Note card rendering arbitrary GFM Markdown and embedded/dropped images."""
 
-    def __init__(self, spec: WidgetSpec, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        spec: WidgetSpec,
+        parent: QWidget | None = None,
+        *,
+        dialogs_provider: Callable[[], DialogService] | None = None,
+    ) -> None:
         super().__init__(spec, parent)
+        self._dialogs_provider = dialogs_provider
         self._editing = False
         self._decoded_images: dict[str, QImage] = {}
         self._last_render_sig: tuple[Any, ...] | None = None
@@ -422,7 +432,12 @@ class NoteWidgetCard(WidgetCardBase):
         self._render_preview(force=True)
 
     def _prompt_insert_image(self) -> None:
-        files, _ = resolve_dialog_service(self).open_files(
+        dialogs = (
+            self._dialogs_provider()
+            if self._dialogs_provider is not None
+            else resolve_dialog_service(self)
+        )
+        files, _ = dialogs.open_files(
             self,
             "Insert Image into Note",
             "",

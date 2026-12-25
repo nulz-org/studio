@@ -348,6 +348,7 @@ class _RomPluginCore:
             get_catalog=lambda: self.window.controller.catalog,
             on_rom_edited=self._on_rom_edited,
             get_live_tuning=lambda: self._live_tuning,
+            get_dialogs=lambda: self.window.services.dialogs,
             parent=parent,
         )
         card.set_view_mode(self._compare_view)
@@ -361,6 +362,7 @@ class _RomPluginCore:
             get_catalog=lambda: self.window.controller.catalog,
             on_rom_edited=self._on_rom_edited,
             get_live_tuning=lambda: self._live_tuning,
+            get_dialogs=lambda: self.window.services.dialogs,
             parent=parent,
         )
         card.set_view_mode(self._compare_view)

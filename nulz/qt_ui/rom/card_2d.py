@@ -35,6 +35,7 @@ if TYPE_CHECKING:
 
     from nulz.channels import ChannelCatalog
     from nulz.qt_ui.grid import WidgetRenderContext
+    from nulz.qt_ui.services import DialogService
     from nulz.rom.defs import TableDef
     from nulz.rom.engine import RomSession
     from nulz.rom.ops import TableViewMode
@@ -53,6 +54,7 @@ class Rom2DWidgetCard(_RomTableCardBase):
         get_catalog: Callable[[], ChannelCatalog | None],
         on_rom_edited: Callable[[], None],
         get_live_tuning: Callable[[], LiveTuningManagerProtocol | None] | None = None,
+        get_dialogs: Callable[[], DialogService] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(
@@ -64,6 +66,7 @@ class Rom2DWidgetCard(_RomTableCardBase):
             get_live_tuning=get_live_tuning,
             parent=parent,
         )
+        self._get_dialogs = get_dialogs
 
         vbox = QVBoxLayout(self.body)
         vbox.setContentsMargins(0, 0, 0, 0)
@@ -168,6 +171,7 @@ class Rom2DWidgetCard(_RomTableCardBase):
             self._table_id,
             self._table_scroll,
             cell_live_state_fn=self._cell_live_state,
+            get_dialogs=self._get_dialogs,
         )
         self._table_scroll.setWidget(self.table_canvas)
         self.curve_canvas = _Rom2DCurveCanvas(

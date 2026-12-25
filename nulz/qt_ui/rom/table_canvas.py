@@ -31,6 +31,7 @@ if TYPE_CHECKING:
 
     from PySide6.QtGui import QKeyEvent, QMouseEvent
 
+    from nulz.qt_ui.services import DialogService
     from nulz.rom.defs import TableDef
     from nulz.rom.engine import RomSession
     from nulz.rom.live_tuning import LiveSyncState
@@ -39,7 +40,7 @@ if TYPE_CHECKING:
 class _RomTableCanvas(_RomTableCanvasPaintBase):
     """Pure QPainter 3D/2D heatmap table with static-layer cache, keyboard editing, and overlay."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         get_session: Callable[[], RomSession | None],
         get_tracker: Callable[[], RomLiveTracker],
@@ -47,6 +48,7 @@ class _RomTableCanvas(_RomTableCanvasPaintBase):
         parent: QWidget | None = None,
         *,
         cell_live_state_fn: Callable[[int], LiveSyncState] | None = None,
+        get_dialogs: Callable[[], DialogService] | None = None,
     ) -> None:
         super().__init__(
             get_session,
@@ -54,6 +56,7 @@ class _RomTableCanvas(_RomTableCanvasPaintBase):
             table_id,
             parent=parent,
             cell_live_state_fn=cell_live_state_fn,
+            get_dialogs=get_dialogs,
         )
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.customContextMenuRequested.connect(self._open_context_menu)

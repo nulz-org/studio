@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from types import SimpleNamespace
+from typing import Any, cast
 from unittest import mock
 
 import pytest
@@ -13,7 +14,9 @@ from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QColorDialog, QFileDialog, QFrame, QWidget
 
 from nulz import model
-from nulz.plugins.dbc_can.plugin import DbcCanPlugin
+from nulz.plugins import create_plugin_host
+from nulz.plugins.dbc_can.plugin import DBC_CAN_PLUGIN_ID, DbcCanPlugin
+from nulz.plugins.host_context import UiPluginContext, _ScopedOwnership
 from nulz.qt_ui._docks_catalog import _format_catalog_value
 from nulz.qt_ui.agent.plugin import install_agent_plugin
 from nulz.qt_ui.dialogs.colors_dialog import ColorPickerDialog, ColorsDialog
@@ -26,6 +29,7 @@ from nulz.qt_ui.dialogs.protocol_info_dialog import ProtocolInfoDialog
 from nulz.qt_ui.dialogs.settings_dialog import SettingsDialog
 from nulz.qt_ui.dialogs.virtuals_dialog import VirtualsDialog
 from nulz.qt_ui.rom.plugin import install_rom_plugin
+from nulz.qt_ui.rom.table_canvas import _RomTableCanvas
 from nulz.qt_ui.services import (
     DefaultPluginCatalogService,
     DefaultUpdateService,
@@ -37,12 +41,12 @@ from nulz.qt_ui.services import (
 from nulz.qt_ui.shell import DashboardMainWindow
 from nulz.qt_ui.theme import MONO_FONT_FAMILIES
 from nulz.qt_ui.ui_ids import UI_ID_PROPERTY, set_ui_id, set_ui_ids
+from nulz.qt_ui.widgets.note import NoteWidgetCard
 from nulz.qt_ui.widgets.road_dyno import _mono_font
+from nulz.rom.tracker import RomLiveTracker
 from nulz.updater import LaunchInstallResult
+from nulz.workspace import WidgetSpec
 from qt_tests._qt_workbench_helpers import ensure_qt_app, make_plan
-
-if TYPE_CHECKING:
-    from nulz.plugins.host_context import UiPluginContext
 
 _DIRECT_DIALOG_RE = re.compile(
     r"\b(?:QFileDialog|QColorDialog)\."
@@ -348,6 +352,158 @@ def test_workbench_services_di_for_dialogs_plugins_and_updates(tmp_path: Path) -
         app.processEvents()
 
 
+def test_override_services_layered_out_of_order_stacked_and_base_update(tmp_path: Path) -> None:
+    app = ensure_qt_app()
+    base_dialogs = _RecordingDialogService()
+    base_catalog = DefaultPluginCatalogService()
+    base_updates = DefaultUpdateService()
+    base = WorkbenchServices(
+        dialogs=base_dialogs,
+        plugin_catalog=base_catalog,
+        updates=base_updates,
+    )
+    win = DashboardMainWindow(make_plan(tmp_path / "settings.json", demo=True), services=base)
+    try:
+        # Empty override returns an idempotent no-op callable.
+        noop = win.override_services()
+        assert win.services is base
+        noop()
+        assert win.services is base
+
+        # 1) Out-of-order undo across distinct fields.
+        dlg_a = _RecordingDialogService()
+        cat_b = DefaultPluginCatalogService(catalog_entries=cast("Any", ()))
+        upd_b = DefaultUpdateService()
+        undo_a = win.override_services(dialogs=dlg_a)
+        undo_b = win.override_services(plugin_catalog=cat_b, updates=upd_b)
+        assert win.services.dialogs is dlg_a
+        assert win.services.plugin_catalog is cat_b
+        assert win.services.updates is upd_b
+
+        undo_a()
+        assert win.services.dialogs is base_dialogs
+        assert win.services.plugin_catalog is cat_b
+        assert win.services.updates is upd_b
+
+        undo_b()
+        assert win.services.dialogs is base_dialogs
+        assert win.services.plugin_catalog is base_catalog
+        assert win.services.updates is base_updates
+
+        # 2) Stacked overrides on the same field and idempotent undo.
+        dlg_c = _RecordingDialogService()
+        undo_a2 = win.override_services(dialogs=dlg_a)
+        undo_c = win.override_services(dialogs=dlg_c)
+        assert win.services.dialogs is dlg_c
+
+        undo_c()
+        assert win.services.dialogs is dlg_a
+
+        undo_a2()
+        assert win.services.dialogs is base_dialogs
+
+        # Calling undo_a2 twice must be a no-op.
+        undo_a2()
+        assert win.services.dialogs is base_dialogs
+
+        # 3) configure_services replaces base while keeping active override layers.
+        dlg_new_base = _RecordingDialogService()
+        cat_new_base = DefaultPluginCatalogService(catalog_entries=cast("Any", ()))
+        upd_new_base = DefaultUpdateService()
+        new_base = WorkbenchServices(
+            dialogs=dlg_new_base,
+            plugin_catalog=cat_new_base,
+            updates=upd_new_base,
+        )
+        undo_layer = win.override_services(dialogs=dlg_a)
+        assert win.services.dialogs is dlg_a
+
+        win.configure_services(new_base)
+        assert win.services.dialogs is dlg_a
+        assert win.services.plugin_catalog is cat_new_base
+        assert win.services.updates is upd_new_base
+
+        undo_layer()
+        assert win.services.dialogs is dlg_new_base
+        assert win.services.plugin_catalog is cat_new_base
+        assert win.services.updates is upd_new_base
+    finally:
+        win.shutdown()
+        win.close()
+        win.deleteLater()
+        app.processEvents()
+
+
+def test_detached_note_card_and_rom_canvas_follow_service_overrides(tmp_path: Path) -> None:
+    app = ensure_qt_app()
+    base_dialogs = _RecordingDialogService(open_files_result=([], ""), save_file_result=("", ""))
+    override_dialogs = _RecordingDialogService(
+        open_files_result=([], ""),
+        save_file_result=("", ""),
+    )
+    win = DashboardMainWindow(
+        make_plan(tmp_path / "settings.json", demo=True),
+        services=WorkbenchServices(dialogs=base_dialogs),
+    )
+    note_spec = WidgetSpec(
+        id="note-detached-1",
+        type="note",
+        title="Detached Note",
+        ids=(),
+        x=0,
+        y=0,
+        w=4,
+        h=3,
+    )
+    note_card = win.factory_registry.create(note_spec, parent=None)
+    stub_table = SimpleNamespace(id="tbl_1", name="Test Table")
+    stub_session = SimpleNamespace(table=lambda _tid: stub_table)
+    canvas = _RomTableCanvas(
+        get_session=lambda: cast("Any", stub_session),
+        get_tracker=RomLiveTracker,
+        table_id="tbl_1",
+        parent=None,
+        get_dialogs=lambda: win.services.dialogs,
+    )
+    try:
+        assert isinstance(note_card, NoteWidgetCard)
+        assert note_card.parent() is None
+        assert canvas.parent() is None
+
+        note_card._prompt_insert_image()
+        canvas._export_csv()
+        assert [c[0] for c in base_dialogs.calls] == ["open_files", "save_file"]
+        assert override_dialogs.calls == []
+
+        undo = win.override_services(dialogs=override_dialogs)
+        try:
+            note_card._prompt_insert_image()
+            canvas._export_csv()
+            assert [c[0] for c in base_dialogs.calls] == ["open_files", "save_file"]
+            assert [c[0] for c in override_dialogs.calls] == ["open_files", "save_file"]
+        finally:
+            undo()
+
+        note_card._prompt_insert_image()
+        canvas._export_csv()
+        assert [c[0] for c in base_dialogs.calls] == [
+            "open_files",
+            "save_file",
+            "open_files",
+            "save_file",
+        ]
+        assert [c[0] for c in override_dialogs.calls] == ["open_files", "save_file"]
+    finally:
+        note_card.close()
+        note_card.deleteLater()
+        canvas.close()
+        canvas.deleteLater()
+        win.shutdown()
+        win.close()
+        win.deleteLater()
+        app.processEvents()
+
+
 def test_dbc_can_plugin_open_file_uses_injected_dialog_service(tmp_path: Path) -> None:
     ensure_qt_app()
     fake_dialogs = _RecordingDialogService(open_file_result=("", ""))
@@ -361,26 +517,30 @@ def test_dbc_can_plugin_open_file_uses_injected_dialog_service(tmp_path: Path) -
             return str(tmp_path)
 
     window = _FakeWindow()
-    menus: list[Any] = []
-
-    class _FakeUiContext:
-        def __init__(self, win: QWidget) -> None:
-            self.window = win
-            self.cleanups: list[Any] = []
-
-        def add_cleanup(self, fn: Any) -> None:
-            self.cleanups.append(fn)
-
-        def register_menu(self, contribution: Any) -> None:
-            menus.append(contribution)
+    host = create_plugin_host(
+        include_dbc=False,
+        include_flashers=False,
+        include_subaru=False,
+        include_entry_points=False,
+    )
+    ownership = _ScopedOwnership()
+    ctx = UiPluginContext(host, DBC_CAN_PLUGIN_ID, window, ownership)
+    assert ctx.dialogs is fake_dialogs
 
     plugin = DbcCanPlugin()
-    plugin.register_ui(cast("UiPluginContext", _FakeUiContext(window)))
-    items = [item for contrib in menus for item in contrib.items if item.item_id == "dbc.load_file"]
+    plugin.register_ui(ctx)
+    items = [
+        item
+        for contrib in host.menus.menus()
+        for item in contrib.items
+        if item.item_id == "dbc.load_file"
+    ]
     assert len(items) == 1
 
     try:
-        items[0].handler()
+        handler = items[0].handler
+        assert handler is not None
+        handler()
         assert fake_dialogs.calls == [
             (
                 "open_file",
@@ -393,6 +553,7 @@ def test_dbc_can_plugin_open_file_uses_injected_dialog_service(tmp_path: Path) -
             )
         ]
     finally:
+        ownership.rollback()
         window.close()
         window.deleteLater()
 

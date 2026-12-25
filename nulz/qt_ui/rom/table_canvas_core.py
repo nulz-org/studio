@@ -31,6 +31,7 @@ if TYPE_CHECKING:
 
     from PySide6.QtGui import QKeyEvent, QPixmap, QResizeEvent
 
+    from nulz.qt_ui.services import DialogService
     from nulz.rom.defs import TableDef
     from nulz.rom.engine import RomSession
     from nulz.rom.tracker import RomLiveTracker
@@ -131,7 +132,7 @@ class _RomTableCanvasBase(QWidget):
     projection_requested = Signal(str)
     overlay_changed = Signal()
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         get_session: Callable[[], RomSession | None],
         get_tracker: Callable[[], RomLiveTracker],
@@ -139,12 +140,14 @@ class _RomTableCanvasBase(QWidget):
         parent: QWidget | None = None,
         *,
         cell_live_state_fn: Callable[[int], LiveSyncState] | None = None,
+        get_dialogs: Callable[[], DialogService] | None = None,
     ) -> None:
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
         self._get_session = get_session
         self._get_tracker = get_tracker
         self._cell_live_state_fn: Callable[[int], LiveSyncState] | None = cell_live_state_fn
+        self._get_dialogs: Callable[[], DialogService] | None = get_dialogs
         self._table_id = table_id
         self._theme: ThemeTokens = DARK_THEME
         self._view_mode: TableViewMode = "current"
@@ -529,7 +532,10 @@ class _RomTableCanvasBase(QWidget):
         )
         default_name = f"{safe_stem}.csv"
         initial = str(Path(base_dir) / default_name) if base_dir else default_name
-        chosen, _ = resolve_dialog_service(self).save_file(
+        dialogs = (
+            self._get_dialogs() if self._get_dialogs is not None else resolve_dialog_service(self)
+        )
+        chosen, _ = dialogs.save_file(
             self,
             f"Export {tbl.name} as CSV",
             initial,
