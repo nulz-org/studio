@@ -450,6 +450,14 @@ class UpdateClient:
                 f"Release v{release.version} does not publish a SHA256SUMS manifest; "
                 "refusing to download unverified binaries."
             )
+
+        def _validate_manifest(raw_bytes: bytes) -> None:
+            try:
+                text = raw_bytes.decode("utf-8-sig")
+            except UnicodeDecodeError as exc:
+                raise ChecksumError("SHA256SUMS manifest is not valid UTF-8 text") from exc
+            parse_sha256sums(text)
+
         raw, _next_link, _not_modified = fetch_bytes_conditional(
             release.checksums_asset.download_url,
             max_bytes=MAX_MANIFEST_BYTES,
@@ -462,6 +470,7 @@ class UpdateClient:
             opener_factory=self._opener_factory,
             cancel_event=cancel_event,
             etag_cache=etag_cache,
+            validate_fn=_validate_manifest,
             repo=self.repo,
             label=release.checksums_asset.name,
             errors=UPDATER_TRANSPORT_ERRORS,

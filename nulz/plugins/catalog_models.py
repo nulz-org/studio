@@ -673,6 +673,7 @@ from nulz.plugins.catalog_remote import (  # noqa: E402
     default_catalog_cache_path,
     fetch_remote_catalog,
     load_cached_catalog,
+    refresh_catalog_from_github_releases,
     refresh_remote_catalog_cache,
     save_catalog_cache,
 )
@@ -691,6 +692,7 @@ __all__ = [
     "load_cached_catalog",
     "plugin_skip_key",
     "read_install_meta",
+    "refresh_catalog_from_github_releases",
     "refresh_remote_catalog_cache",
     "resolve_latest_release",
     "resolve_plugin_releases",

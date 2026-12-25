@@ -10,8 +10,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
-from nulz.brand import PLUGIN_CATALOG_REMOTE_URL
-from nulz.plugins.catalog import load_cached_catalog, refresh_remote_catalog_cache
+from nulz.brand import GITHUB_REPO, PLUGIN_CATALOG_ASSET_NAME
+from nulz.plugins.catalog import (
+    load_cached_catalog,
+    refresh_catalog_from_github_releases,
+    refresh_remote_catalog_cache,
+)
 from nulz.updater import UpdateClient
 
 if TYPE_CHECKING:
@@ -46,7 +50,9 @@ class DefaultPluginCatalogService:
 
     catalog_entries: Sequence[CatalogEntry] | None = None
     urlopen_fn: Callable[..., Any] | None = None
-    remote_catalog_url: str = PLUGIN_CATALOG_REMOTE_URL
+    github_repo: str = GITHUB_REPO
+    asset_name: str = PLUGIN_CATALOG_ASSET_NAME
+    remote_catalog_url: str = ""
     cache_path: Path | None = None
 
     def load_entries(self) -> Sequence[CatalogEntry]:
@@ -58,16 +64,27 @@ class DefaultPluginCatalogService:
     def refresh_remote_entries(
         self,
         *,
+        include_prereleases: bool = False,
         cancel_event: threading.Event | None = None,
         etag_cache: ReleaseETagCache | None = None,
     ) -> Sequence[CatalogEntry]:
         """Fetch remote catalog over HTTPS, update local disk cache, or fall back cleanly."""
         if self.catalog_entries is not None:
             return self.catalog_entries
-        if not self.remote_catalog_url:
+        if self.remote_catalog_url:
+            return refresh_remote_catalog_cache(
+                self.remote_catalog_url,
+                cache_path=self.cache_path,
+                urlopen_fn=self.urlopen_fn,
+                cancel_event=cancel_event,
+                etag_cache=etag_cache,
+            )
+        if not self.github_repo:
             return load_cached_catalog(self.cache_path)
-        return refresh_remote_catalog_cache(
-            self.remote_catalog_url,
+        return refresh_catalog_from_github_releases(
+            self.github_repo,
+            asset_name=self.asset_name,
+            include_prereleases=include_prereleases,
             cache_path=self.cache_path,
             urlopen_fn=self.urlopen_fn,
             cancel_event=cancel_event,

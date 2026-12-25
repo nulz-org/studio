@@ -150,8 +150,9 @@ class MyPlugin:
 
 `nulz.plugins.catalog` shares the toolkit-free GitHub Releases transport with
 the application updater (`nulz._github_releases`, `nulz._github_downloads`),
-driven by `nulz/plugins/plugin-catalog.json` (bundled and published as a
-`nulz-org/studio` release asset with local disk cache fallback):
+driven by `nulz/plugins/plugin-catalog.json` (bundled and refreshed from
+channel-appropriate `nulz-org/studio` GitHub Releases via `api.github.com`
+with `If-None-Match` / HTTP `304` and a source-version-gated disk cache):
 
 - **HTTPS-only allowlisted hosts**: `api.github.com` for API queries;
   `github.com`, `objects.githubusercontent.com`,

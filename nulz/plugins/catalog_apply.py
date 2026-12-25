@@ -58,6 +58,7 @@ from nulz.plugins.catalog_net import (
     _validate_https_url,
     compute_file_sha256,
     download_verified_file,
+    parse_sha256sums,
     resolve_expected_sha256,
     safe_cache_segment,
     verify_file_sha256,
@@ -182,6 +183,7 @@ def _fetch_expected_sha256(  # noqa: PLR0913
             opener_factory=opener_factory,
             cancel_event=cancel_event,
             etag_cache=etag_cache,
+            validate_fn=lambda data: parse_sha256sums(data.decode("utf-8-sig")),
             repo=resolved_release.github_repo,
             label=resolved_release.checksums_name,
         )
