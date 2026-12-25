@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html as _html
+import sys
 from typing import TYPE_CHECKING, Any
 
 from PySide6.QtCore import QSize, Qt, QUrl, Signal
@@ -380,7 +381,6 @@ class _MessageBubble(QWidget):
         outer.addWidget(self._bubble, 1)
 
         root = QVBoxLayout(self._bubble)
-        root.setContentsMargins(scaled_px(10), scaled_px(7), scaled_px(10), scaled_px(6))
         root.setSpacing(4)
 
         self._att_buttons: list[_ElidedChipButton] = []
@@ -414,8 +414,10 @@ class _MessageBubble(QWidget):
 
     def set_theme(self, theme: ThemeTokens) -> None:
         self._theme = theme
+        # Offset the Windows baseline without changing the total padding at fractional scales.
+        shift = scaled_px(1) if sys.platform == "win32" else 0
         self._body_layout.setContentsMargins(
-            scaled_px(10), scaled_px(7), scaled_px(10), scaled_px(6)
+            scaled_px(10), scaled_px(7) - shift, scaled_px(10), scaled_px(6) + shift
         )
         if self.role == "user":
             bg = "#162638" if theme.is_dark else "#e6f0fb"
