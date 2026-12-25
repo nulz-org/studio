@@ -41,6 +41,7 @@ from nulz.rom.tracker import RomLiveTracker
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
+    from nulz_studio_sdk.rom import RomSessionProtocol
     from PySide6.QtGui import QAction
 
     from nulz.extensions import MenuContribution
@@ -86,7 +87,7 @@ class _RomPluginCore:
         self.tracker.attach_controller(window.controller)
         self._live_tuning: LiveTuningManagerProtocol | None = None
         self._live_tuning_listener: Callable[[LiveTuningStatus], None] | None = None
-        self._live_tuning_tx_session: RomSession | None = None
+        self._live_tuning_tx_session: RomSessionProtocol | None = None
         self._live_popover: _LiveTuningPopover | None = None
         self._last_live_error_toasted: str = ""
         self._last_telemetry_ctx: dict[str, object] | None = None

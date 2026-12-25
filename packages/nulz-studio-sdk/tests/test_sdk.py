@@ -1,0 +1,310 @@
+"""Standalone toolkit-free unit tests for nulz_studio_sdk (zero dependency on nulz)."""
+
+from __future__ import annotations
+
+import importlib
+import sys
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+import nulz_studio_sdk as sdk
+from nulz_studio_sdk import (
+    DEFAULT_ENTRY_POINT_GROUP,
+    PLUGIN_API_VERSION,
+    UDS_DEFAULT_RX_ID,
+    UDS_DEFAULT_TX_ID,
+    WORKSPACE_VERSION,
+    ByteChange,
+    ChecksumDomainStatus,
+    ChecksumReport,
+    IsoTpChannel,
+    IsoTpConfig,
+    IsoTpError,
+    IsoTpTimeoutError,
+    McpProtocolHandler,
+    McpToolError,
+    PluginContext,
+    PluginHost,
+    PluginManifest,
+    RomFormatRegistry,
+    TabSpec,
+    ToolRegistry,
+    ToolSpec,
+    Transaction,
+    UdsDidSpec,
+    UdsProtocol,
+    UdsSession,
+    ValidationError,
+    WidgetSpec,
+    Workspace,
+    is_api_compatible,
+    neutral_default_workspace,
+    parse_api_version,
+    verify_plugin_contract,
+)
+
+
+def _write_plugin_dir(
+    root: Path,
+    *,
+    plugin_id: str = "acme.sample",
+    code: str,
+    entrypoint: str = "plugin:create_plugin",
+    capabilities: str = '["axis_binding"]',
+    extra_files: dict[str, str] | None = None,
+) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "plugin.toml").write_text(
+        f"[plugin]\n"
+        f'id = "{plugin_id}"\n'
+        f'name = "Sample Plugin"\n'
+        f'version = "1.0.0"\n'
+        f'api_version = "1.0"\n'
+        f'entrypoint = "{entrypoint}"\n'
+        f"capabilities = {capabilities}\n",
+        encoding="utf-8",
+    )
+    mod_file = entrypoint.split(":", 1)[0].replace(".", "/") + ".py"
+    target = root / mod_file
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(code, encoding="utf-8")
+    for rel, content in (extra_files or {}).items():
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+    return root
+
+
+class StandaloneSdkSurfaceTest(unittest.TestCase):
+    def test_public_surface_exports_and_version_parity(self) -> None:
+        self.assertEqual(PLUGIN_API_VERSION, "1.0")
+        self.assertEqual(parse_api_version(PLUGIN_API_VERSION), (1, 0))
+        self.assertTrue(is_api_compatible("1.0", "1.0"))
+        self.assertFalse(is_api_compatible("2.0", "1.0"))
+        self.assertEqual(DEFAULT_ENTRY_POINT_GROUP, "nulz.plugins")
+        major_minor = ".".join(sdk.__version__.split(".", 2)[:2])
+        self.assertEqual(major_minor, PLUGIN_API_VERSION)
+        for name in sdk.__all__:
+            self.assertTrue(hasattr(sdk, name), f"missing export {name!r}")
+
+    def test_plugin_host_entry_point_group_default_and_override(self) -> None:
+        default_host = PluginHost()
+        self.assertEqual(default_host.entry_point_group, DEFAULT_ENTRY_POINT_GROUP)
+
+        custom_host = PluginHost(entry_point_group="custom.plugins")
+        self.assertEqual(custom_host.entry_point_group, "custom.plugins")
+
+        with mock.patch("importlib.metadata.entry_points", return_value=()) as ep_mock:
+            custom_host.load_core(include_entry_points=True)
+            ep_mock.assert_called_once_with(group="custom.plugins")
+
+        with mock.patch("importlib.metadata.entry_points", return_value=()) as ep_mock:
+            custom_host.load_core(include_entry_points=True, entry_point_group="override.group")
+            ep_mock.assert_called_once_with(group="override.group")
+
+        with mock.patch("importlib.metadata.entry_points", return_value=()) as ep_mock:
+            custom_host.load_core(include_entry_points=True, entry_point_group="")
+            ep_mock.assert_not_called()
+
+    def test_mcp_protocol_handler_defaults_and_tool_dispatch(self) -> None:
+        registry = ToolRegistry()
+
+        def _echo(args: dict[str, Any]) -> dict[str, Any]:
+            if not args.get("msg"):
+                raise ValidationError("msg is required")
+            return {"echo": args["msg"]}
+
+        registry.register(
+            ToolSpec(
+                name="demo_echo",
+                description="Echo a message",
+                input_schema={"type": "object"},
+                handler=_echo,
+                read_only=True,
+            )
+        )
+        handler = McpProtocolHandler(registry)
+        init_resp = handler.handle_payload(
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
+        )
+        assert isinstance(init_resp, dict)
+        self.assertEqual(init_resp["result"]["serverInfo"]["name"], "nulz-mcp")
+
+        ok_resp = handler.handle_payload(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "demo_echo", "arguments": {"msg": "ok"}},
+            }
+        )
+        assert isinstance(ok_resp, dict)
+        self.assertFalse(ok_resp["result"].get("isError", False))
+        self.assertTrue(issubclass(ValidationError, McpToolError))
+
+    def test_workspace_isotp_uds_and_rom_contracts_standalone(self) -> None:
+        ws = neutral_default_workspace()
+        self.assertEqual(ws.version, WORKSPACE_VERSION)
+        tab = TabSpec(
+            id="t1",
+            name="Main",
+            widgets=(
+                WidgetSpec(id="w1", type="table", title="T", ids=("rpm",), x=0, y=0, w=8, h=4),
+            ),
+        )
+        roundtrip = Workspace.from_dict(Workspace(active_tab_id="t1", tabs=(tab,)).to_dict())
+        self.assertEqual(roundtrip.active_tab_id, "t1")
+        self.assertEqual(roundtrip.tabs[0].widgets[0].id, "w1")
+
+        self.assertEqual(UDS_DEFAULT_TX_ID, 0x7E0)
+        self.assertEqual(UDS_DEFAULT_RX_ID, 0x7E8)
+        did = UdsDidSpec(key="vbatt", label="Battery", did=0x1234, length=2, scale=0.01)
+        self.assertAlmostEqual(did.decode(b"\x05\x00"), 12.8)
+        self.assertEqual(UdsProtocol.protocol_id, "uds")
+        self.assertTrue(issubclass(IsoTpTimeoutError, IsoTpError))
+        self.assertEqual(IsoTpConfig(tx_id=0x7E0, rx_id=0x7E8).tx_id, 0x7E0)
+        self.assertIsNotNone(IsoTpChannel)
+        self.assertIsNotNone(UdsSession)
+
+        tx = Transaction("edit", "tbl-1", (ByteChange(0x10, b"\x01", b"\x02"),))
+        self.assertEqual(tx.changes[0].after, b"\x02")
+        report = ChecksumReport(
+            layout_key="test",
+            domains=(ChecksumDomainStatus("d0", "sum16", 0x10, 0x1234, 0x1234),),
+        )
+        self.assertTrue(report.valid)
+        self.assertEqual(RomFormatRegistry().providers(), ())
+
+
+class VerifyPluginContractBoundariesTest(unittest.TestCase):
+    def test_valid_plugin_with_lazy_qt_import_passes(self) -> None:
+        code = (
+            "from nulz_studio_sdk import AxisBindingRule, PluginContext, PluginManifest\n"
+            "class _P:\n"
+            "    manifest = PluginManifest(\n"
+            "        plugin_id='acme.good', name='Good', version='1.0.0',\n"
+            "        capabilities=('axis_binding', 'status_pill'),\n"
+            "    )\n"
+            "    def register_core(self, ctx: PluginContext) -> None:\n"
+            "        rule = AxisBindingRule('acme.r1', 'rpm', units_all=('rpm',))\n"
+            "        ctx.register_axis_binding(rule)\n"
+            "    def register_ui(self, ctx) -> None:\n"
+            "        from PySide6.QtWidgets import QLabel\n"
+            "        del ctx, QLabel\n"
+            "def create_plugin(): return _P()\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            pdir = _write_plugin_dir(
+                Path(td) / "good",
+                plugin_id="acme.good",
+                code=code,
+                capabilities='["axis_binding", "status_pill"]',
+            )
+            report = verify_plugin_contract(pdir)
+            self.assertTrue(report.passed, msg=str(report.issues))
+            self.assertEqual(report.errors, ())
+            self.assertIn("axis_binding", report.owned_capabilities)
+
+            zip_path = Path(td) / "good.zip"
+            with zipfile.ZipFile(zip_path, "w") as zf:
+                zf.write(pdir / "plugin.toml", "plugin.toml")
+                zf.write(pdir / "plugin.py", "plugin.py")
+            zip_report = verify_plugin_contract(zip_path)
+            self.assertTrue(zip_report.passed, msg=str(zip_report.issues))
+
+    def test_rejects_forbidden_nulz_core_import_in_any_module(self) -> None:
+        main_code = (
+            "from nulz_studio_sdk import PluginManifest\n"
+            "class _P:\n"
+            "    manifest = PluginManifest(\n"
+            "        plugin_id='acme.bad_nulz', name='Bad', version='1.0.0'\n"
+            "    )\n"
+            "    def register_core(self, ctx): pass\n"
+            "def create_plugin(): return _P()\n"
+        )
+        helper_code = (
+            "from typing import TYPE_CHECKING\n"
+            "if TYPE_CHECKING:\n"
+            "    from nulz.rom.engine import RomSession\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            pdir = _write_plugin_dir(
+                Path(td) / "bad_nulz",
+                plugin_id="acme.bad_nulz",
+                code=main_code,
+                capabilities="[]",
+                extra_files={"helper.py": helper_code},
+            )
+            report = verify_plugin_contract(pdir)
+            self.assertFalse(report.passed)
+            self.assertTrue(
+                any(i.code == "forbidden_nulz_import" for i in report.errors),
+                msg=str(report.issues),
+            )
+
+    def test_rejects_top_level_qt_import_on_entrypoint(self) -> None:
+        code = (
+            "from PySide6.QtWidgets import QLabel\n"
+            "from nulz_studio_sdk import PluginManifest\n"
+            "class _P:\n"
+            "    manifest = PluginManifest(\n"
+            "        plugin_id='acme.bad_qt', name='BadQt', version='1.0.0'\n"
+            "    )\n"
+            "    def register_core(self, ctx): pass\n"
+            "def create_plugin(): return _P()\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            pdir = _write_plugin_dir(
+                Path(td) / "bad_qt",
+                plugin_id="acme.bad_qt",
+                code=code,
+                capabilities="[]",
+            )
+            report = verify_plugin_contract(pdir)
+            self.assertFalse(report.passed)
+            self.assertTrue(
+                any(i.code == "top_level_qt_import" for i in report.errors),
+                msg=str(report.issues),
+            )
+
+    def test_rejects_runtime_qt_import_during_register_core(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fake_site = Path(td) / "fake_site"
+            fake_qt = fake_site / "PySide6"
+            fake_qt.mkdir(parents=True)
+            (fake_qt / "__init__.py").write_text("", encoding="utf-8")
+
+            class _RuntimeQtPlugin:
+                manifest = PluginManifest(
+                    plugin_id="acme.runtime_qt",
+                    name="RuntimeQt",
+                    version="1.0.0",
+                )
+
+                def register_core(self, ctx: PluginContext) -> None:
+                    del ctx
+                    importlib.import_module("PySide6")
+
+            had_qt = "PySide6" in sys.modules
+            prev_mod = sys.modules.pop("PySide6", None)
+            sys.path.insert(0, str(fake_site))
+            try:
+                report = verify_plugin_contract(_RuntimeQtPlugin())
+                self.assertFalse(report.passed)
+                self.assertTrue(
+                    any(i.code == "runtime_qt_import" for i in report.errors),
+                    msg=str(report.issues),
+                )
+            finally:
+                sys.path.remove(str(fake_site))
+                sys.modules.pop("PySide6", None)
+                if had_qt and prev_mod is not None:
+                    sys.modules["PySide6"] = prev_mod
+
+
+if __name__ == "__main__":
+    unittest.main()

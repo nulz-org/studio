@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
-from nulz.sdk import (
+from nulz_studio_sdk import (
     PLUGIN_API_VERSION,
     EventRecord,
     EventRule,
@@ -82,7 +82,7 @@ class StarterPresetProvider(PresetProvider):
 
 
 class StarterPlugin:
-    """Reference starter plugin built strictly on the public ``nulz.sdk`` API v1.0."""
+    """Reference starter plugin built strictly on the public ``nulz_studio_sdk`` API v1.0."""
 
     manifest = PluginManifest(
         plugin_id="example.starter",

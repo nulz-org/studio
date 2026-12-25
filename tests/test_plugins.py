@@ -416,8 +416,9 @@ class PluginHostTests(unittest.TestCase):
             self.assertNotIn("PySide6.QtWidgets", sys.modules)
 
     def test_builtin_plugin_host_defaults_and_universal_subsystems(self) -> None:
+        import nulz_studio_sdk as nulz_sdk
+
         from nulz import channels
-        from nulz import sdk as nulz_sdk
         from nulz.agent.system_prompt import BASE_SYSTEM_PROMPT, build_system_prompt
         from nulz.events import EventDetector
         from nulz.plugins import (
@@ -520,7 +521,7 @@ class PluginHostTests(unittest.TestCase):
         )
         self.assertIn("Dummy ECU context.", ep_prompt)
 
-        # Public nulz.sdk facade exports key contracts without importing PySide6.
+        # Public nulz_studio_sdk facade exports key contracts without importing PySide6.
         for export_name in (
             "PLUGIN_API_VERSION",
             "PluginManifest",
@@ -533,7 +534,9 @@ class PluginHostTests(unittest.TestCase):
             "VehicleDynoProfile",
             "verify_plugin_contract",
         ):
-            self.assertTrue(hasattr(nulz_sdk, export_name), msg=f"missing nulz.sdk.{export_name}")
+            self.assertTrue(
+                hasattr(nulz_sdk, export_name), msg=f"missing nulz_studio_sdk.{export_name}"
+            )
         self.assertNotIn("PySide6.QtWidgets", sys.modules)
 
     def test_v1_registries_per_plugin_settings_and_ui_promoted_hooks(self) -> None:

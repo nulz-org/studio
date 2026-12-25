@@ -296,7 +296,7 @@ VAL_ 384 IgnTiming 0 "TDC" ;
                 (pkg / "helper.py").write_text(f"VAL = {helper_val!r}\n", encoding="utf-8")
                 (pkg / "entry.py").write_text(
                     "from .helper import VAL\n"
-                    "from nulz.plugins import PluginManifest\n"
+                    "from nulz_studio_sdk import PluginManifest\n"
                     "class _P:\n"
                     "    manifest = PluginManifest(\n"
                     f"        plugin_id='acme.upgrade', name='Upgrade', version={version!r}\n"
@@ -322,7 +322,7 @@ VAL_ 384 IgnTiming 0 "TDC" ;
                     zf.writestr(
                         "pkg/entry.py",
                         "from .helper import VAL\n"
-                        "from nulz.plugins import PluginManifest\n"
+                        "from nulz_studio_sdk import PluginManifest\n"
                         "class _P:\n"
                         "    manifest = PluginManifest(\n"
                         f"        plugin_id='acme.upgrade', name='Upgrade', version={version!r}\n"
@@ -1025,7 +1025,7 @@ VAL_ 384 IgnTiming 0 "TDC" ;
             installed_dir, _ = install_plugin_package(ext_dir, target_dir)
             self.assertTrue(installed_dir.is_dir())
             orig_remove = __import__(
-                "nulz.plugins.sdk", fromlist=["_remove_path_entry"]
+                "nulz_studio_sdk.verify", fromlist=["_remove_path_entry"]
             )._remove_path_entry
 
             def _fail_only_alt_backup(path: Path) -> None:
@@ -1035,7 +1035,7 @@ VAL_ 384 IgnTiming 0 "TDC" ;
 
             with (
                 mock.patch(
-                    "nulz.plugins.sdk._remove_path_entry",
+                    "nulz_studio_sdk.verify._remove_path_entry",
                     side_effect=_fail_only_alt_backup,
                 ),
                 self.assertRaises(PermissionError),
@@ -1178,7 +1178,7 @@ VAL_ 384 IgnTiming 0 "TDC" ;
                 encoding="utf-8",
             )
             (dir_pl / "entry.py").write_text(
-                "from nulz.sdk import PluginManifest\n"
+                "from nulz_studio_sdk import PluginManifest\n"
                 "class _P:\n"
                 "    manifest = PluginManifest(\n"
                 "        plugin_id='acme.pack', name='Acme Pack', version='1.0.0'\n"
@@ -1213,7 +1213,7 @@ VAL_ 384 IgnTiming 0 "TDC" ;
                 encoding="utf-8",
             )
             (bad_pl / "entry.py").write_text(
-                "from nulz.sdk import PluginManifest\n"
+                "from nulz_studio_sdk import PluginManifest\n"
                 "class _P:\n"
                 "    manifest = PluginManifest(\n"
                 "        plugin_id='acme.escape', name='Acme Escape', version='1.0.0'\n"
@@ -1239,7 +1239,7 @@ VAL_ 384 IgnTiming 0 "TDC" ;
                 )
                 zf.writestr(
                     "entry.py",
-                    "from nulz.sdk import PluginManifest\n"
+                    "from nulz_studio_sdk import PluginManifest\n"
                     "class _P:\n"
                     "    manifest = PluginManifest(\n"
                     "        plugin_id='acme.zip', name='Acme Zip', version='1.0.0'\n"
@@ -1274,7 +1274,7 @@ VAL_ 384 IgnTiming 0 "TDC" ;
             )
             (exp_pl / "entry.py").write_text(
                 "from pathlib import Path\n"
-                "from nulz.sdk import PluginManifest\n"
+                "from nulz_studio_sdk import PluginManifest\n"
                 "class _P:\n"
                 "    manifest = PluginManifest(\n"
                 "        plugin_id='acme.explicit',\n"

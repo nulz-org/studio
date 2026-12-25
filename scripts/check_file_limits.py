@@ -82,6 +82,8 @@ def is_test_file(rel_path: Path) -> bool:
     parts = rel_path.parts
     if parts and parts[0] in _TEST_TOP_DIRS:
         return True
+    if len(parts) >= 3 and parts[0] == "packages" and parts[2] == "tests":
+        return True
     return len(parts) == 1 and (rel_path.name.startswith("test_") or rel_path.name == "conftest.py")
 
 

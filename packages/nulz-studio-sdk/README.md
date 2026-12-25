@@ -1,0 +1,58 @@
+# nulz-studio-sdk
+
+Standalone, toolkit-free Plugin API v1.0 SDK for building, type-checking, and verifying external **nulz studio** plugins without installing `nulz studio` or PySide6.
+
+## Installation
+
+Add `nulz-studio-sdk` as a development dependency in your plugin repository:
+
+```bash
+uv add --dev nulz-studio-sdk
+```
+
+Or with pip:
+
+```bash
+pip install nulz-studio-sdk
+```
+
+## Quick Start
+
+```python
+from nulz_studio_sdk import (
+    PLUGIN_API_VERSION,
+    PluginContext,
+    PluginManifest,
+    verify_plugin_contract,
+)
+
+
+class MyPlugin:
+    manifest = PluginManifest(
+        plugin_id="acme.my_ecu",
+        name="Acme ECU Support",
+        version="1.0.0",
+        api_version=PLUGIN_API_VERSION,
+    )
+
+    def register_core(self, ctx: PluginContext) -> None: ...
+
+
+report = verify_plugin_contract(MyPlugin())
+assert report.passed, report.issues
+```
+
+## What Is Included
+
+- **Plugin API v1.0 contracts & registries**: `PluginManifest`, `PluginContext`, `UiPluginContext`, `PluginHost`, `WorkbenchPlugin`, and all core/UI extension registries.
+- **Transport, ISO-TP, and UDS base**: `TransportProvider`, `TransportConnection`, `IsoTpChannel`, `IsoTpRequestClient`, `IsoTpError`, `IsoTpTimeoutError`, `UdsSession`, `UdsProtocol`, `UdsDidSpec`.
+- **Flashing, ROM & Live Tuning contracts**: `FlashProvider`, `FlashCapabilities`, `FlashResult`, `ChecksumProvider`, `ChecksumReport`, `RomSupersession`, `LiveTuningManagerProtocol`, `LiveTuningStatus`, `Transaction`, `RomSession`, `TableDef`.
+- **Workspace & MCP extension contracts**: `Workspace`, `TabSpec`, `WidgetSpec`, `SessionPreset`, `McpExtensionProvider`, `McpProtocolHandler`, `ToolRegistry`, `ToolSpec`, `McpToolError`, `ValidationError`.
+- **Declarative telemetry re-exports**: all public contracts from `nulz-telemetry`.
+- **Contract verification**: `verify_plugin_contract()`, `inspect_plugin_package()`, `install_plugin_package()`, `uninstall_plugin_package()`.
+
+## Requirements
+
+- Python >= 3.11
+- `nulz-telemetry>=0.1.2,<1`
+- Zero GUI toolkit dependencies (strictly PySide6-free).

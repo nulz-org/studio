@@ -9,13 +9,17 @@ import struct
 import subprocess
 import sys
 import tempfile
+import tomllib
 from importlib import metadata
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+SDK_PACKAGE_DIR = ROOT / "packages/nulz-studio-sdk"
+SDK_SRC_DIR = SDK_PACKAGE_DIR / "src"
+for _path in (str(SDK_SRC_DIR), str(ROOT)):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
 
 from nulz import PRODUCT_NAME, PRODUCT_SLUG, __version__  # noqa: E402
 from nulz._package_windows_validate import (  # noqa: E402
@@ -30,6 +34,7 @@ from nulz._package_windows_validate import (  # noqa: E402
     validate_ico_file,
     validate_qt_plugins,
 )
+from nulz._pe import J2534_BRIDGE_EXE_NAME, read_pe_bitness  # noqa: E402
 from nulz.package_locks import (  # noqa: E402
     TARGET_BY_NAME,
     bootstrap_text,
@@ -39,8 +44,6 @@ from nulz.package_locks import (  # noqa: E402
     python_version,
     requirement_pin,
 )
-from nulz.transport.j2534 import J2534_BRIDGE_EXE_NAME, read_pe_bitness  # noqa: E402
-from nulz.transport.j2534_bridge.build import build_bridge_x86  # noqa: E402
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -188,6 +191,7 @@ hiddenimports = [
     "libusb_package",
     "nulz_gsusb",
     "nulz_sm2",
+    "nulz_studio_sdk",
     "nulz_telemetry",
     "serial",
     "sqlite3",
@@ -197,11 +201,11 @@ hiddenimports = [
     *collect_submodules("libusb_package", filter=lambda name: "__pyinstaller" not in name),
     *collect_submodules("nulz_gsusb"),
     *collect_submodules("nulz_sm2"),
+    *collect_submodules("nulz_studio_sdk"),
     *collect_submodules("serial"),
     *collect_submodules("nulz.mcp"),
     *collect_submodules("nulz.agent"),
     *collect_submodules("nulz.qt_ui.agent"),
-    "nulz.sdk",
     *collect_submodules("nulz_telemetry"),
     *collect_submodules("nulz.telemetry"),
     *collect_submodules("nulz.protocols"),
@@ -222,7 +226,7 @@ datas = {datas!r} + collect_data_files("tzdata")
 
 a = Analysis(
     [{str(ENTRY_POINT)!r}],
-    pathex=[{str(ROOT)!r}],
+    pathex=[{str(ROOT)!r}, {str(SDK_SRC_DIR)!r}],
     binaries=binaries,
     datas=datas,
     hiddenimports=hiddenimports,
@@ -348,8 +352,17 @@ def pyinstaller_arguments(dist_path: Path, work_path: Path, spec_file: Path) -> 
     ]
 
 
+def sdk_expected_version() -> str:
+    """Read the expected local workspace ``nulz-studio-sdk`` version."""
+    data = tomllib.loads((SDK_PACKAGE_DIR / "pyproject.toml").read_text(encoding="utf-8"))
+    version = str(data.get("project", {}).get("version", "")).strip()
+    if not version:
+        raise ValueError("packages/nulz-studio-sdk/pyproject.toml is missing [project].version")
+    return version
+
+
 def install_commands(interpreter: Path, bootstrap: Path) -> list[tuple[str, ...]]:
-    """Return the uv commands that install the Windows build lock into an environment."""
+    """Return the uv commands that install the Windows build lock and local SDK."""
     common = (
         "uv",
         "pip",
@@ -374,6 +387,17 @@ def install_commands(interpreter: Path, bootstrap: Path) -> list[tuple[str, ...]
             "-r",
             str(ROOT / LOCK_TARGET.lock),
         ),
+        (
+            "uv",
+            "pip",
+            "install",
+            "--no-config",
+            "--python",
+            str(interpreter),
+            "--no-deps",
+            "--no-build-isolation",
+            str(SDK_PACKAGE_DIR),
+        ),
     ]
 
 
@@ -395,10 +419,11 @@ def prepare_environment(path: Path) -> Path:
 
 
 def environment_differences(installed: dict[str, str], lock_text: str) -> list[str]:
-    """Describe how installed distributions differ from the lock entries."""
+    """Describe how installed distributions differ from the lock entries and local SDK."""
     locked = {
         name: expected_installed_version(entry) for name, entry in parse_lock(lock_text).items()
     }
+    locked["nulz-studio-sdk"] = sdk_expected_version()
     differences = []
     for name in sorted(set(locked) | set(installed)):
         if name not in installed:
@@ -556,6 +581,8 @@ def build_installer(
         ico_path = icon_dir / f"{PRODUCT_SLUG}.ico"
         validate_ico_file(ico_path)
         effective_ico = ico_path
+        from nulz.transport.j2534_bridge.build import build_bridge_x86  # noqa: PLC0415
+
         bridge_exe = build_bridge_x86(staging / "j2534_bridge" / J2534_BRIDGE_EXE_NAME)
         version_file = staging / "_version.txt"
         version_file.write_text(f"{__version__}\n", encoding="utf-8")

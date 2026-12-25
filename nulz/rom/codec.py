@@ -8,15 +8,20 @@ import os
 import stat
 import struct
 import tempfile
-from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
 
+from nulz_studio_sdk.rom import (
+    ByteChange,
+    Transaction,  # noqa: F401
+    TransactionListener,  # noqa: F401
+)
+
 from nulz.rom.scaling import STORAGE_WIDTHS, ScalingDef, parse_hex_bytes
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Callable, Iterable
 
     from nulz.rom.models import RomDefinition, RomDefinitionPack, TableDef
 
@@ -134,27 +139,6 @@ def _eval_eng_safe(fn: Callable[[float], float], raw_val: float) -> float:
         return float(fn(float(raw_val)))
     except (ZeroDivisionError, ValueError, OverflowError):
         return math.nan
-
-
-@dataclass(frozen=True)
-class ByteChange:
-    """One contiguous byte-range change recorded in a transaction."""
-
-    offset: int
-    before: bytes
-    after: bytes
-
-
-@dataclass(frozen=True)
-class Transaction:
-    """One atomic user edit affecting one or more byte ranges."""
-
-    label: str
-    table_id: str | None
-    changes: tuple[ByteChange, ...]
-
-
-TransactionListener = Callable[[Transaction, str], None]
 
 
 @dataclass(frozen=True)

@@ -5,7 +5,7 @@ from __future__ import annotations
 import struct
 from pathlib import Path
 
-from nulz.transport.j2534 import J2534_BRIDGE_EXE_NAME, read_pe_bitness
+from nulz._pe import J2534_BRIDGE_EXE_NAME, read_pe_bitness
 
 ALLOWED_QT_PLUGINS = frozenset(
     {

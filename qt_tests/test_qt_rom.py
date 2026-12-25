@@ -604,7 +604,7 @@ def test_rom_plugin_autoloads_plugin_bundled_defs_and_respects_user_clear(
             encoding="utf-8",
         )
         (target_dir / "entry.py").write_text(
-            "from nulz.sdk import PluginManifest\n"
+            "from nulz_studio_sdk import PluginManifest\n"
             "class _P:\n"
             "    manifest = PluginManifest(\n"
             "        plugin_id='acme.bundled', name='Acme Bundled', version='1.0.0'\n"

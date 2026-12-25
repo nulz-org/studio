@@ -12,13 +12,20 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING
+
+from nulz_studio_sdk.mcp import (
+    ActivityListener,  # noqa: TC002
+    ToolActivity,  # noqa: F401
+)
 
 from nulz import PRODUCT_NAME, PRODUCT_SLUG
 from nulz import settings as dashboard_settings
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping
 
 AUTH_FILE_NAME = "mcp-auth.json"
 RUNTIME_FILE_NAME = "mcp-runtime.json"
@@ -170,21 +177,6 @@ def read_discovered_connection(
     except (OSError, ValueError, AttributeError):
         pass
     return url, token
-
-
-@dataclass(frozen=True)
-class ToolActivity:
-    """Structured tool invocation event emitted for embedded chat activity logs."""
-
-    tool: str
-    text: str
-    status: Literal["ok", "error"]
-    duration_ms: float
-    input_json: str | None = None
-    output_json: str | None = None
-
-
-ActivityListener = Callable[[ToolActivity], None]
 
 
 @dataclass(frozen=True)

@@ -79,7 +79,7 @@ def _build_valid_plugin_zip_bytes(
         if break_contract:
             zf.writestr(
                 "demo_mod.py",
-                "from nulz.sdk import PluginManifest\n"
+                "from nulz_studio_sdk import PluginManifest\n"
                 "class DemoPlugin:\n"
                 f"    manifest = PluginManifest(\n"
                 f"        plugin_id={plugin_id!r}, name={name!r}, version={version!r}\n"
@@ -93,7 +93,7 @@ def _build_valid_plugin_zip_bytes(
         else:
             zf.writestr(
                 "demo_mod.py",
-                "from nulz.sdk import AxisBindingRule, PluginManifest\n"
+                "from nulz_studio_sdk import AxisBindingRule, PluginManifest\n"
                 "class DemoPlugin:\n"
                 f"    manifest = PluginManifest(\n"
                 f"        plugin_id={plugin_id!r},\n"

@@ -33,6 +33,16 @@ jobs:
         run: make check
       - name: Verify hash-locked requirements
         run: uv run --no-project python nulz/package_locks.py --check
+      - name: Build and smoke-import standalone nulz-studio-sdk distributions
+        run: |
+          rm -rf tmp/dist-sdk
+          uv build --package nulz-studio-sdk --out-dir tmp/dist-sdk
+          whl=(tmp/dist-sdk/*.whl)
+          sdist=(tmp/dist-sdk/*.tar.gz)
+          expected=$(uv run --no-project python -c 'import tomllib, pathlib; print(tomllib.loads(pathlib.Path("packages/nulz-studio-sdk/pyproject.toml").read_text(encoding="utf-8"))["project"]["version"])')
+          smoke_code="import sys, nulz_studio_sdk as sdk; assert 'nulz' not in sys.modules; assert sdk.__version__ == '${expected}', f'{sdk.__version__} != ${expected}'; assert sdk.PLUGIN_API_VERSION == '1.0'"
+          uv run --isolated --no-project --python 3.11 --with "${whl[0]}" python -c "${smoke_code}"
+          uv run --isolated --no-project --python 3.11 --with "${sdist[0]}" python -c "${smoke_code}"
 
   tests-unit:
     name: Toolkit-free unit tests
@@ -52,7 +62,7 @@ jobs:
       - name: Run unit tests
         env:
           PYTEST_ADDOPTS: -rs --durations=15 --durations-min=2.0
-        run: uv run --frozen pytest -q -n auto tests
+        run: uv run --frozen pytest -q -n auto tests packages/nulz-studio-sdk/tests
 
   tests-qt:
     name: Qt typecheck, offscreen tests, and smoke check
@@ -80,6 +90,8 @@ jobs:
           uv pip install --no-config --python tmp/qt-test-env/bin/python \
             --require-hashes --no-deps --only-binary :all: \
             -r nulz/requirements-qt-test-linux.lock
+          uv pip install --no-config --python tmp/qt-test-env/bin/python \
+            --no-deps ./packages/nulz-studio-sdk
           uv pip install --no-config --python tmp/qt-test-env/bin/python "pytest>=8.3,<9"
       - name: Typecheck Qt UI and Qt tests against locked PySide6 stubs
         run: |

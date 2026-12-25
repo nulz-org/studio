@@ -15,9 +15,10 @@ import json
 import math
 import os
 import tempfile
-from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
+
+from nulz_studio_sdk.records import EventRecord, marker_key
 
 from nulz._events_timeseries import (
     DEFAULT_HISTORY_MAX_SAMPLES,
@@ -69,31 +70,6 @@ __all__ = [
     "save_sidecar",
     "sidecar_path",
 ]
-
-
-@dataclass(frozen=True, slots=True)
-class EventRecord:
-    """One timestamped event or manual marker on a recording timeline."""
-
-    time: float
-    kind: str
-    label: str
-    source: str = "auto"
-    original_label: str | None = None
-
-    @property
-    def is_manual(self) -> bool:
-        return self.kind == "Manual"
-
-    @property
-    def rename_key(self) -> str:
-        base = self.original_label if self.original_label is not None else self.label
-        return marker_key(self.time, base)
-
-
-def marker_key(time_s: float, label: str) -> str:
-    """Deterministic key identifying an MLG or sidecar marker for renames."""
-    return f"{round(float(time_s), 3):.3f}:{label}"
 
 
 def sidecar_path(recording_path: Path) -> Path:

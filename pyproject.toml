@@ -6,6 +6,7 @@ readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.11,<3.12"
 dependencies = [
+  "nulz-studio-sdk",
   "nulz-telemetry>=0.1.2,<1",
 ]
 
@@ -40,6 +41,12 @@ build-backend = "setuptools.build_meta"
 [tool.uv]
 default-groups = ["dev"]
 
+[tool.uv.workspace]
+members = ["packages/nulz-studio-sdk"]
+
+[tool.uv.sources]
+nulz-studio-sdk = { workspace = true }
+
 [tool.setuptools.packages.find]
 include = ["nulz*"]
 
@@ -48,7 +55,7 @@ include = ["nulz*"]
 "nulz.plugins" = ["plugin-catalog.json", "SDK.md", "starter_template/**/*"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", "packages/nulz-studio-sdk/tests"]
 addopts = ["-q"]
 markers = [
   "slow: slow integration tests",
@@ -130,6 +137,33 @@ ignore = [
   "SLF001",
   "T201",
 ]
+"packages/nulz-studio-sdk/tests/**/*.py" = [
+  "ANN",
+  "ARG",
+  "C901",
+  "E402",
+  "FBT001",
+  "FBT002",
+  "FBT003",
+  "N802",
+  "PLC0415",
+  "PLR0912",
+  "PLR0913",
+  "PLR0915",
+  "PLR0917",
+  "PT006",
+  "PT007",
+  "PT009",
+  "PT011",
+  "PT018",
+  "PT027",
+  "RUF043",
+  "S101",
+  "S603",
+  "S607",
+  "SLF001",
+  "T201",
+]
 "qt_tests/**/*.py" = [
   "ANN",
   "ARG",
@@ -167,7 +201,7 @@ ignore = [
 python-version = "3.11"
 
 [tool.ty.src]
-include = ["nulz", "tests", "qt_tests", "scripts"]
+include = ["nulz", "packages/nulz-studio-sdk/src", "packages/nulz-studio-sdk/tests", "tests", "qt_tests", "scripts"]
 exclude = ["scripts/vulture_whitelist.py"]
 
 [tool.ty.rules]
@@ -179,11 +213,12 @@ missing-override-decorator = "ignore"
 error-on-warning = true
 
 [tool.deptry]
-known_first_party = ["nulz", "scripts", "tests", "qt_tests"]
+known_first_party = ["nulz", "nulz_studio_sdk", "scripts", "tests", "qt_tests"]
 extend_exclude = [
   "tmp",
   "dist",
   "build",
+  "packages[\\\\/]nulz-studio-sdk",
   "qt_tests",
   "scripts[\\\\/]vulture_whitelist\\.py",
 ]
@@ -197,5 +232,5 @@ DEP003 = ["usb"]
 DEP004 = ["nulz_gsusb", "nulz_sm2"]
 
 [tool.vulture]
-paths = ["nulz", "scripts"]
+paths = ["nulz", "packages/nulz-studio-sdk/src", "scripts"]
 min_confidence = 80

@@ -160,7 +160,8 @@ def _run_smoke_test(
     # Verify dynamically so frozen PyInstaller bundles fail smoke test
     # if plugin-facing SDK modules are omitted from hiddenimports.
     for mod_name in (
-        "nulz.sdk",
+        "nulz_studio_sdk",
+        "nulz_telemetry",
         "nulz.telemetry",
         "nulz.protocols.uds",
         "nulz.transport.isotp",

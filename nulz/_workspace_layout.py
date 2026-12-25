@@ -2,19 +2,21 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
+
+from nulz_studio_sdk.workspace import (
+    GRID_COLS,
+    GRID_MAX_COLS,
+    GRID_MAX_ROWS,
+    MIN_LOAD_WIDGET_H,  # noqa: F401
+    MIN_WIDGET_H,  # noqa: F401
+    GridRect,
+)
 
 from nulz.extensions import WidgetRegistry, default_widget_registry
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
-
-GRID_COLS = 28
-GRID_MAX_COLS = 112
-GRID_MAX_ROWS = 1000
-MIN_WIDGET_H = 3
-MIN_LOAD_WIDGET_H = 2
 
 
 class _HasWidgetLayout(Protocol):
@@ -43,47 +45,6 @@ class _HasHorizontalBounds(Protocol):
 
     @property
     def w(self) -> int: ...
-
-
-@dataclass(frozen=True)
-class GridRect:
-    """Axis-aligned rectangle in workbench grid cells."""
-
-    x: int
-    y: int
-    w: int
-    h: int
-
-    @property
-    def right(self) -> int:
-        return self.x + self.w
-
-    @property
-    def bottom(self) -> int:
-        return self.y + self.h
-
-    def overlaps(self, other: GridRect) -> bool:
-        return (
-            self.x < other.x + other.w
-            and other.x < self.x + self.w
-            and self.y < other.y + other.h
-            and other.y < self.y + self.h
-        )
-
-    def in_bounds(
-        self,
-        *,
-        max_cols: int = GRID_MAX_COLS,
-        max_rows: int = GRID_MAX_ROWS,
-    ) -> bool:
-        return (
-            self.x >= 0
-            and self.y >= 0
-            and self.w >= 1
-            and self.h >= 1
-            and self.x + self.w <= max_cols
-            and self.y + self.h <= max_rows
-        )
 
 
 def grid_cols_for(

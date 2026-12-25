@@ -6,12 +6,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from nulz_studio_sdk import PLUGIN_API_VERSION, DemoSourceMode, PluginContext, PluginManifest
+
 from nulz import cli
 from nulz.model import FrameRecord
 from nulz.plugins import PluginHost
 from nulz.qt_ui.dialogs import ProtocolInfoDialog, SettingsDialog
 from nulz.qt_ui.shell import DashboardMainWindow
-from nulz.sdk import PLUGIN_API_VERSION, DemoSourceMode, PluginContext, PluginManifest
 from qt_tests._qt_workbench_helpers import ensure_qt_app, make_plan
 
 

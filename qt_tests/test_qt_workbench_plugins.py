@@ -210,9 +210,7 @@ class QtWorkbenchPluginManagerTest(unittest.TestCase):
                             encoding="utf-8",
                         )
                         (dest / "mod.py").write_text(
-                            "from PySide6.QtWidgets import QLabel\n"
-                            "from nulz.extensions import StatusPillSpec\n"
-                            "from nulz.plugins.api import PluginManifest\n"
+                            "from nulz_studio_sdk import PluginManifest, StatusPillSpec\n"
                             f"VER = {ver!r}\n"
                             "class _P:\n"
                             "    manifest = PluginManifest(\n"
@@ -221,6 +219,7 @@ class QtWorkbenchPluginManagerTest(unittest.TestCase):
                             "    )\n"
                             "    def register_core(self, ctx): pass\n"
                             "    def register_ui(self, ctx):\n"
+                            "        from PySide6.QtWidgets import QLabel\n"
                             "        ctx.register_status_pill(StatusPillSpec(\n"
                             "            pill_id='acme.catalog_demo.pill', label='Catalog',\n"
                             "            factory=lambda w, v=VER: QLabel(f'cat-{v}', w),\n"
@@ -435,17 +434,11 @@ class QtWorkbenchPluginManagerTest(unittest.TestCase):
                     encoding="utf-8",
                 )
                 (src_dir / "mod.py").write_text(
-                    "from PySide6.QtWidgets import QLabel\n"
-                    "from nulz.extensions import (\n"
-                    "    MenuContribution, MenuItemSpec, StatusPillSpec, WidgetTypeSpec,\n"
+                    "from nulz_studio_sdk import (\n"
+                    "    MenuContribution, MenuItemSpec, PluginManifest, StatusPillSpec,\n"
+                    "    WidgetTypeSpec,\n"
                     ")\n"
-                    "from nulz.plugins.api import PluginManifest\n"
-                    "from nulz.qt_ui.card_base import WidgetCardBase\n"
                     f"VER = {ver!r}\n"
-                    "class _Card(WidgetCardBase):\n"
-                    "    def __init__(self, spec, parent=None):\n"
-                    "        super().__init__(spec, parent)\n"
-                    "        self.plugin_ver = VER\n"
                     "class _Plugin:\n"
                     "    manifest = PluginManifest(\n"
                     "        plugin_id='acme.live', name='Live', version=VER,\n"
@@ -453,6 +446,12 @@ class QtWorkbenchPluginManagerTest(unittest.TestCase):
                     "    )\n"
                     "    def register_core(self, ctx): pass\n"
                     "    def register_ui(self, ctx):\n"
+                    "        from PySide6.QtWidgets import QLabel\n"
+                    "        from nulz.qt_ui.card_base import WidgetCardBase\n"
+                    "        class _Card(WidgetCardBase):\n"
+                    "            def __init__(self, spec, parent=None):\n"
+                    "                super().__init__(spec, parent)\n"
+                    "                self.plugin_ver = VER\n"
                     "        win = ctx.window\n"
                     "        ctx.register_status_pill(StatusPillSpec(\n"
                     "            pill_id='acme.live.pill', label='Live',\n"
@@ -582,7 +581,7 @@ class QtWorkbenchPluginManagerTest(unittest.TestCase):
                 encoding="utf-8",
             )
             (ext_dir / "mod.py").write_text(
-                "from nulz.plugins.api import PluginManifest\n"
+                "from nulz_studio_sdk import PluginManifest\n"
                 "class _P:\n"
                 "    manifest = PluginManifest(\n"
                 "        plugin_id='acme.catalog_demo', name='Acme Catalog Demo', version='1.0.0'\n"
