@@ -6,7 +6,7 @@ QT_ENV_STAMP := $(QT_ENV)/.nulz-qt-env.stamp
 MACOS_BUILD_ENV ?= tmp/macos-build
 WINDOWS_BUILD_ENV ?= tmp/windows-build
 
-.PHONY: help check static-check hygiene lint format-check typecheck typecheck-qt check-deps check-deadcode check-file-limits check-shell check-workflows check-toml hooks-install test test-qt locks-check locks-write package-macos package-windows _qt-env
+.PHONY: help check static-check hygiene lint format-check typecheck typecheck-qt check-deps check-deadcode check-file-limits check-shell check-workflows check-toml hooks-install test test-qt locks-check locks-write package-macos package-windows release-complete-macos _qt-env
 
 help:
 	@echo "nulz workbench targets:"
@@ -30,6 +30,7 @@ help:
 	@echo "  make locks-write        Regenerate all nulz/requirements-*.lock files via uv"
 	@echo "  make package-macos      Build and verify the macOS arm64 .app archive"
 	@echo "  make package-windows    Build and verify the Windows x64 Inno Setup installer"
+	@echo "  make release-complete-macos  Build macOS archive and publish local-draft release (TAG=vX.Y.Z)"
 
 hygiene:
 	$(UV_RUN) python scripts/check_hygiene.py
@@ -143,3 +144,13 @@ package-windows:
 	$(UV) run --no-project python nulz/package_windows.py --prepare-environment "$(WINDOWS_BUILD_ENV)"; \
 	installer="$$("$(WINDOWS_BUILD_ENV)/Scripts/python.exe" -c 'from nulz import PRODUCT_SLUG, __version__; print(f"{PRODUCT_SLUG}-v{__version__}-windows-x64-setup.exe")')"; \
 	"$(WINDOWS_BUILD_ENV)/Scripts/python.exe" nulz/package_windows.py --force --output "tmp/$$installer"
+
+release-complete-macos:
+	@set -euo pipefail; \
+	if [[ -z "$${TAG:-}" ]]; then \
+		echo "Usage: make release-complete-macos TAG=vX.Y.Z" >&2; \
+		exit 2; \
+	fi; \
+	$(UV) run --no-project python scripts/release_complete_macos.py \
+		--tag "$${TAG}" \
+		--build-env "$(MACOS_BUILD_ENV)"

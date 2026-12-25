@@ -273,7 +273,8 @@ class ReleaseVersionScriptTest(unittest.TestCase):
             "assert importlib.util.find_spec('nulz_telemetry') is None, "
             "'site-packages unexpectedly visible under -I -S'; "
             "import nulz, nulz.version, nulz.package_locks, nulz.package_macos, "
-            "nulz.package_windows, scripts.release_version, scripts.release_notes; "
+            "nulz.package_windows, scripts._release_github, scripts.release_version, "
+            "scripts.release_notes, scripts.release_complete_macos; "
             "assert nulz.PRODUCT_SLUG and nulz.PRODUCT_NAME"
         )
         import_check = subprocess.run(
