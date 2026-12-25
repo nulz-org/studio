@@ -18,6 +18,7 @@ from nulz.flashing.helpers import (
     provider_capabilities,
 )
 from nulz.flashing.supersession import (
+    check_expected_ecu_rom_id,
     evaluate_missing_ecu_rom_id_checks,
     evaluate_missing_rom_definition_checks,
     evaluate_rom_id_mismatch_checks,
@@ -251,6 +252,15 @@ def _check_identity_and_size(  # noqa: PLR0913
                 ),
             )
         )
+        if (not is_recovery) and ident.in_bootloader:
+            checks.append(
+                FlashPreflightCheck(
+                    code="ecu_mode",
+                    passed=False,
+                    blocking=True,
+                    detail="ECU is in bootloader mode; use Recover ECU instead of normal write.",
+                )
+            )
     else:
         checks.append(
             FlashPreflightCheck(
@@ -292,28 +302,19 @@ def _check_identity_and_size(  # noqa: PLR0913
     return ident, checks
 
 
-def _check_rom_id_and_supersession(  # noqa: PLR0913
+def _evaluate_rom_id_against_definition(  # noqa: PLR0913
     img: bytes,
     rom_definition: RomDefinition | None,
     ident: FlashEcuIdentity | None,
     *,
+    image_rom_id: str,
+    def_matches_image: bool,
+    ecu_rom_id: str,
     caps: FlashCapabilities,
     eff_policy: FlashPolicy,
-    is_recovery: bool,
     supersessions: Mapping[str, RomSupersession] | None,
     write_mode: FlashWriteMode,
 ) -> tuple[str, RomSupersession | None, bool, list[FlashPreflightCheck]]:
-    image_rom_id = ""
-    def_matches_image = False
-    if rom_definition is not None and img:
-        def_matches_image = bool(rom_definition.match_image(img))
-        embedded = _extract_embedded_rom_id(img, rom_definition)
-        image_rom_id = (embedded or rom_definition.rom_id.xmlid) if def_matches_image else embedded
-
-    # Recovery (bootloader restore) never requires a matching ROM ID or supersession entry.
-    if is_recovery or not (eff_policy.require_rom_id_match or eff_policy.allow_rom_id_mismatch):
-        return image_rom_id, None, False, []
-
     if rom_definition is None:
         return evaluate_missing_rom_definition_checks(
             image_rom_id, ident, eff_policy=eff_policy, write_mode=write_mode
@@ -343,7 +344,6 @@ def _check_rom_id_and_supersession(  # noqa: PLR0913
             ],
         )
 
-    ecu_rom_id = (ident.rom_id or ident.ecu_id) if ident is not None else ""
     target_label = image_rom_id or rom_definition.rom_id.xmlid
     if not ecu_rom_id:
         return evaluate_missing_ecu_rom_id_checks(
@@ -393,6 +393,56 @@ def _check_rom_id_and_supersession(  # noqa: PLR0913
         write_mode=write_mode,
     )
     return image_rom_id, matched_sup, True, mismatch_checks
+
+
+def _check_rom_id_and_supersession(  # noqa: PLR0913
+    img: bytes,
+    rom_definition: RomDefinition | None,
+    ident: FlashEcuIdentity | None,
+    *,
+    caps: FlashCapabilities,
+    eff_policy: FlashPolicy,
+    is_recovery: bool,
+    supersessions: Mapping[str, RomSupersession] | None,
+    write_mode: FlashWriteMode,
+) -> tuple[str, RomSupersession | None, bool, list[FlashPreflightCheck]]:
+    image_rom_id = ""
+    def_matches_image = False
+    if rom_definition is not None and img:
+        def_matches_image = bool(rom_definition.match_image(img))
+        embedded = _extract_embedded_rom_id(img, rom_definition)
+        image_rom_id = (embedded or rom_definition.rom_id.xmlid) if def_matches_image else embedded
+
+    expected_ecu_id = eff_policy.expected_ecu_rom_id.strip()
+    # Recovery (bootloader restore) never requires a matching ROM ID or supersession entry.
+    if is_recovery or not (
+        eff_policy.require_rom_id_match or eff_policy.allow_rom_id_mismatch or expected_ecu_id
+    ):
+        return image_rom_id, None, False, []
+
+    ecu_rom_id = (ident.rom_id or ident.ecu_id) if ident is not None else ""
+    toctou_fail = check_expected_ecu_rom_id(
+        ecu_rom_id,
+        expected_ecu_id,
+        part_prefixes=caps.ecu_part_prefixes,
+    )
+    if toctou_fail is not None:
+        return image_rom_id, None, bool(ecu_rom_id), [toctou_fail]
+    if not (eff_policy.require_rom_id_match or eff_policy.allow_rom_id_mismatch):
+        return image_rom_id, None, False, []
+
+    return _evaluate_rom_id_against_definition(
+        img,
+        rom_definition,
+        ident,
+        image_rom_id=image_rom_id,
+        def_matches_image=def_matches_image,
+        ecu_rom_id=ecu_rom_id,
+        caps=caps,
+        eff_policy=eff_policy,
+        supersessions=supersessions,
+        write_mode=write_mode,
+    )
 
 
 def _check_backup_dir_option(backup_dir: object) -> FlashPreflightCheck:

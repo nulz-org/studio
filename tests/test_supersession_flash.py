@@ -186,7 +186,7 @@ class FlashCrossFlashStateMachineTests(unittest.TestCase):
             dry_run=False,
             allow_rom_id_mismatch=True,
             require_readback_backup=False,
-            verify_after_write=False,
+            verify_after_write=True,
         )
 
         # 1. Block / Cal-Only mode is rejected on ROM ID mismatch.
@@ -247,10 +247,160 @@ class FlashCrossFlashStateMachineTests(unittest.TestCase):
         self.assertEqual(sim.read_calls, 0)
         self.assertEqual(sim.write_rom_calls, 1)
         self.assertEqual(sim.write_blocks_direct_calls, 0)
-        self.assertTrue(sim.last_allow_rom_id_mismatch)
         self.assertIsNone(outcome.backup_path)
-        self.assertEqual(sim.rom_bytes, self.v3_img)
+        self.assertEqual(sim.rom_bytes[:0x1000], bytes(different_bl_v2[:0x1000]))
+        self.assertEqual(sim.rom_bytes[0x1000:], self.v3_img[0x1000:])
         self.assertEqual(outcome.sha256, v3_sha)
+
+    def test_subsequent_cal_write_after_cross_flash_with_protected_prefix(self) -> None:
+        # After cross-flashing V2 -> V3 on a protected-prefix ECU, ECU reports ECU_V3 while
+        # retaining the V2 protected prefix. A subsequent calibration edit on V3 must succeed
+        # in block mode with allow_rom_id_mismatch=False and verify_after_write=True.
+        sim = self._sim(ecu_id="ECU_V2", rom_id="ECU_V2", part_prefixes=())
+        v3_sha = hashlib.sha256(self.v3_img).hexdigest()
+        pol_cross = FlashPolicy(
+            read_only=False,
+            dry_run=False,
+            allow_rom_id_mismatch=True,
+            require_readback_backup=False,
+            verify_after_write=True,
+        )
+        first = self.fsm.write_rom(
+            sim,
+            None,
+            self.v3_img,
+            rom_definition=self.v3_def,
+            policy=pol_cross,
+            confirmed=True,
+            confirm_token=expected_confirmation_token("ECU_V2", v3_sha),
+            mode="full",
+            supersessions=self.supersessions,
+        )
+        self.assertTrue(first.ok, first.error)
+        self.assertEqual(sim.rom_bytes[:0x1000], self.v2_img[:0x1000])
+        self.assertEqual(sim.rom_bytes[0x1000:], self.v3_img[0x1000:])
+
+        # ECU now boots V3 and reports ECU_V3; write a calibration edit in block mode.
+        sim.ecu_id = "ECU_V3"
+        sim.rom_id = "ECU_V3"
+        tuned_v3_buf = bytearray(self.v3_img)
+        tuned_v3_buf[0x2200] ^= 0x33
+        tuned_v3 = recalculate_checksums(bytes(tuned_v3_buf), self.v3_layout)
+        tuned_sha = hashlib.sha256(tuned_v3).hexdigest()
+        pol_cal = FlashPolicy(
+            read_only=False,
+            dry_run=False,
+            allow_rom_id_mismatch=False,
+            require_readback_backup=False,
+            verify_after_write=True,
+        )
+        second = self.fsm.write_rom(
+            sim,
+            None,
+            tuned_v3,
+            rom_definition=self.v3_def,
+            policy=pol_cal,
+            confirmed=True,
+            confirm_token=expected_confirmation_token("ECU_V3", tuned_sha),
+            mode="block",
+        )
+        self.assertTrue(second.ok, second.error)
+        self.assertEqual(sim.write_blocks_direct_calls, 1)
+        self.assertEqual(sim.rom_bytes[:0x1000], self.v2_img[:0x1000])
+        self.assertEqual(sim.rom_bytes[0x1000:], tuned_v3[0x1000:])
+
+    def test_expected_ecu_rom_id_blocks_toctou_swap(self) -> None:
+        sim = self._sim(ecu_id="PART-ECU_V2", rom_id="PART-ECU_V2", part_prefixes=("PART-",))
+        v3_sha = hashlib.sha256(self.v3_img).hexdigest()
+
+        # Matching expected_ecu_rom_id (even without part prefix) allows cross-flash.
+        pol_ok = FlashPolicy(
+            read_only=False,
+            dry_run=True,
+            allow_rom_id_mismatch=True,
+            expected_ecu_rom_id="ECU_V2",
+            require_readback_backup=False,
+        )
+        pf_ok = self.fsm.preflight_write(
+            sim,
+            None,
+            self.v3_img,
+            rom_definition=self.v3_def,
+            policy=pol_ok,
+            confirmed=True,
+            confirm_token=expected_confirmation_token("PART-ECU_V2", v3_sha),
+            write_mode="full",
+        )
+        self.assertTrue(pf_ok.passed, pf_ok.blocking_failures)
+
+        # If another ECU is connected at write time, expected_ecu_rom_id blocks fail-closed.
+        sim.ecu_id = "PART-ECU_V9"
+        sim.rom_id = "PART-ECU_V9"
+        pf_swap = self.fsm.preflight_write(
+            sim,
+            None,
+            self.v3_img,
+            rom_definition=self.v3_def,
+            policy=pol_ok,
+            confirmed=True,
+            confirm_token=expected_confirmation_token("PART-ECU_V9", v3_sha),
+            write_mode="full",
+        )
+        self.assertFalse(pf_swap.passed)
+        self.assertIn("rom_id_match", {c.code for c in pf_swap.blocking_failures})
+        self.assertIn("does not match confirmed ECU ROM ID", pf_swap.blocking_failures[0].detail)
+
+        # If live ECU fails to report any ROM ID when an expected ID was confirmed -> blocked.
+        sim.ecu_id = ""
+        sim.rom_id = ""
+        pf_empty = self.fsm.preflight_write(
+            sim,
+            None,
+            self.v3_img,
+            rom_definition=self.v3_def,
+            policy=pol_ok,
+            confirmed=True,
+            confirm_token=expected_confirmation_token("ECU", v3_sha),
+            write_mode="full",
+        )
+        self.assertFalse(pf_empty.passed)
+        self.assertIn("rom_id_match", {c.code for c in pf_empty.blocking_failures})
+
+    def test_normal_write_blocked_when_ecu_in_bootloader_mode(self) -> None:
+        sim = self._sim(ecu_id="ECU_V2", rom_id="ECU_V2", part_prefixes=())
+        sim.corrupted = True  # ECU is in low-ROM bootloader mode.
+        v2_sha = hashlib.sha256(self.v2_img).hexdigest()
+        pol = FlashPolicy(
+            read_only=False,
+            dry_run=False,
+            allow_rom_id_mismatch=True,
+            require_readback_backup=False,
+            verify_after_write=False,
+        )
+        pf = self.fsm.preflight_write(
+            sim,
+            None,
+            self.v2_img,
+            rom_definition=self.v2_def,
+            policy=pol,
+            confirmed=True,
+            confirm_token=expected_confirmation_token("ECU_V2", v2_sha),
+            write_mode="full",
+        )
+        self.assertFalse(pf.passed)
+        self.assertIn("ecu_mode", {c.code for c in pf.blocking_failures})
+        out = self.fsm.write_rom(
+            sim,
+            None,
+            self.v2_img,
+            rom_definition=self.v2_def,
+            policy=pol,
+            confirmed=True,
+            confirm_token=expected_confirmation_token("ECU_V2", v2_sha),
+            mode="full",
+        )
+        self.assertFalse(out.ok)
+        self.assertEqual(sim.write_rom_calls, 0)
 
     def test_arbitrary_cross_flash_warns_enforces_full_write_and_succeeds(self) -> None:
         sim = self._sim(ecu_id="ECU_V2", rom_id="ECU_V2", part_prefixes=())
@@ -306,8 +456,8 @@ class FlashCrossFlashStateMachineTests(unittest.TestCase):
             self.assertIn("ECU_V9", warn.detail)
             self.assertIn("compatibility catalog", warn.detail)
             self.assertEqual(sim.write_rom_calls, 1)
-            self.assertTrue(sim.last_allow_rom_id_mismatch)
-            self.assertEqual(sim.rom_bytes, self.v9_img)
+            self.assertEqual(sim.rom_bytes[:0x1000], self.v2_img[:0x1000])
+            self.assertEqual(sim.rom_bytes[0x1000:], self.v9_img[0x1000:])
             assert out_full.backup_path is not None
             self.assertEqual(out_full.backup_path.read_bytes(), self.v2_img)
 
@@ -436,7 +586,8 @@ class FlashCrossFlashStateMachineTests(unittest.TestCase):
         )
         self.assertTrue(rec_out.ok, rec_out.error)
         self.assertFalse(sim.corrupted)
-        self.assertEqual(sim.rom_bytes, self.v9_img)
+        self.assertEqual(sim.rom_bytes[:0x1000], self.v2_img[:0x1000])
+        self.assertEqual(sim.rom_bytes[0x1000:], self.v9_img[0x1000:])
 
     def test_protected_prefix_checksum_verification_and_advisory_formatters(self) -> None:
         # Pre-spliced readback image (V2 low-ROM + V3 body) verifies cleanly when the

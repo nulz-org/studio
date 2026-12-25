@@ -17,7 +17,7 @@ from nulz.flashing import (
     FlashSessionOutcome,
     SimulatedFlashProvider,
 )
-from nulz.plugins.api import FlashRegistry
+from nulz.plugins.api import FlashRegistry, FlashResult
 from nulz.qt_ui.dialogs.flash_dialog import FlashConfirmDialog, FlashDialog
 from nulz.rom import (
     ChecksumLayoutDef,
@@ -73,7 +73,6 @@ class _SimCrossFlashProvider(SimulatedFlashProvider):
         )
         self.write_rom_calls = 0
         self.write_blocks_direct_calls = 0
-        self.last_allow_rom_id_mismatch = False
 
     def capabilities(self) -> FlashCapabilities:
         base = super().capabilities()
@@ -104,9 +103,21 @@ class _SimCrossFlashProvider(SimulatedFlashProvider):
             extra={"key32": "0x11223344"},
         )
 
+    def _write_protected_blocks(
+        self, connection, image, blocks, *, confirmed=False, on_progress=None
+    ) -> FlashResult:
+        prot = min(0x1000, len(self._memory))
+        saved_prefix = bytes(self._memory[:prot])
+        eff_blocks = [b for b in blocks if (b + 1) * self.block_size > prot]
+        res = super().write_blocks(
+            connection, image, eff_blocks, confirmed=confirmed, on_progress=on_progress
+        )
+        self._memory[:prot] = saved_prefix
+        return res
+
     def write_blocks(self, connection, image, blocks, *, confirmed=False, on_progress=None):
         self.write_blocks_direct_calls += 1
-        return super().write_blocks(
+        return self._write_protected_blocks(
             connection, image, blocks, confirmed=confirmed, on_progress=on_progress
         )
 
@@ -117,17 +128,58 @@ class _SimCrossFlashProvider(SimulatedFlashProvider):
         *,
         confirmed: bool = False,
         on_progress=None,
-        allow_rom_id_mismatch: bool = False,
     ):
         self.write_rom_calls += 1
-        self.last_allow_rom_id_mismatch = bool(allow_rom_id_mismatch)
         total_blocks = max(1, (len(image) + self.block_size - 1) // self.block_size)
-        return super().write_blocks(
+        return self._write_protected_blocks(
             connection,
             image,
             range(total_blocks),
             confirmed=confirmed,
             on_progress=on_progress,
+        )
+
+    def recover_ecu(
+        self,
+        connection,
+        backup_image: bytes,
+        *,
+        confirmed: bool = False,
+        on_progress=None,
+    ) -> FlashResult:
+        prot = min(0x1000, len(self._memory))
+        saved_prefix = bytes(self._memory[:prot])
+        res = super().recover_ecu(
+            connection, backup_image, confirmed=confirmed, on_progress=on_progress
+        )
+        self._memory[:prot] = saved_prefix
+        return res
+
+    def verify_rom(self, connection, image: bytes, *, on_progress=None) -> FlashResult:
+        prot = min(0x1000, len(self._memory))
+        self.last_ecu_identity = self.identify_ecu(connection)
+        if self.fail_verify:
+            return FlashResult(ok=False, detail="simulated verification failure")
+        total = len(self._memory)
+        if on_progress is not None:
+            for off in range(prot, total, self.chunk_size):
+                on_progress(min(total, off + self.chunk_size), total)
+        ecu_region = bytes(self._memory[prot:])
+        img_region = bytes(image[prot:])
+        ecu_sha = hashlib.sha256(ecu_region).hexdigest()
+        img_sha = hashlib.sha256(img_region).hexdigest()
+        if ecu_region == img_region:
+            return FlashResult(
+                ok=True,
+                bytes_transferred=len(img_region),
+                sha256=ecu_sha,
+                detail=f"Verified writable region SHA-256 {ecu_sha[:12]}.",
+            )
+        return FlashResult(
+            ok=False,
+            bytes_transferred=len(ecu_region),
+            sha256=ecu_sha,
+            detail=f"SHA-256 mismatch: ecu={ecu_sha[:12]} image={img_sha[:12]}",
         )
 
 
@@ -283,12 +335,15 @@ def test_flash_dialog_advisory_supersession_cross_flash_and_recovery(tmp_path: P
         assert outcome_v3.ok, outcome_v3.error
         assert sim.write_rom_calls == 1
         assert sim.write_blocks_direct_calls == 0
-        assert sim.last_allow_rom_id_mismatch is True
         assert outcome_v3.backup_path is None
-        assert sim.rom_bytes == v3_img
+        assert sim.rom_bytes[:0x1000] == v2_img[:0x1000]
+        assert sim.rom_bytes[0x1000:] == v3_img[0x1000:]
         assert "Cross-Flash [INFO]" in dlg.log_box.toPlainText()
-        # Stale pre-flash ECU_V2 identity was cleared after live cross-flash.
+        # Stale pre-flash ECU_V2 identity and baseline were cleared after live cross-flash
+        # on a provider with protected_prefix_bytes > 0.
         assert dlg.ecu_id_badge.text() == "ECU: Not probed"
+        assert dlg._reference_image is None
+        assert dlg._ecu_baseline_bytes is None
 
         # 4. Arbitrary cross-flash (ECU_V3 -> ECU_V9, NOT in supersessions): clear warning +
         #    Full Write enforcement + checksum recalculation preserving protected prefix.
@@ -340,10 +395,13 @@ def test_flash_dialog_advisory_supersession_cross_flash_and_recovery(tmp_path: P
         assert isinstance(outcome_v9, FlashSessionOutcome)
         assert outcome_v9.ok, outcome_v9.error
         assert sim.write_rom_calls == 2
-        assert sim.rom_bytes == v9_img
+        assert sim.rom_bytes[:0x1000] == v2_img[:0x1000]
+        assert sim.rom_bytes[0x1000:] == v9_img[0x1000:]
+        assert dlg._reference_image is None
+        assert dlg._ecu_baseline_bytes is None
         assert "Cross-Flash [WARNING]" in dlg.log_box.toPlainText()
 
-        # 5. Recovery mode ignores ROM ID mismatch and supersession restrictions completely.
+        # 5. Bootloader mode blocks normal write in UI and preflight, while Recovery passes.
         sim.ecu_id = "ECU_V9"
         sim.rom_id = "ECU_V9"
         sim.corrupted = True
@@ -351,6 +409,17 @@ def test_flash_dialog_advisory_supersession_cross_flash_and_recovery(tmp_path: P
         assert dlg.wait_for_operation() is not None
 
         dlg.set_target_image(v2_img, rom_definition=v2_def, label="ECU_V2_stock.bin")
+        boot_write_confirm = dlg.build_confirm_dialog("write")
+        assert not boot_write_confirm.confirm_btn.isEnabled()
+        assert "bootloader" in boot_write_confirm.blockers_label.text().lower()
+        assert "recover ecu" in boot_write_confirm.blockers_label.text().lower()
+        boot_write_confirm.deleteLater()
+
+        boot_write_out = dlg.run_write(mode="full", allow_rom_id_mismatch=True)
+        assert not boot_write_out.ok
+        assert boot_write_out.preflight is not None
+        assert "ecu_mode" in {c.code for c in boot_write_out.preflight.blocking_failures}
+
         rec_pol = dlg.current_policy(operation="recovery")
         assert rec_pol.require_rom_id_match is False
         assert rec_pol.allow_rom_id_mismatch is False
@@ -366,6 +435,78 @@ def test_flash_dialog_advisory_supersession_cross_flash_and_recovery(tmp_path: P
         assert rec_out.ok, rec_out.error
         assert not sim.corrupted
         assert sim.rom_bytes == v2_img
+    finally:
+        dlg.cleanup_signals()
+        dlg.deleteLater()
+
+
+def test_flash_dialog_empty_ecu_rom_id_and_toctou_protection(tmp_path: Path) -> None:
+    _ensure_qapp()
+    v2_img, _v2_def = _make_rom("ECU_V2", prefix_fill=0x11, body_fill=0x22)
+    v3_img, v3_def = _make_rom("ECU_V3", prefix_fill=0x99, body_fill=0x55)
+    sim = _SimCrossFlashProvider(v2_img, ecu_id="", rom_id="")
+    reg = FlashRegistry((sim,))
+    cs_reg = ChecksumRegistry((_LayoutCsProvider(),))
+
+    dlg = FlashDialog(
+        reg,
+        checksum_registry=cs_reg,
+        connection_factory=lambda _prov: object(),
+        active_rom_bytes=v3_img,
+        active_rom_definition=v3_def,
+        active_rom_label="ECU_V3.bin",
+        get_dir=lambda _k: str(tmp_path),
+    )
+    try:
+        # 1. Empty ECU ROM ID (not in bootloader) with a loaded RomDefinition surfaces as
+        #    a cross-flash warning + forced full write rather than a dead-end blocker.
+        assert dlg.start_identify() is True
+        assert dlg.wait_for_operation() is not None
+        assert dlg._last_rom_id_mismatch is True
+        assert not dlg.supersession_detail_label.isHidden()
+        assert "ECU_V3" in dlg.supersession_detail_label.text()
+
+        empty_confirm = dlg.build_confirm_dialog("write")
+        assert empty_confirm.confirm_btn.isEnabled()
+        assert empty_confirm.cross_flash_label is not None
+        assert "unknown ECU -> ECU_V3" in empty_confirm.cross_flash_label.text()
+        assert empty_confirm.selected_write_choice() == "full"
+        assert empty_confirm.mode_combo is not None
+        assert empty_confirm.mode_combo.count() == 1
+        empty_confirm.deleteLater()
+
+        with mock.patch.object(
+            FlashConfirmDialog, "exec", return_value=QDialog.DialogCode.Accepted
+        ):
+            dlg._on_write_clicked()
+            empty_out = dlg.wait_for_operation()
+        assert isinstance(empty_out, FlashSessionOutcome)
+        assert empty_out.ok, empty_out.error
+        assert sim.write_rom_calls == 1
+        assert sim.rom_bytes[:0x1000] == v2_img[:0x1000]
+        assert sim.rom_bytes[0x1000:] == v3_img[0x1000:]
+
+        # 2. TOCTOU protection: Identify reports ECU_V2, user confirms V2 -> V3, but the ECU
+        #    on the bus changes to ECU_X9 before write begins -> live preflight blocks.
+        sim.ecu_id = "ECU_V2"
+        sim.rom_id = "ECU_V2"
+        assert dlg.start_identify() is True
+        assert dlg.wait_for_operation() is not None
+        assert dlg._last_ecu_rom_id == "ECU_V2"
+
+        sim.ecu_id = "ECU_X9"
+        sim.rom_id = "ECU_X9"
+        with mock.patch.object(
+            FlashConfirmDialog, "exec", return_value=QDialog.DialogCode.Accepted
+        ):
+            dlg._on_write_clicked()
+            toctou_out = dlg.wait_for_operation()
+        assert isinstance(toctou_out, FlashSessionOutcome)
+        assert not toctou_out.ok
+        assert toctou_out.preflight is not None
+        assert "rom_id_match" in {c.code for c in toctou_out.preflight.blocking_failures}
+        assert "confirmed ECU ROM ID" in toctou_out.error
+        assert sim.write_rom_calls == 1
     finally:
         dlg.cleanup_signals()
         dlg.deleteLater()

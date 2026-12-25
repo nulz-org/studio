@@ -16,6 +16,7 @@ from nulz.flashing import (
     FlashProgress,
     FlashSessionOutcome,
     FlashWriteMode,
+    provider_capabilities,
 )
 from nulz.qt_ui.dialogs._flash_confirm_dialogs import _UNSET
 from nulz.rom.defs import RomDefinition
@@ -280,6 +281,7 @@ def start_write_op(  # noqa: PLR0913
     reference_image: bytes | None = None,
     policy: FlashPolicy | None = None,
     allow_rom_id_mismatch: bool = False,
+    expected_ecu_rom_id: str = "",
 ) -> bool:
     prov, err = dlg._preflight_guard_check("write")  # noqa: SLF001
     if prov is None or err:
@@ -294,7 +296,11 @@ def start_write_op(  # noqa: PLR0913
     eff_policy = (
         policy
         if policy is not None
-        else dlg.current_policy(operation="write", allow_rom_id_mismatch=allow_rom_id_mismatch)
+        else dlg.current_policy(
+            operation="write",
+            allow_rom_id_mismatch=allow_rom_id_mismatch,
+            expected_ecu_rom_id=expected_ecu_rom_id,
+        )
     )
     dlg._active_write_image = None if eff_policy.dry_run else payload  # noqa: SLF001
     cs_verifier = dlg._checksum_verifier  # noqa: SLF001
@@ -475,7 +481,20 @@ def _apply_write_outcome(dlg: FlashDialog, outcome: FlashSessionOutcome) -> None
     if outcome.rom_bytes is not None:
         dlg._reference_image = outcome.rom_bytes  # noqa: SLF001
         dlg._ecu_baseline_bytes = outcome.rom_bytes  # noqa: SLF001
-    elif written_img is not None:
+        return
+    prov = dlg.selected_provider()
+    caps = provider_capabilities(prov) if prov is not None else None
+    prot_prefix = max(0, int(caps.protected_prefix_bytes)) if caps is not None else 0
+    if (
+        (not outcome.dry_run)
+        and outcome.preflight is not None
+        and outcome.preflight.rom_id_mismatch
+        and prot_prefix > 0
+    ):
+        dlg._reference_image = None  # noqa: SLF001
+        dlg._ecu_baseline_bytes = None  # noqa: SLF001
+        return
+    if written_img is not None:
         dlg._reference_image = written_img  # noqa: SLF001
         dlg._ecu_baseline_bytes = written_img  # noqa: SLF001
 

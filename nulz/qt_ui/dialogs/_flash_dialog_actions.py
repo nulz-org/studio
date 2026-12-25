@@ -395,6 +395,7 @@ def build_current_policy(
     dry_run: bool = False,
     operation: FlashOperation = "write",
     allow_rom_id_mismatch: bool = False,
+    expected_ecu_rom_id: str = "",
 ) -> FlashPolicy:
     prov = dlg.selected_provider()
     caps = provider_capabilities(prov) if prov is not None else None
@@ -419,6 +420,7 @@ def build_current_policy(
         dry_run=bool(dry_run),
         allow_unqualified_write=False,
         allow_rom_id_mismatch=bool(allow_rom_id_mismatch),
+        expected_ecu_rom_id=expected_ecu_rom_id.strip(),
         require_checksum=True,
         require_rom_id_match=require_id,
         require_size_match=True,
@@ -591,6 +593,7 @@ def on_write_clicked(dlg: FlashDialog) -> None:
             mode="full",
             reference_image=None,
             allow_rom_id_mismatch=is_cross_flash,
+            expected_ecu_rom_id=dlg._last_ecu_rom_id if is_cross_flash else "",  # noqa: SLF001
         )
 
 

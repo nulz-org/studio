@@ -39,15 +39,15 @@ class FlashProvider(Protocol):
     - ``last_ecu_identity: FlashEcuIdentity | None`` (optional non-intrusive identity cached
       during read/verify)
     - ``read_battery_voltage(connection) -> float | None``
-    - ``write_rom(connection, image, *, confirmed=False, on_progress=None,
-      allow_rom_id_mismatch=False) -> FlashResult`` (optional ``allow_rom_id_mismatch``
-      forwarded when cross-flash is explicitly permitted)
+    - ``write_rom(connection, image, *, confirmed=False, on_progress=None) -> FlashResult``
     - ``write_blocks(connection, image, blocks, *, confirmed=False, on_progress=None)
       -> FlashResult``
     - ``recover_ecu(connection, backup_image, *, confirmed=False, on_progress=None)
       -> FlashResult``
     - ``verify_rom(connection, image, *, on_progress=None) -> FlashResult``
-      (optional ``on_progress``)
+      (optional ``on_progress``; providers declaring ``protected_prefix_bytes > 0`` compare
+      the writable region ``image[protected_prefix_bytes:]`` rather than the unchanged
+      protected prefix)
     """
 
     provider_id: str

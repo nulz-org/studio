@@ -184,6 +184,7 @@ class FlashPolicy:
     dry_run: bool = True
     allow_unqualified_write: bool = False
     allow_rom_id_mismatch: bool = False
+    expected_ecu_rom_id: str = ""
     require_checksum: bool = True
     require_rom_id_match: bool = True
     require_size_match: bool = True
