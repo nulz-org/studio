@@ -1,12 +1,10 @@
-"""Stage A declared ROM supersession policy validation for ECU flashing."""
+"""Advisory ROM supersession lookup, formatting, and cross-flash check helpers."""
 
 from __future__ import annotations
 
-import hashlib
 from typing import TYPE_CHECKING
 
 from nulz.flashing.types import (
-    FlashCapabilities,
     FlashEcuIdentity,
     FlashPolicy,
     FlashPreflightCheck,
@@ -15,45 +13,18 @@ from nulz.flashing.types import (
 from nulz.rom.defs import RomDefinition, RomSupersession, find_supersession
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Mapping
 
 
-def _parse_identity_key32(ident: FlashEcuIdentity | None) -> tuple[int | None, str]:
-    if ident is None or not ident.extra:
-        return None, ""
-    parsed: list[tuple[str, int]] = []
-    for key_name in ("key32", "key32_5fe0"):
-        raw = ident.extra.get(key_name)
-        if raw is None or not str(raw).strip():
-            continue
-        try:
-            val = int(str(raw).strip(), 0)
-        except ValueError as exc:
-            return None, f"invalid {key_name} value {raw!r}: {exc}"
-        if not (0 <= val <= 0xFFFFFFFF):
-            return None, f"{key_name} value {raw!r} out of 32-bit unsigned range"
-        parsed.append((key_name, val))
-    if not parsed:
-        return None, ""
-    first_name, first_val = parsed[0]
-    for other_name, other_val in parsed[1:]:
-        if other_val != first_val:
-            msg = (
-                f"conflicting ECU key32 metadata: {first_name}=0x{first_val:08X} != "
-                f"{other_name}=0x{other_val:08X}"
-            )
-            return None, msg
-    return first_val, ""
-
-
-def _resolve_supersession_for_target(
+def resolve_advisory_supersession(
     supersessions: Mapping[str, RomSupersession] | None,
     ecu_rom_id: str,
     *,
-    image_rom_id: str,
-    rom_definition: RomDefinition | None,
+    image_rom_id: str = "",
+    rom_definition: RomDefinition | None = None,
     part_prefixes: tuple[str, ...] = (),
 ) -> RomSupersession | None:
+    """Look up an advisory ``RomSupersession`` entry for ``ecu_rom_id -> target``."""
     if supersessions is None or not supersessions or not ecu_rom_id:
         return None
     candidates: list[str] = []
@@ -74,288 +45,213 @@ def _resolve_supersession_for_target(
     return None
 
 
-def _format_supersession_detail(entry: RomSupersession) -> str:
-    parts = [
-        f"Declared supersession {entry.source} -> {entry.target} ({entry.kind})",
-        f"splice=0x{entry.splice_offset:X}",
-        (
-            f"bootloader=[0x{entry.bootloader_hash_start:X}..0x{entry.bootloader_hash_end:X}) "
-            f"({len(entry.allowed_bootloader_sha256)} hash(es))"
-        ),
-    ]
+def format_advisory_supersession(entry: RomSupersession) -> str:
+    """Format an informational compatibility note for a known ``source -> target`` pair."""
+    parts = [f"Known transition: {entry.source} -> {entry.target} ({entry.kind})"]
     if entry.trim_scope:
-        parts.append(f"trim_scope={entry.trim_scope}")
+        parts.append(f"Trim: {entry.trim_scope}")
     if entry.tcm_pairing_note:
-        parts.append(f"tcm_pairing={entry.tcm_pairing_note}")
+        parts.append(f"TCM pairing: {entry.tcm_pairing_note}")
+    if entry.notes:
+        parts.append(f"Notes: {entry.notes}")
+    if entry.evidence:
+        parts.append(f"Evidence: {entry.evidence}")
     return "; ".join(parts) + "."
 
 
-def _validate_supersession_geometry(
-    matched_sup: RomSupersession,
-    img: bytes,
+def format_unknown_cross_flash_warning(ecu_rom_id: str, target_rom_id: str) -> str:
+    """Format a clear warning for a cross-flash pair absent from the compatibility catalog."""
+    return (
+        f"ECU ROM ID ({ecu_rom_id}) differs from target image ({target_rom_id}), "
+        "and this transition is not listed in the compatibility catalog. "
+        "Proceed only if the target software is compatible with this ECU hardware."
+    )
+
+
+def _write_mode_check_for_mismatch(
+    ecu_label: str,
+    target_label: str,
+    write_mode: FlashWriteMode,
+) -> FlashPreflightCheck:
+    if write_mode != "full":
+        return FlashPreflightCheck(
+            code="write_mode",
+            passed=False,
+            blocking=True,
+            detail=(
+                f"Cross-flash ({ecu_label} -> {target_label}) requires write_mode='full' "
+                f"(got {write_mode!r}); calibration-only / block writes are disallowed on "
+                "ROM ID mismatch."
+            ),
+        )
+    return FlashPreflightCheck(
+        code="write_mode",
+        passed=True,
+        blocking=True,
+        detail=f"Full flash write enforced for cross-flash ({ecu_label} -> {target_label}).",
+    )
+
+
+def evaluate_missing_rom_definition_checks(
+    image_rom_id: str,
     ident: FlashEcuIdentity | None,
-    caps: FlashCapabilities,
-) -> list[str]:
-    issues: list[str] = []
-    if ident is not None and ident.in_bootloader:
-        issues.append(
-            "ECU is in low-ROM bootloader mode; ROM supersession requires normal "
-            "application identity"
-        )
-    if matched_sup.flash_size <= 0:
-        issues.append("supersession entry must declare positive flash_size")
-    elif len(img) != matched_sup.flash_size:
-        issues.append(f"image size {len(img)} != supersession flash_size {matched_sup.flash_size}")
-    if (
-        ident is not None
-        and ident.rom_size > 0
-        and matched_sup.flash_size > 0
-        and ident.rom_size != matched_sup.flash_size
-    ):
-        issues.append(
-            f"ECU ROM size {ident.rom_size} != supersession flash_size {matched_sup.flash_size}"
-        )
-    if not matched_sup.allowed_bootloader_sha256:
-        issues.append("supersession entry has empty allowed_bootloader_sha256 (fail-closed)")
-    if matched_sup.bootloader_hash_end <= matched_sup.bootloader_hash_start or (
-        matched_sup.flash_size > 0 and matched_sup.bootloader_hash_end > matched_sup.flash_size
-    ):
-        issues.append(
-            f"invalid bootloader hash bounds [0x{matched_sup.bootloader_hash_start:X}.."
-            f"0x{matched_sup.bootloader_hash_end:X})"
-        )
-    if matched_sup.splice_offset <= 0 or (
-        matched_sup.flash_size > 0 and matched_sup.splice_offset > matched_sup.flash_size
-    ):
-        issues.append(
-            "supersession entry requires valid positive splice_offset "
-            f"(got 0x{matched_sup.splice_offset:X})"
-        )
-    if (
-        matched_sup.splice_offset > 0
-        and matched_sup.bootloader_hash_end > matched_sup.splice_offset
-    ):
-        issues.append(
-            f"bootloader_hash_end (0x{matched_sup.bootloader_hash_end:X}) exceeds "
-            f"splice_offset (0x{matched_sup.splice_offset:X})"
-        )
-    if caps.protected_prefix_bytes > 0 and matched_sup.splice_offset < caps.protected_prefix_bytes:
-        issues.append(
-            f"supersession splice_offset (0x{matched_sup.splice_offset:X}) is smaller than "
-            f"provider protected_prefix_bytes (0x{caps.protected_prefix_bytes:X})"
-        )
-    return issues
-
-
-def _validate_supersession_policy(  # noqa: PLR0913
-    matched_sup: RomSupersession,
-    img: bytes,
     *,
-    ident: FlashEcuIdentity | None,
-    caps: FlashCapabilities,
     eff_policy: FlashPolicy,
     write_mode: FlashWriteMode,
-) -> list[str]:
-    issues = _validate_supersession_geometry(matched_sup, img, ident, caps)
-    if matched_sup.requires_full_write and write_mode != "full":
-        issues.append(
-            f"supersession {matched_sup.source} -> {matched_sup.target} requires "
-            f"write_mode='full' (got {write_mode!r})"
+) -> tuple[str, RomSupersession | None, bool, list[FlashPreflightCheck]]:
+    """Evaluate ROM ID checks when no ``RomDefinition`` was supplied."""
+    if not eff_policy.allow_rom_id_mismatch:
+        return (
+            image_rom_id,
+            None,
+            False,
+            [
+                FlashPreflightCheck(
+                    code="rom_id_match",
+                    passed=False,
+                    blocking=True,
+                    detail=(
+                        "ROM ID match required, but no RomDefinition was supplied "
+                        "(fail-closed; load a definition or disable require_rom_id_match)."
+                    ),
+                )
+            ],
         )
-    if not eff_policy.require_readback_backup:
-        issues.append(
-            "supersession requires require_readback_backup=True for Stage B "
-            "bootloader verification and prefix splice"
-        )
-    if matched_sup.required_key32:
-        actual_key32, key_err = _parse_identity_key32(ident)
-        if key_err:
-            issues.append(f"invalid ECU key32 metadata: {key_err}")
-        elif actual_key32 is None:
-            issues.append(
-                "ECU identity missing required 32-bit key ('key32'/'key32_5fe0') for supersession"
-            )
-        elif actual_key32 not in matched_sup.required_key32:
-            allowed_keys = ", ".join(f"0x{k:08X}" for k in matched_sup.required_key32)
-            issues.append(
-                f"ECU key32 0x{actual_key32:08X} not in allowed supersession keys ({allowed_keys})"
-            )
-    return issues
+    ecu_label = (ident.rom_id or ident.ecu_id) if ident is not None else "ECU"
+    return (
+        image_rom_id,
+        None,
+        True,
+        [
+            FlashPreflightCheck(
+                code="rom_id_match",
+                passed=True,
+                blocking=True,
+                detail="No RomDefinition supplied; proceeding under allow_rom_id_mismatch=True.",
+            ),
+            FlashPreflightCheck(
+                code="rom_supersession",
+                passed=False,
+                blocking=False,
+                detail="No RomDefinition supplied; target ROM ID cannot be verified against ECU.",
+            ),
+            _write_mode_check_for_mismatch(ecu_label or "ECU", "unknown", write_mode),
+        ],
+    )
 
 
-def evaluate_supersession_mismatch(  # noqa: PLR0913
+def evaluate_missing_ecu_rom_id_checks(
+    image_rom_id: str,
+    target_label: str,
+    *,
+    eff_policy: FlashPolicy,
+    write_mode: FlashWriteMode,
+) -> tuple[str, RomSupersession | None, bool, list[FlashPreflightCheck]]:
+    """Evaluate ROM ID checks when the ECU did not report a ROM/ECU identifier."""
+    if not eff_policy.allow_rom_id_mismatch:
+        return (
+            image_rom_id,
+            None,
+            False,
+            [
+                FlashPreflightCheck(
+                    code="rom_id_match",
+                    passed=False,
+                    blocking=True,
+                    detail=(
+                        "ROM ID match required, but ECU did not report a ROM/ECU identifier "
+                        "(fail-closed)."
+                    ),
+                )
+            ],
+        )
+    return (
+        image_rom_id,
+        None,
+        True,
+        [
+            FlashPreflightCheck(
+                code="rom_id_match",
+                passed=True,
+                blocking=True,
+                detail=(
+                    "ECU did not report a ROM/ECU identifier; "
+                    "proceeding under allow_rom_id_mismatch=True."
+                ),
+            ),
+            FlashPreflightCheck(
+                code="rom_supersession",
+                passed=False,
+                blocking=False,
+                detail="ECU did not report a ROM/ECU identifier; verify hardware compatibility.",
+            ),
+            _write_mode_check_for_mismatch("ECU", target_label, write_mode),
+        ],
+    )
+
+
+def evaluate_rom_id_mismatch_checks(
     ecu_rom_id: str,
     target_label: str,
     matched_sup: RomSupersession | None,
-    img: bytes,
     *,
-    ident: FlashEcuIdentity | None,
-    caps: FlashCapabilities,
     eff_policy: FlashPolicy,
-    is_recovery: bool,
     write_mode: FlashWriteMode,
-) -> tuple[RomSupersession | None, list[FlashPreflightCheck]]:
-    """Evaluate Stage A declared supersession checks when ECU and image ROM IDs differ."""
-    if not eff_policy.allow_declared_supersession:
+) -> list[FlashPreflightCheck]:
+    """Evaluate cross-flash authorization, advisory notes, and full-write enforcement."""
+    if not eff_policy.allow_rom_id_mismatch:
         hint = (
-            f" (declared supersession {matched_sup.source} -> {matched_sup.target} exists, "
-            "but allow_declared_supersession is disabled)"
+            f" ({format_advisory_supersession(matched_sup)})"
             if matched_sup is not None
-            else ""
+            else " (not listed in compatibility catalog)"
         )
-        return None, [
+        return [
             FlashPreflightCheck(
                 code="rom_id_match",
                 passed=False,
                 blocking=True,
                 detail=(
-                    f"ECU ROM ID {ecu_rom_id!r} does not match target image {target_label!r}{hint}."
+                    f"ECU ROM ID {ecu_rom_id!r} does not match target image {target_label!r}"
+                    f"{hint}. Set allow_rom_id_mismatch=True to authorize cross-flashing."
                 ),
             )
         ]
-    if is_recovery:
-        return None, [
-            FlashPreflightCheck(
-                code="rom_id_match",
-                passed=False,
-                blocking=True,
-                detail=(
-                    f"ECU ROM ID {ecu_rom_id!r} does not match recovery image {target_label!r}; "
-                    "ROM supersession is not permitted during recovery."
-                ),
-            ),
-            FlashPreflightCheck(
-                code="rom_supersession",
-                passed=False,
-                blocking=True,
-                detail="Declared ROM supersession is forbidden during recovery operations.",
-            ),
-        ]
-    if matched_sup is None:
-        return None, [
-            FlashPreflightCheck(
-                code="rom_id_match",
-                passed=False,
-                blocking=True,
-                detail=(
-                    f"ECU ROM ID {ecu_rom_id!r} does not match target image "
-                    f"{target_label!r}, and no declared supersession permits this transition."
-                ),
-            ),
-            FlashPreflightCheck(
-                code="rom_supersession",
-                passed=False,
-                blocking=True,
-                detail=(
-                    f"No declared supersession found for {ecu_rom_id!r} -> "
-                    f"{target_label!r} (fail-closed)."
-                ),
-            ),
-        ]
 
-    sup_issues = _validate_supersession_policy(
-        matched_sup,
-        img,
-        ident=ident,
-        caps=caps,
-        eff_policy=eff_policy,
-        write_mode=write_mode,
+    advisory_check = (
+        FlashPreflightCheck(
+            code="rom_supersession",
+            passed=True,
+            blocking=False,
+            detail=format_advisory_supersession(matched_sup),
+        )
+        if matched_sup is not None
+        else FlashPreflightCheck(
+            code="rom_supersession",
+            passed=False,
+            blocking=False,
+            detail=format_unknown_cross_flash_warning(ecu_rom_id, target_label),
+        )
     )
-    if sup_issues:
-        return None, [
-            FlashPreflightCheck(
-                code="rom_id_match",
-                passed=False,
-                blocking=True,
-                detail=(
-                    f"ECU ROM ID {ecu_rom_id!r} -> {target_label!r} "
-                    "supersession blocked by Stage A policy."
-                ),
-            ),
-            FlashPreflightCheck(
-                code="rom_supersession",
-                passed=False,
-                blocking=True,
-                detail="; ".join(sup_issues),
-            ),
-        ]
-    return matched_sup, [
+    return [
         FlashPreflightCheck(
             code="rom_id_match",
             passed=True,
             blocking=True,
             detail=(
-                f"ROM ID supersession authorized ({matched_sup.source} -> "
-                f"{matched_sup.target}; ECU {ecu_rom_id})."
+                f"Cross-flash authorized ({ecu_rom_id} -> {target_label}; "
+                "allow_rom_id_mismatch=True)."
             ),
         ),
-        FlashPreflightCheck(
-            code="rom_supersession",
-            passed=True,
-            blocking=True,
-            detail=_format_supersession_detail(matched_sup),
-        ),
+        advisory_check,
+        _write_mode_check_for_mismatch(ecu_rom_id, target_label, write_mode),
     ]
 
 
-def evaluate_supersession_stage_b(  # noqa: PLR0913
-    active_sup: RomSupersession,
-    img: bytes,
-    img_sha: str,
-    ecu_readback: bytes | None,
-    *,
-    require_checksum: bool,
-    verify_checksum_fn: Callable[[bytes, int], tuple[bool, str]],
-) -> tuple[bytes, str, str, str | None]:
-    """Enforce Stage B bootloader hash verification and in-memory prefix splice.
-
-    Returns ``(effective_img, effective_sha, supersession_note, abort_error)``.
-    """
-    if ecu_readback is None or len(ecu_readback) != active_sup.flash_size:
-        actual_sz = len(ecu_readback) if ecu_readback is not None else 0
-        err_msg = (
-            f"supersession Stage B aborted before erase: backup size {actual_sz} "
-            f"!= expected flash_size {active_sup.flash_size}"
-        )
-        return img, img_sha, "", err_msg
-
-    bl_slice = ecu_readback[active_sup.bootloader_hash_start : active_sup.bootloader_hash_end]
-    actual_bl_sha = hashlib.sha256(bl_slice).hexdigest().lower()
-    if actual_bl_sha not in active_sup.allowed_bootloader_sha256:
-        err_msg = (
-            f"supersession Stage B aborted before erase: ECU bootloader SHA-256 "
-            f"{actual_bl_sha} over [0x{active_sup.bootloader_hash_start:X}.."
-            f"0x{active_sup.bootloader_hash_end:X}) is not in allowed_bootloader_sha256 "
-            f"for {active_sup.source} -> {active_sup.target}"
-        )
-        return img, img_sha, "", err_msg
-
-    splice_off = active_sup.splice_offset
-    if img[:splice_off] == ecu_readback[:splice_off]:
-        note = (
-            f"Supersession {active_sup.source} -> {active_sup.target}: "
-            f"pre-spliced prefix 0x0..0x{splice_off:X} verified against ECU backup."
-        )
-        return img, img_sha, note, None
-
-    effective_img = ecu_readback[:splice_off] + img[splice_off:]
-    effective_sha = hashlib.sha256(effective_img).hexdigest()
-    if require_checksum:
-        cs_ok, cs_detail = verify_checksum_fn(effective_img, splice_off)
-        if not cs_ok:
-            err_msg = (
-                "supersession Stage B aborted before erase: post-splice checksum "
-                f"verification failed ({cs_detail})"
-            )
-            return effective_img, effective_sha, "", err_msg
-    note = (
-        f"Supersession {active_sup.source} -> {active_sup.target}: "
-        f"spliced ECU prefix 0x0..0x{splice_off:X} in memory."
-    )
-    return effective_img, effective_sha, note, None
-
-
 __all__ = [
-    "evaluate_supersession_mismatch",
-    "evaluate_supersession_stage_b",
+    "evaluate_missing_ecu_rom_id_checks",
+    "evaluate_missing_rom_definition_checks",
+    "evaluate_rom_id_mismatch_checks",
+    "format_advisory_supersession",
+    "format_unknown_cross_flash_warning",
+    "resolve_advisory_supersession",
 ]

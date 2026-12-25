@@ -1,18 +1,24 @@
-"""Headless Qt UI tests for declared ROM supersession in FlashDialog (#286)."""
+"""Headless Qt UI tests for advisory compatibility warnings and cross-flash confirmation (#40)."""
 
 from __future__ import annotations
 
 import hashlib
 import os
 from typing import TYPE_CHECKING
+from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QDialog
 
-from nulz.flashing import FlashCapabilities, FlashEcuIdentity, SimulatedFlashProvider
+from nulz.flashing import (
+    FlashCapabilities,
+    FlashEcuIdentity,
+    FlashSessionOutcome,
+    SimulatedFlashProvider,
+)
 from nulz.plugins.api import FlashRegistry
-from nulz.qt_ui.dialogs.flash_dialog import FlashDialog
+from nulz.qt_ui.dialogs.flash_dialog import FlashConfirmDialog, FlashDialog
 from nulz.rom import (
     ChecksumLayoutDef,
     RomDefinition,
@@ -52,12 +58,12 @@ class _LayoutCsProvider:
         return recalculate_checksums(image, definition.checksum_layout)
 
 
-class _SimSupProvider(SimulatedFlashProvider):
+class _SimCrossFlashProvider(SimulatedFlashProvider):
     def __init__(self, initial_rom: bytes, *, ecu_id: str, rom_id: str) -> None:
         super().__init__(
             initial_rom,
-            provider_id="sim.supersession",
-            display_name="Simulated Supersession Flasher",
+            provider_id="sim.crossflash",
+            display_name="Simulated Cross-Flash Flasher",
             ecu_id=ecu_id,
             rom_id=rom_id,
             mcu="MCU-SIM",
@@ -65,6 +71,9 @@ class _SimSupProvider(SimulatedFlashProvider):
             chunk_size=0x1000,
             write_hardware_qualified=True,
         )
+        self.write_rom_calls = 0
+        self.write_blocks_direct_calls = 0
+        self.last_allow_rom_id_mismatch = False
 
     def capabilities(self) -> FlashCapabilities:
         base = super().capabilities()
@@ -80,6 +89,7 @@ class _SimSupProvider(SimulatedFlashProvider):
             expected_rom_sizes=base.expected_rom_sizes,
             block_size=base.block_size,
             protected_prefix_bytes=0x1000,
+            cal_region_range=(0x1000, 0x4000),
         )
 
     def identify_ecu(self, connection=None) -> FlashEcuIdentity:
@@ -90,7 +100,34 @@ class _SimSupProvider(SimulatedFlashProvider):
             rom_size=len(self._memory),
             protocol="simulated",
             battery_voltage=12.6,
+            in_bootloader=self.corrupted,
             extra={"key32": "0x11223344"},
+        )
+
+    def write_blocks(self, connection, image, blocks, *, confirmed=False, on_progress=None):
+        self.write_blocks_direct_calls += 1
+        return super().write_blocks(
+            connection, image, blocks, confirmed=confirmed, on_progress=on_progress
+        )
+
+    def write_rom(
+        self,
+        connection,
+        image: bytes,
+        *,
+        confirmed: bool = False,
+        on_progress=None,
+        allow_rom_id_mismatch: bool = False,
+    ):
+        self.write_rom_calls += 1
+        self.last_allow_rom_id_mismatch = bool(allow_rom_id_mismatch)
+        total_blocks = max(1, (len(image) + self.block_size - 1) // self.block_size)
+        return super().write_blocks(
+            connection,
+            image,
+            range(total_blocks),
+            confirmed=confirmed,
+            on_progress=on_progress,
         )
 
 
@@ -142,27 +179,22 @@ def _make_rom(rom_id: str, *, prefix_fill: int, body_fill: int) -> tuple[bytes, 
     return img, rom_def
 
 
-def test_flash_dialog_supersession_toggle_confirm_and_write(tmp_path: Path) -> None:
+def test_flash_dialog_advisory_supersession_cross_flash_and_recovery(tmp_path: Path) -> None:
     _ensure_qapp()
-    v2_img, _v2_def = _make_rom("ECU_V2", prefix_fill=0x11, body_fill=0x22)
+    v2_img, v2_def = _make_rom("ECU_V2", prefix_fill=0x11, body_fill=0x22)
     v3_img, v3_def = _make_rom("ECU_V3", prefix_fill=0x99, body_fill=0x55)
-    bl_sha = hashlib.sha256(v2_img[:0x1000]).hexdigest().lower()
+    v9_img, v9_def = _make_rom("ECU_V9", prefix_fill=0x77, body_fill=0x33)
     sup = RomSupersession(
         source="ECU_V2",
         target="ECU_V3",
         kind="factory-update",
         mcu="MCU-SIM",
         flash_size=len(v3_img),
-        splice_offset=0x1000,
-        bootloader_hash_start=0x0000,
-        bootloader_hash_end=0x1000,
-        required_key32=(0x11223344,),
-        allowed_bootloader_sha256=(bl_sha,),
-        requires_full_write=True,
         trim_scope="Sedan 5AT",
         tcm_pairing_note="Verify TCM pairing.",
+        notes="Known factory upgrade path.",
     )
-    sim = _SimSupProvider(v2_img, ecu_id="ECU_V2", rom_id="ECU_V2")
+    sim = _SimCrossFlashProvider(v2_img, ecu_id="ECU_V2", rom_id="ECU_V2")
     reg = FlashRegistry((sim,))
     cs_reg = ChecksumRegistry((_LayoutCsProvider(),))
 
@@ -170,127 +202,170 @@ def test_flash_dialog_supersession_toggle_confirm_and_write(tmp_path: Path) -> N
         reg,
         checksum_registry=cs_reg,
         connection_factory=lambda _prov: object(),
-        active_rom_bytes=v3_img,
-        active_rom_definition=v3_def,
-        active_rom_label="ECU_V3.bin",
+        active_rom_bytes=v2_img,
+        active_rom_original_bytes=v2_img,
+        active_rom_definition=v2_def,
+        active_rom_label="ECU_V2.bin",
         supersessions={sup.source: sup},
         get_dir=lambda _k: str(tmp_path),
     )
     try:
-        # 1. Unchecked by default (fail-closed)
-        assert not dlg.allow_supersession_checkbox.isChecked()
+        # 1. Legacy supersession checkbox & confirmation token UI are removed; policy defaults safe.
+        assert not hasattr(dlg, "allow_supersession_checkbox")
         pol_default = dlg.current_policy()
-        assert pol_default.allow_declared_supersession is False
-        assert pol_default.require_rom_id_match is True
+        assert pol_default.allow_rom_id_mismatch is False
+        assert pol_default.require_readback_backup is False
+        assert pol_default.require_confirmation_token is False
 
-        # 2. Blind supersession approval without Identify ECU is blocked in confirm dialog
-        # and start_write.
-        dlg.allow_supersession_checkbox.setChecked(True)
-        blind_confirm = dlg.build_confirm_dialog("write")
-        assert not blind_confirm.confirm_btn.isEnabled()
-        assert "Identify ECU" in blind_confirm.blockers_label.text()
-        blind_confirm.deleteLater()
-        assert dlg.start_write(mode="full") is False
-        assert sim.write_calls == 0
-
-        # 3. Uncheck checkbox, identify ECU -> mismatch is BLOCKED when unchecked (no bypass!).
-        dlg.allow_supersession_checkbox.setChecked(False)
+        # 2. Matching ROM ID: Cal-Only / block mode is offered and no cross-flash label is shown.
+        tuned_v2_buf = bytearray(v2_img)
+        tuned_v2_buf[0x2000] ^= 0x3C
+        assert v2_def.checksum_layout is not None
+        tuned_v2 = recalculate_checksums(bytes(tuned_v2_buf), v2_def.checksum_layout)
+        dlg.set_target_image(
+            tuned_v2,
+            rom_definition=v2_def,
+            reference_image=v2_img,
+            label="ECU_V2_tuned.bin",
+        )
         assert dlg.start_identify() is True
         ident = dlg.wait_for_operation()
         assert isinstance(ident, FlashEcuIdentity)
         assert ident.rom_id == "ECU_V2"
+        assert dlg.check_id_badge.isHidden()
+        assert dlg.supersession_detail_label.isHidden()
+
+        match_confirm = dlg.build_confirm_dialog("write")
+        assert match_confirm.confirm_btn.isEnabled()
+        assert match_confirm.cross_flash_label is None
+        assert match_confirm.selected_write_choice() == "block_ref"
+        assert match_confirm.mode_combo is not None
+        assert match_confirm.mode_combo.count() == 2
+        match_confirm.deleteLater()
+
+        # 3. Known supersession pair (ECU_V2 -> ECU_V3): advisory notes shown, Full Write enforced,
+        #    no allowlist blocker, and operator confirmation executes full write without backup.
+        dlg.set_target_image(
+            v3_img,
+            rom_definition=v3_def,
+            reference_image=v2_img,
+            label="ECU_V3.bin",
+        )
+        assert not dlg.supersession_detail_label.isHidden()
         assert "ECU_V2 -> ECU_V3" in dlg.supersession_detail_label.text()
         assert "Sedan 5AT" in dlg.supersession_detail_label.text()
+        assert "Verify TCM pairing." in dlg.supersession_detail_label.text()
+        assert "Known factory upgrade path." in dlg.supersession_detail_label.text()
 
-        unchecked_confirm = dlg.build_confirm_dialog("write")
-        assert not unchecked_confirm.confirm_btn.isEnabled()
-        assert "Allow declared ROM supersession" in unchecked_confirm.blockers_label.text()
-        unchecked_confirm.deleteLater()
-        unchecked_out = dlg.run_write(mode="full")
-        assert not unchecked_out.ok
+        # Direct call without allow_rom_id_mismatch=True still fails closed by default.
+        blocked_out = dlg.run_write(mode="full")
+        assert not blocked_out.ok
         assert sim.write_calls == 0
 
-        # 4. Enable supersession checkbox -> policy enforces full write, backup, ID match, token.
-        dlg.allow_supersession_checkbox.setChecked(True)
-        pol = dlg.current_policy()
-        assert pol.allow_declared_supersession is True
-        assert pol.require_rom_id_match is True
-        assert pol.require_readback_backup is True
-        assert pol.require_confirmation_token is True
-        assert pol.backup_dir == tmp_path
+        known_confirm = dlg.build_confirm_dialog("write")
+        assert known_confirm.confirm_btn.isEnabled()
+        assert known_confirm.cross_flash_label is not None
+        assert "ECU_V2 -> ECU_V3" in known_confirm.cross_flash_label.text()
+        assert "Sedan 5AT" in known_confirm.cross_flash_label.text()
+        assert "Verify TCM pairing." in known_confirm.cross_flash_label.text()
+        assert known_confirm.mode_combo is not None
+        assert known_confirm.mode_combo.count() == 1
+        assert known_confirm.selected_write_choice() == "full"
+        known_confirm.deleteLater()
 
-        # 5. Recovery policy ignores supersession checkbox completely
-        rec_pol = dlg.current_policy(operation="recovery")
-        assert rec_pol.allow_declared_supersession is False
-        assert rec_pol.require_rom_id_match is False
-        assert rec_pol.require_readback_backup is False
-        assert rec_pol.require_confirmation_token is False
-        rec_confirm = dlg.build_confirm_dialog("recovery")
-        assert rec_confirm.confirm_btn.isEnabled()
-        rec_confirm.deleteLater()
+        # Confirming via Write button triggers full write with allow_rom_id_mismatch=True.
+        with mock.patch.object(
+            FlashConfirmDialog, "exec", return_value=QDialog.DialogCode.Accepted
+        ):
+            dlg._on_write_clicked()
+            outcome_v3 = dlg.wait_for_operation()
+        assert isinstance(outcome_v3, FlashSessionOutcome)
+        assert outcome_v3.ok, outcome_v3.error
+        assert sim.write_rom_calls == 1
+        assert sim.write_blocks_direct_calls == 0
+        assert sim.last_allow_rom_id_mismatch is True
+        assert outcome_v3.backup_path is None
+        assert sim.rom_bytes == v3_img
+        assert "Cross-Flash [INFO]" in dlg.log_box.toPlainText()
+        # Stale pre-flash ECU_V2 identity was cleared after live cross-flash.
+        assert dlg.ecu_id_badge.text() == "ECU: Not probed"
 
-        # 6. Pre-spliced offline image with stale checksum recalculates cleanly
-        # while preserving [0..splice).
-        pre_spliced_bad = bytearray(v2_img[:0x1000] + v3_img[0x1000:])
+        # 4. Arbitrary cross-flash (ECU_V3 -> ECU_V9, NOT in supersessions): clear warning +
+        #    Full Write enforcement + checksum recalculation preserving protected prefix.
+        sim.ecu_id = "ECU_V3"
+        sim.rom_id = "ECU_V3"
+        assert dlg.start_identify() is True
+        assert dlg.wait_for_operation() is not None
+
+        # Pre-spliced offline image with stale checksum recalculates cleanly while keeping prefix.
+        pre_spliced_bad = bytearray(v2_img[:0x1000] + v9_img[0x1000:])
         pre_spliced_bad[0x2000] ^= 0x5A
-        dlg.set_target_image(bytes(pre_spliced_bad), rom_definition=v3_def, label="pre_spliced.bin")
-        # set_target_image resets supersession checkbox to False
-        assert not dlg.allow_supersession_checkbox.isChecked()
-        dlg.allow_supersession_checkbox.setChecked(True)
+        dlg.set_target_image(
+            bytes(pre_spliced_bad),
+            rom_definition=v9_def,
+            reference_image=v3_img,
+            label="ECU_V9_custom.bin",
+        )
+        bad_cs_confirm = dlg.build_confirm_dialog("write")
+        assert not bad_cs_confirm.confirm_btn.isEnabled()
+        assert "checksum" in bad_cs_confirm.blockers_label.text().lower()
+        bad_cs_confirm.deleteLater()
+
         ok_cs, _cs_txt, _sha8 = dlg.recalculate_target_checksums()
         assert ok_cs is True
         assert dlg._target_image[:0x1000] == v2_img[:0x1000]
 
-        # Restore unspliced V3 image & re-enable checkbox
-        dlg.set_target_image(v3_img, rom_definition=v3_def, label="ECU_V3.bin")
-        assert not dlg.allow_supersession_checkbox.isChecked()
-        dlg.allow_supersession_checkbox.setChecked(True)
-
-        confirm = dlg.build_confirm_dialog("write")
-        assert confirm.confirm_btn.isEnabled()
-        assert confirm.selected_write_choice() == "full"
-        assert confirm.mode_combo is not None
-        assert confirm.mode_combo.count() == 1
-        assert confirm.supersession_label is not None
-        assert "ECU_V2 -> ECU_V3" in confirm.supersession_label.text()
-        confirm.deleteLater()
-
-        # 7. ECU swap between Identify and Write is blocked by confirmation token binding!
-        alt_sup = RomSupersession(
-            source="ECU_V2B",
-            target="ECU_V3",
-            kind="factory-update",
-            mcu="MCU-SIM",
-            flash_size=len(v3_img),
-            splice_offset=0x1000,
-            bootloader_hash_start=0x0000,
-            bootloader_hash_end=0x1000,
-            required_key32=(0x11223344,),
-            allowed_bootloader_sha256=(bl_sha,),
-            requires_full_write=True,
+        dlg.set_target_image(
+            v9_img, rom_definition=v9_def, reference_image=v3_img, label="ECU_V9.bin"
         )
-        dlg._supersessions[alt_sup.source] = alt_sup
-        sim.ecu_id = "ECU_V2B"
-        sim.rom_id = "ECU_V2B"
-        swap_out = dlg.run_write(mode="full")
-        assert not swap_out.ok
-        assert "operator_confirmation" in swap_out.error
-        assert sim.write_calls == 0
+        assert not dlg.supersession_detail_label.isHidden()
+        assert "ECU_V3 -> ECU_V9" in dlg.supersession_detail_label.text()
+        assert "compatibility catalog" in dlg.supersession_detail_label.text()
 
-        # Restore identified ECU_V2, re-identify it, and run end-to-end V2 -> V3 full write
-        sim.ecu_id = "ECU_V2"
-        sim.rom_id = "ECU_V2"
+        unknown_confirm = dlg.build_confirm_dialog("write")
+        assert unknown_confirm.confirm_btn.isEnabled()
+        assert unknown_confirm.cross_flash_label is not None
+        assert "ECU_V3 -> ECU_V9" in unknown_confirm.cross_flash_label.text()
+        assert "compatibility catalog" in unknown_confirm.warnings_label.text()
+        assert unknown_confirm.mode_combo is not None
+        assert unknown_confirm.mode_combo.count() == 1
+        assert unknown_confirm.selected_write_choice() == "full"
+        unknown_confirm.deleteLater()
+
+        with mock.patch.object(
+            FlashConfirmDialog, "exec", return_value=QDialog.DialogCode.Accepted
+        ):
+            dlg._on_write_clicked()
+            outcome_v9 = dlg.wait_for_operation()
+        assert isinstance(outcome_v9, FlashSessionOutcome)
+        assert outcome_v9.ok, outcome_v9.error
+        assert sim.write_rom_calls == 2
+        assert sim.rom_bytes == v9_img
+        assert "Cross-Flash [WARNING]" in dlg.log_box.toPlainText()
+
+        # 5. Recovery mode ignores ROM ID mismatch and supersession restrictions completely.
+        sim.ecu_id = "ECU_V9"
+        sim.rom_id = "ECU_V9"
+        sim.corrupted = True
         assert dlg.start_identify() is True
         assert dlg.wait_for_operation() is not None
-        outcome = dlg.run_write(mode="full")
-        assert outcome.ok, outcome.error
-        expected_spliced = v2_img[:0x1000] + v3_img[0x1000:]
-        assert sim.rom_bytes == expected_spliced
-        # Post-splice ECU baseline reflects actually written spliced bytes (not unspliced V3)
-        assert dlg._ecu_baseline_bytes == expected_spliced
-        assert dlg._reference_image == expected_spliced
-        assert outcome.backup_path is not None and outcome.backup_path.is_file()
-        assert "Supersession [OK]" in dlg.log_box.toPlainText()
+
+        dlg.set_target_image(v2_img, rom_definition=v2_def, label="ECU_V2_stock.bin")
+        rec_pol = dlg.current_policy(operation="recovery")
+        assert rec_pol.require_rom_id_match is False
+        assert rec_pol.allow_rom_id_mismatch is False
+        assert rec_pol.require_readback_backup is False
+        assert rec_pol.require_confirmation_token is False
+
+        rec_confirm = dlg.build_confirm_dialog("recovery")
+        assert rec_confirm.confirm_btn.isEnabled()
+        assert rec_confirm.cross_flash_label is None
+        rec_confirm.deleteLater()
+
+        rec_out = dlg.run_recovery(backup_image=v2_img)
+        assert rec_out.ok, rec_out.error
+        assert not sim.corrupted
+        assert sim.rom_bytes == v2_img
     finally:
         dlg.cleanup_signals()
         dlg.deleteLater()

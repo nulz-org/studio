@@ -1,4 +1,4 @@
-"""Unit tests for flash state machine ROM supersession flows."""
+"""Unit tests for advisory ROM supersessions and explicit cross-flash flows (#40)."""
 
 from __future__ import annotations
 
@@ -9,15 +9,15 @@ from pathlib import Path
 from typing import Any
 
 from nulz.flashing import (
-    FlashEcuIdentity,
     FlashPolicy,
     FlashStateMachine,
+    SimulatedFlashProvider,
     expected_confirmation_token,
+    format_advisory_supersession,
+    format_unknown_cross_flash_warning,
 )
-from nulz.rom import (
-    RomSupersession,
-)
-from nulz.rom.checksums import ChecksumRegistry
+from nulz.rom import RomSupersession
+from nulz.rom.checksums import ChecksumRegistry, recalculate_checksums
 from tests._supersession_helpers import (
     _build_checksummed_rom,
     _LayoutChecksumProvider,
@@ -25,8 +25,8 @@ from tests._supersession_helpers import (
 )
 
 
-class FlashSupersessionStateMachineTests(unittest.TestCase):
-    """Tests for two-stage fail-closed ROM supersession in FlashStateMachine."""
+class FlashCrossFlashStateMachineTests(unittest.TestCase):
+    """Tests for advisory compatibility metadata and explicit cross-flash in FlashStateMachine."""
 
     def setUp(self) -> None:
         self.v2_img, self.v2_layout, self.v2_def = _build_checksummed_rom(
@@ -34,6 +34,9 @@ class FlashSupersessionStateMachineTests(unittest.TestCase):
         )
         self.v3_img, self.v3_layout, self.v3_def = _build_checksummed_rom(
             rom_id="ECU_V3", prefix_fill=0x99, body_fill=0x55
+        )
+        self.v9_img, self.v9_layout, self.v9_def = _build_checksummed_rom(
+            rom_id="ECU_V9", prefix_fill=0x77, body_fill=0x33
         )
         self.v2_bl_sha = hashlib.sha256(self.v2_img[:0x1000]).hexdigest().lower()
         self.sup_entry = RomSupersession(
@@ -51,12 +54,13 @@ class FlashSupersessionStateMachineTests(unittest.TestCase):
             trim_scope="Sedan 5AT",
             tcm_pairing_note="Requires matching TCM calibration.",
             evidence="bench-verified",
+            notes="Direct factory software update.",
         )
         self.supersessions = {self.sup_entry.source: self.sup_entry}
         self.cs_registry = ChecksumRegistry((_LayoutChecksumProvider(),))
         self.fsm = FlashStateMachine(checksum_registry=self.cs_registry)
 
-    def _sim(self, **kwargs: Any) -> _SupersessionSimProvider:
+    def _sim(self, initial_rom: bytes | None = None, **kwargs: Any) -> _SupersessionSimProvider:
         defaults: dict[str, Any] = {
             "ecu_id": "PART-ECU_V2",
             "rom_id": "PART-ECU_V2",
@@ -65,471 +69,406 @@ class FlashSupersessionStateMachineTests(unittest.TestCase):
             "key32_value": "0x11223344",
         }
         defaults.update(kwargs)
-        return _SupersessionSimProvider(self.v2_img, **defaults)
+        return _SupersessionSimProvider(
+            self.v2_img if initial_rom is None else initial_rom, **defaults
+        )
 
-    def test_stage_a_fail_closed_defaults_and_gates(self) -> None:
+    def test_matching_rom_id_allows_block_write_without_cross_flash_flag(self) -> None:
+        tuned_v2 = bytearray(self.v2_img)
+        tuned_v2[0x2200] ^= 0x5A
+        tuned_v2_bytes = recalculate_checksums(bytes(tuned_v2), self.v2_layout)
         sim = self._sim()
-        v3_sha = hashlib.sha256(self.v3_img).hexdigest()
+        sha = hashlib.sha256(tuned_v2_bytes).hexdigest()
+        tok = expected_confirmation_token("PART-ECU_V2", sha)
 
+        pol = FlashPolicy(
+            read_only=False,
+            dry_run=False,
+            allow_rom_id_mismatch=False,
+            require_readback_backup=False,
+            verify_after_write=True,
+        )
+        pf = self.fsm.preflight_write(
+            sim,
+            None,
+            tuned_v2_bytes,
+            rom_definition=self.v2_def,
+            policy=pol,
+            confirmed=True,
+            confirm_token=tok,
+            supersessions=self.supersessions,
+            write_mode="block",
+        )
+        self.assertTrue(pf.passed, pf.blocking_failures)
+        self.assertFalse(pf.rom_id_mismatch)
+        self.assertIsNone(pf.supersession)
+
+        outcome = self.fsm.write_rom(
+            sim,
+            None,
+            tuned_v2_bytes,
+            rom_definition=self.v2_def,
+            policy=pol,
+            confirmed=True,
+            confirm_token=tok,
+            mode="block",
+            reference_image=self.v2_img,
+            supersessions=self.supersessions,
+        )
+        self.assertTrue(outcome.ok, outcome.error)
+        self.assertEqual(sim.write_blocks_direct_calls, 1)
+        self.assertEqual(sim.write_rom_calls, 0)
+        self.assertEqual(sim.rom_bytes, tuned_v2_bytes)
+
+    def test_headless_default_blocks_both_known_and_unknown_rom_id_mismatch(self) -> None:
+        sim = self._sim()
         with tempfile.TemporaryDirectory() as bdir:
-            # 1. Fail-closed default: allow_declared_supersession=False rejects supersession.
             pol_default = FlashPolicy(
                 read_only=False,
                 dry_run=False,
                 backup_dir=Path(bdir),
             )
-            pf_default = self.fsm.preflight_write(
+            self.assertFalse(pol_default.allow_rom_id_mismatch)
+
+            # 1. Known supersession pair is blocked by default when allow_rom_id_mismatch=False.
+            v3_sha = hashlib.sha256(self.v3_img).hexdigest()
+            pf_known = self.fsm.preflight_write(
                 sim,
                 None,
                 self.v3_img,
                 rom_definition=self.v3_def,
                 policy=pol_default,
                 confirmed=True,
-                confirm_token=expected_confirmation_token("ECU_V2", v3_sha),
+                confirm_token=expected_confirmation_token("PART-ECU_V2", v3_sha),
                 supersessions=self.supersessions,
                 write_mode="full",
             )
-            self.assertFalse(pf_default.passed)
-            self.assertIsNone(pf_default.supersession)
-            id_chk = next(c for c in pf_default.checks if c.code == "rom_id_match")
+            self.assertFalse(pf_known.passed)
+            self.assertTrue(pf_known.rom_id_mismatch)
+            self.assertEqual(pf_known.supersession, self.sup_entry)
+            id_chk = next(c for c in pf_known.checks if c.code == "rom_id_match")
             self.assertFalse(id_chk.passed)
-            self.assertIn("allow_declared_supersession is disabled", id_chk.detail)
+            self.assertIn("allow_rom_id_mismatch=True", id_chk.detail)
+            self.assertIn("ECU_V2 -> ECU_V3", id_chk.detail)
 
-            # 2. Block write mode rejected when requires_full_write=True
-            pol_sup = FlashPolicy(
-                read_only=False,
-                dry_run=False,
-                allow_declared_supersession=True,
-                require_readback_backup=True,
-                backup_dir=Path(bdir),
-            )
-            sup_token = expected_confirmation_token(
-                "PART-ECU_V2",
-                v3_sha,
-                supersession_pair=("ECU_V2", "ECU_V3"),
-            )
-            pf_block = self.fsm.preflight_write(
+            # 2. Unknown pair is also blocked by default; zero writes reach provider.
+            v9_sha = hashlib.sha256(self.v9_img).hexdigest()
+            out_unknown = self.fsm.write_rom(
                 sim,
                 None,
-                self.v3_img,
-                rom_definition=self.v3_def,
-                policy=pol_sup,
+                self.v9_img,
+                rom_definition=self.v9_def,
+                policy=pol_default,
                 confirmed=True,
-                confirm_token=sup_token,
-                supersessions=self.supersessions,
-                write_mode="block",
-            )
-            self.assertFalse(pf_block.passed)
-            self.assertIsNone(pf_block.supersession)
-            sup_chk_blk = next(c for c in pf_block.checks if c.code == "rom_supersession")
-            self.assertFalse(sup_chk_blk.passed)
-            self.assertIn("write_mode='full'", sup_chk_blk.detail)
-
-            # 3. Disabled readback backup rejected
-            pol_nobkp = FlashPolicy(
-                read_only=False,
-                dry_run=False,
-                allow_declared_supersession=True,
-                require_readback_backup=False,
-                backup_dir=Path(bdir),
-            )
-            pf_nobkp = self.fsm.preflight_write(
-                sim,
-                None,
-                self.v3_img,
-                rom_definition=self.v3_def,
-                policy=pol_nobkp,
-                confirmed=True,
-                confirm_token=sup_token,
-                supersessions=self.supersessions,
-                write_mode="full",
-            )
-            self.assertFalse(pf_nobkp.passed)
-            sup_chk_nb = next(c for c in pf_nobkp.checks if c.code == "rom_supersession")
-            self.assertIn("require_readback_backup=True", sup_chk_nb.detail)
-
-            # 4. Missing or mismatched key32 rejected; key32_5fe0 accepted
-            sim_nokey = self._sim(key32_value=None)
-            pf_nokey = self.fsm.preflight_write(
-                sim_nokey,
-                None,
-                self.v3_img,
-                rom_definition=self.v3_def,
-                policy=pol_sup,
-                confirmed=True,
-                confirm_token=sup_token,
-                supersessions=self.supersessions,
-                write_mode="full",
-            )
-            self.assertFalse(pf_nokey.passed)
-            self.assertIn(
-                "key32", next(c for c in pf_nokey.checks if c.code == "rom_supersession").detail
-            )
-
-            sim_badkey = self._sim(key32_value="0xDEADBEEF")
-            pf_badkey = self.fsm.preflight_write(
-                sim_badkey,
-                None,
-                self.v3_img,
-                rom_definition=self.v3_def,
-                policy=pol_sup,
-                confirmed=True,
-                confirm_token=sup_token,
-                supersessions=self.supersessions,
-                write_mode="full",
-            )
-            self.assertFalse(pf_badkey.passed)
-            self.assertIn(
-                "0xDEADBEEF",
-                next(c for c in pf_badkey.checks if c.code == "rom_supersession").detail,
-            )
-
-            sim_altkey = self._sim(key32_field="key32_5fe0", key32_value="0x11223344")
-            # 5. Same-ID confirmation token MUST NOT authorize supersession
-            same_id_token = expected_confirmation_token("PART-ECU_V2", v3_sha)
-            self.assertNotEqual(same_id_token, sup_token)
-            self.assertIn("ECU_V2->ECU_V3", sup_token)
-            pf_badtok = self.fsm.preflight_write(
-                sim_altkey,
-                None,
-                self.v3_img,
-                rom_definition=self.v3_def,
-                policy=pol_sup,
-                confirmed=True,
-                confirm_token=same_id_token,
-                supersessions=self.supersessions,
-                write_mode="full",
-            )
-            self.assertFalse(pf_badtok.passed)
-            self.assertEqual(pf_badtok.expected_token, sup_token)
-            self.assertFalse(
-                next(c for c in pf_badtok.checks if c.code == "operator_confirmation").passed
-            )
-
-            # 6. Full valid Stage A preflight passes with supersession details
-            pf_ok = self.fsm.preflight_write(
-                sim_altkey,
-                None,
-                self.v3_img,
-                rom_definition=self.v3_def,
-                policy=pol_sup,
-                confirmed=True,
-                confirm_token=sup_token,
-                supersessions=self.supersessions,
-                write_mode="full",
-            )
-            self.assertTrue(pf_ok.passed, pf_ok.blocking_failures)
-            self.assertEqual(pf_ok.supersession, self.sup_entry)
-            sup_chk_ok = next(c for c in pf_ok.checks if c.code == "rom_supersession")
-            self.assertTrue(sup_chk_ok.passed)
-            self.assertIn("ECU_V2 -> ECU_V3", sup_chk_ok.detail)
-            self.assertIn("Sedan 5AT", sup_chk_ok.detail)
-            self.assertIn("Requires matching TCM calibration.", sup_chk_ok.detail)
-
-            # 7. Recovery operation never permits supersession
-            pf_rec = self.fsm.preflight_write(
-                sim,
-                None,
-                self.v3_img,
-                rom_definition=self.v3_def,
-                policy=pol_sup,
-                confirmed=True,
-                confirm_token=expected_confirmation_token(
-                    "PART-ECU_V2",
-                    v3_sha,
-                    operation="recovery",
-                    supersession_pair=("ECU_V2", "ECU_V3"),
-                ),
-                operation="recovery",
-                supersessions=self.supersessions,
-                write_mode="full",
-            )
-            self.assertFalse(pf_rec.passed)
-            self.assertIsNone(pf_rec.supersession)
-
-    def test_stage_b_aborts_before_erase_on_bootloader_sha256_mismatch(self) -> None:
-        # Same ECU ID and same key32, but different bootloader bytes inside [0..0x1000)
-        rogue_v2 = bytearray(self.v2_img)
-        rogue_v2[0x120] ^= 0xFF
-        sim = _SupersessionSimProvider(
-            bytes(rogue_v2),
-            ecu_id="ECU_V2",
-            rom_id="ECU_V2",
-            key32_value="0x11223344",
-        )
-        v3_sha = hashlib.sha256(self.v3_img).hexdigest()
-        sup_token = expected_confirmation_token(
-            "ECU_V2", v3_sha, supersession_pair=("ECU_V2", "ECU_V3")
-        )
-        with tempfile.TemporaryDirectory() as bdir:
-            pol = FlashPolicy(
-                read_only=False,
-                dry_run=False,
-                allow_declared_supersession=True,
-                require_readback_backup=True,
-                backup_dir=Path(bdir),
-            )
-            outcome = self.fsm.write_rom(
-                sim,
-                None,
-                self.v3_img,
-                rom_definition=self.v3_def,
-                policy=pol,
-                confirmed=True,
-                confirm_token=sup_token,
+                confirm_token=expected_confirmation_token("PART-ECU_V2", v9_sha),
                 mode="full",
                 supersessions=self.supersessions,
             )
-            self.assertFalse(outcome.ok)
-            self.assertEqual(outcome.state, "error")
-            self.assertFalse(outcome.ecu_corrupted_possible)
-            self.assertEqual(outcome.blocks_written, ())
-            self.assertIn("bootloader SHA-256", outcome.error)
-            # Backup was persisted, and ZERO write/erase calls reached provider
-            self.assertIsNotNone(outcome.backup_path)
-            assert outcome.backup_path is not None
-            self.assertTrue(outcome.backup_path.is_file())
-            self.assertEqual(sim.write_rom_calls, 0)
-            self.assertEqual(sim.write_blocks_direct_calls, 0)
-            self.assertEqual(sim.write_calls, 0)
-            self.assertEqual(sim.rom_bytes, bytes(rogue_v2))
-
-    def test_stage_b_in_memory_splice_and_full_v2_to_v3_write_success(self) -> None:
-        sim = self._sim()
-        v3_sha = hashlib.sha256(self.v3_img).hexdigest()
-        sup_token = expected_confirmation_token(
-            "PART-ECU_V2", v3_sha, supersession_pair=("ECU_V2", "ECU_V3")
-        )
-        # Ensure target V3 image has a different prefix from ECU V2 before flashing
-        self.assertNotEqual(self.v3_img[:0x1000], self.v2_img[:0x1000])
-        expected_spliced = self.v2_img[:0x1000] + self.v3_img[0x1000:]
-
-        with tempfile.TemporaryDirectory() as bdir:
-            pol = FlashPolicy(
-                read_only=False,
-                dry_run=False,
-                allow_declared_supersession=True,
-                require_readback_backup=True,
-                verify_after_write=True,
-                backup_dir=Path(bdir),
-            )
-            outcome = self.fsm.write_rom(
-                sim,
-                None,
-                self.v3_img,
-                rom_definition=self.v3_def,
-                policy=pol,
-                confirmed=True,
-                confirm_token=sup_token,
-                mode="full",
-                supersessions=self.supersessions,
-            )
-            self.assertTrue(outcome.ok, outcome.error)
-            self.assertEqual(outcome.state, "complete")
-            self.assertFalse(outcome.ecu_corrupted_possible)
-            self.assertEqual(sim.write_rom_calls, 1)
-            self.assertEqual(sim.write_blocks_direct_calls, 0)
-            self.assertEqual(sim.last_reference_image, self.v2_img)
-            self.assertEqual(sim.last_written_image, expected_spliced)
-            self.assertEqual(sim.rom_bytes, expected_spliced)
-            self.assertEqual(outcome.sha256, hashlib.sha256(expected_spliced).hexdigest())
-            self.assertIn("spliced ECU prefix", outcome.detail)
-            self.assertIsNotNone(outcome.backup_path)
-            assert outcome.backup_path is not None
-            self.assertEqual(outcome.backup_path.read_bytes(), self.v2_img)
-
-    def test_stage_b_pre_spliced_offline_image_passthrough(self) -> None:
-        sim = self._sim()
-        # Pre-spliced offline image: V2 bootloader prefix + V3 body
-        pre_spliced = self.v2_img[:0x1000] + self.v3_img[0x1000:]
-        pre_sha = hashlib.sha256(pre_spliced).hexdigest()
-        sup_token = expected_confirmation_token(
-            "PART-ECU_V2", pre_sha, supersession_pair=("ECU_V2", "ECU_V3")
-        )
-        with tempfile.TemporaryDirectory() as bdir:
-            pol = FlashPolicy(
-                read_only=False,
-                dry_run=False,
-                allow_declared_supersession=True,
-                require_readback_backup=True,
-                verify_after_write=True,
-                backup_dir=Path(bdir),
-            )
-            outcome = self.fsm.write_rom(
-                sim,
-                None,
-                pre_spliced,
-                rom_definition=self.v3_def,
-                policy=pol,
-                confirmed=True,
-                confirm_token=sup_token,
-                mode="full",
-                supersessions=self.supersessions,
-            )
-            self.assertTrue(outcome.ok, outcome.error)
-            self.assertEqual(sim.write_rom_calls, 1)
-            self.assertEqual(sim.write_blocks_direct_calls, 0)
-            self.assertEqual(sim.rom_bytes, pre_spliced)
-            self.assertIn("pre-spliced prefix", outcome.detail)
-
-    def test_stage_b_aborts_before_erase_if_post_splice_checksum_breaks(self) -> None:
-        # Target writable checksum domain covers [0x0000..end), so replacing [0..0x1000)
-        # invalidates it.
-        v3_coupled_img, _lay, v3_coupled_def = _build_checksummed_rom(
-            rom_id="ECU_V3",
-            prefix_fill=0x99,
-            body_fill=0x55,
-            writable_covers_prefix=True,
-        )
-        sim = self._sim()
-        img_sha = hashlib.sha256(v3_coupled_img).hexdigest()
-        sup_token = expected_confirmation_token(
-            "PART-ECU_V2", img_sha, supersession_pair=("ECU_V2", "ECU_V3")
-        )
-        with tempfile.TemporaryDirectory() as bdir:
-            pol = FlashPolicy(
-                read_only=False,
-                dry_run=False,
-                allow_declared_supersession=True,
-                require_readback_backup=True,
-                backup_dir=Path(bdir),
-            )
-            outcome = self.fsm.write_rom(
-                sim,
-                None,
-                v3_coupled_img,
-                rom_definition=v3_coupled_def,
-                policy=pol,
-                confirmed=True,
-                confirm_token=sup_token,
-                mode="full",
-                supersessions=self.supersessions,
-            )
-            self.assertFalse(outcome.ok)
-            self.assertFalse(outcome.ecu_corrupted_possible)
-            self.assertIn("post-splice checksum", outcome.error)
+            self.assertFalse(out_unknown.ok)
+            assert out_unknown.preflight is not None
+            self.assertTrue(out_unknown.preflight.rom_id_mismatch)
+            self.assertIsNone(out_unknown.preflight.supersession)
             self.assertEqual(sim.write_rom_calls, 0)
             self.assertEqual(sim.write_calls, 0)
             self.assertEqual(sim.rom_bytes, self.v2_img)
 
-    def test_stage_a_hardening_bootloader_protected_prefix_conflicting_key32_and_cs_fallback(
-        self,
-    ) -> None:
+    def test_known_supersession_pair_is_advisory_and_enforces_full_write(self) -> None:
+        # Bootloader bytes do NOT match allowed_bootloader_sha256 and key32 is absent:
+        # neither blocks because supersessions is strictly advisory now.
+        different_bl_v2 = bytearray(self.v2_img)
+        different_bl_v2[0x120] ^= 0xFF
+        sim = self._sim(initial_rom=bytes(different_bl_v2), key32_value=None)
         v3_sha = hashlib.sha256(self.v3_img).hexdigest()
-        sup_token = expected_confirmation_token(
-            "ECU_V2", v3_sha, supersession_pair=("ECU_V2", "ECU_V3")
+        tok = expected_confirmation_token("PART-ECU_V2", v3_sha)
+
+        pol_cross = FlashPolicy(
+            read_only=False,
+            dry_run=False,
+            allow_rom_id_mismatch=True,
+            require_readback_backup=False,
+            verify_after_write=False,
         )
+
+        # 1. Block / Cal-Only mode is rejected on ROM ID mismatch.
+        pf_block = self.fsm.preflight_write(
+            sim,
+            None,
+            self.v3_img,
+            rom_definition=self.v3_def,
+            policy=pol_cross,
+            confirmed=True,
+            confirm_token=tok,
+            supersessions=self.supersessions,
+            write_mode="block",
+        )
+        self.assertFalse(pf_block.passed)
+        wm_chk = next(c for c in pf_block.checks if c.code == "write_mode")
+        self.assertFalse(wm_chk.passed)
+        self.assertIn("write_mode='full'", wm_chk.detail)
+
+        # 2. Full write passes with advisory metadata and zero warnings.
+        pf_full = self.fsm.preflight_write(
+            sim,
+            None,
+            self.v3_img,
+            rom_definition=self.v3_def,
+            policy=pol_cross,
+            confirmed=True,
+            confirm_token=tok,
+            supersessions=self.supersessions,
+            write_mode="full",
+        )
+        self.assertTrue(pf_full.passed, pf_full.blocking_failures)
+        self.assertTrue(pf_full.rom_id_mismatch)
+        self.assertEqual(pf_full.supersession, self.sup_entry)
+        self.assertEqual(pf_full.warnings, ())
+        adv_chk = next(c for c in pf_full.checks if c.code == "rom_supersession")
+        self.assertTrue(adv_chk.passed)
+        self.assertFalse(adv_chk.blocking)
+        self.assertIn("ECU_V2 -> ECU_V3", adv_chk.detail)
+        self.assertIn("factory-update", adv_chk.detail)
+        self.assertIn("Sedan 5AT", adv_chk.detail)
+        self.assertIn("Requires matching TCM calibration.", adv_chk.detail)
+        self.assertIn("Direct factory software update.", adv_chk.detail)
+
+        # 3. Live write runs full write without forced readback or prefix splicing.
+        outcome = self.fsm.write_rom(
+            sim,
+            None,
+            self.v3_img,
+            rom_definition=self.v3_def,
+            policy=pol_cross,
+            confirmed=True,
+            confirm_token=tok,
+            mode="full",
+            supersessions=self.supersessions,
+        )
+        self.assertTrue(outcome.ok, outcome.error)
+        self.assertEqual(sim.read_calls, 0)
+        self.assertEqual(sim.write_rom_calls, 1)
+        self.assertEqual(sim.write_blocks_direct_calls, 0)
+        self.assertTrue(sim.last_allow_rom_id_mismatch)
+        self.assertIsNone(outcome.backup_path)
+        self.assertEqual(sim.rom_bytes, self.v3_img)
+        self.assertEqual(outcome.sha256, v3_sha)
+
+    def test_arbitrary_cross_flash_warns_enforces_full_write_and_succeeds(self) -> None:
+        sim = self._sim(ecu_id="ECU_V2", rom_id="ECU_V2", part_prefixes=())
+        v9_sha = hashlib.sha256(self.v9_img).hexdigest()
+        tok = expected_confirmation_token("ECU_V2", v9_sha)
+
         with tempfile.TemporaryDirectory() as bdir:
+            # Backup remains operator-controlled: when enabled, backup is still written.
             pol = FlashPolicy(
                 read_only=False,
                 dry_run=False,
-                allow_declared_supersession=True,
+                allow_rom_id_mismatch=True,
                 require_readback_backup=True,
+                verify_after_write=True,
                 backup_dir=Path(bdir),
             )
 
-            # 1. ECU in low-ROM bootloader mode rejected in Stage A
-            sim_boot = self._sim(ecu_id="ECU_V2", rom_id="ECU_V2")
-            sim_boot.corrupted = True
-            pf_boot = self.fsm.preflight_write(
-                sim_boot,
+            # Block write rejected for unknown cross-flash too.
+            out_block = self.fsm.write_rom(
+                sim,
                 None,
-                self.v3_img,
-                rom_definition=self.v3_def,
+                self.v9_img,
+                rom_definition=self.v9_def,
                 policy=pol,
                 confirmed=True,
-                confirm_token=sup_token,
+                confirm_token=tok,
+                mode="block",
                 supersessions=self.supersessions,
-                write_mode="full",
             )
-            self.assertFalse(pf_boot.passed)
-            self.assertIn(
-                "bootloader",
-                next(c for c in pf_boot.checks if c.code == "rom_supersession").detail.lower(),
-            )
+            self.assertFalse(out_block.ok)
+            self.assertEqual(sim.write_calls, 0)
 
-            # 2. splice_offset < provider protected_prefix_bytes rejected in Stage A
-            sim_prot = self._sim(ecu_id="ECU_V2", rom_id="ECU_V2", protected_prefix_bytes=0x2000)
-            pf_prot = self.fsm.preflight_write(
-                sim_prot,
+            # Full write succeeds with advisory warning that pair is not in catalog.
+            out_full = self.fsm.write_rom(
+                sim,
                 None,
-                self.v3_img,
-                rom_definition=self.v3_def,
+                self.v9_img,
+                rom_definition=self.v9_def,
                 policy=pol,
                 confirmed=True,
-                confirm_token=sup_token,
-                supersessions=self.supersessions,
-                write_mode="full",
-            )
-            self.assertFalse(pf_prot.passed)
-            self.assertIn(
-                "protected_prefix_bytes",
-                next(c for c in pf_prot.checks if c.code == "rom_supersession").detail,
-            )
-
-            # 3. Conflicting key32 vs key32_5fe0 in ident.extra rejected fail-closed
-            sim_conflict = self._sim(ecu_id="ECU_V2", rom_id="ECU_V2")
-            orig_ident = sim_conflict.identify_ecu()
-            conflict_ident = FlashEcuIdentity(
-                ecu_id=orig_ident.ecu_id,
-                rom_id=orig_ident.rom_id,
-                mcu=orig_ident.mcu,
-                rom_size=orig_ident.rom_size,
-                protocol=orig_ident.protocol,
-                battery_voltage=orig_ident.battery_voltage,
-                extra={"key32": "0x11223344", "key32_5fe0": "0x55667788"},
-            )
-            pf_conflict = self.fsm.preflight_write(
-                sim_conflict,
-                None,
-                self.v3_img,
-                rom_definition=self.v3_def,
-                policy=pol,
-                confirmed=True,
-                confirm_token=sup_token,
-                ecu_identity=conflict_ident,
-                supersessions=self.supersessions,
-                write_mode="full",
-            )
-            self.assertFalse(pf_conflict.passed)
-            self.assertIn(
-                "conflicting ECU key32",
-                next(c for c in pf_conflict.checks if c.code == "rom_supersession").detail,
-            )
-
-            # 4. Stage A checksum fallback to definition.checksum_layout when registry is empty
-            empty_fsm = FlashStateMachine(checksum_registry=ChecksumRegistry())
-            sim_ok = self._sim(ecu_id="ECU_V2", rom_id="ECU_V2")
-            pf_fallback = empty_fsm.preflight_write(
-                sim_ok,
-                None,
-                self.v3_img,
-                rom_definition=self.v3_def,
-                policy=pol,
-                confirmed=True,
-                confirm_token=sup_token,
-                supersessions=self.supersessions,
-                write_mode="full",
-            )
-            self.assertTrue(pf_fallback.passed, pf_fallback.blocking_failures)
-            self.assertTrue(
-                next(c for c in pf_fallback.checks if c.code == "checksum_valid").passed
-            )
-
-            # 5. Live write outcome returns spliced rom_bytes
-            out = empty_fsm.write_rom(
-                sim_ok,
-                None,
-                self.v3_img,
-                rom_definition=self.v3_def,
-                policy=pol,
-                confirmed=True,
-                confirm_token=sup_token,
+                confirm_token=tok,
                 mode="full",
                 supersessions=self.supersessions,
             )
-            self.assertTrue(out.ok, out.error)
-            self.assertEqual(out.rom_bytes, self.v2_img[:0x1000] + self.v3_img[0x1000:])
+            self.assertTrue(out_full.ok, out_full.error)
+            assert out_full.preflight is not None
+            self.assertTrue(out_full.preflight.rom_id_mismatch)
+            self.assertIsNone(out_full.preflight.supersession)
+            self.assertEqual(len(out_full.preflight.warnings), 1)
+            warn = out_full.preflight.warnings[0]
+            self.assertEqual(warn.code, "rom_supersession")
+            self.assertIn("ECU_V2", warn.detail)
+            self.assertIn("ECU_V9", warn.detail)
+            self.assertIn("compatibility catalog", warn.detail)
+            self.assertEqual(sim.write_rom_calls, 1)
+            self.assertTrue(sim.last_allow_rom_id_mismatch)
+            self.assertEqual(sim.rom_bytes, self.v9_img)
+            assert out_full.backup_path is not None
+            self.assertEqual(out_full.backup_path.read_bytes(), self.v2_img)
+
+    def test_hard_safety_invariants_still_block_during_cross_flash(self) -> None:
+        sim = self._sim(ecu_id="ECU_V2", rom_id="ECU_V2", part_prefixes=())
+        pol = FlashPolicy(
+            read_only=False,
+            dry_run=False,
+            allow_rom_id_mismatch=True,
+            require_readback_backup=False,
+            verify_after_write=False,
+        )
+
+        # 1. Invalid target image checksums -> blocked.
+        bad_cs = bytearray(self.v9_img)
+        bad_cs[0x2500] ^= 0xFF
+        bad_cs_bytes = bytes(bad_cs)
+        pf_cs = self.fsm.preflight_write(
+            sim,
+            None,
+            bad_cs_bytes,
+            rom_definition=self.v9_def,
+            policy=pol,
+            confirmed=True,
+            confirm_token=expected_confirmation_token(
+                "ECU_V2", hashlib.sha256(bad_cs_bytes).hexdigest()
+            ),
+            write_mode="full",
+        )
+        self.assertFalse(pf_cs.passed)
+        self.assertIn("checksum_valid", {c.code for c in pf_cs.blocking_failures})
+
+        # 2. Flash size mismatch -> blocked.
+        short_img = self.v9_img[:0x2000]
+        pf_sz = self.fsm.preflight_write(
+            sim,
+            None,
+            short_img,
+            rom_definition=self.v9_def,
+            policy=pol,
+            confirmed=True,
+            confirm_token=expected_confirmation_token(
+                "ECU_V2", hashlib.sha256(short_img).hexdigest()
+            ),
+            write_mode="full",
+        )
+        self.assertFalse(pf_sz.passed)
+        self.assertIn("image_size_match", {c.code for c in pf_sz.blocking_failures})
+
+        # 3. Low battery voltage -> blocked.
+        sim.battery_voltage = 10.9
+        v9_sha = hashlib.sha256(self.v9_img).hexdigest()
+        pf_vbat = self.fsm.preflight_write(
+            sim,
+            None,
+            self.v9_img,
+            rom_definition=self.v9_def,
+            policy=pol,
+            confirmed=True,
+            confirm_token=expected_confirmation_token("ECU_V2", v9_sha),
+            write_mode="full",
+        )
+        self.assertFalse(pf_vbat.passed)
+        self.assertIn("battery_voltage", {c.code for c in pf_vbat.blocking_failures})
+        sim.battery_voltage = 12.6
+
+        # 4. Provider without allow_rom_id_mismatch kwarg on write_rom still works cleanly.
+        plain_sim = SimulatedFlashProvider(
+            self.v2_img,
+            ecu_id="ECU_V2",
+            rom_id="ECU_V2",
+            block_size=0x1000,
+            chunk_size=0x1000,
+            write_hardware_qualified=True,
+        )
+        out_plain = self.fsm.write_rom(
+            plain_sim,
+            None,
+            self.v9_img,
+            rom_definition=self.v9_def,
+            policy=pol,
+            confirmed=True,
+            confirm_token=expected_confirmation_token("ECU_V2", v9_sha),
+            mode="full",
+        )
+        self.assertTrue(out_plain.ok, out_plain.error)
+        self.assertEqual(plain_sim.rom_bytes, self.v9_img)
+
+    def test_recovery_ignores_rom_id_mismatch_and_supersession_restrictions(self) -> None:
+        sim = self._sim(ecu_id="ECU_V2", rom_id="ECU_V2", part_prefixes=())
+        sim.corrupted = True  # ECU already in low-ROM bootloader mode.
+        v9_sha = hashlib.sha256(self.v9_img).hexdigest()
+        rec_token = expected_confirmation_token("ECU_V2", v9_sha, operation="recovery")
+
+        # Default policy has require_rom_id_match=True and allow_rom_id_mismatch=False.
+        pol_default = FlashPolicy(
+            read_only=False,
+            dry_run=False,
+            verify_after_write=True,
+        )
+        pf_rec = self.fsm.preflight_write(
+            sim,
+            None,
+            self.v9_img,
+            rom_definition=self.v9_def,
+            policy=pol_default,
+            confirmed=True,
+            confirm_token=rec_token,
+            operation="recovery",
+            supersessions=self.supersessions,
+            write_mode="full",
+        )
+        self.assertTrue(pf_rec.passed, pf_rec.blocking_failures)
+        self.assertFalse(pf_rec.rom_id_mismatch)
+        self.assertIsNone(pf_rec.supersession)
+        self.assertFalse(any(c.code == "rom_supersession" for c in pf_rec.checks))
+
+        rec_out = self.fsm.recover_ecu(
+            sim,
+            None,
+            self.v9_img,
+            rom_definition=self.v9_def,
+            policy=pol_default,
+            confirmed=True,
+            confirm_token=rec_token,
+        )
+        self.assertTrue(rec_out.ok, rec_out.error)
+        self.assertFalse(sim.corrupted)
+        self.assertEqual(sim.rom_bytes, self.v9_img)
+
+    def test_protected_prefix_checksum_verification_and_advisory_formatters(self) -> None:
+        # Pre-spliced readback image (V2 low-ROM + V3 body) verifies cleanly when the
+        # provider protects [0..0x1000) and writable domains >= 0x1000 are valid.
+        pre_spliced = self.v2_img[:0x1000] + self.v3_img[0x1000:]
+        sim = self._sim(ecu_id="ECU_V3", rom_id="ECU_V3", part_prefixes=())
+        pol = FlashPolicy(
+            read_only=False,
+            dry_run=True,
+            require_readback_backup=False,
+        )
+        pf = self.fsm.preflight_write(
+            sim,
+            None,
+            pre_spliced,
+            rom_definition=self.v3_def,
+            policy=pol,
+        )
+        self.assertTrue(pf.passed, pf.blocking_failures)
+
+        # Formatter helpers cover both known and unknown pairs cleanly.
+        adv = format_advisory_supersession(self.sup_entry)
+        self.assertIn("ECU_V2 -> ECU_V3", adv)
+        self.assertIn("factory-update", adv)
+        self.assertIn("Sedan 5AT", adv)
+        self.assertIn("Requires matching TCM calibration.", adv)
+        self.assertIn("Direct factory software update.", adv)
+
+        warn = format_unknown_cross_flash_warning("ECU_V2", "ECU_V9")
+        self.assertIn("ECU_V2", warn)
+        self.assertIn("ECU_V9", warn)
+        self.assertIn("compatibility catalog", warn)
 
 
 if __name__ == "__main__":

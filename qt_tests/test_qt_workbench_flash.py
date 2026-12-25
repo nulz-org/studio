@@ -751,7 +751,7 @@ class QtWorkbenchFlashTest(unittest.TestCase):
                     dlg_keep.deleteLater()
 
                 # 7) Switching Target clears cached ECU identity, bootloader/VBAT header badges,
-                #    supersession opt-in, and stale ROM ID / size mismatch indicators.
+                #    advisory cross-flash notice, and stale ROM ID / size mismatch indicators.
                 from nulz.flashing import FlashEcuIdentity
                 from nulz.rom import RomDefinition, RomIdDef, RomSupersession
 
@@ -842,9 +842,9 @@ class QtWorkbenchFlashTest(unittest.TestCase):
                     self.assertFalse(dlg_sw.check_id_badge.isHidden())
                     self.assertIn("TARGET_A_ROM", dlg_sw.check_id_badge.text())
                     self.assertFalse(dlg_sw.supersession_detail_label.isHidden())
-                    dlg_sw.allow_supersession_checkbox.setChecked(True)
+                    self.assertFalse(hasattr(dlg_sw, "allow_supersession_checkbox"))
 
-                    # Switch Target to target.b: header identity, mismatch badges, and opt-in reset.
+                    # Switch Target to target.b: header identity and mismatch badges reset.
                     self.assertTrue(dlg_sw.select_provider("target.b"))
                     self.assertIsNone(dlg_sw._last_identity)
                     self.assertIsNone(dlg_sw._last_voltage)
@@ -859,7 +859,6 @@ class QtWorkbenchFlashTest(unittest.TestCase):
                     self.assertEqual(dlg_sw._last_rom_id_warning, "")
                     self.assertTrue(dlg_sw.check_id_badge.isHidden())
                     self.assertTrue(dlg_sw.supersession_detail_label.isHidden())
-                    self.assertFalse(dlg_sw.allow_supersession_checkbox.isChecked())
 
                     # Switching from a bootloader-identified target clears the Bootloader badge.
                     self.assertTrue(dlg_sw.select_provider("target.boot"))

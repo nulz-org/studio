@@ -24,9 +24,9 @@ from nulz.flashing.rom_ops import (
     write_atomic_backup,
 )
 from nulz.flashing.supersession import (
-    _format_supersession_detail,
-    _parse_identity_key32,
-    _resolve_supersession_for_target,
+    format_advisory_supersession,
+    format_unknown_cross_flash_warning,
+    resolve_advisory_supersession,
 )
 from nulz.flashing.types import FlashEcuIdentity
 from nulz.plugins.api import FlashResult
@@ -259,11 +259,19 @@ def _ids_compatible(
     return rom_ids_compatible(left, right, part_prefixes=part_prefixes)
 
 
-def _definition_without_stock_prefix(definition: RomDefinition) -> RomDefinition:
+def _strip_protected_stock_prefix(
+    definition: RomDefinition | None,
+    prot_end: int,
+) -> RomDefinition | None:
+    """Drop ``build_stock_prefix`` when it lies strictly inside the flasher's protected prefix."""
+    if definition is None or prot_end <= 0:
+        return definition
     layout = definition.checksum_layout
     if layout is None or layout.build_stock_prefix is None:
         return definition
-    return replace(definition, checksum_layout=replace(layout, build_stock_prefix=None))
+    if layout.build_stock_prefix.end <= prot_end:
+        return replace(definition, checksum_layout=replace(layout, build_stock_prefix=None))
+    return definition
 
 
 def _as_flash_result(value: object, call_name: str) -> FlashResult:
@@ -279,24 +287,24 @@ def _call_write_rom(  # noqa: PLR0913
     *,
     confirmed: bool = False,
     on_progress: Callable[[int, int], None] | None = None,
-    reference_image: bytes | None = None,
+    allow_rom_id_mismatch: bool = False,
 ) -> FlashResult:
     write_fn = provider.write_rom
     kwargs: dict[str, Any] = {
         "confirmed": confirmed,
         "on_progress": on_progress,
     }
-    if reference_image is not None:
+    if allow_rom_id_mismatch:
         try:
             sig = inspect.signature(write_fn)
             params = sig.parameters
-            accepts_ref = "reference_image" in params or any(
+            accepts_flag = "allow_rom_id_mismatch" in params or any(
                 p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
             )
         except (TypeError, ValueError):
-            accepts_ref = False
-        if accepts_ref:
-            kwargs["reference_image"] = reference_image
+            accepts_flag = False
+        if accepts_flag:
+            kwargs["allow_rom_id_mismatch"] = True
     return _as_flash_result(write_fn(connection, image, **kwargs), "write_rom")
 
 
@@ -408,15 +416,10 @@ def _verify_writable_image_checksums(  # noqa: PLR0913
     checksum_registry: ChecksumRegistry | None,
     provider: Any,  # noqa: ANN401
     prot_end: int,
-    ignore_stock_prefix: bool = False,
 ) -> tuple[bool, ChecksumReport | None, str]:
     """Verify checksums on writable domains (``field >= prot_end``)."""
     eff_prot = max(0, int(prot_end))
-    eff_def = (
-        _definition_without_stock_prefix(rom_definition)
-        if (ignore_stock_prefix and rom_definition is not None)
-        else rom_definition
-    )
+    eff_def = _strip_protected_stock_prefix(rom_definition, eff_prot)
 
     if checksum_verifier is not None:
         try:
@@ -452,23 +455,23 @@ __all__ = [
     "_call_write_rom",
     "_check_backup_dir_writable",
     "_compute_block_progress",
-    "_definition_without_stock_prefix",
     "_extract_embedded_rom_id",
     "_format_progress_size",
     "_format_size",
-    "_format_supersession_detail",
     "_ids_compatible",
     "_parse_finite_voltage",
-    "_parse_identity_key32",
     "_probe_battery_voltage",
     "_probe_ecu_identity",
     "_probe_live_vbat",
-    "_resolve_supersession_for_target",
     "_sha256_hex",
+    "_strip_protected_stock_prefix",
     "_total_blocks_for_image",
     "_validate_erase_blocks",
     "_verify_writable_image_checksums",
     "compare_rom_images",
+    "format_advisory_supersession",
+    "format_unknown_cross_flash_warning",
     "provider_capabilities",
+    "resolve_advisory_supersession",
     "write_atomic_backup",
 ]

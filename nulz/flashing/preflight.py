@@ -12,13 +12,17 @@ from nulz.flashing.helpers import (
     _ids_compatible,
     _probe_battery_voltage,
     _probe_ecu_identity,
-    _resolve_supersession_for_target,
     _sha256_hex,
     _validate_erase_blocks,
     _verify_writable_image_checksums,
     provider_capabilities,
 )
-from nulz.flashing.supersession import evaluate_supersession_mismatch
+from nulz.flashing.supersession import (
+    evaluate_missing_ecu_rom_id_checks,
+    evaluate_missing_rom_definition_checks,
+    evaluate_rom_id_mismatch_checks,
+    resolve_advisory_supersession,
+)
 from nulz.flashing.types import (
     FlashCapabilities,
     FlashEcuIdentity,
@@ -298,7 +302,7 @@ def _check_rom_id_and_supersession(  # noqa: PLR0913
     is_recovery: bool,
     supersessions: Mapping[str, RomSupersession] | None,
     write_mode: FlashWriteMode,
-) -> tuple[str, RomSupersession | None, list[FlashPreflightCheck]]:
+) -> tuple[str, RomSupersession | None, bool, list[FlashPreflightCheck]]:
     image_rom_id = ""
     def_matches_image = False
     if rom_definition is not None and img:
@@ -306,24 +310,13 @@ def _check_rom_id_and_supersession(  # noqa: PLR0913
         embedded = _extract_embedded_rom_id(img, rom_definition)
         image_rom_id = (embedded or rom_definition.rom_id.xmlid) if def_matches_image else embedded
 
-    if not (eff_policy.require_rom_id_match or eff_policy.allow_declared_supersession):
-        return image_rom_id, None, []
+    # Recovery (bootloader restore) never requires a matching ROM ID or supersession entry.
+    if is_recovery or not (eff_policy.require_rom_id_match or eff_policy.allow_rom_id_mismatch):
+        return image_rom_id, None, False, []
 
     if rom_definition is None:
-        return (
-            image_rom_id,
-            None,
-            [
-                FlashPreflightCheck(
-                    code="rom_id_match",
-                    passed=False,
-                    blocking=True,
-                    detail=(
-                        "ROM ID match required, but no RomDefinition was supplied "
-                        "(fail-closed; load a definition or disable require_rom_id_match)."
-                    ),
-                )
-            ],
+        return evaluate_missing_rom_definition_checks(
+            image_rom_id, ident, eff_policy=eff_policy, write_mode=write_mode
         )
 
     if not img or not def_matches_image:
@@ -335,6 +328,7 @@ def _check_rom_id_and_supersession(  # noqa: PLR0913
         return (
             image_rom_id,
             None,
+            False,
             [
                 FlashPreflightCheck(
                     code="rom_id_match",
@@ -350,24 +344,13 @@ def _check_rom_id_and_supersession(  # noqa: PLR0913
         )
 
     ecu_rom_id = (ident.rom_id or ident.ecu_id) if ident is not None else ""
-    if (not is_recovery) and not ecu_rom_id:
-        return (
-            image_rom_id,
-            None,
-            [
-                FlashPreflightCheck(
-                    code="rom_id_match",
-                    passed=False,
-                    blocking=True,
-                    detail=(
-                        "ROM ID match required, but ECU did not report a ROM/ECU identifier "
-                        "(fail-closed)."
-                    ),
-                )
-            ],
+    target_label = image_rom_id or rom_definition.rom_id.xmlid
+    if not ecu_rom_id:
+        return evaluate_missing_ecu_rom_id_checks(
+            image_rom_id, target_label, eff_policy=eff_policy, write_mode=write_mode
         )
 
-    id_compatible = not ecu_rom_id or (
+    id_compatible = (
         _ids_compatible(ecu_rom_id, image_rom_id, part_prefixes=caps.ecu_part_prefixes)
         or _ids_compatible(
             ecu_rom_id, rom_definition.rom_id.xmlid, part_prefixes=caps.ecu_part_prefixes
@@ -384,6 +367,7 @@ def _check_rom_id_and_supersession(  # noqa: PLR0913
         return (
             image_rom_id,
             None,
+            False,
             [
                 FlashPreflightCheck(
                     code="rom_id_match",
@@ -394,26 +378,21 @@ def _check_rom_id_and_supersession(  # noqa: PLR0913
             ],
         )
 
-    matched_sup = _resolve_supersession_for_target(
+    matched_sup = resolve_advisory_supersession(
         supersessions,
         ecu_rom_id,
         image_rom_id=image_rom_id,
         rom_definition=rom_definition,
         part_prefixes=caps.ecu_part_prefixes,
     )
-    target_label = image_rom_id or rom_definition.rom_id.xmlid
-    active_sup, sup_checks = evaluate_supersession_mismatch(
+    mismatch_checks = evaluate_rom_id_mismatch_checks(
         ecu_rom_id,
         target_label,
         matched_sup,
-        img,
-        ident=ident,
-        caps=caps,
         eff_policy=eff_policy,
-        is_recovery=is_recovery,
         write_mode=write_mode,
     )
-    return image_rom_id, active_sup, sup_checks
+    return image_rom_id, matched_sup, True, mismatch_checks
 
 
 def _check_backup_dir_option(backup_dir: object) -> FlashPreflightCheck:
@@ -500,7 +479,6 @@ def _check_operator_confirmation(  # noqa: PLR0913
     img_sha: str,
     *,
     operation: FlashOperation,
-    active_supersession: RomSupersession | None,
     eff_policy: FlashPolicy,
     confirmed: bool,
     confirm_token: str,
@@ -510,11 +488,6 @@ def _check_operator_confirmation(  # noqa: PLR0913
         token_ecu,
         img_sha,
         operation=operation,
-        supersession_pair=(
-            (active_supersession.source, active_supersession.target)
-            if active_supersession is not None
-            else None
-        ),
     )
     if eff_policy.dry_run:
         return exp_token, FlashPreflightCheck(
@@ -593,15 +566,17 @@ def evaluate_preflight(  # noqa: PLR0913
     )
     checks.extend(id_size_checks)
 
-    image_rom_id, active_supersession, rom_id_checks = _check_rom_id_and_supersession(
-        img,
-        rom_definition,
-        ident,
-        caps=caps,
-        eff_policy=eff_policy,
-        is_recovery=is_recovery,
-        supersessions=supersessions,
-        write_mode=write_mode,
+    image_rom_id, advisory_supersession, rom_id_mismatch, rom_id_checks = (
+        _check_rom_id_and_supersession(
+            img,
+            rom_definition,
+            ident,
+            caps=caps,
+            eff_policy=eff_policy,
+            is_recovery=is_recovery,
+            supersessions=supersessions,
+            write_mode=write_mode,
+        )
     )
     checks.extend(rom_id_checks)
 
@@ -617,11 +592,7 @@ def evaluate_preflight(  # noqa: PLR0913
                 )
             )
         else:
-            eff_prot_end = max(
-                0,
-                int(caps.protected_prefix_bytes),
-                int(active_supersession.splice_offset) if active_supersession is not None else 0,
-            )
+            eff_prot_end = max(0, int(caps.protected_prefix_bytes))
             ok_cs, checksum_report, detail_cs = _verify_writable_image_checksums(
                 img,
                 rom_definition=rom_definition,
@@ -629,7 +600,6 @@ def evaluate_preflight(  # noqa: PLR0913
                 checksum_registry=checksum_registry,
                 provider=provider,
                 prot_end=eff_prot_end,
-                ignore_stock_prefix=active_supersession is not None,
             )
             checks.append(
                 FlashPreflightCheck(
@@ -650,7 +620,6 @@ def evaluate_preflight(  # noqa: PLR0913
         image_rom_id,
         img_sha,
         operation=operation,
-        active_supersession=active_supersession,
         eff_policy=eff_policy,
         confirmed=confirmed,
         confirm_token=confirm_token,
@@ -669,7 +638,8 @@ def evaluate_preflight(  # noqa: PLR0913
         image_sha256=img_sha,
         image_rom_id=image_rom_id,
         expected_token=exp_token,
-        supersession=active_supersession,
+        supersession=advisory_supersession,
+        rom_id_mismatch=rom_id_mismatch,
     )
 
 

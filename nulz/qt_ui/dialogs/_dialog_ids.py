@@ -81,7 +81,6 @@ def attach_flash_ui_ids(dlg: FlashDialog) -> None:
             (dlg.browse_image_btn, "dialog.flash.browse_image_btn"),
             (dlg.view_diff_btn, "dialog.flash.view_diff_btn"),
             (dlg.fix_checksums_btn, "dialog.flash.fix_checksums_btn"),
-            (dlg.allow_supersession_checkbox, "dialog.flash.allow_supersession_check"),
             (dlg.identify_btn, "dialog.flash.identify_btn"),
             (dlg.read_btn, "dialog.flash.read_btn"),
             (dlg.write_btn, "dialog.flash.write_btn"),
