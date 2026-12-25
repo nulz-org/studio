@@ -1,0 +1,647 @@
+"""Unit tests for shared GitHub Releases transport, ETag cache, catalog, and two-phase apply."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import threading
+import urllib.error
+import zipfile
+from email.message import Message
+from typing import TYPE_CHECKING, Any, Self
+
+import pytest
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+from nulz import PLUGIN_CATALOG_REMOTE_URL, updater
+from nulz import _github_downloads as gh_dl
+from nulz import _github_releases as gh_rel
+from nulz import settings as dash_settings
+from nulz.plugins import catalog as plugin_catalog
+from nulz.plugins import catalog_apply, catalog_models, catalog_net, catalog_remote
+from nulz.plugins.host import PluginHost
+from nulz.plugins.catalog import recover_interrupted_plugin_swaps
+from nulz.services import DefaultPluginCatalogService
+
+
+class _StubResponse:
+    def __init__(
+        self,
+        body: bytes,
+        *,
+        status: int = 200,
+        headers: dict[str, str] | None = None,
+        url: str = "https://api.github.com/repos/acme-org/demo/releases",
+    ) -> None:
+        self._buf = io.BytesIO(body)
+        self.status = status
+        self.code = status
+        self._url = url
+        self.headers = Message()
+        for k, v in (headers or {}).items():
+            self.headers[k] = v
+
+    def read(self, amt: int = -1) -> bytes:
+        return self._buf.read(amt)
+
+    def geturl(self) -> str:
+        return self._url
+
+    def close(self) -> None:
+        self._buf.close()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        del args
+        self.close()
+
+
+def _make_plugin_zip(
+    *,
+    plugin_id: str = "acme.uni",
+    name: str = "Acme Uni",
+    version: str = "1.0.0",
+    api_version: str = "1.0",
+    marker: str = "v1",
+) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            "plugin.toml",
+            f'[plugin]\nid = "{plugin_id}"\nname = "{name}"\nversion = "{version}"\n'
+            f'api_version = "{api_version}"\nentrypoint = "mod:create_plugin"\n',
+        )
+        zf.writestr(
+            "mod.py",
+            "from nulz_studio_sdk import PluginManifest\n"
+            f"MARKER = {marker!r}\n"
+            "class _P:\n"
+            f"    manifest = PluginManifest(\n"
+            f"        plugin_id={plugin_id!r}, name={name!r}, version={version!r}\n"
+            "    )\n"
+            "    marker = MARKER\n"
+            "    def register_core(self, ctx): pass\n"
+            "def create_plugin(): return _P()\n",
+        )
+    return buf.getvalue()
+
+
+def _make_release(
+    *,
+    repo: str,
+    tag: str,
+    asset_name: str,
+    asset_bytes: bytes,
+    body: str = "",
+    published_at: str = "2026-12-01T00:00:00Z",
+    include_api_digest: bool = False,
+    include_checksums: bool = True,
+    checksums_override: bytes | None = None,
+) -> tuple[dict[str, Any], dict[str, bytes]]:
+    sha = hashlib.sha256(asset_bytes).hexdigest()
+    dl_url = f"https://github-releases.githubusercontent.com/{repo}/{tag}/{asset_name}"
+    sums_url = f"https://github.com/{repo}/releases/download/{tag}/SHA256SUMS.txt"
+    asset_obj: dict[str, Any] = {
+        "name": asset_name,
+        "browser_download_url": dl_url,
+        "size": len(asset_bytes),
+    }
+    if include_api_digest:
+        asset_obj["digest"] = f"sha256:{sha}"
+    assets: list[dict[str, Any]] = [asset_obj]
+    url_map: dict[str, bytes] = {dl_url: asset_bytes}
+    if include_checksums:
+        sums_bytes = (
+            checksums_override
+            if checksums_override is not None
+            else f"{sha}  {asset_name}\n".encode()
+        )
+        assets.append(
+            {
+                "name": "SHA256SUMS.txt",
+                "browser_download_url": sums_url,
+                "size": len(sums_bytes),
+            }
+        )
+        url_map[sums_url] = sums_bytes
+    rel = {
+        "tag_name": tag,
+        "name": tag,
+        "body": body,
+        "html_url": f"https://github.com/{repo}/releases/tag/{tag}",
+        "draft": False,
+        "prerelease": False,
+        "published_at": published_at,
+        "assets": assets,
+    }
+    return rel, url_map
+
+
+def test_unified_host_allowlist_and_rate_limit_diagnostics() -> None:
+    assert "github-releases.githubusercontent.com" in gh_rel.ALLOWED_DOWNLOAD_HOSTS
+    assert "github-releases.githubusercontent.com" in catalog_net.ALLOWED_DOWNLOAD_HOSTS
+    assert updater.is_allowed_download_host("github-releases.githubusercontent.com")
+    assert "raw.githubusercontent.com" not in gh_rel.ALLOWED_DOWNLOAD_HOSTS
+    assert "raw.githubusercontent.com" not in catalog_net.ALLOWED_DOWNLOAD_HOSTS
+    assert gh_rel.is_allowed_download_host("github-releases.githubusercontent.com")
+    assert not gh_rel.is_allowed_download_host("raw.githubusercontent.com")
+
+    # HTTP 403 rate-limit diagnostics include actionable retry/reset hint.
+    def _rate_limited_urlopen(req: Any, timeout: float = 0.0) -> Any:
+        del timeout
+        hdrs = Message()
+        hdrs["X-RateLimit-Remaining"] = "0"
+        hdrs["X-RateLimit-Reset"] = "1800000000"
+        raise urllib.error.HTTPError(
+            req.full_url, 403, "rate limit exceeded", hdrs, io.BytesIO(b"rate limit")
+        )
+
+    with pytest.raises(gh_rel.ReleaseNetworkError, match="rate limit"):
+        gh_rel.open_https_request(
+            "https://api.github.com/repos/acme-org/demo/releases",
+            host_allowed=gh_rel.is_allowed_api_host,
+            headers={"User-Agent": "test"},
+            timeout=5.0,
+            urlopen_fn=_rate_limited_urlopen,
+            repo="acme-org/demo",
+            label="releases",
+        )
+
+    # HTTP 429 Retry-After diagnostics.
+    def _retry_after_urlopen(req: Any, timeout: float = 0.0) -> Any:
+        del timeout
+        hdrs = Message()
+        hdrs["Retry-After"] = "45"
+        raise urllib.error.HTTPError(
+            req.full_url, 429, "Too Many Requests", hdrs, io.BytesIO(b"slow down")
+        )
+
+    with pytest.raises(gh_rel.ReleaseNetworkError, match="45s"):
+        gh_rel.open_https_request(
+            "https://api.github.com/repos/acme-org/demo/releases",
+            host_allowed=gh_rel.is_allowed_api_host,
+            headers={"User-Agent": "test"},
+            timeout=5.0,
+            urlopen_fn=_retry_after_urlopen,
+            repo="acme-org/demo",
+            label="releases",
+        )
+
+
+def test_etag_cache_304_preserves_link_and_page1_200_invalidates_tail() -> None:
+    cache = gh_rel.ReleaseETagCache()
+    page1_url = "https://api.github.com/repos/acme-org/demo/releases?per_page=30"
+    page2_url = "https://api.github.com/repos/acme-org/demo/releases?per_page=30&page=2"
+    seen_etags: list[tuple[str, str | None]] = []
+    phase = {"step": 1}
+
+    def _urlopen(req: Any, timeout: float = 0.0) -> _StubResponse:
+        del timeout
+        url = str(req.full_url)
+        inm = req.get_header("If-none-match")
+        seen_etags.append((url, inm))
+        if phase["step"] == 1:
+            if url == page1_url:
+                return _StubResponse(
+                    json.dumps([{"tag_name": "v2.0.0"}]).encode(),
+                    headers={"ETag": '"p1-v1"', "Link": f'<{page2_url}>; rel="next"'},
+                )
+            return _StubResponse(
+                json.dumps([{"tag_name": "v1.0.0"}]).encode(),
+                headers={"ETag": '"p2-v1"'},
+            )
+        if phase["step"] == 2:
+            # Both pages return 304 Not Modified -> cached bodies + Link next preserved!
+            return _StubResponse(b"", status=304)
+        # Step 3: page 1 returns 200 with a new ETag -> page 2 cached ETag MUST be invalidated!
+        if url == page1_url:
+            return _StubResponse(
+                json.dumps([{"tag_name": "v3.0.0"}]).encode(),
+                headers={"ETag": '"p1-v2"', "Link": f'<{page2_url}>; rel="next"'},
+            )
+        return _StubResponse(
+            json.dumps([{"tag_name": "v2.0.0"}]).encode(),
+            headers={"ETag": '"p2-v2"'},
+        )
+
+    p1, nm1 = gh_rel.fetch_paginated_releases_json(
+        "acme-org/demo",
+        per_page=30,
+        max_pages=2,
+        user_agent="test",
+        timeout=5.0,
+        urlopen_fn=_urlopen,
+        etag_cache=cache,
+    )
+    assert not nm1
+    assert [r["tag_name"] for r in p1 if isinstance(r, dict)] == ["v2.0.0", "v1.0.0"]
+
+    phase["step"] = 2
+    p2, nm2 = gh_rel.fetch_paginated_releases_json(
+        "acme-org/demo",
+        per_page=30,
+        max_pages=2,
+        user_agent="test",
+        timeout=5.0,
+        urlopen_fn=_urlopen,
+        etag_cache=cache,
+    )
+    assert nm2
+    assert [r["tag_name"] for r in p2 if isinstance(r, dict)] == ["v2.0.0", "v1.0.0"]
+    assert seen_etags[-2] == (page1_url, '"p1-v1"')
+    assert seen_etags[-1] == (page2_url, '"p2-v1"')
+
+    phase["step"] = 3
+    p3, nm3 = gh_rel.fetch_paginated_releases_json(
+        "acme-org/demo",
+        per_page=30,
+        max_pages=2,
+        user_agent="test",
+        timeout=5.0,
+        urlopen_fn=_urlopen,
+        etag_cache=cache,
+    )
+    assert not nm3
+    assert [r["tag_name"] for r in p3 if isinstance(r, dict)] == ["v3.0.0", "v2.0.0"]
+    # Page 2 must NOT have sent stale ETag '"p2-v1"' after page 1 changed!
+    assert seen_etags[-1] == (page2_url, None)
+
+    cache.clear()
+    assert cache.get(page1_url) is None
+
+
+def test_download_bom_checksums_truncation_empty_and_digest_crosscheck(tmp_path: Path) -> None:
+    payload = b"hello-verified-asset"
+    sha = hashlib.sha256(payload).hexdigest()
+    bom_text = "\ufeff" + f"{sha}  asset.zip\n"
+    parsed = gh_dl.parse_sha256sums(bom_text)
+    assert parsed["asset.zip"] == sha
+
+    # API digest cross-check catches mismatch between GitHub API digest and SHA256SUMS.txt.
+    with pytest.raises(gh_rel.ReleaseChecksumError, match="disagrees"):
+        gh_dl.resolve_expected_sha256(
+            bom_text,
+            "asset.zip",
+            api_digest="sha256:" + ("0" * 64),
+        )
+
+    # Truncated download (Content-Length disagrees with read bytes) fails and cleans up .part.
+    dl_url = "https://github-releases.githubusercontent.com/acme/demo/asset.zip"
+    target = tmp_path / "staging" / "asset.zip"
+
+    def _truncated_urlopen(req: Any, timeout: float = 0.0) -> _StubResponse:
+        del req, timeout
+        return _StubResponse(b"short", headers={"Content-Length": "999"})
+
+    with pytest.raises(gh_rel.ReleaseNetworkError, match="Incomplete download"):
+        gh_dl.download_verified_file(
+            dl_url,
+            target,
+            asset_name="asset.zip",
+            asset_size=999,
+            expected_sha256=sha,
+            max_bytes=1024 * 1024,
+            timeout=5.0,
+            user_agent="test",
+            urlopen_fn=_truncated_urlopen,
+        )
+    assert not target.exists()
+    assert list(target.parent.glob("*.part")) == []
+
+    # 0-byte download fails closed.
+    def _empty_urlopen(req: Any, timeout: float = 0.0) -> _StubResponse:
+        del req, timeout
+        return _StubResponse(b"")
+
+    with pytest.raises(gh_rel.ReleaseNetworkError, match="0 bytes"):
+        gh_dl.download_verified_file(
+            dl_url,
+            target,
+            asset_name="asset.zip",
+            asset_size=0,
+            expected_sha256=sha,
+            max_bytes=1024 * 1024,
+            timeout=5.0,
+            user_agent="test",
+            urlopen_fn=_empty_urlopen,
+        )
+
+
+def test_plugin_rolling_digest_check_skip_changelogs_and_release_reuse(tmp_path: Path) -> None:
+    entry = catalog_models.CatalogEntry(
+        plugin_id="acme.uni",
+        name="Acme Uni",
+        github_repo="acme-org/acme-uni",
+        asset_prefix="acme-uni-",
+    )
+    plugins_dir = tmp_path / "plugins"
+    staging_root = tmp_path / "staging"
+    api_url = "https://api.github.com/repos/acme-org/acme-uni/releases?per_page=30"
+
+    zip_b1 = _make_plugin_zip(version="1.0.0", marker="b1")
+    rel_b1, urls = _make_release(
+        repo=entry.github_repo,
+        tag="build-1",
+        asset_name="acme-uni-1.0.0.zip",
+        asset_bytes=zip_b1,
+        body="Initial rolling build",
+        published_at="2026-12-01T00:00:00Z",
+        include_api_digest=True,
+    )
+    urls[api_url] = json.dumps([rel_b1]).encode()
+    requests_log: list[str] = []
+
+    def _router(req: Any, timeout: float = 0.0) -> _StubResponse:
+        del timeout
+        url = str(req.full_url)
+        requests_log.append(url)
+        return _StubResponse(urls[url], headers={"ETag": f'"{len(urls[url])}"'})
+
+    res1 = plugin_catalog.install_from_catalog(
+        entry,
+        plugins_dir,
+        urlopen_fn=_router,
+        staging_root=staging_root,
+    )
+    assert res1.ok
+    assert res1.meta.release_tag == "build-1"
+
+    # Now publish two newer rolling builds (same SemVer 1.0.0, different release_tag + api digest).
+    zip_b2 = _make_plugin_zip(version="1.0.0", marker="b2")
+    rel_b2, urls2 = _make_release(
+        repo=entry.github_repo,
+        tag="build-2",
+        asset_name="acme-uni-1.0.0.zip",
+        asset_bytes=zip_b2,
+        body="## Highlights\n- Fix #2",
+        published_at="2026-12-02T00:00:00Z",
+        include_api_digest=True,
+    )
+    zip_b3 = _make_plugin_zip(version="1.0.0", marker="b3")
+    rel_b3, urls3 = _make_release(
+        repo=entry.github_repo,
+        tag="build-3",
+        asset_name="acme-uni-1.0.0.zip",
+        asset_bytes=zip_b3,
+        body="## Highlights\n- Fix #3",
+        published_at="2026-12-03T00:00:00Z",
+        include_api_digest=True,
+    )
+    urls.update(urls2)
+    urls.update(urls3)
+    urls[api_url] = json.dumps([rel_b3, rel_b2, rel_b1]).encode()
+
+    # Check updates with api digest -> MUST NOT fetch SHA256SUMS.txt during check!
+    requests_log.clear()
+    etag_cache = gh_rel.ReleaseETagCache()
+    infos = plugin_catalog.check_plugin_updates(
+        plugins_dir,
+        (entry,),
+        urlopen_fn=_router,
+        etag_cache=etag_cache,
+    )
+    assert len(infos) == 1
+    info = infos[0]
+    assert info.status == "update_available"
+    assert info.release is not None and info.release.tag_name == "build-3"
+    assert [r.tag_name for r in info.releases_between] == ["build-3", "build-2"]
+    assert "Fix #3" in info.changelog_markdown and "Fix #2" in info.changelog_markdown
+    assert not any("SHA256SUMS" in u for u in requests_log)
+
+    # Skip key distinguishes rolling builds at the same SemVer via release_tag.
+    key_b2 = catalog_models.plugin_skip_key(version="1.0.0", release_tag="build-2")
+    key_b3 = catalog_models.plugin_skip_key(version="1.0.0", release_tag="build-3")
+    assert key_b2 != key_b3
+    assert not catalog_models.is_plugin_release_skipped(
+        "acme.uni", version="1.0.0", release_tag="build-3", skipped_releases={"acme.uni": key_b2}
+    )
+    assert catalog_models.is_plugin_release_skipped(
+        "acme.uni", version="1.0.0", release_tag="build-3", skipped_releases={"acme.uni": key_b3}
+    )
+
+    # Settings persistence for skipped_plugin_releases keeps SETTINGS_VERSION == 2.
+    settings_path = tmp_path / "settings.json"
+    dash_settings.save(
+        settings_path,
+        dash_settings.Settings(skipped_plugin_releases={"acme.uni": key_b3}),
+    )
+    raw_json = json.loads(settings_path.read_text(encoding="utf-8"))
+    assert raw_json["version"] == 2
+    reloaded_settings = dash_settings.load(settings_path)
+    assert reloaded_settings.skipped_plugin_releases == {"acme.uni": key_b3}
+
+    # Passing already-resolved release to update_installed_plugin avoids a duplicate /releases call!
+    requests_log.clear()
+    res3 = plugin_catalog.update_installed_plugin(
+        "acme.uni",
+        plugins_dir,
+        (entry,),
+        release=info.release,
+        urlopen_fn=_router,
+        staging_root=staging_root,
+    )
+    assert res3.ok and res3.meta.release_tag == "build-3"
+    assert api_url not in requests_log
+
+    # Staging cache layout separates plugin_id + safe_tag; second download reuses cached zip!
+    expected_staged = catalog_apply.plugin_staging_path(
+        "acme.uni", "build-3", "acme-uni-1.0.0.zip", staging_root=staging_root
+    )
+    assert expected_staged.is_file()
+    requests_log.clear()
+    verified_cached = catalog_apply.download_and_verify_plugin(
+        entry,
+        release=info.release,
+        urlopen_fn=_router,
+        staging_root=staging_root,
+    )
+    assert verified_cached.package_path == expected_staged
+    assert not any(u.endswith(".zip") for u in requests_log)
+
+
+def test_provenance_pinning_incompatible_status_cancellation_and_remote_catalog(
+    tmp_path: Path,
+) -> None:
+    plugins_dir = tmp_path / "plugins"
+    # Install plugin from repo A.
+    orig_dir = plugins_dir / "acme.pinned"
+    orig_dir.mkdir(parents=True)
+    (orig_dir / "plugin.toml").write_text(
+        '[plugin]\nid = "acme.pinned"\nname = "Pinned"\nversion = "1.0.0"\n'
+        'api_version = "1.0"\nentrypoint = "mod:create_plugin"\n',
+        encoding="utf-8",
+    )
+    catalog_models.write_install_meta(
+        orig_dir,
+        catalog_models.PluginInstallMeta(
+            plugin_id="acme.pinned",
+            version="1.0.0",
+            github_repo="acme-org/original-repo",
+            release_tag="v1.0.0",
+            asset_name="acme-pinned-1.0.0.zip",
+            sha256="a" * 64,
+            source="catalog",
+        ),
+    )
+
+    # Catalog entry now points to a DIFFERENT repo -> provenance pinning keeps original-repo!
+    hijacked_entry = catalog_models.CatalogEntry(
+        plugin_id="acme.pinned",
+        name="Pinned",
+        github_repo="other-org/hijacked-repo",
+        asset_prefix="acme-pinned-",
+    )
+    resolved_entry, _pre = plugin_catalog.resolve_installed_plugin_entry(
+        "acme.pinned", plugins_dir, (hijacked_entry,)
+    )
+    assert resolved_entry.github_repo == "acme-org/original-repo"
+
+    # Incompatible catalog api_version reports status="incompatible" gracefully (not generic error).
+    future_entry = catalog_models.CatalogEntry(
+        plugin_id="acme.pinned",
+        name="Pinned",
+        github_repo="acme-org/original-repo",
+        asset_prefix="acme-pinned-",
+        api_version="2.0",
+    )
+    infos_incompat = plugin_catalog.check_plugin_updates(
+        plugins_dir,
+        (future_entry,),
+        host_api_version="1.0",
+    )
+    assert len(infos_incompat) == 1
+    assert infos_incompat[0].status == "incompatible"
+
+    # Cancellation during check raises PluginCatalogCancelledError immediately.
+    cancel_ev = threading.Event()
+    cancel_ev.set()
+    with pytest.raises(catalog_net.PluginCatalogCancelledError):
+        plugin_catalog.check_plugin_updates(
+            plugins_dir,
+            (hijacked_entry,),
+            cancel_event=cancel_ev,
+        )
+
+    # Remote catalog cache: local load is zero-network; corrupt/symlink cache falls back to bundled.
+    cache_path = tmp_path / "cache" / "plugin-catalog.json"
+    cache_path.parent.mkdir(parents=True)
+    cache_path.write_text("{corrupt json", encoding="utf-8")
+    bundled = catalog_models.load_bundled_catalog()
+    assert catalog_remote.load_cached_catalog(cache_path=cache_path) == bundled
+
+    # Refresh remote catalog merges remote entries, writes cache, and falls back when offline.
+    remote_payload = json.dumps(
+        {
+            "schema_version": "1.0",
+            "plugins": [
+                {
+                    "plugin_id": "acme.remote_pack",
+                    "name": "Acme Remote Pack",
+                    "github_repo": "acme-org/remote-pack",
+                    "asset_prefix": "acme-remote-",
+                    "api_version": "1.0",
+                }
+            ],
+        }
+    ).encode("utf-8")
+
+    def _remote_urlopen(req: Any, timeout: float = 0.0) -> _StubResponse:
+        del req, timeout
+        return _StubResponse(remote_payload, headers={"ETag": '"cat-1"'})
+
+    merged = catalog_remote.refresh_remote_catalog_cache(
+        PLUGIN_CATALOG_REMOTE_URL,
+        cache_path=cache_path,
+        urlopen_fn=_remote_urlopen,
+    )
+    assert any(e.plugin_id == "acme.remote_pack" for e in merged)
+    # Local-only DefaultPluginCatalogService.load_entries() reads disk cache with zero network!
+    svc = DefaultPluginCatalogService(
+        cache_path=cache_path,
+        urlopen_fn=lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("no network allowed")),
+    )
+    assert any(e.plugin_id == "acme.remote_pack" for e in svc.load_entries())
+
+    # Offline refresh falls back gracefully to cached entries without raising.
+    def _offline_urlopen(req: Any, timeout: float = 0.0) -> Any:
+        del req, timeout
+        raise urllib.error.URLError("offline")
+
+    offline_entries = catalog_remote.refresh_remote_catalog_cache(
+        PLUGIN_CATALOG_REMOTE_URL,
+        cache_path=cache_path,
+        urlopen_fn=_offline_urlopen,
+    )
+    assert any(e.plugin_id == "acme.remote_pack" for e in offline_entries)
+
+
+def test_two_phase_apply_toctou_rollback_and_startup_backup_recovery(tmp_path: Path) -> None:
+    plugins_dir = tmp_path / "plugins"
+    staging_root = tmp_path / "staging"
+    entry = catalog_models.CatalogEntry(
+        plugin_id="acme.tx",
+        name="Acme TX",
+        github_repo="acme-org/acme-tx",
+        asset_prefix="acme-tx-",
+    )
+    api_url = "https://api.github.com/repos/acme-org/acme-tx/releases?per_page=30"
+
+    # Install v1 via two-phase download + apply + commit.
+    z1 = _make_plugin_zip(plugin_id="acme.tx", name="Acme TX", version="1.0.0", marker="v1")
+    rel1, u1 = _make_release(
+        repo=entry.github_repo, tag="v1.0.0", asset_name="acme-tx-1.0.0.zip", asset_bytes=z1
+    )
+    u1[api_url] = json.dumps([rel1]).encode()
+    v1_pkg = catalog_apply.download_and_verify_plugin(
+        entry,
+        urlopen_fn=lambda req, timeout=0.0: _StubResponse(u1[str(req.full_url)]),
+        staging_root=staging_root,
+    )
+    tx1 = catalog_apply.apply_verified_plugin(v1_pkg, plugins_dir, overwrite=True)
+    res1 = tx1.commit()
+    assert res1.version == "1.0.0"
+
+    # TOCTOU re-verification rejects tampered staged archive before touching plugins_dir.
+    z2 = _make_plugin_zip(plugin_id="acme.tx", name="Acme TX", version="2.0.0", marker="v2")
+    rel2, u2 = _make_release(
+        repo=entry.github_repo, tag="v2.0.0", asset_name="acme-tx-2.0.0.zip", asset_bytes=z2
+    )
+    u2[api_url] = json.dumps([rel2]).encode()
+    v2_pkg = catalog_apply.download_and_verify_plugin(
+        entry,
+        urlopen_fn=lambda req, timeout=0.0: _StubResponse(u2[str(req.full_url)]),
+        staging_root=staging_root,
+    )
+    v2_pkg.package_path.write_bytes(b"tampered-after-phase-a")
+    with pytest.raises(catalog_net.PluginCatalogError, match="SHA-256"):
+        catalog_apply.apply_verified_plugin(v2_pkg, plugins_dir, overwrite=True)
+    untouched_meta = catalog_models.read_install_meta(plugins_dir / "acme.tx")
+    assert untouched_meta is not None and untouched_meta.version == "1.0.0"
+
+    # Restore valid v2 archive, swap, verify backup survives load_core(), then rollback!
+    v2_pkg.package_path.write_bytes(z2)
+    tx2 = catalog_apply.apply_verified_plugin(v2_pkg, plugins_dir, overwrite=True)
+    assert tx2.backup_path is not None and tx2.backup_path.is_dir()
+    host = PluginHost()
+    host.load_core(include_entry_points=False, plugin_dirs=(plugins_dir,))
+    # Active transaction backup MUST survive load_core() while target exists!
+    assert tx2.backup_path.is_dir()
+    host.unload_plugin("acme.tx")
+    tx2.rollback()
+    assert not tx2.backup_path.exists()
+    restored_meta = catalog_models.read_install_meta(plugins_dir / "acme.tx")
+    assert restored_meta is not None and restored_meta.version == "1.0.0"
+
+    # Startup recovery restores orphaned .plugin_backup_<pid>_* when target dir is missing.
+    backup_orphan = plugins_dir / ".plugin_backup_acme.tx_999"
+    (plugins_dir / "acme.tx").rename(backup_orphan)
+    assert not (plugins_dir / "acme.tx").exists()
+    recovered = recover_interrupted_plugin_swaps(plugins_dir)
+    assert recovered == ["acme.tx"]
+    assert (plugins_dir / "acme.tx" / "plugin.toml").is_file()
+    assert not backup_orphan.exists()

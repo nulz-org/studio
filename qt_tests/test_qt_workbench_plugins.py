@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 import io
 import json
-import shutil
 import tempfile
 import time
 import unittest
+import zipfile
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -20,8 +21,8 @@ from nulz.plugins.api import PluginManifest
 from nulz.plugins.catalog import (
     CatalogEntry,
     PluginInstallMeta,
-    PluginInstallResult,
     PluginUpdateInfo,
+    VerifiedPluginPackage,
     write_install_meta,
 )
 from nulz.qt_ui.dialogs.plugins_dialog import PluginManagerDialog
@@ -127,6 +128,7 @@ class QtWorkbenchPluginManagerTest(unittest.TestCase):
                     cli_disabled_plugins=("acme.cli_locked",),
                     on_toggle_state_changed=pm_win._store_plugin_toggle_state,
                     on_reload_plugins=pm_win._reload_plugins_live,
+                    on_apply_verified_plugin=pm_win.apply_verified_plugin_live,
                     catalog_entries=(cat_entry,),
                     parent=pm_win,
                 )
@@ -153,10 +155,9 @@ class QtWorkbenchPluginManagerTest(unittest.TestCase):
                     self.assertEqual(_plugin_state(pm_win.plugin_host, "example.starter"), "loaded")
                     self.assertIn("example.starter.pill", pm_win._mounted_plugin_pills)
 
-                    # Verify contract on installed starter plugin.
-                    report = dlg.verify_selected_plugin()
-                    assert report is not None
-                    self.assertTrue(report.passed)
+                    # Manual UI contract verification button/flow is removed (SDK/CI-only).
+                    self.assertFalse(hasattr(dlg, "verify_btn"))
+                    self.assertFalse(hasattr(dlg, "verify_selected_plugin"))
 
                     # Remove uppercase broken plugin cleanly via Plugin Manager.
                     self.assertTrue(dlg.remove_plugin("dir:BadUpper"))
@@ -197,79 +198,73 @@ class QtWorkbenchPluginManagerTest(unittest.TestCase):
                     self.assertIsNotNone(pm_win.plugin_host.dyno_presets.get("subaru_wrx_5mt"))
 
                     # Mocked 1-click Catalog install -> v1.0.0, reloads live, Installed tab.
-                    def _write_catalog_plugin(
-                        dest: Path, ver: str
-                    ) -> tuple[PluginManifest, PluginInstallMeta]:
-                        shutil.rmtree(dest, ignore_errors=True)
-                        dest.mkdir(parents=True, exist_ok=True)
-                        (dest / "plugin.toml").write_text(
-                            f'[plugin]\nid = "acme.catalog_demo"\nname = "Acme Catalog Demo"\n'
-                            f'version = "{ver}"\napi_version = "1.0"\n'
-                            'entrypoint = "mod:create_plugin"\n'
-                            'capabilities = ["status_pill"]\n',
-                            encoding="utf-8",
-                        )
-                        (dest / "mod.py").write_text(
-                            "from nulz_studio_sdk import PluginManifest, StatusPillSpec\n"
-                            f"VER = {ver!r}\n"
-                            "class _P:\n"
-                            "    manifest = PluginManifest(\n"
-                            "        plugin_id='acme.catalog_demo', name='Acme Catalog Demo',\n"
-                            "        version=VER, capabilities=('status_pill',),\n"
-                            "    )\n"
-                            "    def register_core(self, ctx): pass\n"
-                            "    def register_ui(self, ctx):\n"
-                            "        from PySide6.QtWidgets import QLabel\n"
-                            "        ctx.register_status_pill(StatusPillSpec(\n"
-                            "            pill_id='acme.catalog_demo.pill', label='Catalog',\n"
-                            "            factory=lambda w, v=VER: QLabel(f'cat-{v}', w),\n"
-                            "        ))\n"
-                            "def create_plugin(): return _P()\n",
-                            encoding="utf-8",
-                        )
+                    def _build_verified_catalog_pkg(ver: str) -> VerifiedPluginPackage:
+                        zpath = root / f"acme-catalog-demo-v{ver}.zip"
+                        with zipfile.ZipFile(zpath, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                            zf.writestr(
+                                "plugin.toml",
+                                f'[plugin]\nid = "acme.catalog_demo"\nname = "Acme Catalog Demo"\n'
+                                f'version = "{ver}"\napi_version = "1.0"\n'
+                                'entrypoint = "mod:create_plugin"\n'
+                                'capabilities = ["status_pill"]\n',
+                            )
+                            zf.writestr(
+                                "mod.py",
+                                "from nulz_studio_sdk import PluginManifest, StatusPillSpec\n"
+                                f"VER = {ver!r}\n"
+                                "class _P:\n"
+                                "    manifest = PluginManifest(\n"
+                                "        plugin_id='acme.catalog_demo', name='Acme Catalog Demo',\n"
+                                "        version=VER, capabilities=('status_pill',),\n"
+                                "    )\n"
+                                "    def register_core(self, ctx): pass\n"
+                                "    def register_ui(self, ctx):\n"
+                                "        from PySide6.QtWidgets import QLabel\n"
+                                "        ctx.register_status_pill(StatusPillSpec(\n"
+                                "            pill_id='acme.catalog_demo.pill', label='Catalog',\n"
+                                "            factory=lambda w, v=VER: QLabel(f'cat-{v}', w),\n"
+                                "        ))\n"
+                                "def create_plugin(): return _P()\n",
+                            )
                         importlib.invalidate_caches()
+                        sha = hashlib.sha256(zpath.read_bytes()).hexdigest()
                         meta = PluginInstallMeta(
                             plugin_id="acme.catalog_demo",
                             version=ver,
                             github_repo=cat_entry.github_repo,
                             release_tag=f"v{ver}",
-                            asset_name=f"acme-catalog-demo-v{ver}.zip",
-                            sha256="a" * 64,
+                            asset_name=zpath.name,
+                            sha256=sha,
                             source="catalog",
                         )
-                        write_install_meta(dest, meta)
                         man = PluginManifest(
                             plugin_id="acme.catalog_demo",
                             name="Acme Catalog Demo",
                             version=ver,
                             capabilities=("status_pill",),
                         )
-                        return man, meta
+                        return VerifiedPluginPackage(
+                            plugin_id="acme.catalog_demo",
+                            version=ver,
+                            package_path=zpath,
+                            sha256=sha,
+                            manifest=man,
+                            meta=meta,
+                        )
 
-                    def _mock_install_from_catalog(
-                        entry: CatalogEntry, plugins_dir: Path, **kwargs: Any
-                    ) -> PluginInstallResult:
+                    def _mock_download_v1(
+                        _entry: CatalogEntry, **kwargs: Any
+                    ) -> VerifiedPluginPackage:
                         cb = kwargs.get("progress_cb")
                         if cb is not None:
                             cb("download", 512, 512)
-                        dest = Path(plugins_dir) / entry.plugin_id
-                        man, meta = _write_catalog_plugin(dest, "1.0.0")
-                        return PluginInstallResult(
-                            ok=True,
-                            plugin_id=entry.plugin_id,
-                            version="1.0.0",
-                            install_path=dest,
-                            sha256="a" * 64,
-                            manifest=man,
-                            meta=meta,
-                            detail="Installed v1.0.0",
-                        )
+                        return _build_verified_catalog_pkg("1.0.0")
 
                     dlg.tabs.setCurrentIndex(1)
                     dlg.catalog_table.selectRow(0)
                     with mock.patch(
-                        "nulz.qt_ui.dialogs.plugins_dialog.install_from_catalog",
-                        side_effect=_mock_install_from_catalog,
+                        "nulz.qt_ui.dialogs.plugins_dialog.download_and_verify_plugin",
+                        side_effect=_mock_download_v1,
                     ):
                         dlg.install_catalog_btn.click()
                         _wait_until(
@@ -299,26 +294,13 @@ class QtWorkbenchPluginManagerTest(unittest.TestCase):
                             )
                         ]
 
-                    def _mock_update_plugin(
-                        pid: str, plugins_dir: Path, _catalog: Any, **kwargs: Any
-                    ) -> PluginInstallResult:
+                    def _mock_download_v11(
+                        _entry: CatalogEntry, **kwargs: Any
+                    ) -> VerifiedPluginPackage:
                         cb = kwargs.get("progress_cb")
                         if cb is not None:
-                            cb("install", 100, 100)
-                        dest = Path(plugins_dir) / pid
-                        man, meta = _write_catalog_plugin(dest, "1.1.0")
-                        return PluginInstallResult(
-                            ok=True,
-                            plugin_id=pid,
-                            version="1.1.0",
-                            install_path=dest,
-                            sha256="b" * 64,
-                            manifest=man,
-                            meta=meta,
-                            upgraded=True,
-                            previous_version="1.0.0",
-                            detail="Upgraded to v1.1.0",
-                        )
+                            cb("download", 100, 100)
+                        return _build_verified_catalog_pkg("1.1.0")
 
                     with mock.patch(
                         "nulz.qt_ui.dialogs.plugins_dialog.check_plugin_updates",
@@ -338,8 +320,8 @@ class QtWorkbenchPluginManagerTest(unittest.TestCase):
                     self.assertTrue(dlg.update_selected_btn.isEnabled())
 
                     with mock.patch(
-                        "nulz.qt_ui.dialogs.plugins_dialog.update_installed_plugin",
-                        side_effect=_mock_update_plugin,
+                        "nulz.qt_ui.dialogs.plugins_dialog.download_and_verify_plugin",
+                        side_effect=_mock_download_v11,
                     ):
                         dlg.update_selected_btn.click()
                         _wait_until(
@@ -730,17 +712,19 @@ class QtWorkbenchPluginManagerTest(unittest.TestCase):
                         dlg.check_updates_btn: "dialog.plugins.check_updates_btn",
                         dlg.update_selected_btn: "dialog.plugins.update_selected_btn",
                         dlg.update_all_btn: "dialog.plugins.update_all_btn",
+                        dlg.open_updates_btn: "dialog.plugins.open_updates_btn",
                         dlg.install_zip_btn: "dialog.plugins.install_zip_btn",
                         dlg.install_dir_btn: "dialog.plugins.install_dir_btn",
-                        dlg.verify_btn: "dialog.plugins.verify_btn",
                         dlg.remove_btn: "dialog.plugins.remove_btn",
                         dlg.catalog_table: "dialog.plugins.catalog_table",
                         dlg.catalog_details_box: "dialog.plugins.catalog_details",
                         dlg.install_catalog_btn: "dialog.plugins.install_catalog_btn",
                         dlg.progress_bar: "dialog.plugins.progress",
                         dlg.status_label: "dialog.plugins.status",
+                        dlg.cancel_btn: "dialog.plugins.cancel_btn",
                         dlg.close_box: "dialog.plugins.close_box",
                     }
+                    self.assertFalse(hasattr(dlg, "verify_btn"))
                     for widget, expected_id in expected_ids.items():
                         self.assertEqual(widget.property(UI_ID_PROPERTY), expected_id)
 
@@ -755,16 +739,16 @@ class QtWorkbenchPluginManagerTest(unittest.TestCase):
                     )
                     self.assertIn("1.1.0", dlg.status_label.text())
 
-                    # install_from_catalog receives urlopen_fn.
+                    # download_and_verify_plugin receives urlopen_fn during catalog install.
                     install_urlopen_seen: list[Any] = []
 
-                    def _capture_install(*_args: Any, **kwargs: Any) -> PluginInstallResult:
+                    def _capture_install(*_args: Any, **kwargs: Any) -> VerifiedPluginPackage:
                         install_urlopen_seen.append(kwargs.get("urlopen_fn"))
                         raise RuntimeError("stop after capture")
 
                     with (
                         mock.patch(
-                            "nulz.qt_ui.dialogs.plugins_dialog.install_from_catalog",
+                            "nulz.qt_ui.dialogs.plugins_dialog.download_and_verify_plugin",
                             side_effect=_capture_install,
                         ),
                         mock.patch("nulz.qt_ui.dialogs.plugins_dialog.QMessageBox.warning"),
@@ -774,16 +758,16 @@ class QtWorkbenchPluginManagerTest(unittest.TestCase):
                     self.assertEqual(len(install_urlopen_seen), 1)
                     self.assertIs(install_urlopen_seen[0], _stub_urlopen)
 
-                    # update_installed_plugin receives urlopen_fn.
+                    # download_and_verify_plugin receives urlopen_fn during plugin update.
                     update_urlopen_seen: list[Any] = []
 
-                    def _capture_update(*_args: Any, **kwargs: Any) -> PluginInstallResult:
+                    def _capture_update(*_args: Any, **kwargs: Any) -> VerifiedPluginPackage:
                         update_urlopen_seen.append(kwargs.get("urlopen_fn"))
                         raise RuntimeError("stop after capture")
 
                     with (
                         mock.patch(
-                            "nulz.qt_ui.dialogs.plugins_dialog.update_installed_plugin",
+                            "nulz.qt_ui.dialogs.plugins_dialog.download_and_verify_plugin",
                             side_effect=_capture_update,
                         ),
                         mock.patch("nulz.qt_ui.dialogs.plugins_dialog.QMessageBox.warning"),
