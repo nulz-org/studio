@@ -174,7 +174,7 @@ report = verify_plugin_contract(Path("dist/acme-my-ecu-1.0.0.zip"))
 assert report.passed, [issue.message for issue in report.errors]
 ```
 
-`verify_plugin_contract()` verifies:
+`verify_plugin_contract()` is an SDK and CI validation tool for plugin authors (it is not exposed as a manual desktop UI button and is not executed inside desktop install workers). It verifies:
 1. Package security rules (`plugin.toml`, no symlinks, no path traversal, bounded size).
 2. Import boundaries: zero forbidden `nulz.*` core imports across all `.py` files, and zero top-level or core-load Qt (`PySide6`, `PySide6QtAds`, `shiboken6`, `nulz.qt_ui`) imports.
 3. Manifest validity and API compatibility against `PLUGIN_API_VERSION`.
@@ -186,22 +186,23 @@ A minimal working starter plugin is included in `nulz/plugins/starter_template/`
 
 ---
 
-## 7. Plugin Catalog & Auto-Update Protocol
+## 7. Plugin Catalog & Unified Auto-Update Protocol
 
-`nulz` ships with a declarative built-in plugin catalog (`nulz/plugins/plugin-catalog.json`) that enables **1-click installation, enabling, and automatic updates** of external ECU platform plugins hosted on GitHub Releases.
+`nulz` ships with a declarative built-in plugin catalog (`nulz/plugins/plugin-catalog.json`) that is also published as a GitHub Release asset on `nulz-org/studio` releases and cached locally on disk for offline fallback. Both application updates and installed external plugin updates are coordinated through a single **Software Updates** workflow (`Help / App -> Check for Updates...`) and shared GitHub Releases transport.
 
 ### How Catalog Discovery & Updates Work
 
-1. **Catalog Entry**: Each entry declares `plugin_id`, display `name`, `description`, `author`, `github_repo` (`owner/repo`), `asset_pattern` (for example, `my-ecu-plugin-v{version}.zip`), `api_version`, `tags`, and optional `homepage`.
-2. **Release Resolution**: Queries GitHub Releases over HTTPS (`api.github.com` only, TLS >= 1.2) and selects the newest SemVer release compatible with the running `nulz` Plugin API (`1.0`).
+1. **Catalog Entry & Remote Refresh**: Each entry declares `plugin_id`, display `name`, `description`, `author`, `github_repo` (`owner/repo`), `asset_prefix` / `asset_suffix`, `api_version`, `tags`, and optional `homepage`. Startup and dialog open stay fast and local-only (cached or bundled catalog), while background refresh updates the disk cache with ETag conditional requests (`If-None-Match` / HTTP `304`).
+2. **Release Resolution & Provenance Pinning**: Queries GitHub Releases over HTTPS (`api.github.com` only, TLS >= 1.2) using per-window ETag caching and selects the newest compatible release (detecting both SemVer bumps and rolling rebuilds via composite `(plugin_id, version, release_tag, sha256)` identity and GitHub API `asset.digest`). For already-installed plugins, provenance pins to the installed `.install-meta.json` `github_repo`.
 3. **Fail-Closed Verification**:
-   - Downloads both the plugin `.zip` asset and the release's `SHA256SUMS.txt`.
-   - Verifies exact SHA-256 match (and re-verifies before unpacking to eliminate TOCTOU races).
-   - Runs `inspect_plugin_package()` on the archive before touching the user's plugin directory.
-4. **Safety Gate & Atomic Swap**:
-   - Blocks installation or upgrades while ECU flashing, telemetry recording, or a live bus session is active (`InstallSafetyState`).
-   - Writes install provenance to `.install-meta.json` (source repo, installed version, asset SHA-256, timestamp) inside the installed plugin directory.
-   - Backs up the existing version prior to replacement and rolls back atomically if extraction, manifest verification, or hot-load fails.
+   - Downloads both the plugin `.zip` asset and the release's `SHA256SUMS.txt` over allowlisted hosts (`github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`, `github-releases.githubusercontent.com`) with bounded sizes, `Content-Length` checks, and cancellation support.
+   - Verifies exact SHA-256 match (cross-checked against GitHub `asset.digest` when present) and re-verifies before unpacking to eliminate TOCTOU races.
+   - Runs static `inspect_plugin_package()` on the archive before touching the user's plugin directory.
+4. **Safety Gate & Two-Phase Transactional Swap**:
+   - Blocks live plugin apply while ECU flashing, telemetry recording, live bus session, armed live tuning, or a Settings dialog with active plugin sections is open (`InstallSafetyState`).
+   - Phase A downloads, verifies, and stages the archive into `<staging_root>/plugins/<plugin_id>/<safe_tag>/` on a background thread.
+   - Phase B swaps the verified package on the GUI thread, writes `.install-meta.json` provenance, reloads core and UI, and commits only when `state == "loaded"` with no `ui_error`; otherwise it rolls back atomically to the previous version. Startup also recovers orphaned `.plugin_backup_*` directories after interrupted swaps.
+   - Users can inspect combined changelogs, open release pages, skip specific plugin releases (including rolling builds), or apply updates from either **Software Updates** or **Tools -> Plugins...**.
 
 ### End-to-End Walkthrough: Publishing an External ECU Platform Plugin
 

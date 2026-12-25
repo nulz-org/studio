@@ -1,0 +1,634 @@
+"""Offscreen PySide6 tests for unified app + plugin updates, rollback, and dialog coordination."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import tempfile
+import threading
+import time
+import unittest
+import zipfile
+from email.message import Message
+from pathlib import Path
+from typing import Any, Self
+from unittest import mock
+
+from PySide6.QtWidgets import QLabel, QWidget
+
+from nulz import GITHUB_REPO, PRODUCT_SLUG
+from nulz.extensions import SettingsSectionSpec
+from nulz.plugins.api import PluginManifest
+from nulz.plugins.catalog import (
+    CatalogEntry,
+    PluginCatalogCancelledError,
+    PluginInstallMeta,
+    PluginReleaseInfo,
+    PluginUpdateInfo,
+    VerifiedPluginPackage,
+    write_install_meta,
+)
+from nulz.qt_ui.dialogs.plugins_dialog import PluginManagerDialog
+from nulz.qt_ui.dialogs.settings_dialog import SettingsDialog
+from nulz.qt_ui.dialogs.update_dialog import UpdateDialog
+from nulz.qt_ui.services import DefaultPluginCatalogService, DefaultUpdateService
+from nulz.qt_ui.shell import DashboardMainWindow
+from nulz.updater import (
+    InstallSafetyState,
+    PlatformTarget,
+    UpdateClient,
+    check_install_safety,
+    check_plugin_install_safety,
+)
+from qt_tests._qt_workbench_helpers import ensure_qt_app, make_plan
+
+
+class _StubHttpResponse:
+    def __init__(self, body: bytes, *, headers: dict[str, str] | None = None) -> None:
+        self._buf = io.BytesIO(body)
+        self.status = 200
+        self.code = 200
+        self.headers = Message()
+        for k, v in (headers or {}).items():
+            self.headers[k] = v
+
+    def read(self, amt: int = -1) -> bytes:
+        return self._buf.read(amt)
+
+    def geturl(self) -> str:
+        return "https://api.github.com/"
+
+    def close(self) -> None:
+        self._buf.close()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        del args
+        self.close()
+
+
+class _FakeOpener:
+    def __init__(self, routes: dict[str, bytes]) -> None:
+        self._routes = routes
+
+    def open(self, req: Any, timeout: float = 0.0) -> _StubHttpResponse:
+        del timeout
+        return _StubHttpResponse(self._routes[str(req.full_url)])
+
+
+def _write_plugin_zip(
+    dest_zip: Path,
+    *,
+    plugin_id: str = "acme.roll",
+    name: str = "Acme Roll",
+    version: str = "1.0.0",
+    pill_text: str = "v1",
+    fail_core: bool = False,
+    fail_ui: bool = False,
+) -> tuple[bytes, str]:
+    core_body = "raise RuntimeError('broken core load')" if fail_core else "pass"
+    ui_body = (
+        "raise RuntimeError('broken ui mount')"
+        if fail_ui
+        else (
+            "ctx.register_status_pill(StatusPillSpec(\n"
+            f"    pill_id='{plugin_id}.pill', label='Roll',\n"
+            f"    factory=lambda w: QLabel({pill_text!r}, w),\n"
+            "))"
+        )
+    )
+    with zipfile.ZipFile(dest_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            "plugin.toml",
+            f'[plugin]\nid = "{plugin_id}"\nname = "{name}"\nversion = "{version}"\n'
+            'api_version = "1.0"\nentrypoint = "mod:create_plugin"\n'
+            'capabilities = ["status_pill"]\n',
+        )
+        zf.writestr(
+            "mod.py",
+            "from PySide6.QtWidgets import QLabel\n"
+            "from nulz.extensions import StatusPillSpec\n"
+            "from nulz.plugins.api import PluginManifest\n"
+            "class _P:\n"
+            f"    manifest = PluginManifest(plugin_id={plugin_id!r}, name={name!r}, "
+            f"version={version!r}, capabilities=('status_pill',))\n"
+            f"    def register_core(self, ctx): {core_body}\n"
+            "    def register_ui(self, ctx):\n"
+            f"        {ui_body}\n"
+            "def create_plugin(): return _P()\n",
+        )
+    raw = dest_zip.read_bytes()
+    return raw, hashlib.sha256(raw).hexdigest()
+
+
+def _make_verified_pkg(
+    dest_zip: Path,
+    *,
+    plugin_id: str = "acme.roll",
+    name: str = "Acme Roll",
+    version: str = "1.0.0",
+    tag: str = "v1.0.0",
+    pill_text: str = "v1",
+    fail_core: bool = False,
+    fail_ui: bool = False,
+) -> VerifiedPluginPackage:
+    _raw, sha = _write_plugin_zip(
+        dest_zip,
+        plugin_id=plugin_id,
+        name=name,
+        version=version,
+        pill_text=pill_text,
+        fail_core=fail_core,
+        fail_ui=fail_ui,
+    )
+    return VerifiedPluginPackage(
+        plugin_id=plugin_id,
+        version=version,
+        package_path=dest_zip,
+        sha256=sha,
+        manifest=PluginManifest(
+            plugin_id=plugin_id,
+            name=name,
+            version=version,
+            capabilities=("status_pill",),
+        ),
+        meta=PluginInstallMeta(
+            plugin_id=plugin_id,
+            version=version,
+            github_repo="acme-org/acme-roll",
+            release_tag=tag,
+            asset_name=dest_zip.name,
+            sha256=sha,
+            source="catalog",
+        ),
+    )
+
+
+class QtUnifiedUpdatesTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.app = ensure_qt_app()
+
+    def _wait_until(self, predicate: Any, timeout_s: float = 4.0) -> None:
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            self.app.processEvents()
+            if predicate():
+                return
+            time.sleep(0.01)
+        self.fail("timed out waiting for Qt async update operation")
+
+    def test_live_transactional_apply_rollback_disabled_and_fresh_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings_path = root / "settings.json"
+            win = DashboardMainWindow(make_plan(settings_path))
+            try:
+                self.app.processEvents()
+
+                # 1. Fresh install that fails register_ui rolls back and removes directory.
+                bad_fresh = _make_verified_pkg(
+                    root / "fresh-bad.zip",
+                    plugin_id="acme.fresh_bad",
+                    name="Fresh Bad",
+                    version="1.0.0",
+                    fail_ui=True,
+                )
+                ok_f, res_f, err_f = win.apply_verified_plugin_live(bad_fresh, overwrite=True)
+                self.assertFalse(ok_f)
+                self.assertIsNone(res_f)
+                self.assertIn("broken ui mount", err_f)
+                self.assertFalse((win._plugins_dir / "acme.fresh_bad").exists())
+                self.assertIsNone(win.plugin_host.status("acme.fresh_bad"))
+
+                # 2. Fresh install of healthy v1.0.0 commits and mounts pill.
+                v1_pkg = _make_verified_pkg(
+                    root / "roll-v1.zip",
+                    plugin_id="acme.roll",
+                    version="1.0.0",
+                    tag="v1.0.0",
+                    pill_text="roll-v1",
+                )
+                ok1, res1, err1 = win.apply_verified_plugin_live(v1_pkg, overwrite=True)
+                self.assertTrue(ok1, err1)
+                self.assertIsNotNone(res1)
+                pill = win._mounted_plugin_pills["acme.roll.pill"]
+                assert isinstance(pill, QLabel)
+                self.assertEqual(pill.text(), "roll-v1")
+
+                # 3. Upgrade to v2.0.0 failing register_core rolls back cleanly to v1.0.0!
+                v2_bad_core = _make_verified_pkg(
+                    root / "roll-v2-core.zip",
+                    plugin_id="acme.roll",
+                    version="2.0.0",
+                    tag="v2.0.0",
+                    fail_core=True,
+                )
+                ok_c, _, err_c = win.apply_verified_plugin_live(
+                    v2_bad_core, overwrite=True, enable_on_fresh=False
+                )
+                self.assertFalse(ok_c)
+                self.assertIn("broken core load", err_c)
+                rec_after_core = win.plugin_host.status("acme.roll")
+                assert rec_after_core is not None and rec_after_core.manifest is not None
+                self.assertEqual(rec_after_core.state, "loaded")
+                self.assertEqual(rec_after_core.manifest.version, "1.0.0")
+                pill_c = win._mounted_plugin_pills["acme.roll.pill"]
+                assert isinstance(pill_c, QLabel)
+                self.assertEqual(pill_c.text(), "roll-v1")
+
+                # 4. Upgrade to v2.0.0 failing register_ui rolls back cleanly to v1.0.0!
+                v2_bad_ui = _make_verified_pkg(
+                    root / "roll-v2-ui.zip",
+                    plugin_id="acme.roll",
+                    version="2.0.0",
+                    tag="v2.0.0",
+                    fail_ui=True,
+                )
+                ok_u, _, err_u = win.apply_verified_plugin_live(
+                    v2_bad_ui, overwrite=True, enable_on_fresh=False
+                )
+                self.assertFalse(ok_u)
+                self.assertIn("broken ui mount", err_u)
+                rec_after_ui = win.plugin_host.status("acme.roll")
+                assert rec_after_ui is not None and rec_after_ui.manifest is not None
+                self.assertEqual(rec_after_ui.state, "loaded")
+                self.assertEqual(rec_after_ui.manifest.version, "1.0.0")
+                self.assertEqual(rec_after_ui.ui_error, "")
+                pill_u = win._mounted_plugin_pills["acme.roll.pill"]
+                assert isinstance(pill_u, QLabel)
+                self.assertEqual(pill_u.text(), "roll-v1")
+
+                # 5. Updating a disabled external plugin keeps it disabled after swap!
+                win._store_plugin_toggle_state(("acme.roll",), ())
+                win.plugin_host.unload_plugin("acme.roll")
+                win._reload_plugins_live(("acme.roll",), ())
+                rec_dis = win.plugin_host.status("acme.roll")
+                assert rec_dis is not None
+                self.assertEqual(rec_dis.state, "disabled")
+
+                v2_ok = _make_verified_pkg(
+                    root / "roll-v2-ok.zip",
+                    plugin_id="acme.roll",
+                    version="2.0.0",
+                    tag="v2.0.0",
+                    pill_text="roll-v2",
+                )
+                ok_d, res_d, err_d = win.apply_verified_plugin_live(
+                    v2_ok, overwrite=True, enable_on_fresh=False
+                )
+                self.assertTrue(ok_d, err_d)
+                assert res_d is not None
+                self.assertEqual(res_d.version, "2.0.0")
+                rec_still_dis = win.plugin_host.status("acme.roll")
+                assert rec_still_dis is not None and rec_still_dis.manifest is not None
+                self.assertEqual(rec_still_dis.state, "disabled")
+                self.assertEqual(rec_still_dis.manifest.version, "2.0.0")
+
+                # 6. confirm_close_for_update refuses quit while _plugin_apply_in_flight is True.
+                win._plugin_apply_in_flight = True
+                self.assertFalse(win.confirm_close_for_update())
+                win._plugin_apply_in_flight = False
+                self.assertTrue(win.confirm_close_for_update())
+            finally:
+                win.shutdown()
+                win.deleteLater()
+                self.app.processEvents()
+
+    def test_unified_background_check_etag_clear_safety_and_update_dialog_plugins(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings_path = root / "settings.json"
+            plugins_dir = root / "plugins"
+            ext_dir = plugins_dir / "acme.roll"
+            ext_dir.mkdir(parents=True)
+            v1_zip = root / "v1.zip"
+            _v1_bytes, v1_sha = _write_plugin_zip(v1_zip, version="1.0.0", pill_text="roll-v1")
+            with zipfile.ZipFile(v1_zip, "r") as zf:
+                zf.extractall(ext_dir)
+            write_install_meta(
+                ext_dir,
+                PluginInstallMeta(
+                    plugin_id="acme.roll",
+                    version="1.0.0",
+                    github_repo="acme-org/acme-roll",
+                    release_tag="build-1",
+                    asset_name="acme-roll-1.0.0.zip",
+                    sha256=v1_sha,
+                    source="catalog",
+                ),
+            )
+
+            v2_zip = root / "v2.zip"
+            v2_bytes, v2_sha = _write_plugin_zip(v2_zip, version="1.0.0", pill_text="roll-b2")
+            cat_entry = CatalogEntry(
+                plugin_id="acme.roll",
+                name="Acme Roll",
+                github_repo="acme-org/acme-roll",
+                asset_prefix="acme-roll-",
+            )
+            plugin_api = "https://api.github.com/repos/acme-org/acme-roll/releases?per_page=30"
+            plugin_dl = "https://github-releases.githubusercontent.com/acme-org/acme-roll/build-2/acme-roll-1.0.0.zip"
+            plugin_sums = (
+                "https://github.com/acme-org/acme-roll/releases/download/build-2/SHA256SUMS.txt"
+            )
+            plugin_rel_json = json.dumps(
+                [
+                    {
+                        "tag_name": "build-2",
+                        "name": "Build 2",
+                        "body": "## Highlights\n- Rolling fix 2",
+                        "html_url": "https://github.com/acme-org/acme-roll/releases/tag/build-2",
+                        "draft": False,
+                        "prerelease": False,
+                        "published_at": "2026-12-02T00:00:00Z",
+                        "assets": [
+                            {
+                                "name": "acme-roll-1.0.0.zip",
+                                "browser_download_url": plugin_dl,
+                                "size": len(v2_bytes),
+                                "digest": f"sha256:{v2_sha}",
+                            },
+                            {
+                                "name": "SHA256SUMS.txt",
+                                "browser_download_url": plugin_sums,
+                                "size": 90,
+                            },
+                        ],
+                    }
+                ]
+            ).encode()
+            plugin_routes = {
+                plugin_api: plugin_rel_json,
+                plugin_dl: v2_bytes,
+                plugin_sums: f"{v2_sha}  acme-roll-1.0.0.zip\n".encode(),
+            }
+
+            app_api = f"https://api.github.com/repos/{GITHUB_REPO}/releases?per_page=50"
+            app_asset = f"{PRODUCT_SLUG}-v15.0.0-windows-x64-setup.exe"
+            app_routes = {
+                app_api: json.dumps(
+                    [
+                        {
+                            "tag_name": "v15.0.0",
+                            "name": "v15.0.0",
+                            "body": "## Highlights\n- Unified updates",
+                            "html_url": f"https://github.com/{GITHUB_REPO}/releases/tag/v15.0.0",
+                            "draft": False,
+                            "prerelease": False,
+                            "published_at": "2026-12-03T00:00:00Z",
+                            "assets": [
+                                {
+                                    "name": app_asset,
+                                    "browser_download_url": f"https://github.com/{GITHUB_REPO}/releases/download/v15.0.0/{app_asset}",
+                                    "size": 100,
+                                },
+                                {
+                                    "name": "SHA256SUMS.txt",
+                                    "browser_download_url": f"https://github.com/{GITHUB_REPO}/releases/download/v15.0.0/SHA256SUMS.txt",
+                                    "size": 90,
+                                },
+                            ],
+                        }
+                    ]
+                ).encode()
+            }
+
+            win_target = PlatformTarget("windows", "x64", True, "Windows (x64)")
+
+            class _MockUpdateSvc(DefaultUpdateService):
+                def create_client(self) -> UpdateClient:
+                    return UpdateClient(
+                        repo=GITHUB_REPO,
+                        current_version="14.0.0",
+                        platform_target=win_target,
+                        is_packaged=True,
+                        opener_factory=lambda _fn: _FakeOpener(app_routes),
+                    )
+
+            win = DashboardMainWindow(make_plan(settings_path))
+            try:
+                self.app.processEvents()
+                # ETag cache is cleared on configure_services / override_services.
+                win._release_etag_cache.put("https://api.github.com/test", etag='"x"', body=b"[]")
+                self.assertIsNotNone(win._release_etag_cache.get("https://api.github.com/test"))
+                win.configure_services(
+                    win.base_services.with_overrides(
+                        updates=_MockUpdateSvc(),
+                        plugin_catalog=DefaultPluginCatalogService(
+                            catalog_entries=(cat_entry,),
+                            urlopen_fn=lambda req, timeout=0.0: _StubHttpResponse(
+                                plugin_routes[str(req.full_url)]
+                            ),
+                        ),
+                    )
+                )
+                self.assertIsNone(win._release_etag_cache.get("https://api.github.com/test"))
+
+                # Background check is suppressed while _plugin_apply_in_flight is True.
+                win._plugin_apply_in_flight = True
+                self.assertFalse(win._maybe_start_background_update_check(qpa_platform="cocoa"))
+                win._plugin_apply_in_flight = False
+
+                # Coordinated background check finds both app + plugin updates and updates menu.
+                self.assertTrue(win._maybe_start_background_update_check(qpa_platform="cocoa"))
+                self._wait_until(
+                    lambda: (
+                        (not win._bg_update_in_flight)
+                        and win._available_update is not None
+                        and "acme.roll" in win._available_plugin_updates
+                    )
+                )
+                self.assertIn("acme.roll", win._available_plugin_updates)
+                self.assertEqual(
+                    win._available_plugin_updates["acme.roll"].status, "update_available"
+                )
+                self.assertIn("Updates Available", win._menu_actions["app.check_updates"].text())
+                self.assertEqual(
+                    win._notified_update_key,
+                    ("stable", "15.0.0", (("acme.roll", "1.0.0", "build-2"),)),
+                )
+
+                # Safety state: live_tuning_armed and plugin_settings_dialog_open gate plugin apply
+                # without blocking app install for SettingsDialog; offline ROM does NOT block.
+                self.assertEqual(check_plugin_install_safety(win.install_safety_state()), ())
+                sdlg = SettingsDialog(
+                    theme="dark",
+                    channel="PCAN_USBBUS1",
+                    ack=True,
+                    demo=False,
+                    record_trc=False,
+                    plugin_sections=(
+                        SettingsSectionSpec(
+                            section_id="acme.sec",
+                            title="Acme",
+                            factory=QWidget,
+                        ),
+                    ),
+                    parent=win,
+                )
+                try:
+                    sdlg.show()
+                    self.app.processEvents()
+                    safety = win.install_safety_state()
+                    self.assertTrue(safety.plugin_settings_dialog_open)
+                    self.assertEqual(check_install_safety(safety), ())
+                    self.assertTrue(len(check_plugin_install_safety(safety)) >= 1)
+                finally:
+                    sdlg.close()
+                    sdlg.deleteLater()
+                    self.app.processEvents()
+
+                self.assertTrue(
+                    len(check_plugin_install_safety(InstallSafetyState(live_tuning_armed=True)))
+                    >= 1
+                )
+
+                # Unified UpdateDialog renders plugin updates, changelog, skip, and Update Plugin!
+                dlg = UpdateDialog(
+                    auto_check_updates=True,
+                    update_channel="stable",
+                    initial_result=win._available_update,
+                    auto_start_check=False,
+                    client=win.services.updates.create_client(),
+                    safety_provider=win.install_safety_state,
+                    etag_cache=win._release_etag_cache,
+                    plugins_dir=plugins_dir,
+                    catalog_entries=(cat_entry,),
+                    plugin_urlopen_fn=win.services.plugin_catalog.urlopen_fn,
+                    initial_plugin_updates=win._available_plugin_updates,
+                    skipped_plugin_releases=win.controller.settings.skipped_plugin_releases,
+                    on_save_skipped_plugin_releases=win._save_skipped_plugin_releases,
+                    on_apply_verified_plugin=win._apply_plugin_update_from_dialog,
+                    on_plugin_updates_changed=win._sync_plugin_updates_from_dialog,
+                    parent=win,
+                )
+                try:
+                    self.assertFalse(dlg.plugin_section.isHidden())
+                    self.assertEqual(dlg.plugin_table.rowCount(), 1)
+                    dlg.plugin_table.selectRow(0)
+                    self.app.processEvents()
+                    self.assertIn("Rolling fix 2", dlg.plugin_notes_browser.toPlainText())
+                    self.assertTrue(dlg.plugin_update_btn.isEnabled())
+                    self.assertTrue(dlg.plugin_skip_btn.isEnabled())
+
+                    # Skip persists composite key including release_tag ("1.0.0@build-2").
+                    dlg.plugin_skip_btn.click()
+                    self.app.processEvents()
+                    self.assertEqual(
+                        win.controller.settings.skipped_plugin_releases.get("acme.roll"),
+                        "1.0.0@build-2",
+                    )
+
+                    # Update Plugin still works on demand and live-reloads to build-2!
+                    dlg.plugin_update_btn.click()
+                    self._wait_until(
+                        lambda: (
+                            (not dlg._plugin_downloading)
+                            and (not dlg._plugin_applying)
+                            and dlg.plugin_updates["acme.roll"].status == "up_to_date"
+                        )
+                    )
+                    pill = win._mounted_plugin_pills["acme.roll.pill"]
+                    assert isinstance(pill, QLabel)
+                    self.assertEqual(pill.text(), "roll-b2")
+                finally:
+                    dlg.reject()
+                    dlg.deleteLater()
+            finally:
+                win.shutdown()
+                win.deleteLater()
+                self.app.processEvents()
+
+    def test_plugins_dialog_cached_updates_remote_refresh_cancel_and_handoff(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings_path = root / "settings.json"
+            win = DashboardMainWindow(make_plan(settings_path))
+            try:
+                self.app.processEvents()
+                remote_entry = CatalogEntry(
+                    plugin_id="acme.remote_demo",
+                    name="Acme Remote Demo",
+                    github_repo="acme-org/acme-remote-demo",
+                    asset_prefix="acme-remote-",
+                )
+                cached_info = PluginUpdateInfo(
+                    plugin_id="acme.cached",
+                    installed_version="1.0.0",
+                    latest_version="1.2.0",
+                    status="update_available",
+                    github_repo="acme-org/acme-cached",
+                    release=PluginReleaseInfo(
+                        plugin_id="acme.cached",
+                        github_repo="acme-org/acme-cached",
+                        tag_name="v1.2.0",
+                        version="1.2.0",
+                        asset_name="acme-cached-1.2.0.zip",
+                        asset_url=(
+                            "https://github.com/acme-org/acme-cached/"
+                            "releases/download/v1.2.0/acme-cached-1.2.0.zip"
+                        ),
+                        asset_size=128,
+                        checksums_name="SHA256SUMS.txt",
+                        checksums_url=(
+                            "https://github.com/acme-org/acme-cached/"
+                            "releases/download/v1.2.0/SHA256SUMS.txt"
+                        ),
+                    ),
+                )
+                handoff_called: list[bool] = []
+                dlg = PluginManagerDialog(
+                    win.plugin_host,
+                    plugins_dir=win._plugins_dir,
+                    plugin_dirs=win._plugin_dirs,
+                    initial_update_info={"acme.cached": cached_info},
+                    on_refresh_catalog=lambda _ev: (remote_entry,),
+                    on_open_software_updates=lambda: handoff_called.append(True),
+                    catalog_entries=(),
+                    parent=win,
+                )
+                try:
+                    # Non-blocking remote catalog refresh populates Catalog tab asynchronously!
+                    self._wait_until(lambda: dlg.catalog_table.rowCount() == 1)
+                    cat_item = dlg.catalog_table.item(0, 1)
+                    assert cat_item is not None
+                    self.assertEqual(cat_item.text(), "acme.remote_demo")
+                    # Cached window update state enables Update All immediately without re-querying.
+                    self.assertTrue(dlg.update_all_btn.isEnabled())
+
+                    # Cancellation during catalog download honors cancel_event cleanly.
+                    started = threading.Event()
+
+                    def _blocking_download(*_a: Any, **kw: Any) -> VerifiedPluginPackage:
+                        ev = kw["cancel_event"]
+                        started.set()
+                        ev.wait(timeout=2.0)
+                        raise PluginCatalogCancelledError("cancelled")
+
+                    with mock.patch(
+                        "nulz.qt_ui.dialogs.plugins_dialog.download_and_verify_plugin",
+                        side_effect=_blocking_download,
+                    ):
+                        self.assertTrue(dlg.start_catalog_install(remote_entry))
+                        self.assertTrue(started.wait(timeout=2.0))
+                        dlg.cancel_active_operation()
+                        self._wait_until(lambda: not dlg._busy)
+                    self.assertIn("cancelled", dlg.status_label.text().lower())
+
+                    # Software Updates hand-off closes dialog and invokes callback.
+                    dlg.open_updates_btn.click()
+                    self.assertEqual(handoff_called, [True])
+                finally:
+                    dlg.deleteLater()
+            finally:
+                win.shutdown()
+                win.deleteLater()
+                self.app.processEvents()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1105,6 +1105,54 @@ class ReleaseWorkflowContractTest(unittest.TestCase):
         makefile_text = (ROOT / "Makefile").read_text(encoding="utf-8")
         self.assertIn("release-complete-macos:", makefile_text)
         self.assertIn("scripts/release_complete_macos.py", makefile_text)
+        self.assertIn("nulz/plugins/plugin-catalog.json", text)
+        self.assertIn("tmp/release/plugin-catalog.json", text)
+
+    def test_complete_macos_release_publishes_plugin_catalog_asset_and_checksum(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root, pcan_lib, sha1, sha2 = _make_repo_and_pcan(td)
+            catalog_src = root / "nulz" / "plugins" / "plugin-catalog.json"
+            catalog_src.parent.mkdir(parents=True, exist_ok=True)
+            catalog_bytes = b'{"schema_version": "1.0", "plugins": []}\n'
+            catalog_src.write_bytes(catalog_bytes)
+            _git(root, "add", "nulz/plugins/plugin-catalog.json")
+            _git(root, "commit", "-q", "-m", "chore(plugins): seed plugin catalog")
+            head_sha = _git(root, "rev-parse", "HEAD")
+
+            win_bytes = b"win-installer-v11"
+            mac_bytes = b"mac-bundle-v11"
+            draft = _draft_payload(
+                tag="v1.0.0-rc.11",
+                target_commitish=head_sha,
+                assets=[_win_asset_entry("1.0.0-rc.11", win_bytes)],
+            )
+            harness = _OfflineHarness(
+                release_view_payload=draft,
+                published_releases=[{"tagName": "v1.0.0-rc.10", "isDraft": False}],
+                remote_tags={"v1.0.0-rc.10": sha1},
+                windows_download_bytes=win_bytes,
+                macos_build_bytes=mac_bytes,
+            )
+            cfg = rcm.ReleaseCompletionConfig(
+                tag="v1.0.0-rc.11",
+                repo_root=root,
+                pcan_library=pcan_lib,
+                sys_platform="darwin",
+                machine="arm64",
+                env={},
+            )
+            res = rcm.complete_macos_release(cfg, runner=harness, which=_fake_which)
+
+            self.assertIn("plugin-catalog.json", harness.uploaded_files)
+            self.assertEqual(harness.uploaded_files["plugin-catalog.json"], catalog_bytes)
+            self.assertIn("plugin-catalog.json", res.checksums)
+            self.assertEqual(
+                res.checksums["plugin-catalog.json"],
+                hashlib.sha256(catalog_bytes).hexdigest(),
+            )
+            sums_text = harness.uploaded_files["SHA256SUMS.txt"].decode("utf-8")
+            self.assertIn("plugin-catalog.json", sums_text)
+            del sha2
 
     def test_release_complete_cli_is_stdlib_only(self) -> None:
         script = ROOT / "scripts" / "release_complete_macos.py"

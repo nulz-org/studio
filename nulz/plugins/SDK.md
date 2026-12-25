@@ -146,30 +146,42 @@ class MyPlugin:
 | `register_settings_section(spec)` | `settings_section` | Custom section in `Settings` dialog (`validate` + `on_apply`) |
 | `add_cleanup(callback)` | *(internal)* | Idempotent teardown callback run on unload/rollback |
 
-## 5. Plugin Catalog & Auto-Update Contract
+## 5. Plugin Catalog & Unified Auto-Update Contract
 
-`nulz.plugins.catalog` provides a pure-stdlib, fail-closed installer and updater
-driven by `nulz/plugins/plugin-catalog.json` and GitHub Releases:
+`nulz.plugins.catalog` shares the toolkit-free GitHub Releases transport with
+the application updater (`nulz._github_releases`, `nulz._github_downloads`),
+driven by `nulz/plugins/plugin-catalog.json` (bundled and published as a
+`nulz-org/studio` release asset with local disk cache fallback):
 
-- **HTTPS-only allowlisted hosts**: `api.github.com`, `github.com`,
-  `objects.githubusercontent.com`, and `release-assets.githubusercontent.com`.
+- **HTTPS-only allowlisted hosts**: `api.github.com` for API queries;
+  `github.com`, `objects.githubusercontent.com`,
+  `release-assets.githubusercontent.com`, and
+  `github-releases.githubusercontent.com` for downloads (no `raw.githubusercontent.com`).
+- **ETag caching & composite release identity**: release queries support
+  per-window `ReleaseETagCache` (`If-None-Match` / HTTP `304`), GitHub
+  `asset.digest` rolling-build detection, and provenance pinning to the
+  installed `.install-meta.json` `github_repo`.
 - **Mandatory SHA-256 verification**: every GitHub Release must publish a
   `SHA256SUMS.txt` (or `SHA256SUMS`) asset containing the SHA-256 hex digest of
-  the plugin `.zip` asset (`<64-hex>  <filename>`). Installation aborts on a
-  missing checksum file, missing asset entry, or digest mismatch.
-- **Atomic install & rollback**: verified archives are unpacked into
-  `<plugins_root>/<plugin_id>/` alongside `.install-meta.json` (recording source
-  repo, release tag, version, and SHA-256). Upgrades back up the previous version
-  and roll back automatically on any failure.
-- **Safety gate**: `update_installed_plugin()` accepts a `safety_check` callback
-  to block upgrades while a live CAN/ECU connection, recording, or flash is active.
+  the plugin `.zip` asset (`<64-hex>  <filename>`), cross-checked against
+  `asset.digest` when present and re-verified before unpacking.
+- **Two-phase transactional apply & rollback**: Phase A
+  (`download_and_verify_plugin()`) runs in a cancellable background worker and
+  performs static package inspection only; Phase B (`apply_verified_plugin()`)
+  swaps the verified archive on the GUI thread and returns a
+  `PluginApplyTransaction` that commits only after `PluginHost` reaches
+  `state == "loaded"` with no `ui_error`, rolling back cleanly otherwise.
+  Startup also recovers orphaned `.plugin_backup_*` directories.
+- **Safety gate**: blocks live plugin swaps while a live CAN/ECU connection,
+  recording, flash, armed live tuning session, or Settings dialog with active
+  plugin sections is open.
 
 ## 6. Starter Template & Contract Verification
 
 A working minimal plugin template lives in
 [`starter_template/`](starter_template/README.md). Validate any plugin
 directory, `.zip`, or Python instance (including opt-in `default_enabled=False`
-plugins) against Plugin API v1.0 with:
+plugins) against Plugin API v1.0 in tests or CI with:
 
 ```python
 from nulz_studio_sdk import verify_plugin_contract
@@ -178,6 +190,8 @@ report = verify_plugin_contract("nulz/plugins/starter_template")
 assert report.passed, report.issues
 ```
 
-In the desktop workbench, open **Tools -> Plugins...** to inspect built-in and
-external plugins, install from the catalog or local `.zip`/folder, check for
-updates, enable/disable plugins persistently, and verify plugin contracts.
+`verify_plugin_contract()` is reserved for SDK and CI validation and is not
+invoked from desktop install workers or UI buttons. In the desktop workbench,
+open **Tools -> Plugins...** to manage installed and catalog plugins, or
+**Check for Updates...** (`Software Updates`) to inspect and apply application
+and external plugin updates together.

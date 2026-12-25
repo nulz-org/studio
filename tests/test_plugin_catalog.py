@@ -8,6 +8,7 @@ import json
 import urllib.error
 import zipfile
 from typing import TYPE_CHECKING, Any
+from unittest import mock
 
 import pytest
 
@@ -306,8 +307,13 @@ def test_fail_closed_sha256_verification_and_corrupt_zip(tmp_path: Path) -> None
     urls_bad_sha[api_url] = json.dumps([rel_bad_sha]).encode("utf-8")
     urlopen_bad_sha, _ = _make_router_urlopen(urls_bad_sha)
     with pytest.raises(PluginCatalogError, match="SHA-256 mismatch"):
-        install_from_catalog(entry, tmp_path / "p_mismatch", urlopen_fn=urlopen_bad_sha)
-    assert list((tmp_path / "p_mismatch").iterdir()) == []
+        install_from_catalog(
+            entry,
+            tmp_path / "p_mismatch",
+            urlopen_fn=urlopen_bad_sha,
+            staging_root=tmp_path / "stage_mismatch",
+        )
+    assert not (tmp_path / "p_mismatch").exists()
 
     # 3. Corrupt zip (even with matching SHA-256) -> fails package inspection cleanly.
     corrupt_bytes = b"not-a-valid-zip-archive"
@@ -320,8 +326,13 @@ def test_fail_closed_sha256_verification_and_corrupt_zip(tmp_path: Path) -> None
     urls_corrupt[api_url] = json.dumps([rel_corrupt]).encode("utf-8")
     urlopen_corrupt, _ = _make_router_urlopen(urls_corrupt)
     with pytest.raises(PluginCatalogError, match="package inspection"):
-        install_from_catalog(entry, tmp_path / "p_corrupt", urlopen_fn=urlopen_corrupt)
-    assert list((tmp_path / "p_corrupt").iterdir()) == []
+        install_from_catalog(
+            entry,
+            tmp_path / "p_corrupt",
+            urlopen_fn=urlopen_corrupt,
+            staging_root=tmp_path / "stage_corrupt",
+        )
+    assert not (tmp_path / "p_corrupt").exists()
 
 
 def test_install_from_catalog_end_to_end_meta_and_plugin_host_load(tmp_path: Path) -> None:
@@ -347,13 +358,19 @@ def test_install_from_catalog_end_to_end_meta_and_plugin_host_load(tmp_path: Pat
 
     stages: list[str] = []
     plugins_root = tmp_path / "installed_plugins"
-    result = install_from_catalog(
-        entry,
-        plugins_root,
-        verify_contract=True,
-        urlopen_fn=urlopen_fn,
-        progress_cb=lambda stage, cur, tot: stages.append(stage),
-    )
+    # verify_contract is retained as a compatibility no-op (defaults to False and never executes
+    # verify_plugin_contract() inside install workers).
+    with mock.patch(
+        "nulz.plugins.sdk.verify_plugin_contract",
+        side_effect=AssertionError("verify_plugin_contract must not run during install"),
+    ):
+        result = install_from_catalog(
+            entry,
+            plugins_root,
+            verify_contract=True,
+            urlopen_fn=urlopen_fn,
+            progress_cb=lambda stage, cur, tot: stages.append(stage),
+        )
 
     assert result.ok is True
     assert result.plugin_id == "acme.demo"
@@ -364,7 +381,7 @@ def test_install_from_catalog_end_to_end_meta_and_plugin_host_load(tmp_path: Pat
     assert (result.install_path / INSTALL_META_FILENAME).is_file()
     assert "checksums" in stages
     assert "verify_sha256" in stages
-    assert "verify_contract" in stages
+    assert "verify_contract" not in stages
     assert "install" in stages
 
     meta = read_install_meta(result.install_path)
@@ -500,24 +517,24 @@ def test_check_plugin_updates_and_safe_upgrade_with_rollback(tmp_path: Path) -> 
     assert meta_blocked is not None
     assert meta_blocked.version == "1.0.0"
 
-    # 2. If new archive fails contract verification, existing v1.0.0 remains completely intact.
-    zip_a_broken = _build_valid_plugin_zip_bytes(
-        plugin_id="acme.alpha",
-        name="Acme Alpha",
+    # 2. If new archive fails static package inspection (e.g. manifest/plugin_id mismatch),
+    # existing v1.0.0 remains completely intact.
+    zip_a_wrong_id = _build_valid_plugin_zip_bytes(
+        plugin_id="acme.other",
+        name="Acme Other",
         version="1.3.0",
-        break_contract=True,
     )
     rel_a_broken, umap_broken = _make_release_payload(
         repo=entry_a.github_repo,
         tag="v1.3.0",
         asset_name="acme-alpha-1.3.0.zip",
-        asset_bytes=zip_a_broken,
+        asset_bytes=zip_a_wrong_id,
     )
     umap_broken[f"https://api.github.com/repos/{entry_a.github_repo}/releases?per_page=30"] = (
         json.dumps([rel_a_broken]).encode("utf-8")
     )
     urlopen_broken, _ = _make_router_urlopen(umap_broken)
-    with pytest.raises(PluginCatalogError, match="contract verification"):
+    with pytest.raises(PluginCatalogError, match="does not match catalog entry"):
         update_installed_plugin(
             "acme.alpha",
             plugins_root,
