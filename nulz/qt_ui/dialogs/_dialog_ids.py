@@ -154,14 +154,9 @@ def attach_update_ui_ids(dlg: UpdateDialog) -> None:
             (dlg, "dialog.update"),
             (dlg.channel_combo, "dialog.update.channel"),
             (dlg.auto_check_box, "dialog.update.auto_check"),
+            (dlg.updates_section, "dialog.update.table_section"),
+            (dlg.updates_table, "dialog.update.table"),
             (dlg.notes_browser, "dialog.update.notes"),
-            (dlg.plugin_section, "dialog.update.plugins_section"),
-            (dlg.plugin_table, "dialog.update.plugins_table"),
-            (dlg.plugin_notes_browser, "dialog.update.plugin_notes"),
-            (dlg.plugin_release_page_btn, "dialog.update.plugin_release_page_btn"),
-            (dlg.plugin_skip_btn, "dialog.update.plugin_skip_btn"),
-            (dlg.plugin_update_btn, "dialog.update.plugin_update_btn"),
-            (dlg.plugin_update_all_btn, "dialog.update.plugin_update_all_btn"),
             (dlg.progress_bar, "dialog.update.progress"),
             (dlg.check_btn, "dialog.update.check_btn"),
             (dlg.open_page_btn, "dialog.update.open_page_btn"),
@@ -169,6 +164,7 @@ def attach_update_ui_ids(dlg: UpdateDialog) -> None:
             (dlg.later_btn, "dialog.update.later_btn"),
             (dlg.cancel_dl_btn, "dialog.update.cancel_dl_btn"),
             (dlg.action_btn, "dialog.update.action_btn"),
+            (dlg.update_all_btn, "dialog.update.update_all_btn"),
         ]
     )
 

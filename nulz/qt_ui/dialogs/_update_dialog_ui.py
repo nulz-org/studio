@@ -1,4 +1,4 @@
-"""UI helpers, signals, and safe browser widgets for UpdateDialog."""
+"""UI helpers, signals, and unified master-detail widgets for UpdateDialog."""
 
 from __future__ import annotations
 
@@ -10,7 +10,6 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
     QComboBox,
-    QFrame,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -46,6 +45,17 @@ def _safe_emit(signal: _SignalEmitter, *args: object) -> None:
     """Emit a Qt signal from a worker thread, ignoring deletion during dialog shutdown."""
     with contextlib.suppress(RuntimeError):
         signal.emit(*args)
+
+
+def set_button_accent(btn: QPushButton, *, accent: bool) -> None:
+    """Toggle the theme accent property on ``btn`` and refresh its QSS polish when changed."""
+    desired = "true" if accent else "false"
+    if btn.property("accent") == desired:
+        return
+    btn.setProperty("accent", desired)
+    style = btn.style()
+    style.unpolish(btn)
+    style.polish(btn)
 
 
 class _SafeNotesBrowser(QTextBrowser):
@@ -137,7 +147,7 @@ def action_button_tooltip(
 
 
 class UpdateDialogWidgets:
-    """Container creating and holding the child widgets for UpdateDialog."""
+    """Container creating and holding the unified master-detail widgets for UpdateDialog."""
 
     def __init__(
         self,
@@ -168,11 +178,19 @@ class UpdateDialogWidgets:
         self.safety_banner.hide()
         root.addWidget(self.safety_banner)
 
+        self.updates_section = self._build_updates_table_section(parent)
+        self.updates_section.hide()
+        root.addWidget(self.updates_section)
+
+        self.details_bar = self._build_details_bar(parent)
+        self.details_bar.hide()
+        root.addWidget(self.details_bar)
+
         self.notes_browser = _SafeNotesBrowser(parent)
         self.notes_browser.setReadOnly(True)
         self.notes_browser.setOpenExternalLinks(False)
         self.notes_browser.setOpenLinks(False)
-        self.notes_browser.setMinimumHeight(120)
+        self.notes_browser.setMinimumHeight(140)
         self.notes_browser.hide()
         root.addWidget(self.notes_browser, 1)
 
@@ -182,10 +200,6 @@ class UpdateDialogWidgets:
         self.asset_label.setWordWrap(True)
         self.asset_label.hide()
         root.addWidget(self.asset_label)
-
-        self.plugin_section = self._build_plugins_section(parent)
-        self.plugin_section.hide()
-        root.addWidget(self.plugin_section, 0)
 
         self.progress_bar = QProgressBar(parent)
         self.progress_bar.setRange(0, 100)
@@ -227,65 +241,48 @@ class UpdateDialogWidgets:
         header_row.addWidget(self.channel_combo)
         return header_row
 
-    def _build_plugins_section(self, parent: QWidget) -> QWidget:
+    def _build_updates_table_section(self, parent: QWidget) -> QWidget:
         section = QWidget(parent)
         layout = QVBoxLayout(section)
-        layout.setContentsMargins(0, 4, 0, 0)
-        layout.setSpacing(6)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
 
-        sep = QFrame(section)
-        sep.setFrameShape(QFrame.Shape.HLine)
-        sep.setFrameShadow(QFrame.Shadow.Sunken)
-        layout.addWidget(sep)
-
-        self.plugin_header_label = QLabel("Installed Plugin Updates", section)
-        self.plugin_header_label.setTextFormat(Qt.TextFormat.PlainText)
-        layout.addWidget(self.plugin_header_label)
-
-        self.plugin_table = QTableWidget(0, 4, section)
-        self.plugin_table.setHorizontalHeaderLabels(["Plugin", "Installed", "Available", "Status"])
-        self.plugin_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.plugin_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.plugin_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        self.plugin_table.verticalHeader().setVisible(False)
-        self.plugin_table.setMinimumHeight(88)
-        self.plugin_table.setMaximumHeight(140)
-        hdr = self.plugin_table.horizontalHeader()
+        self.updates_table = QTableWidget(0, 5, section)
+        self.updates_table.setHorizontalHeaderLabels(
+            ["Component", "Type", "Installed", "Available", "Status"]
+        )
+        self.updates_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.updates_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.updates_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.updates_table.verticalHeader().setVisible(False)
+        self.updates_table.setMinimumHeight(105)
+        self.updates_table.setMaximumHeight(175)
+        hdr = self.updates_table.horizontalHeader()
         hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        for col in (1, 2, 3):
+        for col in (1, 2, 3, 4):
             hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
-        layout.addWidget(self.plugin_table)
-
-        self.plugin_notes_browser = _SafeNotesBrowser(section)
-        self.plugin_notes_browser.setReadOnly(True)
-        self.plugin_notes_browser.setOpenExternalLinks(False)
-        self.plugin_notes_browser.setOpenLinks(False)
-        self.plugin_notes_browser.setMinimumHeight(140)
-        self.plugin_notes_browser.hide()
-        layout.addWidget(self.plugin_notes_browser, 1)
-
-        p_btns = QHBoxLayout()
-        p_btns.setSpacing(8)
-        self.plugin_release_page_btn = QPushButton("Plugin Release Page", section)
-        self.plugin_release_page_btn.hide()
-        p_btns.addWidget(self.plugin_release_page_btn)
-
-        self.plugin_skip_btn = QPushButton("Skip Plugin Update", section)
-        self.plugin_skip_btn.hide()
-        p_btns.addWidget(self.plugin_skip_btn)
-
-        p_btns.addStretch(1)
-
-        self.plugin_update_btn = QPushButton("Update Plugin", section)
-        self.plugin_update_btn.setProperty("accent", "true")
-        self.plugin_update_btn.setEnabled(False)
-        p_btns.addWidget(self.plugin_update_btn)
-
-        self.plugin_update_all_btn = QPushButton("Update All Plugins", section)
-        self.plugin_update_all_btn.setEnabled(False)
-        p_btns.addWidget(self.plugin_update_all_btn)
-        layout.addLayout(p_btns)
+        layout.addWidget(self.updates_table)
         return section
+
+    def _build_details_bar(self, parent: QWidget) -> QWidget:
+        bar = QWidget(parent)
+        row = QHBoxLayout(bar)
+        row.setContentsMargins(0, 2, 0, 0)
+        row.setSpacing(8)
+
+        self.details_header_label = QLabel("Release Notes", bar)
+        self.details_header_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.details_header_label.setProperty("role", "muted")
+        row.addWidget(self.details_header_label, 1)
+
+        self.open_page_btn = QPushButton("Release Page", bar)
+        self.open_page_btn.hide()
+        row.addWidget(self.open_page_btn)
+
+        self.skip_btn = QPushButton("Skip", bar)
+        self.skip_btn.hide()
+        row.addWidget(self.skip_btn)
+        return bar
 
     def _build_buttons(self, parent: QWidget) -> QHBoxLayout:
         btn_row = QHBoxLayout()
@@ -293,15 +290,7 @@ class UpdateDialogWidgets:
         self.check_btn = QPushButton("Check Again", parent)
         btn_row.addWidget(self.check_btn)
 
-        self.open_page_btn = QPushButton("Release Page", parent)
-        self.open_page_btn.hide()
-        btn_row.addWidget(self.open_page_btn)
-
         btn_row.addStretch(1)
-
-        self.skip_btn = QPushButton("Skip Version", parent)
-        self.skip_btn.hide()
-        btn_row.addWidget(self.skip_btn)
 
         self.later_btn = QPushButton("Close", parent)
         btn_row.addWidget(self.later_btn)
@@ -314,4 +303,9 @@ class UpdateDialogWidgets:
         self.action_btn.setProperty("accent", "true")
         self.action_btn.hide()
         btn_row.addWidget(self.action_btn)
+
+        self.update_all_btn = QPushButton("Update All", parent)
+        self.update_all_btn.setProperty("accent", "true")
+        self.update_all_btn.hide()
+        btn_row.addWidget(self.update_all_btn)
         return btn_row

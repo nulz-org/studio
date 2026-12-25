@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import io
 import json
@@ -508,24 +509,33 @@ class QtUnifiedUpdatesTest(unittest.TestCase):
                     parent=win,
                 )
                 try:
-                    self.assertFalse(dlg.plugin_section.isHidden())
-                    self.assertEqual(dlg.plugin_table.rowCount(), 1)
-                    dlg.plugin_table.selectRow(0)
-                    self.app.processEvents()
-                    self.assertIn("Rolling fix 2", dlg.plugin_notes_browser.toPlainText())
-                    self.assertTrue(dlg.plugin_update_btn.isEnabled())
-                    self.assertTrue(dlg.plugin_skip_btn.isEnabled())
+                    self.assertFalse(dlg.updates_section.isHidden())
+                    # Unified table shows App row first + installed plugin row.
+                    self.assertEqual(dlg.updates_table.rowCount(), 2)
+                    self.assertFalse(dlg.update_all_btn.isHidden())
+                    self.assertEqual(dlg.update_all_btn.text(), "Update All (2)")
+                    self.assertIn("Unified updates", dlg.notes_browser.toPlainText())
 
-                    # Skip persists composite key including release_tag and sha256 digest prefix.
-                    dlg.plugin_skip_btn.click()
+                    # Selecting plugin row switches the Release Notes pane and contextual controls.
+                    dlg.updates_table.selectRow(1)
+                    self.app.processEvents()
+                    self.assertIn("Rolling fix 2", dlg.notes_browser.toPlainText())
+                    self.assertEqual(dlg.action_btn.text(), "Update Plugin")
+                    self.assertTrue(dlg.action_btn.isEnabled())
+                    self.assertTrue(dlg.skip_btn.isEnabled())
+
+                    # Skip persists composite key including release_tag and sha256 digest prefix,
+                    # and hides Update All when only 1 active update (App) remains.
+                    dlg.skip_btn.click()
                     self.app.processEvents()
                     self.assertEqual(
                         win.controller.settings.skipped_plugin_releases.get("acme.roll"),
                         f"1.0.0@build-2#{v2_sha[:12]}",
                     )
+                    self.assertTrue(dlg.update_all_btn.isHidden())
 
                     # Update Plugin still works on demand and live-reloads to build-2!
-                    dlg.plugin_update_btn.click()
+                    dlg.action_btn.click()
                     self._wait_until(
                         lambda: (
                             (not dlg._plugin_downloading)
@@ -539,6 +549,59 @@ class QtUnifiedUpdatesTest(unittest.TestCase):
                 finally:
                     dlg.reject()
                     dlg.deleteLater()
+
+                # Update All chains pending plugin updates first, then starts the app download!
+                win._available_plugin_updates["acme.roll"] = dataclasses.replace(
+                    win._available_plugin_updates["acme.roll"],
+                    status="update_available",
+                    skipped=False,
+                    installed_version="1.0.0",
+                    installed_tag="build-1",
+                    release=PluginReleaseInfo(
+                        plugin_id="acme.roll",
+                        github_repo="acme-org/acme-roll",
+                        tag_name="build-2",
+                        version="1.0.0",
+                        asset_name="acme-roll-1.0.0.zip",
+                        asset_url=plugin_dl,
+                        asset_size=len(v2_bytes),
+                        checksums_name="SHA256SUMS.txt",
+                        checksums_url=plugin_sums,
+                        asset_api_digest=f"sha256:{v2_sha}",
+                    ),
+                )
+                dlg_all = UpdateDialog(
+                    auto_check_updates=True,
+                    update_channel="stable",
+                    initial_result=win._available_update,
+                    auto_start_check=False,
+                    client=win.services.updates.create_client(),
+                    safety_provider=win.install_safety_state,
+                    etag_cache=win._release_etag_cache,
+                    plugins_dir=plugins_dir,
+                    catalog_entries=(cat_entry,),
+                    plugin_urlopen_fn=win.services.plugin_catalog.urlopen_fn,
+                    initial_plugin_updates=win._available_plugin_updates,
+                    on_apply_verified_plugin=win._apply_plugin_update_from_dialog,
+                    parent=win,
+                )
+                try:
+                    self.assertEqual(dlg_all.update_all_btn.text(), "Update All (2)")
+                    app_dl_started: list[bool] = []
+                    with mock.patch.object(
+                        dlg_all,
+                        "start_download",
+                        side_effect=lambda *, auto_install=True: app_dl_started.append(
+                            auto_install
+                        ),
+                    ):
+                        dlg_all.update_all_btn.click()
+                        self._wait_until(lambda: bool(app_dl_started))
+                    self.assertEqual(app_dl_started, [True])
+                    self.assertEqual(dlg_all.plugin_updates["acme.roll"].status, "up_to_date")
+                finally:
+                    dlg_all.reject()
+                    dlg_all.deleteLater()
             finally:
                 win.shutdown()
                 win.deleteLater()
@@ -740,7 +803,7 @@ class QtUnifiedUpdatesTest(unittest.TestCase):
                 )
                 try:
                     self.assertNotIn("Application is up to date", dlg.status_label.text())
-                    self.assertIn("Plugin updates are available", dlg.status_label.text())
+                    self.assertIn("plugin update available", dlg.status_label.text().lower())
                     dlg._verified_plugin_packages["acme.a"] = pkg
                     with mock.patch("nulz.qt_ui.dialogs.update_dialog.threading.Thread"):
                         dlg.start_check()

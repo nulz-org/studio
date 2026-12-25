@@ -1,4 +1,4 @@
-"""Application update rendering, download/install helpers, and UI state sync for UpdateDialog."""
+"""Application update rendering, download/install helpers, and unified UI state sync."""
 
 from __future__ import annotations
 
@@ -6,8 +6,14 @@ import threading
 from typing import TYPE_CHECKING, Any
 
 from nulz import PRODUCT_NAME
-from nulz.qt_ui.dialogs._update_dialog_plugins import sync_plugin_selection_ui
-from nulz.qt_ui.dialogs._update_dialog_ui import _format_bytes, _safe_emit
+from nulz.qt_ui.dialogs._update_dialog_plugins import (
+    ordered_plugin_updates,
+    refresh_updates_table,
+    selected_item_key,
+    selected_plugin_info,
+    sync_selected_details_ui,
+)
+from nulz.qt_ui.dialogs._update_dialog_ui import _format_bytes, _safe_emit, set_button_accent
 from nulz.updater import (
     ChecksumError,
     InstallSafetyState,
@@ -20,7 +26,6 @@ from nulz.updater import (
     VerifiedDownload,
     check_install_safety,
     check_plugin_install_safety,
-    extract_changelog_markdown,
 )
 
 if TYPE_CHECKING:
@@ -29,64 +34,80 @@ if TYPE_CHECKING:
     from nulz.qt_ui.dialogs.update_dialog import UpdateDialog
 
 
-def update_asset_summary(dlg: UpdateDialog, release: ReleaseInfo) -> None:
-    if release.platform_asset is None:
-        dlg.asset_label.setText(
-            f"No packaged installer available for {dlg._client.platform_target.label}. "  # noqa: SLF001
-            "Use Release Page to view available downloads."
+def _summary_text_app_only(res: UpdateCheckResult | None) -> str:
+    if res is None:
+        return "Ready to check for updates."
+    latest = res.latest
+    if latest is None:
+        return "No releases found for this channel."
+    if res.update_available:
+        skip_note = " (previously skipped)" if res.skipped else ""
+        pre_tag = " [pre-release]" if latest.prerelease else ""
+        span_note = (
+            f" ({len(res.releases_between)} releases since v{res.current_version})"
+            if len(res.releases_between) > 1
+            else ""
         )
-        dlg.asset_label.show()
-        return
-    if release.checksums_asset is None:
-        dlg.asset_label.setText(
-            "Release checksum manifest is missing; automatic install is unavailable."
+        return f"Update available: v{latest.version}{pre_tag}{span_note}{skip_note}"
+    return f"You're up to date (v{res.current_version})."
+
+
+def _summary_text_with_plugins(dlg: UpdateDialog, res: UpdateCheckResult | None) -> str:
+    latest = res.latest if res is not None else None
+    active_plugins = [
+        u
+        for u in dlg._plugin_updates.values()  # noqa: SLF001
+        if u.status == "update_available" and not u.skipped
+    ]
+    any_plugins = [u for u in dlg._plugin_updates.values() if u.status == "update_available"]  # noqa: SLF001
+
+    if res is not None and latest is not None and res.update_available:
+        if not res.skipped and active_plugins:
+            total = 1 + len(active_plugins)
+            noun = "plugin" if len(active_plugins) == 1 else "plugins"
+            return (
+                f"{total} updates available: {PRODUCT_NAME} v{latest.version} "
+                f"and {len(active_plugins)} {noun}."
+            )
+        skip_note = " (previously skipped)" if res.skipped else ""
+        return f"Application update available: v{latest.version}{skip_note}."
+    if active_plugins:
+        noun = "plugin update" if len(active_plugins) == 1 else "plugin updates"
+        if res is not None:
+            return (
+                f"{len(active_plugins)} {noun} available. "
+                f"Application is up to date (v{res.current_version})."
+            )
+        return (
+            f"{len(active_plugins)} {noun} available. "
+            "Click Check Again to check for application updates."
         )
-        dlg.asset_label.show()
+    if any_plugins:
+        return f"All pending plugin updates are skipped ({len(any_plugins)} skipped)."
+    ver = res.current_version if res is not None else dlg._client.current_version  # noqa: SLF001
+    return f"Everything is up to date (v{ver}, {len(dlg._plugin_updates)} plugin(s) checked)."  # noqa: SLF001
+
+
+def sync_summary_status(dlg: UpdateDialog) -> None:
+    """Update the top summary banner consistently for app-only and unified app + plugin views."""
+    if dlg._checking:  # noqa: SLF001
         return
-    dlg.asset_label.setText("")
-    dlg.asset_label.hide()
+    if dlg._app_check_error:  # noqa: SLF001
+        dlg.status_label.setText(f"Update check failed: {dlg._app_check_error}")  # noqa: SLF001
+        return
+    res = dlg._result  # noqa: SLF001
+    text = (
+        _summary_text_with_plugins(dlg, res)
+        if dlg._plugin_updates  # noqa: SLF001
+        else _summary_text_app_only(res)
+    )
+    dlg.status_label.setText(text)
 
 
 def render_app_update_result(dlg: UpdateDialog, result: UpdateCheckResult) -> None:
     dlg._result = result  # noqa: SLF001
-    latest = result.latest
-    if latest is None:
-        dlg.status_label.setText("No releases found for this channel.")
-        dlg.notes_browser.clear()
-        dlg.notes_browser.hide()
-        dlg.asset_label.hide()
-        dlg._sync_ui_state()  # noqa: SLF001
-        dlg._sync_dialog_size()  # noqa: SLF001
-        return
-
-    if result.update_available:
-        skip_note = " (previously skipped)" if result.skipped else ""
-        pre_tag = " [pre-release]" if latest.prerelease else ""
-        span_note = (
-            f" ({len(result.releases_between)} releases since v{result.current_version})"
-            if len(result.releases_between) > 1
-            else ""
-        )
-        dlg.status_label.setText(
-            f"Update available: v{latest.version}{pre_tag}{span_note}{skip_note}"
-        )
-        changelog = result.changelog_markdown or extract_changelog_markdown(latest.body)
-        if changelog:
-            try:
-                dlg.notes_browser.setMarkdown(changelog)
-            except Exception:  # noqa: BLE001
-                dlg.notes_browser.setPlainText(changelog)
-            dlg.notes_browser.show()
-        else:
-            dlg.notes_browser.clear()
-            dlg.notes_browser.hide()
-        update_asset_summary(dlg, latest)
-    else:
-        dlg.status_label.setText(f"You're up to date (v{result.current_version}).")
-        dlg.notes_browser.clear()
-        dlg.notes_browser.hide()
-        dlg.asset_label.hide()
-
+    dlg._app_check_error = ""  # noqa: SLF001
+    refresh_updates_table(dlg)
     dlg._sync_ui_state()  # noqa: SLF001
     dlg._sync_dialog_size()  # noqa: SLF001
 
@@ -212,6 +233,7 @@ def on_app_download_finished(dlg: UpdateDialog, seq: int, verified: object) -> N
         else:
             dlg.progress_detail.setText(f"Ready to install v{verified.release.version}.")
         dlg.progress_detail.show()
+    refresh_updates_table(dlg)
     dlg._sync_ui_state()  # noqa: SLF001
     dlg._sync_dialog_size()  # noqa: SLF001
 
@@ -227,6 +249,7 @@ def on_app_download_failed(dlg: UpdateDialog, seq: int, error_text: str) -> None
     dlg.progress_bar.hide()
     dlg.progress_detail.setText(f"Download failed: {error_text}")
     dlg.progress_detail.show()
+    refresh_updates_table(dlg)
     dlg._sync_ui_state()  # noqa: SLF001
     dlg._sync_dialog_size()  # noqa: SLF001
 
@@ -242,6 +265,7 @@ def on_app_download_cancelled(dlg: UpdateDialog, seq: int) -> None:
     dlg.progress_bar.hide()
     dlg.progress_detail.setText("Download cancelled.")
     dlg.progress_detail.show()
+    refresh_updates_table(dlg)
     dlg._sync_ui_state()  # noqa: SLF001
     dlg._sync_dialog_size()  # noqa: SLF001
 
@@ -312,6 +336,7 @@ def _finish_install_ui(dlg: UpdateDialog, *, should_quit: bool) -> None:
         if not should_quit:
             dlg.progress_bar.setRange(0, 100)
             dlg.progress_bar.hide()
+        refresh_updates_table(dlg)
         dlg._sync_ui_state()  # noqa: SLF001
         dlg._sync_dialog_size()  # noqa: SLF001
 
@@ -378,7 +403,7 @@ def _sync_safety_banner(
     *,
     has_update: bool,
     has_plugin_update: bool,
-) -> tuple[tuple[str, ...], bool]:
+) -> tuple[tuple[str, ...], tuple[str, ...], bool]:
     safety = dlg._safety_provider()  # noqa: SLF001
     app_blockers = check_install_safety(safety)
     plugin_blockers = check_plugin_install_safety(safety)
@@ -393,20 +418,47 @@ def _sync_safety_banner(
         dlg.safety_banner.show()
     else:
         dlg.safety_banner.hide()
-    return app_blockers, (dlg.safety_banner.isHidden() != prev_hidden)
+    return app_blockers, plugin_blockers, (dlg.safety_banner.isHidden() != prev_hidden)
 
 
-def _sync_primary_action_button(
+def _sync_selected_action_button(  # noqa: PLR0913
     dlg: UpdateDialog,
     *,
     rel: ReleaseInfo | None,
-    can_download: bool,
+    can_download_app: bool,
     app_blockers: tuple[str, ...],
+    plugin_blockers: tuple[str, ...],
     busy: bool,
+    show_update_all: bool,
 ) -> None:
-    if dlg._downloading:  # noqa: SLF001
+    if dlg._downloading or dlg._plugin_downloading:  # noqa: SLF001
         dlg.action_btn.hide()
         return
+
+    kind, _item_id = selected_item_key(dlg)
+    set_button_accent(dlg.action_btn, accent=not show_update_all)
+
+    if kind == "plugin":
+        info = selected_plugin_info(dlg)
+        if info is None or info.status != "update_available":
+            dlg.action_btn.hide()
+            return
+        has_verified = info.plugin_id.strip().lower() in dlg._verified_plugin_packages  # noqa: SLF001
+        if has_verified:
+            dlg.action_btn.setText("Apply Plugin Update")
+            dlg.action_btn.setToolTip(
+                "Stop active sessions or close Settings to apply the verified plugin update."
+                if plugin_blockers
+                else f"Apply the verified {info.display_name or info.plugin_id} update now."
+            )
+            dlg.action_btn.setEnabled((not busy) and (not plugin_blockers))
+        else:
+            dlg.action_btn.setText("Update Plugin")
+            dlg.action_btn.setToolTip(f"Download and update {info.display_name or info.plugin_id}.")
+            dlg.action_btn.setEnabled(not busy)
+        dlg.action_btn.show()
+        return
+
     if dlg._verified_download is not None:  # noqa: SLF001
         dlg.action_btn.setText(
             "Updating..." if dlg._installing else dlg._install_button_label()  # noqa: SLF001
@@ -415,13 +467,74 @@ def _sync_primary_action_button(
         dlg.action_btn.setEnabled((not app_blockers) and (not busy))
         dlg.action_btn.show()
         return
-    if can_download:
+    if can_download_app:
         dlg.action_btn.setText("Download && Update")
         dlg.action_btn.setToolTip(dlg._action_button_tooltip(rel, app_blockers))  # noqa: SLF001
         dlg.action_btn.setEnabled(not busy)
         dlg.action_btn.show()
         return
     dlg.action_btn.hide()
+
+
+def pending_update_all_targets(dlg: UpdateDialog) -> tuple[list[str], bool]:
+    """Return ``(non_skipped_plugin_ids, include_app)`` eligible for ``Update All``."""
+    res = dlg._result  # noqa: SLF001
+    rel = res.latest if res is not None else None
+    include_app = bool(
+        res is not None
+        and res.update_available
+        and not res.skipped
+        and rel is not None
+        and rel.is_installable
+    )
+    plugin_ids = [
+        u.plugin_id
+        for u in ordered_plugin_updates(dlg)
+        if u.status == "update_available" and not u.skipped
+    ]
+    return plugin_ids, include_app
+
+
+def _sync_update_all_button(
+    dlg: UpdateDialog,
+    *,
+    app_blockers: tuple[str, ...],
+    plugin_blockers: tuple[str, ...],
+    busy: bool,
+) -> bool:
+    if dlg._downloading or dlg._plugin_downloading or dlg._installing or dlg._plugin_applying:  # noqa: SLF001
+        dlg.update_all_btn.hide()
+        return False
+
+    plugin_ids, include_app = pending_update_all_targets(dlg)
+    total = len(plugin_ids) + (1 if include_app else 0)
+    if total < 2:
+        dlg.update_all_btn.hide()
+        return False
+
+    all_plugins_deferred = all(
+        pid.strip().lower() in dlg._verified_plugin_packages  # noqa: SLF001
+        for pid in plugin_ids
+    )
+    app_deferred_and_blocked = (not include_app) or (
+        dlg._verified_download is not None and bool(app_blockers)  # noqa: SLF001
+    )
+    nothing_actionable_now = (
+        all_plugins_deferred and (not plugin_ids or bool(plugin_blockers))
+    ) and app_deferred_and_blocked
+
+    dlg.update_all_btn.setText(f"Update All ({total})")
+    if include_app and plugin_ids:
+        tip = (
+            f"Update {len(plugin_ids)} plugin(s) first, then download and install the "
+            f"{PRODUCT_NAME} application update."
+        )
+    else:
+        tip = f"Download, verify, and apply all {len(plugin_ids)} pending plugin updates."
+    dlg.update_all_btn.setToolTip(tip)
+    dlg.update_all_btn.setEnabled((not busy) and (not nothing_actionable_now))
+    dlg.update_all_btn.show()
+    return True
 
 
 def sync_update_dialog_ui_state(dlg: UpdateDialog) -> None:
@@ -431,10 +544,10 @@ def sync_update_dialog_ui_state(dlg: UpdateDialog) -> None:
         u.status == "update_available"
         for u in dlg._plugin_updates.values()  # noqa: SLF001
     )
-    already_skipped = bool(dlg._result is not None and dlg._result.skipped)  # noqa: SLF001
-    can_download = bool(has_update and rel is not None and rel.is_installable)
+    can_download_app = bool(has_update and rel is not None and rel.is_installable)
 
-    app_blockers, safety_toggled = _sync_safety_banner(
+    sync_summary_status(dlg)
+    app_blockers, plugin_blockers, safety_toggled = _sync_safety_banner(
         dlg,
         has_update=has_update,
         has_plugin_update=has_plugin_update,
@@ -443,27 +556,29 @@ def sync_update_dialog_ui_state(dlg: UpdateDialog) -> None:
     downloading_any = dlg._downloading or dlg._plugin_downloading  # noqa: SLF001
     applying_any = dlg._installing or dlg._plugin_applying  # noqa: SLF001
     busy = dlg._checking or downloading_any or applying_any  # noqa: SLF001
+
     dlg.check_btn.setEnabled(not busy)
     dlg.channel_combo.setEnabled(not downloading_any and not applying_any)
-
-    dlg.open_page_btn.setVisible(
-        bool(not dlg._checking and has_update and rel is not None and rel.html_url)  # noqa: SLF001
-    )
-    dlg.open_page_btn.setEnabled(not applying_any)
-    dlg.skip_btn.setVisible(has_update and not already_skipped and not busy)
     dlg.later_btn.setText("Remind Later" if (has_update or has_plugin_update) else "Close")
     dlg.later_btn.setVisible(not downloading_any and not applying_any)
     dlg.cancel_dl_btn.setVisible(downloading_any and not dlg._plugin_applying)  # noqa: SLF001
 
-    _sync_primary_action_button(
+    sync_selected_details_ui(dlg, busy=busy)
+    show_update_all = _sync_update_all_button(
         dlg,
-        rel=rel,
-        can_download=can_download,
         app_blockers=app_blockers,
+        plugin_blockers=plugin_blockers,
         busy=busy,
     )
+    _sync_selected_action_button(
+        dlg,
+        rel=rel,
+        can_download_app=can_download_app,
+        app_blockers=app_blockers,
+        plugin_blockers=plugin_blockers,
+        busy=busy,
+        show_update_all=show_update_all,
+    )
 
-    if not dlg.plugin_section.isHidden():
-        sync_plugin_selection_ui(dlg)
     if safety_toggled:
         dlg._sync_dialog_size()  # noqa: SLF001
