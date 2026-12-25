@@ -255,12 +255,12 @@ class WindowsPackageTest(unittest.TestCase):
             name: package_locks.expected_installed_version(entry)
             for name, entry in package_locks.parse_lock(lock_text).items()
         }
-        self.assertEqual(locked["nulz-gsusb"], "0.1.0")
+        self.assertEqual(locked["nulz-gsusb"], "0.1.1")
         self.assertEqual(package_windows.environment_differences(locked, lock_text), [])
         drifted = {**locked, "pyinstaller": "0.0.0", "nulz-gsusb": "0.2.0"}
         diffs = package_windows.environment_differences(drifted, lock_text)
         self.assertTrue(any("pyinstaller 0.0.0" in item for item in diffs))
-        self.assertIn("nulz-gsusb 0.2.0 instead of 0.1.0", diffs)
+        self.assertIn("nulz-gsusb 0.2.0 instead of 0.1.1", diffs)
 
     def test_find_iscc_uses_explicit_override_or_fails_cleanly(self):
         with tempfile.TemporaryDirectory() as directory:

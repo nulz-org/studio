@@ -144,14 +144,14 @@ dev = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "nulz-telemetry", url = "https://github.com/nulz-org/telemetry/releases/download/v0.1.1/nulz_telemetry-0.1.1-py3-none-any.whl" }]
+requires-dist = [{ name = "nulz-telemetry", specifier = ">=0.1.2,<1" }]
 
 [package.metadata.requires-dev]
 dev = [
     { name = "actionlint-py", specifier = ">=1.7.12.25" },
     { name = "deptry", specifier = ">=0.25.1" },
-    { name = "nulz-gsusb", url = "https://github.com/nulz-org/gs-usb/releases/download/v0.1.0/nulz_gsusb-0.1.0-py3-none-any.whl" },
-    { name = "nulz-sm2", url = "https://github.com/nulz-org/sm2/releases/download/v0.1.1/nulz_sm2-0.1.1-py3-none-any.whl" },
+    { name = "nulz-gsusb", specifier = ">=0.1.1,<1" },
+    { name = "nulz-sm2", specifier = ">=0.1.2,<1" },
     { name = "pre-commit", specifier = ">=4.7.0" },
     { name = "pytest", specifier = ">=8.3,<9" },
     { name = "pytest-xdist", specifier = ">=3.6,<4" },
@@ -164,53 +164,36 @@ dev = [
 
 [[package]]
 name = "nulz-gsusb"
-version = "0.1.0"
-source = { url = "https://github.com/nulz-org/gs-usb/releases/download/v0.1.0/nulz_gsusb-0.1.0-py3-none-any.whl" }
+version = "0.1.1"
+source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "pyusb" },
 ]
+sdist = { url = "https://files.pythonhosted.org/packages/f0/c1/1f0738d739b3ab2c057df2cb82eb4b26ccae11430c4ef4d50d3a82aaa428/nulz_gsusb-0.1.1.tar.gz", hash = "sha256:facc53f9841efb546858243a4f3bc5a8d9bf96c269912c0de98ecf1d00276994", size = 29909, upload-time = "2026-12-25T17:57:20.12Z" }
 wheels = [
-    { url = "https://github.com/nulz-org/gs-usb/releases/download/v0.1.0/nulz_gsusb-0.1.0-py3-none-any.whl", hash = "sha256:1a0b5235452acb84accc2a7171e2c016f4365d67f97038af341f54da47c4d249" },
+    { url = "https://files.pythonhosted.org/packages/e8/b3/e2fd316932467a0be14d0eaf8fbc070d322b0865f8db981c6badc0879d71/nulz_gsusb-0.1.1-py3-none-any.whl", hash = "sha256:350b6268c1b2185016c9c86c2cb4ca9ce823ed8bc4fecbc2f5964e95184bf4ca", size = 26873, upload-time = "2026-12-25T17:57:19.209Z" },
 ]
-
-[package.metadata]
-requires-dist = [
-    { name = "libusb-package", marker = "extra == 'libusb'", specifier = ">=1.0.26.1" },
-    { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.3" },
-    { name = "pyusb", specifier = ">=1.2.1" },
-]
-provides-extras = ["libusb", "dev"]
 
 [[package]]
 name = "nulz-sm2"
-version = "0.1.1"
-source = { url = "https://github.com/nulz-org/sm2/releases/download/v0.1.1/nulz_sm2-0.1.1-py3-none-any.whl" }
+version = "0.1.2"
+source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "pyusb" },
 ]
+sdist = { url = "https://files.pythonhosted.org/packages/98/86/5265cd3bfec738991392a7f19196e5702c3989ddcdae939fa53b2552fe6d/nulz_sm2-0.1.2.tar.gz", hash = "sha256:7e09a269df3ac2ac235fb661a5385b07a40d2c9e38428d0239edc8b852771cc8", size = 64746, upload-time = "2026-12-25T17:57:18.183Z" }
 wheels = [
-    { url = "https://github.com/nulz-org/sm2/releases/download/v0.1.1/nulz_sm2-0.1.1-py3-none-any.whl", hash = "sha256:c1750ae59f898fcce2d44c57dbe72afa226659b99d9b4f1d7002891f69a6fd82" },
+    { url = "https://files.pythonhosted.org/packages/d3/f2/5f6675633446f8dd57154409e4f291cbbb27f4d941b1526f319c76225c57/nulz_sm2-0.1.2-py3-none-any.whl", hash = "sha256:cb4a1ff737c36b448b94fd05bf95a02d1c042273e04ced2d67751acd1276ee0a", size = 52381, upload-time = "2026-12-25T17:57:16.765Z" },
 ]
-
-[package.metadata]
-requires-dist = [
-    { name = "libusb-package", marker = "extra == 'libusb'", specifier = ">=1.0.26.1" },
-    { name = "python-can", marker = "extra == 'can'", specifier = ">=4.3" },
-    { name = "pyusb", specifier = ">=1.2.1" },
-]
-provides-extras = ["can", "libusb"]
 
 [[package]]
 name = "nulz-telemetry"
-version = "0.1.1"
-source = { url = "https://github.com/nulz-org/telemetry/releases/download/v0.1.1/nulz_telemetry-0.1.1-py3-none-any.whl" }
+version = "0.1.2"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/f6/98/9a21247af85926fb84d8e4c46b8b591b5ed288c3146809631739fe76ca0f/nulz_telemetry-0.1.2.tar.gz", hash = "sha256:62f22d8cf0f98ab0976c2cd2feb4171d6dfb02183dcf891672098e6330ae566c", size = 48548, upload-time = "2026-12-25T17:57:06.82Z" }
 wheels = [
-    { url = "https://github.com/nulz-org/telemetry/releases/download/v0.1.1/nulz_telemetry-0.1.1-py3-none-any.whl", hash = "sha256:db7842b7316339065363447d1c78474f15c736865705cf08f6054d864e4e0a7f" },
+    { url = "https://files.pythonhosted.org/packages/47/e4/9a0dca04f26b2d948ccd1d5ca77bab5f2adf244341c623aa3ce801a6a683/nulz_telemetry-0.1.2-py3-none-any.whl", hash = "sha256:4b2e6891c6d7ef77a52bd5b00c0321ba95713195a2564f5fcad2ee59ce9e6973", size = 46967, upload-time = "2026-12-25T17:57:05.993Z" },
 ]
-
-[package.metadata]
-requires-dist = [{ name = "pytest", marker = "extra == 'dev'", specifier = ">=8.3" }]
-provides-extras = ["dev"]
 
 [[package]]
 name = "packaging"
