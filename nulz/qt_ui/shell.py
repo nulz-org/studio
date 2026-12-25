@@ -51,6 +51,7 @@ if TYPE_CHECKING:
     from nulz.qt_ui.dialogs import SettingsDialog, UpdateDialog
     from nulz.qt_ui.dialogs.flash_dialog import FlashDialog
     from nulz.qt_ui.rom.plugin import RomWorkbenchPlugin
+    from nulz.qt_ui.services import DialogService, PluginCatalogService, UpdateService
     from nulz.updater import UpdateCheckResult
     from nulz.workspace import WidgetSpec, Workspace
 
@@ -97,7 +98,12 @@ class DashboardMainWindow(
         super().__init__(parent)
         ensure_fusion_style()
         set_ui_id(self, "shell.window")
-        self.services: WorkbenchServices = services if services is not None else WorkbenchServices()
+        self._base_services: WorkbenchServices = (
+            services if services is not None else WorkbenchServices()
+        )
+        self._service_overrides: list[tuple[int, dict[str, Any]]] = []
+        self._service_override_seq: int = 0
+        self.services: WorkbenchServices = self._base_services
         self.plan = plan
         self.closed = False
         self._bitrate: int = int(plan.bitrate)
@@ -151,12 +157,54 @@ class DashboardMainWindow(
         self._sync_workspace_ui()
         self._start_timers_and_source()
 
+    def _rebuild_services(self) -> None:
+        eff = self._base_services
+        for _token, layer in self._service_overrides:
+            eff = eff.with_overrides(**layer)
+        self.services = eff
+
     def configure_services(self, services: WorkbenchServices) -> None:
-        """Replace the injectable UI-layer services bundle used by this window."""
+        """Replace the base injectable UI-layer services bundle used by this window."""
         if not isinstance(services, WorkbenchServices):
             msg = f"services must be a WorkbenchServices instance, got {type(services).__name__}"
             raise TypeError(msg)
-        self.services = services
+        self._base_services = services
+        self._rebuild_services()
+
+    def override_services(
+        self,
+        *,
+        dialogs: DialogService | None = None,
+        plugin_catalog: PluginCatalogService | None = None,
+        updates: UpdateService | None = None,
+    ) -> Callable[[], None]:
+        """Push a layered service override and return an idempotent undo callback."""
+        layer: dict[str, Any] = {}
+        if dialogs is not None:
+            layer["dialogs"] = dialogs
+        if plugin_catalog is not None:
+            layer["plugin_catalog"] = plugin_catalog
+        if updates is not None:
+            layer["updates"] = updates
+        if not layer:
+            return lambda: None
+        self._service_override_seq += 1
+        token = self._service_override_seq
+        self._service_overrides.append((token, layer))
+        self._rebuild_services()
+        removed = False
+
+        def _undo() -> None:
+            nonlocal removed
+            if removed:
+                return
+            removed = True
+            self._service_overrides = [
+                entry for entry in self._service_overrides if entry[0] != token
+            ]
+            self._rebuild_services()
+
+        return _undo
 
     def _apply_saved_connection_defaults(
         self,
@@ -322,7 +370,10 @@ class DashboardMainWindow(
         self.factory_registry = (
             factory_registry
             if factory_registry is not None
-            else register_telemetry_widgets(WidgetFactoryRegistry(self.widget_registry))
+            else register_telemetry_widgets(
+                WidgetFactoryRegistry(self.widget_registry),
+                dialogs_provider=lambda: self.services.dialogs,
+            )
         )
         self._widget_editor_opener = widget_editor_opener
         self._virtuals_dialog_opener = virtuals_dialog_opener

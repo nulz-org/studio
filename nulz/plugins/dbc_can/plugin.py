@@ -89,10 +89,13 @@ class DbcCanPlugin:
         def _open_dbc_file() -> None:
             from PySide6.QtWidgets import QMessageBox  # noqa: PLC0415
 
-            from nulz.qt_ui.services import resolve_dialog_service  # noqa: PLC0415
+            dialogs = getattr(ctx, "dialogs", None)
+            if dialogs is None:
+                from nulz.qt_ui.services import resolve_dialog_service  # noqa: PLC0415
 
+                dialogs = resolve_dialog_service(window)
             start_dir = window.dialog_dir("defs") if hasattr(window, "dialog_dir") else ""
-            chosen, _ = resolve_dialog_service(window).open_file(
+            chosen, _ = dialogs.open_file(
                 window,
                 "Load CAN DBC File",
                 start_dir,

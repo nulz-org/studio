@@ -52,7 +52,6 @@ from nulz.qt_ui.agent.chat_feed_items import (
     _WorkGroupWidget,
 )
 from nulz.qt_ui.agent.chat_widgets import NEAR_BOTTOM_PX, plain_notification_preview
-from nulz.qt_ui.services import resolve_dialog_service
 from nulz.qt_ui.theme import ThemeTokens, current_ui_scale
 
 if TYPE_CHECKING:
@@ -417,9 +416,8 @@ class AgentChatDock(QFrame):
         return self.add_attachment(make_pasted_png_attachment(self.agent, png_bytes, label=label))
 
     def prompt_attach_file(self) -> None:
-        chosen, _ = resolve_dialog_service(self, self._dialogs).open_file(
-            self, "Attach File to AI Chat", ""
-        )
+        dialogs = self._dialogs if self._dialogs is not None else self._main_window.services.dialogs
+        chosen, _ = dialogs.open_file(self, "Attach File to AI Chat", "")
         if chosen:
             self.attach_local_file(Path(chosen))
 
