@@ -165,9 +165,12 @@ class DashboardMainWindow(
         for _token, layer in self._service_overrides:
             eff = eff.with_overrides(**layer)
         self._services = eff
+        if hasattr(self, "_bg_update_seq"):
+            self._invalidate_background_update_check()
         etag_cache = getattr(self, "_release_etag_cache", None)
         if etag_cache is not None:
             etag_cache.clear()
+            self._release_etag_cache = ReleaseETagCache()
         plugin_updates = getattr(self, "_available_plugin_updates", None)
         if isinstance(plugin_updates, dict):
             plugin_updates.clear()
@@ -466,6 +469,9 @@ class DashboardMainWindow(
         self._plugin_updates_channel: str = ""
         self._notified_update_key: tuple[object, ...] | None = None
         self._bg_update_in_flight: bool = False
+        self._bg_update_seq: int = 0
+        self._bg_update_cancel: threading.Event | None = None
+        self._bg_update_channel: str = ""
         self._active_update_dialog: UpdateDialog | None = None
         self._active_plugins_dialog: PluginManagerDialog | None = None
         self._plugin_apply_in_flight: bool = False
@@ -599,7 +605,7 @@ class DashboardMainWindow(
         self._paint_timer.stop()
         self._bg_update_timer.stop()
         self._periodic_update_timer.stop()
-        self._bg_update_in_flight = False
+        self._invalidate_background_update_check()
         self._update_cancel_event.set()
         with contextlib.suppress(RuntimeError, TypeError):
             self._update_bridge.update_found.disconnect()

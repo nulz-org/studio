@@ -31,6 +31,25 @@ if TYPE_CHECKING:
 LOG = dashboard_log.logger()
 
 
+def _call_catalog_loader(
+    loader: Callable[..., object],
+    *,
+    include_prereleases: bool,
+) -> tuple[CatalogEntry, ...]:
+    accepts_pre = False
+    try:
+        sig = inspect.signature(loader)
+        accepts_pre = "include_prereleases" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+    except (TypeError, ValueError):
+        accepts_pre = False
+    raw = loader(include_prereleases=include_prereleases) if accepts_pre else loader()
+    if isinstance(raw, (list, tuple)):
+        return tuple(e for e in raw if isinstance(e, CatalogEntry))
+    return ()
+
+
 def _call_catalog_refresher(
     refresher: Callable[..., object],
     *,
@@ -84,10 +103,9 @@ def _run_background_plugin_check(  # noqa: PLR0913
             )
         else:
             loader = getattr(catalog_svc, "load_entries", None)
-            raw_local: object = loader() if callable(loader) else ()
             entries = (
-                tuple(e for e in raw_local if isinstance(e, CatalogEntry))
-                if isinstance(raw_local, (list, tuple))
+                _call_catalog_loader(loader, include_prereleases=include_pre)
+                if callable(loader)
                 else ()
             )
         return check_plugin_updates(
@@ -187,6 +205,7 @@ def _reconcile_plugin_info_skipped(
 
 
 __all__ = [
+    "_call_catalog_loader",
     "_call_catalog_refresher",
     "_format_unified_update_notice",
     "_has_open_plugin_settings_dialog",

@@ -1195,6 +1195,198 @@ class QtUnifiedUpdatesTest(unittest.TestCase):
                 win.deleteLater()
                 self.app.processEvents()
 
+    def test_background_invalidation_and_failed_apply_cache_eviction(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings_path = root / "settings.json"
+            win_target = PlatformTarget("windows", "x64", True, "Windows (x64)")
+            app_rel = ReleaseInfo(
+                tag_name="v20.0.0",
+                version="20.0.0",
+                semver=SemVer(20, 0, 0),
+                name="v20.0.0",
+                body="New app",
+                html_url=f"https://github.com/{GITHUB_REPO}/releases/tag/v20.0.0",
+                prerelease=False,
+                published_at="2026-12-05T00:00:00Z",
+                platform_asset=ReleaseAsset(
+                    name=f"{PRODUCT_SLUG}-v20.0.0-windows-x64-setup.exe",
+                    download_url=(
+                        f"https://github.com/{GITHUB_REPO}/releases/download/v20.0.0/setup.exe"
+                    ),
+                    size=1024,
+                ),
+                checksums_asset=ReleaseAsset(
+                    name="SHA256SUMS.txt",
+                    download_url=(
+                        f"https://github.com/{GITHUB_REPO}/releases/download/v20.0.0/SHA256SUMS.txt"
+                    ),
+                    size=128,
+                ),
+            )
+            stale_app_res = UpdateCheckResult(
+                current_version="14.0.0",
+                channel="stable",
+                repo=GITHUB_REPO,
+                platform_target=win_target,
+                is_packaged=True,
+                latest=app_rel,
+                update_available=True,
+                skipped=False,
+            )
+            stale_plugin = PluginUpdateInfo(
+                plugin_id="acme.stale_bg",
+                installed_version="1.0.0",
+                latest_version="2.0.0",
+                status="update_available",
+                release=PluginReleaseInfo(
+                    plugin_id="acme.stale_bg",
+                    github_repo="acme-org/acme-stale-bg",
+                    tag_name="v2.0.0",
+                    version="2.0.0",
+                    asset_name="acme-stale-bg-2.0.0.zip",
+                    asset_url=(
+                        "https://github.com/acme-org/acme-stale-bg/releases/download/"
+                        "v2.0.0/acme-stale-bg-2.0.0.zip"
+                    ),
+                    asset_size=64,
+                    checksums_name="SHA256SUMS.txt",
+                    checksums_url=(
+                        "https://github.com/acme-org/acme-stale-bg/releases/download/"
+                        "v2.0.0/SHA256SUMS.txt"
+                    ),
+                ),
+                github_repo="acme-org/acme-stale-bg",
+                display_name="Acme Stale BG",
+            )
+
+            win = DashboardMainWindow(make_plan(settings_path))
+            try:
+                self.app.processEvents()
+                # 1. Legacy PluginCatalogService without include_prereleases kwarg works safely.
+                legacy_entry = CatalogEntry(
+                    plugin_id="acme.legacy_svc",
+                    name="Legacy Svc",
+                    github_repo="acme-org/acme-legacy",
+                    asset_prefix="acme-legacy-",
+                )
+
+                class _LegacyCatalogSvc:
+                    urlopen_fn = None
+
+                    def load_entries(self) -> tuple[CatalogEntry, ...]:
+                        return (legacy_entry,)
+
+                old_cache = win._release_etag_cache
+                win.configure_services(
+                    win.base_services.with_overrides(plugin_catalog=_LegacyCatalogSvc())
+                )
+                self.assertIsNot(win._release_etag_cache, old_cache)
+                self.assertEqual(
+                    win._load_catalog_entries_local_safe(include_prereleases=True),
+                    (legacy_entry,),
+                )
+
+                # 2. Background check generation is invalidated on service rebuild, channel change,
+                #    dialog opening, and live plugin apply; stale tuples are discarded.
+                started_ev = threading.Event()
+                release_ev = threading.Event()
+                captured_cancel: list[threading.Event | None] = []
+
+                class _BlockingClient(UpdateClient):
+                    def check_for_updates(self, **kwargs: Any) -> UpdateCheckResult:
+                        captured_cancel.append(kwargs.get("cancel_event"))
+                        started_ev.set()
+                        release_ev.wait(timeout=5.0)
+                        return stale_app_res
+
+                class _BlockingUpdateSvc(DefaultUpdateService):
+                    def create_client(self) -> UpdateClient:
+                        return _BlockingClient(
+                            repo=GITHUB_REPO,
+                            current_version="14.0.0",
+                            platform_target=win_target,
+                            is_packaged=True,
+                        )
+
+                win.configure_services(
+                    win.base_services.with_overrides(updates=_BlockingUpdateSvc())
+                )
+                self.assertTrue(win._maybe_start_background_update_check(qpa_platform="cocoa"))
+                self.assertTrue(started_ev.wait(timeout=3.0))
+                seq_before = win._bg_update_seq
+                cancel_before = captured_cancel[-1]
+                assert cancel_before is not None
+                self.assertFalse(cancel_before.is_set())
+
+                # Changing update_channel invalidates in-flight check immediately.
+                win._save_update_preferences(True, "prerelease", "")
+                self.assertTrue(cancel_before.is_set())
+                self.assertFalse(win._bg_update_in_flight)
+                self.assertGreater(win._bg_update_seq, seq_before)
+                release_ev.set()
+                self.app.processEvents()
+
+                # Switch back to stable and simulate late stale completion from old seq.
+                win._save_update_preferences(True, "stable", "")
+                win._bg_update_in_flight = True
+                win._on_background_check_finished(
+                    (seq_before, stale_app_res, [stale_plugin], "stable")
+                )
+                self.assertIsNone(win._available_update)
+                self.assertEqual(win._available_plugin_updates, {})
+                self.assertTrue(win._bg_update_in_flight)
+
+                # Live plugin apply invalidates any active background check generation too.
+                ev_live = threading.Event()
+                win._bg_update_cancel = ev_live
+                seq_live = win._bg_update_seq
+                pkg_missing = _make_verified_pkg(
+                    root / "live_missing.zip",
+                    plugin_id="acme.stale_bg",
+                    version="2.0.0",
+                    tag="v2.0.0",
+                )
+                pkg_missing.package_path.unlink()
+                ok_live, _res_live, _err_live = win.apply_verified_plugin_live(pkg_missing)
+                self.assertFalse(ok_live)
+                self.assertTrue(ev_live.is_set())
+                self.assertFalse(win._bg_update_in_flight)
+                self.assertGreater(win._bg_update_seq, seq_live)
+
+                # 3. Failed Phase B apply without safety blockers evicts _verified_plugin_packages
+                #    so the next attempt can re-download/re-verify instead of failing repeatedly.
+                v2_pkg = _make_verified_pkg(
+                    root / "evict_me.zip",
+                    plugin_id="acme.stale_bg",
+                    version="2.0.0",
+                    tag="v2.0.0",
+                )
+                dlg_evict = UpdateDialog(
+                    auto_check_updates=True,
+                    update_channel="stable",
+                    initial_result=None,
+                    auto_start_check=False,
+                    safety_provider=InstallSafetyState,
+                    plugins_dir=win._plugins_dir,
+                    initial_plugin_updates={"acme.stale_bg": stale_plugin},
+                    on_apply_verified_plugin=lambda _pkg: (False, None, "staged archive missing"),
+                    parent=win,
+                )
+                try:
+                    dlg_evict._verified_plugin_packages["acme.stale_bg"] = v2_pkg
+                    dlg_evict.start_plugin_updates(["acme.stale_bg"], continue_with_app=False)
+                    self.app.processEvents()
+                    self.assertNotIn("acme.stale_bg", dlg_evict._verified_plugin_packages)
+                    self.assertIn("staged archive missing", dlg_evict.progress_detail.text())
+                finally:
+                    dlg_evict.reject()
+                    dlg_evict.deleteLater()
+            finally:
+                win.shutdown()
+                win.deleteLater()
+                self.app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()
