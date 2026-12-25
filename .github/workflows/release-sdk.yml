@@ -103,7 +103,8 @@ jobs:
           tmp_tests=$(mktemp -d)
           trap 'rm -rf "${tmp_tests}"' EXIT
           cp -R packages/nulz-studio-sdk/tests "${tmp_tests}/tests"
-          smoke_code="import sys, nulz_studio_sdk as sdk; assert 'nulz' not in sys.modules; assert sdk.__version__ == '${EXPECTED_VERSION}', f'{sdk.__version__} != ${EXPECTED_VERSION}'; assert sdk.PLUGIN_API_VERSION == '1.0'"
+          expected_api=$(uv run --no-project --python "${PY_VER}" python -c 'import sys; print(".".join(sys.argv[1].split(".", 2)[:2]))' "${EXPECTED_VERSION}")
+          smoke_code="import importlib.metadata, sys, nulz_studio_sdk as sdk; assert 'nulz' not in sys.modules; assert sdk.__version__ == '${EXPECTED_VERSION}', f'{sdk.__version__} != ${EXPECTED_VERSION}'; assert importlib.metadata.version('nulz-studio-sdk') == sdk.__version__; assert sdk.PLUGIN_API_VERSION == '${expected_api}'"
           (cd "${tmp_tests}" && uv run --isolated --no-project --python "${PY_VER}" --with "${GITHUB_WORKSPACE}/${whl[0]}" python -c "${smoke_code}")
           (cd "${tmp_tests}" && uv run --isolated --no-project --python "${PY_VER}" --with "${GITHUB_WORKSPACE}/${whl[0]}" --with "pytest>=8.3,<9" pytest -q tests)
           if [[ "${PY_VER}" == "3.11" ]]; then

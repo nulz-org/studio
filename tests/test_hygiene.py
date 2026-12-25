@@ -91,6 +91,10 @@ class HygieneChecksTest(unittest.TestCase):
         from nulz.workspace import TabSpec, WidgetSpec, Workspace
 
         self.assertEqual(check_hygiene.check_sdk_boundaries(), [])
+        for valid_pep440 in ("1.0.0", "1.0.0rc1", "1.2.3a0", "2.0.0b3"):
+            self.assertIsNotNone(check_hygiene._PEP440_SDK_VERSION_RE.fullmatch(valid_pep440))
+        for invalid_pep440 in ("1.0.0-rc.1", "v1.0.0", "1.0", "01.0.0"):
+            self.assertIsNone(check_hygiene._PEP440_SDK_VERSION_RE.fullmatch(invalid_pep440))
         bad_sdk = ast.parse("import nulz\nfrom nulz.rom import models\nimport nulz_telemetry\n")
         violations = check_hygiene._sdk_file_nulz_imports("sample.py", bad_sdk)
         self.assertEqual(len(violations), 2)

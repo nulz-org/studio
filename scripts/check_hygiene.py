@@ -133,6 +133,9 @@ _BANNED_RE = re.compile(
 _SHA256_HASH_OPTION_RE = re.compile(r"--hash=sha256:[0-9a-f]{64}", re.IGNORECASE)
 
 TOOLKIT_ROOTS = frozenset({"PySide6", "PySide6QtAds", "shiboken6"})
+_PEP440_SDK_VERSION_RE = re.compile(
+    r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:(?:a|b|rc)(?:0|[1-9][0-9]*))?$"
+)
 
 
 def check_version_parity() -> list[str]:
@@ -350,11 +353,11 @@ def _check_sdk_version_parity() -> list[str]:
         return ["missing packages/nulz-studio-sdk/pyproject.toml"]
     data = tomllib.loads(sdk_pyproject.read_text(encoding="utf-8"))
     sdk_version = str(data.get("project", {}).get("version", "")).strip()
-    if not sdk_version or nulz_version.normalize_semver(sdk_version) != sdk_version:
+    if not sdk_version or _PEP440_SDK_VERSION_RE.fullmatch(sdk_version) is None:
         return [
             (
                 "packages/nulz-studio-sdk/pyproject.toml [project].version "
-                f"is not valid SemVer: {sdk_version!r}"
+                f"must be canonical PEP 440 (e.g. 1.0.0 or 1.0.0rc1), found {sdk_version!r}"
             )
         ]
     problems: list[str] = []

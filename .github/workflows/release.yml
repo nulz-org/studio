@@ -107,6 +107,7 @@ jobs:
           uv pip install --no-config --python tmp/qt-test-env/bin/python \
             --no-deps ./packages/nulz-studio-sdk
           uv pip install --no-config --python tmp/qt-test-env/bin/python "pytest>=8.3,<9"
+          uv pip check --no-config --python tmp/qt-test-env/bin/python
       - name: Typecheck Qt UI and Qt tests against locked PySide6 stubs
         run: |
           uv run --frozen ty check --python tmp/qt-test-env \

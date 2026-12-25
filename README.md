@@ -75,9 +75,10 @@ git clone https://github.com/nulz-org/studio.git
 cd studio
 
 # Install desktop dependencies (choose requirements-macos.txt or requirements-windows.txt,
-# or requirements-qt.txt on Linux)
+# or requirements-qt.txt on Linux) and the local workspace SDK package
 uv venv --python 3.11 .venv
 uv pip install --python .venv/bin/python -r nulz/requirements-macos.txt
+uv pip install --python .venv/bin/python --no-deps -e ./packages/nulz-studio-sdk
 
 # Launch interactive demo mode without hardware
 .venv/bin/python -m nulz --demo

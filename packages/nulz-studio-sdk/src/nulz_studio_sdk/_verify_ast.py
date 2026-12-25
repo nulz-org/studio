@@ -3,15 +3,22 @@
 from __future__ import annotations
 
 import ast
+import builtins
+import importlib
+import importlib.util
 import sys
+import threading
 import zipfile
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from nulz_studio_sdk.host_loader import _MAX_ZIP_TOTAL_BYTES, _parse_entrypoint
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
     from pathlib import Path
+    from types import ModuleType
 
 _QT_ROOT_MODULES: frozenset[str] = frozenset({"PySide6", "PySide6QtAds", "shiboken6"})
 
@@ -26,9 +33,15 @@ def is_qt_module(module_name: str) -> bool:
     )
 
 
-def is_forbidden_nulz_module(module_name: str) -> bool:
-    """Return True if ``module_name`` imports non-UI ``nulz`` or ``nulz.*`` core internals."""
-    if is_qt_module(module_name):
+def is_forbidden_nulz_module(
+    module_name: str,
+    *,
+    allow_internal_ui_imports: bool = False,
+) -> bool:
+    """Return True if ``module_name`` imports ``nulz`` or ``nulz.*`` core internals."""
+    if allow_internal_ui_imports and (
+        module_name == "nulz.qt_ui" or module_name.startswith("nulz.qt_ui.")
+    ):
         return False
     return module_name == "nulz" or module_name.startswith("nulz.")
 
@@ -38,6 +51,119 @@ def find_new_qt_modules(pre_modules: set[str]) -> tuple[str, ...]:
     return tuple(
         sorted(name for name in sys.modules if name not in pre_modules and is_qt_module(name))
     )
+
+
+@dataclass
+class CoreImportAuditResult:
+    """Runtime imports captured on the active thread during ``PluginHost.load_core()``."""
+
+    check_nulz: bool = False
+    qt_imports: set[str] = field(default_factory=set)
+    nulz_imports: set[str] = field(default_factory=set)
+
+    def record_target(self, target: str) -> None:
+        if not target:
+            return
+        if is_qt_module(target):
+            self.qt_imports.add(target)
+        elif self.check_nulz and is_forbidden_nulz_module(target, allow_internal_ui_imports=False):
+            self.nulz_imports.add(target)
+
+
+class _AuditThreadLocal(threading.local):
+    record: CoreImportAuditResult | None = None
+
+
+@dataclass
+class _AuditHookState:
+    count: int = 0
+    orig_import: Callable[..., ModuleType] | None = None
+    orig_import_module: Callable[[str, str | None], ModuleType] | None = None
+
+
+_AUDIT_LOCK = threading.Lock()
+_AUDIT_TLS = _AuditThreadLocal()
+_AUDIT_STATE = _AuditHookState()
+
+
+def _record_import_call(
+    rec: CoreImportAuditResult,
+    name: str,
+    fromlist: Sequence[str] | None,
+    level: int,
+) -> None:
+    if level != 0 or not name:
+        return
+    rec.record_target(name)
+    if fromlist is not None:
+        for item in fromlist:
+            if item and item != "*":
+                rec.record_target(f"{name}.{item}")
+
+
+def _traced_builtin_import(
+    name: str,
+    globals: Mapping[str, object] | None = None,  # noqa: A002
+    locals: Mapping[str, object] | None = None,  # noqa: A002
+    fromlist: Sequence[str] | None = (),
+    level: int = 0,
+) -> ModuleType:
+    rec = _AUDIT_TLS.record
+    if rec is not None:
+        _record_import_call(rec, name, fromlist, level)
+    orig = _AUDIT_STATE.orig_import
+    if orig is None:
+        raise RuntimeError("import audit hook is not active")
+    return orig(name, globals, locals, fromlist, level)
+
+
+def _traced_import_module(name: str, package: str | None = None) -> ModuleType:
+    rec = _AUDIT_TLS.record
+    if rec is not None and name:
+        resolved = name
+        if name.startswith(".") and package is not None and package:
+            try:
+                resolved = importlib.util.resolve_name(name, package)
+            except (ImportError, ValueError):
+                resolved = name
+        if not resolved.startswith("."):
+            rec.record_target(resolved)
+    orig = _AUDIT_STATE.orig_import_module
+    if orig is None:
+        raise RuntimeError("import audit hook is not active")
+    return orig(name, package)
+
+
+@contextmanager
+def audit_core_imports(*, check_nulz: bool) -> Generator[CoreImportAuditResult, None, None]:
+    """Thread-scoped import hook catching Qt (and optional ``nulz.*``) imports during core load.
+
+    Works even when ``PySide6`` or ``nulz.qt_ui`` are already present in ``sys.modules``
+    (for example when ``verify_plugin_contract()`` is invoked from the desktop Qt UI).
+    """
+    result = CoreImportAuditResult(check_nulz=check_nulz)
+    prev_record = _AUDIT_TLS.record
+    with _AUDIT_LOCK:
+        if _AUDIT_STATE.count == 0:
+            _AUDIT_STATE.orig_import = builtins.__import__
+            _AUDIT_STATE.orig_import_module = importlib.import_module
+            builtins.__dict__["__import__"] = _traced_builtin_import
+            importlib.__dict__["import_module"] = _traced_import_module
+        _AUDIT_STATE.count += 1
+    _AUDIT_TLS.record = result
+    try:
+        yield result
+    finally:
+        _AUDIT_TLS.record = prev_record
+        with _AUDIT_LOCK:
+            _AUDIT_STATE.count -= 1
+            if _AUDIT_STATE.count == 0:
+                if _AUDIT_STATE.orig_import is not None:
+                    builtins.__dict__["__import__"] = _AUDIT_STATE.orig_import
+                if _AUDIT_STATE.orig_import_module is not None:
+                    importlib.__dict__["import_module"] = _AUDIT_STATE.orig_import_module
+                _AUDIT_STATE.orig_import = None
+                _AUDIT_STATE.orig_import_module = None
 
 
 def _is_type_checking_guard(test: ast.expr) -> bool:
@@ -64,21 +190,29 @@ def _nested_top_level_blocks(node: ast.stmt) -> list[list[ast.stmt]]:
     return []
 
 
-def find_nulz_imports(tree: ast.Module) -> list[tuple[int, str]]:
-    """Collect every ``import nulz`` / ``from nulz.*`` anywhere in ``tree``."""
+def find_nulz_imports(
+    tree: ast.Module,
+    *,
+    allow_internal_ui_imports: bool = False,
+) -> list[tuple[int, str]]:
+    """Collect every forbidden ``import nulz`` / ``from nulz.*`` anywhere in ``tree``."""
     found: list[tuple[int, str]] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             found.extend(
                 (node.lineno, alias.name)
                 for alias in node.names
-                if is_forbidden_nulz_module(alias.name)
+                if is_forbidden_nulz_module(
+                    alias.name, allow_internal_ui_imports=allow_internal_ui_imports
+                )
             )
         elif (
             isinstance(node, ast.ImportFrom)
             and node.level == 0
             and node.module is not None
-            and is_forbidden_nulz_module(node.module)
+            and is_forbidden_nulz_module(
+                node.module, allow_internal_ui_imports=allow_internal_ui_imports
+            )
         ):
             found.append((node.lineno, node.module))
     found.sort()
@@ -161,6 +295,7 @@ def scan_plugin_path_imports(
     src: Path,
     *,
     entrypoint: str | None = None,
+    allow_internal_ui_imports: bool = False,
 ) -> list[tuple[str, str]]:
     """Scan plugin Python files for forbidden ``nulz.*`` and top-level Qt imports.
 
@@ -174,7 +309,9 @@ def scan_plugin_path_imports(
         except SyntaxError as exc:
             findings.append(("syntax_error", f"{rel_path}:{exc.lineno}: {exc.msg}"))
             continue
-        for lineno, mod in find_nulz_imports(tree):
+        for lineno, mod in find_nulz_imports(
+            tree, allow_internal_ui_imports=allow_internal_ui_imports
+        ):
             msg = (
                 f"{rel_path}:{lineno}: external plugins must import from "
                 f"'nulz_studio_sdk', not {mod!r}"
@@ -191,6 +328,8 @@ def scan_plugin_path_imports(
 
 
 __all__ = [
+    "CoreImportAuditResult",
+    "audit_core_imports",
     "find_new_qt_modules",
     "find_nulz_imports",
     "find_top_level_qt_imports",

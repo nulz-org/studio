@@ -14,7 +14,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from nulz_studio_sdk._verify_ast import find_new_qt_modules, scan_plugin_path_imports
+from nulz_studio_sdk._verify_ast import (
+    audit_core_imports,
+    find_new_qt_modules,
+    scan_plugin_path_imports,
+)
 from nulz_studio_sdk.api import (
     PLUGIN_API_VERSION,
     PluginManifest,
@@ -418,6 +422,8 @@ def _stage_plugin_path_for_verify(
     raw_src: Path,
     host: PluginHost,
     pre_modules: set[str],
+    *,
+    allow_internal_ui_imports: bool = False,
 ) -> tuple[
     tuple[PluginRecord, ...],
     tuple[str, ...],
@@ -453,7 +459,11 @@ def _stage_plugin_path_for_verify(
             return (), (), None, None, report
 
     src = raw_src.resolve()
-    ast_findings = scan_plugin_path_imports(src, entrypoint=inspected_entrypoint)
+    ast_findings = scan_plugin_path_imports(
+        src,
+        entrypoint=inspected_entrypoint,
+        allow_internal_ui_imports=allow_internal_ui_imports,
+    )
     if ast_findings:
         ast_issues = tuple(ContractIssue("error", code, msg) for code, msg in ast_findings)
         report = ContractReport(
@@ -611,24 +621,62 @@ def _verify_loaded_plugin_checks(  # noqa: PLR0913
         )
 
 
+def _load_plugin_instance_for_verify(
+    plugin_obj: Any,  # noqa: ANN401
+    host: PluginHost,
+) -> tuple[tuple[PluginRecord, ...], tuple[str, ...]]:
+    direct_manifest = getattr(plugin_obj, "manifest", None)
+    verify_enabled_ids = (
+        (direct_manifest.plugin_id,)
+        if isinstance(direct_manifest, PluginManifest) and not direct_manifest.default_enabled
+        else ()
+    )
+    host.register_builtin(plugin_obj)
+    records = host.load_core(include_entry_points=False, enabled_ids=verify_enabled_ids)
+    if (
+        records
+        and records[0].state == "disabled"
+        and records[0].manifest is not None
+        and not records[0].manifest.default_enabled
+    ):
+        verify_enabled_ids = (records[0].plugin_id,)
+        records = host.load_core(include_entry_points=False, enabled_ids=verify_enabled_ids)
+    return records, verify_enabled_ids
+
+
+def _append_runtime_import_issues(
+    pre_modules: set[str],
+    qt_imports: set[str],
+    nulz_imports: set[str],
+    issues: list[ContractIssue],
+) -> None:
+    qt_hits = sorted(set(find_new_qt_modules(pre_modules)) | qt_imports)
+    if qt_hits:
+        issues.append(
+            ContractIssue(
+                "error",
+                "runtime_qt_import",
+                f"Core loading imported Qt toolkit module(s): {', '.join(qt_hits)}",
+            )
+        )
+    if nulz_imports:
+        nulz_hits = sorted(nulz_imports)
+        issues.append(
+            ContractIssue(
+                "error",
+                "forbidden_nulz_import",
+                f"Core loading imported forbidden nulz internal module(s): {', '.join(nulz_hits)}",
+            )
+        )
+
+
 def verify_plugin_contract(
     plugin_or_path: Any | Path | str,  # noqa: ANN401
     *,
     api_version: str = PLUGIN_API_VERSION,
+    allow_internal_ui_imports: bool = False,
 ) -> ContractReport:
-    """Verify a plugin instance, directory, or ``.zip`` against the frozen Plugin API v1 contract.
-
-    Checks:
-    1. Package structure, ``plugin.toml`` manifest, forbidden ``nulz.*`` imports,
-       and top-level Qt imports on entrypoint modules (when given a path).
-    2. API compatibility with ``api_version``.
-    3. Clean ``register_core(ctx)`` execution in an isolated ``PluginHost`` without
-       importing Qt toolkit modules at runtime.
-    4. Idempotent second ``load_core()`` call (for loaded plugins).
-    5. Declared vs. registered capability consistency (warnings for missing core capabilities)
-       and optional ``register_ui`` attribute callability.
-    6. Clean ``unload_plugin()`` teardown leaving zero leaked entries across all registries.
-    """
+    """Verify a plugin instance, directory, or ``.zip`` against Plugin API v1."""
     issues: list[ContractIssue] = []
     host = PluginHost(api_version=api_version)
     baseline_counts = _registry_counts(host)
@@ -638,40 +686,24 @@ def verify_plugin_contract(
 
     try:
         is_path = isinstance(plugin_or_path, (Path, str))
-        if is_path:
-            records, verify_enabled_ids, temp_dir, stage_root, early_report = (
-                _stage_plugin_path_for_verify(Path(plugin_or_path), host, pre_modules)
-            )
-            if early_report is not None:
-                return early_report
-        else:
-            direct_manifest = getattr(plugin_or_path, "manifest", None)
-            verify_enabled_ids = (
-                (direct_manifest.plugin_id,)
-                if isinstance(direct_manifest, PluginManifest)
-                and not direct_manifest.default_enabled
-                else ()
-            )
-            host.register_builtin(plugin_or_path)
-            records = host.load_core(include_entry_points=False, enabled_ids=verify_enabled_ids)
-            if (
-                records
-                and records[0].state == "disabled"
-                and records[0].manifest is not None
-                and not records[0].manifest.default_enabled
-            ):
-                verify_enabled_ids = (records[0].plugin_id,)
-                records = host.load_core(include_entry_points=False, enabled_ids=verify_enabled_ids)
-
-        new_qt = find_new_qt_modules(pre_modules)
-        if new_qt:
-            issues.append(
-                ContractIssue(
-                    "error",
-                    "runtime_qt_import",
-                    f"Core loading imported Qt toolkit module(s): {', '.join(new_qt)}",
+        with audit_core_imports(check_nulz=is_path) as import_audit:
+            if is_path:
+                records, verify_enabled_ids, temp_dir, stage_root, early_report = (
+                    _stage_plugin_path_for_verify(
+                        Path(plugin_or_path),
+                        host,
+                        pre_modules,
+                        allow_internal_ui_imports=allow_internal_ui_imports,
+                    )
                 )
-            )
+                if early_report is not None:
+                    return early_report
+            else:
+                records, verify_enabled_ids = _load_plugin_instance_for_verify(plugin_or_path, host)
+
+        _append_runtime_import_issues(
+            pre_modules, import_audit.qt_imports, import_audit.nulz_imports, issues
+        )
 
         if not records:
             return ContractReport(

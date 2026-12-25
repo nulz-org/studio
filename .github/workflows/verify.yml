@@ -33,16 +33,21 @@ jobs:
         run: make check
       - name: Verify hash-locked requirements
         run: uv run --no-project python nulz/package_locks.py --check
-      - name: Build and smoke-import standalone nulz-studio-sdk distributions
+      - name: Build and test standalone nulz-studio-sdk distributions outside repo root
         run: |
           rm -rf tmp/dist-sdk
           uv build --package nulz-studio-sdk --out-dir tmp/dist-sdk
           whl=(tmp/dist-sdk/*.whl)
           sdist=(tmp/dist-sdk/*.tar.gz)
           expected=$(uv run --no-project python -c 'import tomllib, pathlib; print(tomllib.loads(pathlib.Path("packages/nulz-studio-sdk/pyproject.toml").read_text(encoding="utf-8"))["project"]["version"])')
-          smoke_code="import sys, nulz_studio_sdk as sdk; assert 'nulz' not in sys.modules; assert sdk.__version__ == '${expected}', f'{sdk.__version__} != ${expected}'; assert sdk.PLUGIN_API_VERSION == '1.0'"
-          uv run --isolated --no-project --python 3.11 --with "${whl[0]}" python -c "${smoke_code}"
-          uv run --isolated --no-project --python 3.11 --with "${sdist[0]}" python -c "${smoke_code}"
+          expected_api=$(uv run --no-project python -c 'import sys; print(".".join(sys.argv[1].split(".", 2)[:2]))' "${expected}")
+          tmp_tests=$(mktemp -d)
+          trap 'rm -rf "${tmp_tests}"' EXIT
+          cp -R packages/nulz-studio-sdk/tests "${tmp_tests}/tests"
+          smoke_code="import importlib.metadata, sys, nulz_studio_sdk as sdk; assert 'nulz' not in sys.modules; assert sdk.__version__ == '${expected}', f'{sdk.__version__} != ${expected}'; assert importlib.metadata.version('nulz-studio-sdk') == sdk.__version__; assert sdk.PLUGIN_API_VERSION == '${expected_api}'"
+          (cd "${tmp_tests}" && uv run --isolated --no-project --python 3.11 --with "${GITHUB_WORKSPACE}/${whl[0]}" python -c "${smoke_code}")
+          (cd "${tmp_tests}" && uv run --isolated --no-project --python 3.11 --with "${GITHUB_WORKSPACE}/${whl[0]}" --with "pytest>=8.3,<9" pytest -q tests)
+          (cd "${tmp_tests}" && uv run --isolated --no-project --python 3.11 --with "${GITHUB_WORKSPACE}/${sdist[0]}" python -c "${smoke_code}")
 
   tests-unit:
     name: Toolkit-free unit tests
@@ -93,6 +98,7 @@ jobs:
           uv pip install --no-config --python tmp/qt-test-env/bin/python \
             --no-deps ./packages/nulz-studio-sdk
           uv pip install --no-config --python tmp/qt-test-env/bin/python "pytest>=8.3,<9"
+          uv pip check --no-config --python tmp/qt-test-env/bin/python
       - name: Typecheck Qt UI and Qt tests against locked PySide6 stubs
         run: |
           uv run --frozen ty check --python tmp/qt-test-env \

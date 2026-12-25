@@ -74,6 +74,7 @@ _qt-env:
 		fi; \
 		$(UV) pip install --no-config --python "$$qt_py" --no-deps -e ./packages/nulz-studio-sdk; \
 		$(UV) pip install --no-config --python "$$qt_py" "$$pytest_spec"; \
+		$(UV) pip check --no-config --python "$$qt_py"; \
 		printf '%s\n' "$$spec_hash" > "$(QT_ENV_STAMP)"; \
 	fi
 
