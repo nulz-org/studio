@@ -320,6 +320,9 @@ def on_catalog_download_finished(
 ) -> None:
     if dlg._closed or seq != dlg._op_seq:  # noqa: SLF001
         return
+    if dlg._cancel_event.is_set():  # noqa: SLF001
+        dlg._on_async_cancelled(seq)  # noqa: SLF001
+        return
     if err_text or not isinstance(verified_obj, VerifiedPluginPackage):
         dlg._set_busy(busy=False)  # noqa: SLF001
         msg = f"Catalog install failed: {err_text or 'unknown error'}"
@@ -416,6 +419,9 @@ def on_update_check_finished(
     err_text: str,
 ) -> None:
     if dlg._closed or seq != dlg._op_seq:  # noqa: SLF001
+        return
+    if dlg._cancel_event.is_set():  # noqa: SLF001
+        dlg._on_async_cancelled(seq)  # noqa: SLF001
         return
     dlg._set_busy(busy=False)  # noqa: SLF001
     if err_text:
@@ -562,6 +568,9 @@ def on_plugin_update_downloaded(
     err_text: str,
 ) -> None:
     if dlg._closed or seq != dlg._op_seq:  # noqa: SLF001
+        return
+    if dlg._cancel_event.is_set():  # noqa: SLF001
+        dlg._finish_update_queue(cancelled=True)  # noqa: SLF001
         return
     if err_text or not isinstance(verified_obj, VerifiedPluginPackage):
         dlg._update_errors.append(f"{pid}: {err_text or 'download failed'}")  # noqa: SLF001

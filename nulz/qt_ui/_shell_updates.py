@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import dataclasses
 import html
 import sys
 import threading
@@ -21,9 +20,13 @@ from nulz.plugins.catalog import (
     PluginInstallResult,
     PluginUpdateInfo,
     VerifiedPluginPackage,
-    check_plugin_updates,
-    has_installed_external_plugins,
-    is_plugin_release_skipped,
+)
+from nulz.qt_ui._shell_updates_helpers import (
+    _call_catalog_refresher,
+    _format_unified_update_notice,
+    _has_open_plugin_settings_dialog,
+    _reconcile_plugin_info_skipped,
+    _run_background_plugin_check,
 )
 from nulz.qt_ui.dialogs import SettingsDialog, UpdateDialog
 from nulz.updater import (
@@ -36,10 +39,8 @@ from nulz.updater import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
-    from pathlib import Path
+    from collections.abc import Mapping
 
-    from nulz.plugins.catalog import ReleaseETagCache
     from nulz.qt_ui.shell import DashboardMainWindow
 
 LOG = dashboard_log.logger()
@@ -51,133 +52,6 @@ UPDATE_TOAST_KEY = "app.update"
 class _BackgroundUpdateBridge(QObject):
     update_found = Signal(object)
     check_finished = Signal(object)
-
-
-def _run_background_plugin_check(  # noqa: PLR0913
-    *,
-    plugins_dir: Path,
-    catalog_svc: object,
-    host_api: str,
-    include_pre: bool,
-    cancel_ev: threading.Event,
-    etag_cache: ReleaseETagCache | None,
-    skipped_plugins: dict[str, str],
-) -> list[PluginUpdateInfo] | None:
-    if cancel_ev.is_set():
-        return None
-    try:
-        if not has_installed_external_plugins(plugins_dir):
-            return []
-        refresher = getattr(catalog_svc, "refresh_remote_entries", None)
-        if callable(refresher):
-            raw_entries: object = refresher(cancel_event=cancel_ev, etag_cache=etag_cache)
-            entries: tuple[CatalogEntry, ...] = (
-                tuple(e for e in raw_entries if isinstance(e, CatalogEntry))
-                if isinstance(raw_entries, (list, tuple))
-                else ()
-            )
-        else:
-            loader = getattr(catalog_svc, "load_entries", None)
-            raw_local: object = loader() if callable(loader) else ()
-            entries = (
-                tuple(e for e in raw_local if isinstance(e, CatalogEntry))
-                if isinstance(raw_local, (list, tuple))
-                else ()
-            )
-        return check_plugin_updates(
-            plugins_dir,
-            entries,
-            urlopen_fn=getattr(catalog_svc, "urlopen_fn", None),
-            include_prereleases=include_pre,
-            host_api_version=host_api,
-            cancel_event=cancel_ev,
-            etag_cache=etag_cache,
-            skipped_releases=skipped_plugins,
-        )
-    except Exception:
-        LOG.debug("background plugin update check failed", exc_info=True)
-        return None
-
-
-def _has_open_plugin_settings_dialog(win: DashboardMainWindow) -> bool:
-    settings_dlg = getattr(win, "_active_settings_dialog", None)
-    if settings_dlg is not None:
-        with contextlib.suppress(RuntimeError):
-            if settings_dlg.isVisible() and bool(
-                getattr(settings_dlg, "plugin_section_widgets", None)
-            ):
-                return True
-    app = QApplication.instance()
-    if isinstance(app, QApplication):
-        for widget in app.topLevelWidgets():
-            if not isinstance(widget, SettingsDialog):
-                continue
-            with contextlib.suppress(RuntimeError):
-                if widget.isVisible() and bool(getattr(widget, "plugin_section_widgets", None)):
-                    return True
-    return False
-
-
-def _format_unified_update_notice(
-    app_ver: str,
-    plugin_updates: Sequence[PluginUpdateInfo],
-) -> tuple[str, str, str]:
-    """Return ``(toast_text, desktop_title, desktop_body)`` for available updates."""
-    plugin_count = len(plugin_updates)
-    if app_ver and plugin_count > 0:
-        noun = "plugin update" if plugin_count == 1 else "plugin updates"
-        toast = f"Update v{app_ver} and {plugin_count} {noun} available"
-        title = f"{PRODUCT_NAME} v{app_ver} + {plugin_count} {noun} available"
-        body = "Click to view changelogs and install updates."
-        return toast, title, body
-    if app_ver:
-        return (
-            f"Update v{app_ver} available",
-            f"{PRODUCT_NAME} v{app_ver} available",
-            "Click to view and install the update.",
-        )
-    if plugin_count == 1:
-        upd = plugin_updates[0]
-        label = upd.display_name or upd.plugin_id
-        tag_suffix = (
-            f" ({upd.release.tag_name})"
-            if (
-                upd.installed_version == upd.latest_version
-                and upd.release is not None
-                and upd.release.tag_name
-            )
-            else ""
-        )
-        toast = f"Plugin update available: {label} v{upd.latest_version}{tag_suffix}"
-        return (
-            toast,
-            f"Plugin update available: {label}",
-            f"v{upd.latest_version}{tag_suffix} is ready in Software Updates.",
-        )
-    toast = f"{plugin_count} plugin updates available"
-    return (
-        toast,
-        f"{plugin_count} plugin updates available",
-        "Click to view changelogs and update installed plugins.",
-    )
-
-
-def _reconcile_plugin_info_skipped(
-    info: PluginUpdateInfo,
-    skipped_map: Mapping[str, str],
-) -> PluginUpdateInfo:
-    if info.status != "update_available" or info.release is None:
-        return info
-    now_skipped = is_plugin_release_skipped(
-        info.plugin_id,
-        info.release.version,
-        info.release.tag_name,
-        skipped_map,
-        sha256=info.effective_remote_sha256,
-    )
-    if now_skipped == info.skipped:
-        return info
-    return dataclasses.replace(info, skipped=now_skipped)
 
 
 class _ShellUpdatesMixin:
@@ -272,17 +146,26 @@ class _ShellUpdatesMixin:
     def _refresh_catalog_entries_worker(
         self: DashboardMainWindow,
         cancel_ev: threading.Event,
+        *,
+        include_prereleases: bool | None = None,
     ) -> tuple[CatalogEntry, ...]:
         svc = self.services.plugin_catalog
         refresher = getattr(svc, "refresh_remote_entries", None)
         if callable(refresher):
+            eff_pre = (
+                self.controller.settings.update_channel == "prerelease"
+                if include_prereleases is None
+                else bool(include_prereleases)
+            )
             try:
-                raw: object = refresher(
+                refreshed = _call_catalog_refresher(
+                    refresher,
+                    include_prereleases=eff_pre,
                     cancel_event=cancel_ev,
                     etag_cache=self._release_etag_cache,
                 )
-                if isinstance(raw, (list, tuple)):
-                    return tuple(e for e in raw if isinstance(e, CatalogEntry))
+                if refreshed:
+                    return refreshed
             except Exception:
                 LOG.debug("background remote catalog refresh failed", exc_info=True)
         return self._load_catalog_entries_local_safe()
@@ -577,13 +460,17 @@ class _ShellUpdatesMixin:
     def _sync_plugin_updates_from_dialog(
         self: DashboardMainWindow,
         updates: Mapping[str, PluginUpdateInfo],
+        channel: str | None = None,
     ) -> None:
+        cur_channel = self.controller.settings.update_channel
+        if channel is not None and channel != cur_channel:
+            return
         skipped_map = self.controller.settings.skipped_plugin_releases
         self._available_plugin_updates = {
             pid.strip().lower(): _reconcile_plugin_info_skipped(info, skipped_map)
             for pid, info in updates.items()
         }
-        self._plugin_updates_channel = self.controller.settings.update_channel
+        self._plugin_updates_channel = cur_channel
         self._reconcile_available_update()
         self._sync_menu_states(force=True)
 
@@ -676,8 +563,11 @@ class _ShellUpdatesMixin:
         self: DashboardMainWindow,
         res: UpdateCheckResult | None,
         plugin_updates: Mapping[str, PluginUpdateInfo] | None = None,
+        *,
+        plugin_updates_channel: str = "",
     ) -> None:
-        if res is not None and res.channel == self.controller.settings.update_channel:
+        cur_channel = self.controller.settings.update_channel
+        if res is not None and res.channel == cur_channel:
             if (
                 res.should_notify
                 and res.latest is not None
@@ -686,8 +576,8 @@ class _ShellUpdatesMixin:
                 self._available_update = res
             elif not res.update_available or res.latest is None:
                 self._available_update = None
-        if plugin_updates is not None:
-            self._sync_plugin_updates_from_dialog(plugin_updates)
+        if plugin_updates is not None and plugin_updates_channel == cur_channel:
+            self._sync_plugin_updates_from_dialog(plugin_updates, plugin_updates_channel)
         else:
             self._reconcile_available_update()
             self._sync_menu_states(force=True)
@@ -759,7 +649,14 @@ class _ShellUpdatesMixin:
             plugins_dir=self._plugins_dir,
             catalog_entries=self._load_catalog_entries_local_safe(),
             catalog_refresher=(
-                self._refresh_catalog_entries_worker if can_refresh_remote else None
+                (
+                    lambda ev, pre=False: self._refresh_catalog_entries_worker(
+                        ev,
+                        include_prereleases=pre,
+                    )
+                )
+                if can_refresh_remote
+                else None
             ),
             plugin_urlopen_fn=self.services.plugin_catalog.urlopen_fn,
             host_api_version=self.plugin_host.api_version,
@@ -780,9 +677,11 @@ class _ShellUpdatesMixin:
             quit_requested = bool(dlg.quit_requested)
             if not self.closed and not quit_requested:
                 dlg_plugin_updates = getattr(dlg, "plugin_updates", None)
+                dlg_plugin_channel = str(getattr(dlg, "plugin_updates_channel", "") or "")
                 self._sync_available_update_after_dialog(
                     dlg.current_result,
                     dlg_plugin_updates if isinstance(dlg_plugin_updates, dict) else None,
+                    plugin_updates_channel=dlg_plugin_channel,
                 )
         finally:
             self._active_update_dialog = None

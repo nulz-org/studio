@@ -39,7 +39,12 @@ from nulz.qt_ui.shell import DashboardMainWindow
 from nulz.updater import (
     InstallSafetyState,
     PlatformTarget,
+    ReleaseAsset,
+    ReleaseInfo,
+    SemVer,
+    UpdateCheckResult,
     UpdateClient,
+    VerifiedDownload,
     check_install_safety,
     check_plugin_install_safety,
 )
@@ -111,14 +116,13 @@ def _write_plugin_zip(
         )
         zf.writestr(
             "mod.py",
-            "from PySide6.QtWidgets import QLabel\n"
-            "from nulz.extensions import StatusPillSpec\n"
-            "from nulz.plugins.api import PluginManifest\n"
+            "from nulz_studio_sdk import PluginManifest, StatusPillSpec\n"
             "class _P:\n"
             f"    manifest = PluginManifest(plugin_id={plugin_id!r}, name={name!r}, "
             f"version={version!r}, capabilities=('status_pill',))\n"
             f"    def register_core(self, ctx): {core_body}\n"
             "    def register_ui(self, ctx):\n"
+            "        from PySide6.QtWidgets import QLabel\n"
             f"        {ui_body}\n"
             "def create_plugin(): return _P()\n",
         )
@@ -917,6 +921,275 @@ class QtUnifiedUpdatesTest(unittest.TestCase):
                     self.assertIn("catalog apply exploded", pm_dlg.status_label.text())
                 finally:
                     pm_dlg.deleteLater()
+            finally:
+                win.shutdown()
+                win.deleteLater()
+                self.app.processEvents()
+
+    def test_foreign_channel_isolation_deferred_update_all_cancel_race_and_skip_ui(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings_path = root / "settings.json"
+            win = DashboardMainWindow(make_plan(settings_path))
+            try:
+                self.app.processEvents()
+                win_target = PlatformTarget("windows", "x64", True, "Windows (x64)")
+                app_rel = ReleaseInfo(
+                    tag_name="v15.0.0",
+                    version="15.0.0",
+                    semver=SemVer(15, 0, 0),
+                    name="v15.0.0",
+                    body="## Highlights\n- New app",
+                    html_url=f"https://github.com/{GITHUB_REPO}/releases/tag/v15.0.0",
+                    prerelease=False,
+                    published_at="2026-12-03T00:00:00Z",
+                    platform_asset=ReleaseAsset(
+                        name=f"{PRODUCT_SLUG}-v15.0.0-windows-x64-setup.exe",
+                        download_url=f"https://github.com/{GITHUB_REPO}/releases/download/v15.0.0/setup.exe",
+                        size=1024,
+                    ),
+                    checksums_asset=ReleaseAsset(
+                        name="SHA256SUMS.txt",
+                        download_url=f"https://github.com/{GITHUB_REPO}/releases/download/v15.0.0/SHA256SUMS.txt",
+                        size=128,
+                    ),
+                )
+                app_res = UpdateCheckResult(
+                    current_version="14.0.0",
+                    channel="stable",
+                    repo=GITHUB_REPO,
+                    platform_target=win_target,
+                    is_packaged=True,
+                    latest=app_rel,
+                    update_available=True,
+                    skipped=False,
+                )
+
+                def _plugin_info(
+                    pid: str,
+                    *,
+                    ver: str = "2.0.0",
+                    tag: str = "v2.0.0",
+                    status: UpdateStatus = "update_available",
+                ) -> PluginUpdateInfo:
+                    rel = (
+                        PluginReleaseInfo(
+                            plugin_id=pid,
+                            github_repo=f"acme-org/{pid}",
+                            tag_name=tag,
+                            version=ver,
+                            asset_name=f"{pid}-{ver}.zip",
+                            asset_url=(
+                                f"https://github.com/acme-org/{pid}/"
+                                f"releases/download/{tag}/{pid}-{ver}.zip"
+                            ),
+                            asset_size=64,
+                            checksums_name="SHA256SUMS.txt",
+                            checksums_url=(
+                                f"https://github.com/acme-org/{pid}/"
+                                f"releases/download/{tag}/SHA256SUMS.txt"
+                            ),
+                        )
+                        if status == "update_available"
+                        else None
+                    )
+                    return PluginUpdateInfo(
+                        plugin_id=pid,
+                        installed_version="1.0.0",
+                        latest_version=ver if rel else "1.0.0",
+                        status=status,
+                        release=rel,
+                        github_repo=f"acme-org/{pid}",
+                        display_name=pid,
+                    )
+
+                # 1. Foreign-channel plugin results (e.g. unsaved prerelease from SettingsDialog)
+                #    MUST NOT poison DashboardMainWindow's stable plugin cache!
+                stable_info = _plugin_info("acme.stable", ver="2.0.0", tag="v2.0.0")
+                pre_info = _plugin_info("acme.pre", ver="3.0.0-rc.1", tag="v3.0.0-rc.1")
+                win._available_plugin_updates = {"acme.stable": stable_info}
+                win._plugin_updates_channel = "stable"
+
+                dlg_pre = UpdateDialog(
+                    auto_check_updates=True,
+                    update_channel="prerelease",
+                    initial_result=None,
+                    auto_start_check=False,
+                    on_plugin_updates_changed=win._sync_plugin_updates_from_dialog,
+                    parent=win,
+                )
+                try:
+                    dlg_pre._op_seq = 1
+                    dlg_pre._on_plugin_check_finished(1, "prerelease", [pre_info], "")
+                    self.assertEqual(dlg_pre.plugin_updates_channel, "prerelease")
+                    self.assertIn("acme.stable", win._available_plugin_updates)
+                    self.assertNotIn("acme.pre", win._available_plugin_updates)
+                    self.assertEqual(win._plugin_updates_channel, "stable")
+
+                    win._sync_available_update_after_dialog(
+                        None,
+                        dlg_pre.plugin_updates,
+                        plugin_updates_channel=dlg_pre.plugin_updates_channel,
+                    )
+                    self.assertIn("acme.stable", win._available_plugin_updates)
+                    self.assertNotIn("acme.pre", win._available_plugin_updates)
+
+                    # Switching channel inside UpdateDialog clears stale plugin updates immediately.
+                    with mock.patch.object(dlg_pre, "start_check"):
+                        idx_stable = dlg_pre.channel_combo.findData("stable")
+                        dlg_pre.channel_combo.setCurrentIndex(idx_stable)
+                    self.assertEqual(dlg_pre.plugin_updates, {})
+                    self.assertEqual(dlg_pre.plugin_updates_channel, "")
+                finally:
+                    dlg_pre.reject()
+                    dlg_pre.deleteLater()
+
+                # 2. Update All stops before app download/restart when plugin apply is deferred
+                #    (e.g. SettingsDialog open with plugin sections).
+                v2_pkg = _make_verified_pkg(
+                    root / "deferred.zip", plugin_id="acme.stable", version="2.0.0", tag="v2.0.0"
+                )
+                dlg_def = UpdateDialog(
+                    auto_check_updates=True,
+                    update_channel="stable",
+                    initial_result=app_res,
+                    auto_start_check=False,
+                    safety_provider=lambda: InstallSafetyState(plugin_settings_dialog_open=True),
+                    plugins_dir=win._plugins_dir,
+                    initial_plugin_updates={"acme.stable": stable_info},
+                    parent=win,
+                )
+                try:
+                    dlg_def._verified_plugin_packages["acme.stable"] = v2_pkg
+                    app_dl_calls: list[bool] = []
+                    with mock.patch.object(
+                        dlg_def,
+                        "start_download",
+                        side_effect=lambda *, auto_install=True: app_dl_calls.append(auto_install),
+                    ):
+                        # Deferred + blocked plugin disables Update All and never chains into app.
+                        dlg_def._sync_ui_state()
+                        self.assertFalse(dlg_def.update_all_btn.isEnabled())
+                        dlg_def.start_plugin_updates(["acme.stable"], continue_with_app=True)
+                    self.assertEqual(app_dl_calls, [])
+                    self.assertIn("Ready to apply", dlg_def.progress_detail.text())
+
+                    # 3. Skipping a deferred plugin clears _verified_plugin_packages, updates row
+                    #    to "Skipped", and hides plugin safety banner.
+                    dlg_def._result = dataclasses.replace(app_res, update_available=False)
+                    dlg_def.updates_table.selectRow(1)
+                    self.app.processEvents()
+                    self.assertFalse(dlg_def.safety_banner.isHidden())
+                    self.assertEqual(dlg_def.action_btn.text(), "Apply Plugin Update")
+                    dlg_def.skip_btn.click()
+                    self.app.processEvents()
+                    self.assertNotIn("acme.stable", dlg_def._verified_plugin_packages)
+                    status_item = dlg_def.updates_table.item(1, 4)
+                    assert status_item is not None
+                    self.assertEqual(status_item.text(), "Skipped")
+                    self.assertEqual(dlg_def.action_btn.text(), "Update Plugin")
+                    self.assertTrue(dlg_def.safety_banner.isHidden())
+                finally:
+                    dlg_def.reject()
+                    dlg_def.deleteLater()
+
+                # 4. Summary accuracy: skipped app still shows pending plugins; unchecked app with
+                #    up-to-date plugins does not claim "Everything is up to date".
+                dlg_sum = UpdateDialog(
+                    auto_check_updates=True,
+                    update_channel="stable",
+                    initial_result=dataclasses.replace(app_res, skipped=True),
+                    auto_start_check=False,
+                    initial_plugin_updates={"acme.stable": stable_info},
+                    parent=win,
+                )
+                try:
+                    self.assertIn("1 plugin update available", dlg_sum.status_label.text())
+                    self.assertIn("skipped", dlg_sum.status_label.text().lower())
+                finally:
+                    dlg_sum.reject()
+                    dlg_sum.deleteLater()
+
+                dlg_unchecked = UpdateDialog(
+                    auto_check_updates=True,
+                    update_channel="stable",
+                    initial_result=None,
+                    auto_start_check=False,
+                    initial_plugin_updates={
+                        "acme.ok": _plugin_info("acme.ok", status="up_to_date")
+                    },
+                    parent=win,
+                )
+                try:
+                    self.assertNotIn("Everything is up to date", dlg_unchecked.status_label.text())
+                    self.assertIn("Check Again", dlg_unchecked.status_label.text())
+                finally:
+                    dlg_unchecked.reject()
+                    dlg_unchecked.deleteLater()
+
+                # 5. Queued finished signals arriving after cancel_active_operation() do NOT apply
+                #    plugins or store verified app downloads.
+                apply_spy = mock.MagicMock()
+                dlg_cancel = UpdateDialog(
+                    auto_check_updates=True,
+                    update_channel="stable",
+                    initial_result=app_res,
+                    auto_start_check=False,
+                    on_apply_verified_plugin=apply_spy,
+                    parent=win,
+                )
+                try:
+                    dlg_cancel._op_seq = 10
+                    dlg_cancel._plugin_downloading = True
+                    dlg_cancel.cancel_active_operation()
+                    dlg_cancel._on_plugin_download_finished(10, "acme.stable", v2_pkg)
+                    self.assertEqual(apply_spy.call_count, 0)
+                    self.assertFalse(dlg_cancel._plugin_downloading)
+
+                    dlg_cancel._op_seq = 11
+                    dlg_cancel._downloading = True
+                    dlg_cancel._cancel_event = threading.Event()
+                    dlg_cancel.cancel_active_operation()
+                    assert app_rel.platform_asset is not None
+                    fake_verified_app = VerifiedDownload(
+                        release=app_rel,
+                        asset=app_rel.platform_asset,
+                        path=root / "setup.exe",
+                        sha256="a" * 64,
+                        size=1024,
+                    )
+                    dlg_cancel._on_download_finished(11, fake_verified_app)
+                    self.assertIsNone(dlg_cancel.verified_download)
+                    self.assertFalse(dlg_cancel._downloading)
+                finally:
+                    dlg_cancel.reject()
+                    dlg_cancel.deleteLater()
+
+                pm_cancel = PluginManagerDialog(
+                    win.plugin_host,
+                    plugins_dir=win._plugins_dir,
+                    plugin_dirs=win._plugin_dirs,
+                    on_apply_verified_plugin=apply_spy,
+                    catalog_entries=(),
+                    parent=win,
+                )
+                try:
+                    pm_cancel._op_seq = 1
+                    pm_cancel._set_busy(busy=True)
+                    pm_cancel.cancel_active_operation()
+                    pm_cancel._on_catalog_download_finished(1, v2_pkg, "")
+                    self.assertEqual(apply_spy.call_count, 0)
+                    self.assertFalse(pm_cancel._busy)
+
+                    pm_cancel._op_seq = 2
+                    pm_cancel._cancel_event = threading.Event()
+                    pm_cancel._set_busy(busy=True)
+                    pm_cancel.cancel_active_operation()
+                    pm_cancel._on_plugin_update_downloaded(2, "acme.stable", v2_pkg, "")
+                    self.assertEqual(apply_spy.call_count, 0)
+                    self.assertFalse(pm_cancel._busy)
+                finally:
+                    pm_cancel.deleteLater()
             finally:
                 win.shutdown()
                 win.deleteLater()
