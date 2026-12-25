@@ -24,7 +24,6 @@ from nulz._github_releases import (
     is_allowed_download_host,
     open_https_request,
     parse_api_digest,
-    safe_asset_filename,
 )
 
 if TYPE_CHECKING:
@@ -33,6 +32,28 @@ if TYPE_CHECKING:
 
 _SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _SHA256_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})[ \t]+\*?(.+?)[ \t]*$")
+_CACHE_SEG_BAD_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def safe_asset_filename(
+    name: str,
+    *,
+    error_cls: type[Exception] = ReleaseTransportError,
+) -> str:
+    cleaned = name.strip()
+    if not cleaned or "/" in cleaned or "\\" in cleaned or "\x00" in cleaned:
+        raise error_cls(f"unsafe release asset filename: {name!r}")
+    if cleaned in {".", ".."} or Path(cleaned).name != cleaned:
+        raise error_cls(f"unsafe release asset filename: {name!r}")
+    return cleaned
+
+
+def safe_cache_segment(raw: str) -> str:
+    """Build a collision-free, cross-platform filesystem-safe directory segment for a tag."""
+    text = str(raw or "").strip() or "untagged"
+    prefix = _CACHE_SEG_BAD_RE.sub("_", text).strip("._")[:48] or "tag"
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:8]
+    return f"{prefix}-{digest}"
 
 
 def parse_sha256sums(
@@ -432,6 +453,8 @@ __all__ = [
     "ensure_private_dir",
     "parse_sha256sums",
     "resolve_expected_sha256",
+    "safe_asset_filename",
+    "safe_cache_segment",
     "stream_response_to_handle",
     "verify_file_sha256",
 ]
