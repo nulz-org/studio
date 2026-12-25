@@ -190,11 +190,13 @@ def _perform_readback_and_backup(  # noqa: PLR0913
         prime_fn = getattr(provider, "prime_reference", None)
         if callable(prime_fn):
             prime_fn(connection, readback)
+        prot_prefix = max(0, int(caps.protected_prefix_bytes or 0))
         ctx.compare_report = compare_rom_images(
             readback,
             img,
             block_size=caps.block_size,
             erase_blocks=caps.erase_blocks,
+            ignore_prefix_bytes=prot_prefix,
         )
         return True
 
@@ -225,6 +227,7 @@ def _plan_target_blocks(
     if not use_block_write:
         return False, tuple(range(total_blocks))
 
+    prot_prefix = max(0, int(caps.protected_prefix_bytes or 0))
     if ctx.compare_report is not None and ctx.compare_report.differing_blocks:
         if ctx.ecu_readback is not None and len(ctx.ecu_readback) != len(ctx.img):
             raise RuntimeError(
@@ -238,9 +241,17 @@ def _plan_target_blocks(
                 f"{ctx.compare_report.differing_blocks!r} for total_blocks={total_blocks}; "
                 "aborting before erase"
             )
-        return True, tuple(ctx.compare_report.differing_blocks)
+        if prot_prefix > 0:
+            writable = set(
+                _compute_writable_blocks(caps, len(ctx.img), total_blocks, cal_only=False)
+            )
+            filtered = tuple(b for b in ctx.compare_report.differing_blocks if b in writable)
+            if filtered:
+                return True, filtered
+        else:
+            return True, tuple(ctx.compare_report.differing_blocks)
 
-    has_protected_prefix = int(caps.protected_prefix_bytes or 0) > 0
+    has_protected_prefix = prot_prefix > 0
     target_blocks = _compute_writable_blocks(
         caps, len(ctx.img), total_blocks, cal_only=has_protected_prefix
     )
@@ -572,11 +583,13 @@ def _run_write_pipeline(  # noqa: PLR0913
     )
 
     if ctx.ecu_readback is not None and ctx.compare_report is None:
+        prot_prefix = max(0, int(caps.protected_prefix_bytes or 0))
         ctx.compare_report = compare_rom_images(
             ctx.ecu_readback,
             ctx.img,
             block_size=caps.block_size,
             erase_blocks=caps.erase_blocks,
+            ignore_prefix_bytes=prot_prefix,
         )
 
     if ctx.compare_report is not None and ctx.compare_report.identical and not has_supplied_ref:

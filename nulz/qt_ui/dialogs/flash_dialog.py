@@ -508,7 +508,7 @@ class FlashDialog(FlashDialogFields, QDialog):
     def _best_reference_for_target(self) -> bytes | None:
         if not self._target_image:
             return None
-        for cand in (self._ecu_baseline_bytes, self._reference_image, self._last_read_bytes):
+        for cand in (self._ecu_baseline_bytes, self._reference_image):
             if cand is not None and len(cand) == len(self._target_image):
                 return cand
         return None

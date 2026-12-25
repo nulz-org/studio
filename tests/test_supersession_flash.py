@@ -280,34 +280,86 @@ class FlashCrossFlashStateMachineTests(unittest.TestCase):
         self.assertEqual(sim.rom_bytes[:0x1000], self.v2_img[:0x1000])
         self.assertEqual(sim.rom_bytes[0x1000:], self.v3_img[0x1000:])
 
-        # ECU now boots V3 and reports ECU_V3; write a calibration edit in block mode.
+        # ECU now boots V3 and reports ECU_V3; write a calibration edit in block mode WITH
+        # automatic readback backup enabled (real-world default). Protected prefix block 0
+        # differs (V2 vs V3), so write_ops must ignore [:0x1000] and pass ONLY block 2.
         sim.ecu_id = "ECU_V3"
         sim.rom_id = "ECU_V3"
         tuned_v3_buf = bytearray(self.v3_img)
         tuned_v3_buf[0x2200] ^= 0x33
         tuned_v3 = recalculate_checksums(bytes(tuned_v3_buf), self.v3_layout)
         tuned_sha = hashlib.sha256(tuned_v3).hexdigest()
-        pol_cal = FlashPolicy(
-            read_only=False,
-            dry_run=False,
-            allow_rom_id_mismatch=False,
-            require_readback_backup=False,
-            verify_after_write=True,
+        with tempfile.TemporaryDirectory() as tmp:
+            pol_cal = FlashPolicy(
+                read_only=False,
+                dry_run=False,
+                allow_rom_id_mismatch=False,
+                require_readback_backup=True,
+                backup_dir=Path(tmp),
+                verify_after_write=True,
+            )
+            second = self.fsm.write_rom(
+                sim,
+                None,
+                tuned_v3,
+                rom_definition=self.v3_def,
+                policy=pol_cal,
+                confirmed=True,
+                confirm_token=expected_confirmation_token("ECU_V3", tuned_sha),
+                mode="block",
+            )
+            self.assertTrue(second.ok, second.error)
+            self.assertEqual(sim.write_blocks_direct_calls, 1)
+            self.assertEqual(second.blocks_written, (2, 3))
+            self.assertIsNotNone(second.compare_report)
+            assert second.compare_report is not None
+            self.assertEqual(second.compare_report.differing_blocks, (2, 3))
+            self.assertEqual(sim.rom_bytes[:0x1000], self.v2_img[:0x1000])
+            self.assertEqual(sim.rom_bytes[0x1000:], tuned_v3[0x1000:])
+
+            # Re-flashing tuned_v3 when writable [0x1000:] already matches skips erase/write
+            # even though protected prefix [:0x1000] still differs (V2 vs V3).
+            noop = self.fsm.write_rom(
+                sim,
+                None,
+                tuned_v3,
+                rom_definition=self.v3_def,
+                policy=pol_cal,
+                confirmed=True,
+                confirm_token=expected_confirmation_token("ECU_V3", tuned_sha),
+                mode="block",
+            )
+            self.assertTrue(noop.ok, noop.error)
+            self.assertEqual(noop.blocks_written, ())
+            self.assertEqual(sim.write_blocks_direct_calls, 1)
+
+    def test_compare_rom_images_ignore_prefix_bytes(self) -> None:
+        from nulz.flashing import compare_rom_images
+
+        stock = bytearray(b"\x11" * 0x4000)
+        tuned = bytearray(stock)
+        tuned[0x100:0x110] = b"\x22" * 0x10
+        tuned[0x2100] = 0x99
+
+        ignored = compare_rom_images(stock, tuned, block_size=0x1000, ignore_prefix_bytes=0x1000)
+        self.assertFalse(ignored.identical)
+        self.assertEqual(ignored.differing_bytes, 1)
+        self.assertEqual(ignored.differing_blocks, (2,))
+        self.assertEqual(len(ignored.diff_regions), 1)
+        self.assertEqual(ignored.diff_regions[0].offset, 0x2100)
+
+        prefix_only = bytearray(stock)
+        prefix_only[0x100:0x110] = b"\x55" * 0x10
+        same_writable = compare_rom_images(
+            stock, prefix_only, block_size=0x1000, ignore_prefix_bytes=0x1000
         )
-        second = self.fsm.write_rom(
-            sim,
-            None,
-            tuned_v3,
-            rom_definition=self.v3_def,
-            policy=pol_cal,
-            confirmed=True,
-            confirm_token=expected_confirmation_token("ECU_V3", tuned_sha),
-            mode="block",
-        )
-        self.assertTrue(second.ok, second.error)
-        self.assertEqual(sim.write_blocks_direct_calls, 1)
-        self.assertEqual(sim.rom_bytes[:0x1000], self.v2_img[:0x1000])
-        self.assertEqual(sim.rom_bytes[0x1000:], tuned_v3[0x1000:])
+        self.assertTrue(same_writable.identical)
+        self.assertEqual(same_writable.differing_bytes, 0)
+        self.assertEqual(same_writable.differing_blocks, ())
+        self.assertEqual(same_writable.diff_regions, ())
+
+        with self.assertRaises(ValueError):
+            compare_rom_images(stock, tuned, block_size=0x1000, ignore_prefix_bytes=-1)
 
     def test_expected_ecu_rom_id_blocks_toctou_swap(self) -> None:
         sim = self._sim(ecu_id="PART-ECU_V2", rom_id="PART-ECU_V2", part_prefixes=("PART-",))

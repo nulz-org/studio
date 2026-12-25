@@ -208,6 +208,7 @@ def _scan_common_diff_runs(
     *,
     bsize: int,
     norm_blocks: tuple[tuple[int, int], ...],
+    start_offset: int = 0,
 ) -> tuple[int, list[FlashDiffRegion], bool, set[int]]:
     common_len = min(len(ecu), len(img))
     max_len = max(len(ecu), len(img))
@@ -225,7 +226,7 @@ def _scan_common_diff_runs(
             truncated = True
 
     run_start: int | None = None
-    for idx in range(common_len):
+    for idx in range(start_offset, common_len):
         if ecu[idx] != img[idx]:
             diff_bytes += 1
             diff_blocks.add(
@@ -251,18 +252,29 @@ def compare_rom_images(
     *,
     block_size: int = 0x10000,
     erase_blocks: tuple[tuple[int, int], ...] = (),
+    ignore_prefix_bytes: int = 0,
 ) -> FlashCompareReport:
-    """Compare ECU readback bytes against a candidate ROM image and erase blocks."""
+    """Compare ECU readback bytes against a candidate ROM image and erase blocks.
+
+    When ``ignore_prefix_bytes > 0`` (e.g. a flasher's immutable bootloader
+    ``protected_prefix_bytes``), bytes in ``[0, ignore_prefix_bytes)`` are
+    excluded from ``differing_bytes``, ``diff_regions``, and ``differing_blocks``
+    so immutable low-ROM differences never schedule writes to protected blocks.
+    """
     ecu = bytes(ecu_bytes)
     img = bytes(image_bytes)
     norm_blocks = _validate_erase_blocks(erase_blocks) if erase_blocks else ()
     bsize = int(block_size)
     if not norm_blocks and bsize <= 0:
         raise ValueError(f"block_size must be positive, got {block_size}")
+    ignore_prefix = int(ignore_prefix_bytes)
+    if ignore_prefix < 0:
+        raise ValueError(f"ignore_prefix_bytes must be non-negative, got {ignore_prefix_bytes}")
     ecu_sha = _sha256_hex(ecu)
     img_sha = _sha256_hex(img)
+    start_offset = min(ignore_prefix, len(ecu), len(img))
 
-    if len(ecu) == len(img) and ecu == img:
+    if len(ecu) == len(img) and ecu[start_offset:] == img[start_offset:]:
         return FlashCompareReport(
             ecu_sha256=ecu_sha,
             image_sha256=img_sha,
@@ -277,7 +289,7 @@ def compare_rom_images(
         )
 
     diff_bytes, regions, truncated, diff_blocks = _scan_common_diff_runs(
-        ecu, img, bsize=bsize, norm_blocks=norm_blocks
+        ecu, img, bsize=bsize, norm_blocks=norm_blocks, start_offset=start_offset
     )
     return FlashCompareReport(
         ecu_sha256=ecu_sha,
