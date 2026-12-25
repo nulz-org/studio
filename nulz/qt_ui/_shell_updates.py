@@ -386,7 +386,7 @@ class _ShellUpdatesMixin:
             on_save_preferences=self._save_update_preferences,
             on_confirm_quit=self.confirm_close_for_update,
             on_request_quit=None,
-            on_install_verified=self.services.updates.install_verified,
+            install_popen_fn=self.services.updates.popen_fn,
             parent=self if parent is None else parent,
         )
         self.toasts.dismiss(UPDATE_TOAST_KEY)

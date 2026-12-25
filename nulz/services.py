@@ -10,13 +10,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
+from nulz.plugins.catalog import load_bundled_catalog
 from nulz.updater import UpdateClient
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
     from nulz.plugins.catalog import CatalogEntry
-    from nulz.updater import InstallSafetyState, LaunchInstallResult, VerifiedDownload
 
 __all__ = [
     "DefaultPluginCatalogService",
@@ -30,7 +30,7 @@ __all__ = [
 class PluginCatalogService(Protocol):
     """Provides plugin catalog entries and the HTTP opener for catalog operations."""
 
-    def load_entries(self) -> Sequence[CatalogEntry] | None: ...
+    def load_entries(self) -> Sequence[CatalogEntry]: ...
 
     @property
     def urlopen_fn(self) -> Callable[..., Any] | None: ...
@@ -43,30 +43,33 @@ class DefaultPluginCatalogService:
     catalog_entries: Sequence[CatalogEntry] | None = None
     urlopen_fn: Callable[..., Any] | None = None
 
-    def load_entries(self) -> Sequence[CatalogEntry] | None:
-        return self.catalog_entries
+    def load_entries(self) -> Sequence[CatalogEntry]:
+        if self.catalog_entries is not None:
+            return self.catalog_entries
+        return load_bundled_catalog()
 
 
 @runtime_checkable
 class UpdateService(Protocol):
-    """Creates UpdateClient instances and optionally handles verified install execution."""
+    """Creates UpdateClient instances and optionally supplies the updater process spawner."""
 
     def create_client(self) -> UpdateClient: ...
 
     @property
-    def install_verified(
-        self,
-    ) -> Callable[[VerifiedDownload, InstallSafetyState], LaunchInstallResult] | None: ...
+    def popen_fn(self) -> Callable[..., Any] | None: ...
 
 
 @dataclass(frozen=True)
 class DefaultUpdateService:
-    """Default software-update service backed by GitHub Releases UpdateClient."""
+    """Default software-update service backed by GitHub Releases UpdateClient.
+
+    ``popen_fn`` is a narrow process-spawn boundary passed to
+    ``execute_prepared_update`` only after mandatory ``prepare_verified_update``,
+    SHA-256 re-verification, and ``check_install_safety`` checks pass.
+    """
 
     client_factory: Callable[[], UpdateClient] = UpdateClient
-    install_verified: (
-        Callable[[VerifiedDownload, InstallSafetyState], LaunchInstallResult] | None
-    ) = None
+    popen_fn: Callable[..., Any] | None = None
 
     def create_client(self) -> UpdateClient:
         return self.client_factory()

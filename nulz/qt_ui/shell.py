@@ -103,7 +103,7 @@ class DashboardMainWindow(
         )
         self._service_overrides: list[tuple[int, dict[str, Any]]] = []
         self._service_override_seq: int = 0
-        self.services: WorkbenchServices = self._base_services
+        self._services: WorkbenchServices = self._base_services
         self.plan = plan
         self.closed = False
         self._bitrate: int = int(plan.bitrate)
@@ -161,7 +161,7 @@ class DashboardMainWindow(
         eff = self._base_services
         for _token, layer in self._service_overrides:
             eff = eff.with_overrides(**layer)
-        self.services = eff
+        self._services = eff
 
     def configure_services(self, services: WorkbenchServices) -> None:
         """Replace the base injectable UI-layer services bundle used by this window."""
@@ -492,6 +492,14 @@ class DashboardMainWindow(
         if not self.plan.smoke_test:
             self._bg_update_timer.start()
             self._periodic_update_timer.start()
+
+    @property
+    def services(self) -> WorkbenchServices:
+        return self._services
+
+    @property
+    def base_services(self) -> WorkbenchServices:
+        return self._base_services
 
     @property
     def workspace(self) -> Workspace:

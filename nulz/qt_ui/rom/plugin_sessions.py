@@ -14,7 +14,6 @@ from nulz import settings as dashboard_settings
 from nulz.qt_ui.rom.dialogs import DefinitionManagerDialog
 from nulz.qt_ui.rom.plugin_core import ROM_DOCK_ID
 from nulz.qt_ui.rom.plugin_live import _RomPluginLiveBase
-from nulz.qt_ui.services import resolve_dialog_service
 from nulz.rom.def_manager import DefinitionManager, DefinitionSourceEntry
 from nulz.rom.defs import RomDefinitionPack, default_definition_pack_path
 from nulz.rom.manager import CrossRomCopyResult, find_matching_table
@@ -212,7 +211,7 @@ class _RomPluginSessionsBase(_RomPluginLiveBase):
             on_remember_dir=lambda p: self.window.remember_dialog_dir("defs", p),
             default_packs_provider=self._default_definition_candidates,
             source_info_resolver=self._resolve_definition_source_info,
-            dialogs=resolve_dialog_service(self.window),
+            dialogs=self.window.services.dialogs,
             parent=self.window,
         )
         if dlg.exec() == DefinitionManagerDialog.DialogCode.Accepted:
@@ -664,7 +663,7 @@ class _RomPluginSessionsBase(_RomPluginLiveBase):
             else (self.window.dialog_dir("export_rom") or self.window.dialog_dir("rom"))
         )
         initial = str(Path(start_dir) / default_name) if start_dir else default_name
-        chosen, _ = resolve_dialog_service(self.window).save_file(
+        chosen, _ = self.window.services.dialogs.save_file(
             self.window,
             "Save ROM As (.bin)",
             initial,
@@ -706,7 +705,7 @@ class _RomPluginSessionsBase(_RomPluginLiveBase):
         return out
 
     def prompt_load_defs(self) -> None:
-        chosen, _ = resolve_dialog_service(self.window).open_file(
+        chosen, _ = self.window.services.dialogs.open_file(
             self.window,
             "Load ROM Definition Pack",
             self.window.dialog_dir("defs"),
@@ -733,7 +732,7 @@ class _RomPluginSessionsBase(_RomPluginLiveBase):
             self.prompt_load_defs()
             if self._current_pack() is None:
                 return
-        chosen, _ = resolve_dialog_service(self.window).open_file(
+        chosen, _ = self.window.services.dialogs.open_file(
             self.window,
             "Open ECU ROM Image",
             self.window.dialog_dir("rom"),
@@ -751,7 +750,7 @@ class _RomPluginSessionsBase(_RomPluginLiveBase):
         if self.session is None:
             QMessageBox.information(self.window, "Compare ROM", "Open a primary ROM (.bin) first.")
             return
-        chosen, _ = resolve_dialog_service(self.window).open_file(
+        chosen, _ = self.window.services.dialogs.open_file(
             self.window,
             "Open Compare ROM Image",
             self.window.dialog_dir("compare_rom") or self.window.dialog_dir("rom"),
@@ -773,7 +772,7 @@ class _RomPluginSessionsBase(_RomPluginLiveBase):
         default_name = f"{self.session.definition.rom_id.xmlid}-modified.bin"
         start_dir = self.window.dialog_dir("export_rom") or self.window.dialog_dir("rom")
         initial = str(Path(start_dir) / default_name) if start_dir else default_name
-        chosen, _ = resolve_dialog_service(self.window).save_file(
+        chosen, _ = self.window.services.dialogs.save_file(
             self.window,
             "Export Modified ROM (.bin)",
             initial,

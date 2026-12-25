@@ -9,13 +9,14 @@ from typing import Any, cast
 
 import pytest
 
+from nulz.plugins.catalog import CatalogEntry, load_bundled_catalog
 from nulz.services import (
     DefaultPluginCatalogService,
     DefaultUpdateService,
     PluginCatalogService,
     UpdateService,
 )
-from nulz.updater import LaunchInstallResult, UpdateClient
+from nulz.updater import UpdateClient
 
 
 def test_services_module_is_toolkit_free() -> None:
@@ -38,7 +39,10 @@ def test_services_module_is_toolkit_free() -> None:
 def test_default_plugin_catalog_service_defaults_and_overrides() -> None:
     default_svc = DefaultPluginCatalogService()
     assert isinstance(default_svc, PluginCatalogService)
-    assert default_svc.load_entries() is None
+    entries = default_svc.load_entries()
+    bundled = load_bundled_catalog()
+    assert entries == bundled
+    assert all(isinstance(entry, CatalogEntry) for entry in entries)
     assert default_svc.urlopen_fn is None
 
     sentinel_entries = cast("Any", (object(),))
@@ -61,22 +65,22 @@ def test_default_plugin_catalog_service_defaults_and_overrides() -> None:
 def test_default_update_service_defaults_and_overrides() -> None:
     default_svc = DefaultUpdateService()
     assert isinstance(default_svc, UpdateService)
-    assert default_svc.install_verified is None
+    assert default_svc.popen_fn is None
     client = default_svc.create_client()
     assert isinstance(client, UpdateClient)
 
     fake_client = object()
 
-    def _fake_install_verified(_download: object, _safety: object) -> LaunchInstallResult:
-        return LaunchInstallResult(should_quit=False, message="stubbed")
+    def _fake_popen(*_args: object, **_kwargs: object) -> object:
+        return object()
 
     custom_svc = DefaultUpdateService(
         client_factory=lambda: cast("Any", fake_client),
-        install_verified=_fake_install_verified,
+        popen_fn=_fake_popen,
     )
     assert isinstance(custom_svc, UpdateService)
     assert custom_svc.create_client() is fake_client
-    assert custom_svc.install_verified is _fake_install_verified
+    assert custom_svc.popen_fn is _fake_popen
 
     with pytest.raises(dataclasses.FrozenInstanceError):
-        cast("Any", custom_svc).install_verified = None
+        cast("Any", custom_svc).popen_fn = None

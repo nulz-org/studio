@@ -84,7 +84,7 @@ class AgentChatDock(QFrame):
         window: DashboardMainWindow,
         agent: ChatAgent,
         *,
-        dialogs: DialogService | None = None,
+        dialogs_provider: Callable[[], DialogService] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -92,7 +92,7 @@ class AgentChatDock(QFrame):
         self.setAcceptDrops(True)
         self._main_window = window
         self.agent = agent
-        self._dialogs = dialogs
+        self._dialogs_provider = dialogs_provider
         self._theme: ThemeTokens = window.theme
         self._active_turn_widgets: list[QWidget] = []
         self._active_work_group: _WorkGroupWidget | None = None
@@ -367,11 +367,16 @@ class AgentChatDock(QFrame):
         else:
             self._main_window.toasts.push("Select a CLI engine to auto-title sessions.")
 
+    def _resolve_dialogs(self) -> DialogService:
+        provider = self._dialogs_provider
+        return provider() if provider is not None else self._main_window.services.dialogs
+
     def _export_session(self) -> None:
-        prompt_export_session(self, self._main_window, self.agent)
+        prompt_export_session(self, self._main_window, self.agent, dialogs=self._resolve_dialogs())
 
     def _import_session(self) -> None:
-        if prompt_import_session(self, self._main_window, self.agent):
+        dlgs = self._resolve_dialogs()
+        if prompt_import_session(self, self._main_window, self.agent, dialogs=dlgs):
             self.refresh_sessions_combo()
             self.reload_active_session_view()
 
@@ -416,8 +421,7 @@ class AgentChatDock(QFrame):
         return self.add_attachment(make_pasted_png_attachment(self.agent, png_bytes, label=label))
 
     def prompt_attach_file(self) -> None:
-        dialogs = self._dialogs if self._dialogs is not None else self._main_window.services.dialogs
-        chosen, _ = dialogs.open_file(self, "Attach File to AI Chat", "")
+        chosen, _ = self._resolve_dialogs().open_file(self, "Attach File to AI Chat", "")
         if chosen:
             self.attach_local_file(Path(chosen))
 

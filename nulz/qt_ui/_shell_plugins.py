@@ -385,6 +385,12 @@ class _ShellPluginsMixin:
         if callback not in self._shutdown_listeners:
             self._shutdown_listeners.append(callback)
 
+    def unregister_shutdown_listener(
+        self: DashboardMainWindow, callback: Callable[[], None]
+    ) -> None:
+        if callback in self._shutdown_listeners:
+            self._shutdown_listeners.remove(callback)
+
     def register_close_guard(self: DashboardMainWindow, guard: Callable[[], bool]) -> None:
         """Register a callback invoked on window close; return False to cancel close."""
         if guard not in self._close_guards:
