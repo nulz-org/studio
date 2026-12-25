@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from types import SimpleNamespace
 
 import pytest
 from PySide6.QtCore import QUrl
@@ -17,7 +18,7 @@ from nulz.agent.types import (
     ModelOption,
     ToolActivityRecord,
 )
-from nulz.qt_ui.agent import AgentSettingsDialog, install_agent_plugin
+from nulz.qt_ui.agent import AgentSettingsDialog, chat_feed_items, install_agent_plugin
 from nulz.qt_ui.agent.agreements_dialog import AgreementsDialog
 from nulz.qt_ui.agent.chat_dock import (
     _MessageBubble,
@@ -33,7 +34,7 @@ from nulz.qt_ui.icons import (
 )
 from nulz.qt_ui.rom import install_rom_plugin
 from nulz.qt_ui.shell import DashboardMainWindow
-from nulz.qt_ui.theme import current_ui_scale
+from nulz.qt_ui.theme import DARK_THEME, current_ui_scale, scaled_px
 from nulz.qt_ui.widgets.note import NoteWidgetCard, encode_qimage_to_note_entry
 from nulz.settings import AgentSettings
 from nulz.workspace import TabSpec, WidgetSpec, Workspace
@@ -43,6 +44,21 @@ from qt_tests._qt_mcp_helpers import create_synthetic_rom_and_pack, ensure_qt_ap
 @pytest.fixture(scope="module")
 def qt_app():
     return ensure_qt_app("pytest-qt-mcp-settings")
+
+
+@pytest.mark.parametrize(("platform", "offset"), [("win32", 1), ("darwin", 0), ("linux", 0)])
+def test_chat_bubble_vertical_padding(qt_app, monkeypatch, platform, offset):
+    monkeypatch.setattr(chat_feed_items, "sys", SimpleNamespace(platform=platform))
+    bubble = _MessageBubble("user", "ping")
+    try:
+        for text in ("ping", "First line\nSecond line"):
+            bubble.set_text(text)
+            bubble.set_theme(DARK_THEME)
+            margins = bubble._body_layout.contentsMargins()
+            assert margins.top() == scaled_px(7) - scaled_px(offset)
+            assert margins.bottom() == scaled_px(6) + scaled_px(offset)
+    finally:
+        bubble.deleteLater()
 
 
 def test_settings_persistence_provider_model_isolation_rom_autoload_and_smart_scroll(
