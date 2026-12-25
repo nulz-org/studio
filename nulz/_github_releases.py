@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import hashlib
 import http.client
 import inspect
 import json
@@ -48,7 +47,6 @@ _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _LINK_ENTRY_RE = re.compile(r"<([^>]+)>([^,]*)")
 _LINK_REL_RE = re.compile(r'(?:^|;)\s*rel\s*=\s*(?:"([^"]*)"|([^\s;]+))', re.IGNORECASE)
-_CACHE_SEG_BAD_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 
 class ReleaseTransportError(RuntimeError):
@@ -100,6 +98,7 @@ class ReleaseETagCache:
         self._lock = threading.Lock()
         self._entries: dict[str, CachedHttpEntry] = {}
         self._page_chains: dict[str, tuple[str, ...]] = {}
+        self._checksum_manifests: dict[str, dict[str, str]] = {}
 
     def get(self, url: str) -> CachedHttpEntry | None:
         with self._lock:
@@ -124,6 +123,16 @@ class ReleaseETagCache:
             else:
                 self._entries.pop(url, None)
 
+    def get_checksum_manifest(self, url: str) -> dict[str, str] | None:
+        with self._lock:
+            cached = self._checksum_manifests.get(url)
+            return dict(cached) if cached is not None else None
+
+    def put_checksum_manifest(self, url: str, mapping: Mapping[str, str]) -> None:
+        cleaned = {str(k): str(v) for k, v in mapping.items()}
+        with self._lock:
+            self._checksum_manifests[url] = cleaned
+
     def record_page_chain(self, first_url: str, following_urls: Sequence[str]) -> None:
         chain = tuple(dict.fromkeys(u for u in following_urls if u and u != first_url))
         with self._lock:
@@ -142,6 +151,7 @@ class ReleaseETagCache:
         with self._lock:
             self._entries.clear()
             self._page_chains.clear()
+            self._checksum_manifests.clear()
 
     def __len__(self) -> int:
         with self._lock:
@@ -201,27 +211,6 @@ def validate_https_url(
     if port not in (None, 443):
         raise error_cls(f"rejected non-standard HTTPS port {port} for {label}")
     return cleaned
-
-
-def safe_asset_filename(
-    name: str,
-    *,
-    error_cls: type[Exception] = ReleaseTransportError,
-) -> str:
-    cleaned = name.strip()
-    if not cleaned or "/" in cleaned or "\\" in cleaned or "\x00" in cleaned:
-        raise error_cls(f"unsafe release asset filename: {name!r}")
-    if cleaned in {".", ".."} or Path(cleaned).name != cleaned:
-        raise error_cls(f"unsafe release asset filename: {name!r}")
-    return cleaned
-
-
-def safe_cache_segment(raw: str) -> str:
-    """Build a collision-free, cross-platform filesystem-safe directory segment for a tag."""
-    text = str(raw or "").strip() or "untagged"
-    prefix = _CACHE_SEG_BAD_RE.sub("_", text).strip("._")[:48] or "tag"
-    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:8]
-    return f"{prefix}-{digest}"
 
 
 def parse_api_digest(raw: object) -> str:
@@ -737,6 +726,8 @@ from nulz._github_downloads import (  # noqa: E402
     ensure_private_dir,
     parse_sha256sums,
     resolve_expected_sha256,
+    safe_asset_filename,
+    safe_cache_segment,
     stream_response_to_handle,
     verify_file_sha256,
 )

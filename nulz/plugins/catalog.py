@@ -40,6 +40,7 @@ from nulz.plugins.catalog_apply import (
     plugin_staging_path,
     prepare_local_plugin_package,
     recover_interrupted_plugin_swaps,
+    validate_apply_preconditions,
 )
 from nulz.plugins.catalog_models import (
     CatalogEntry,
@@ -111,6 +112,7 @@ def install_from_catalog(  # noqa: PLR0913
     target_root: Path | str,
     *,
     release: PluginReleaseInfo | None = None,
+    safety_check: Callable[[], Sequence[str] | str | bool | None] | None = None,
     verify_contract: bool = False,
     urlopen_fn: Callable[..., Any] | None = None,
     opener_factory: Callable[[Callable[[str], bool]], Any] | None = None,
@@ -150,6 +152,7 @@ def install_from_catalog(  # noqa: PLR0913
         verified,
         target_root,
         overwrite=True,
+        safety_check=safety_check,
         progress_cb=progress_cb,
     )
     return tx.commit()
@@ -191,9 +194,8 @@ def _resolve_entry_for_installed(
     return None
 
 
-def _is_rolling_same_version_update(  # noqa: PLR0913
+def _resolve_rolling_remote_sha256(  # noqa: PLR0913
     release: PluginReleaseInfo,
-    meta: PluginInstallMeta,
     *,
     releases_not_modified: bool,
     timeout: float,
@@ -201,17 +203,16 @@ def _is_rolling_same_version_update(  # noqa: PLR0913
     opener_factory: Callable[[Callable[[str], bool]], Any] | None,
     cancel_event: threading.Event | None,
     etag_cache: ReleaseETagCache | None,
-) -> bool:
-    if meta.release_tag and release.tag_name and meta.release_tag != release.tag_name:
-        return True
-    if not meta.sha256:
-        return False
-    # Fast path: compare GitHub Release API asset.digest against meta.sha256 without HTTP fetch.
+) -> str:
     if release.api_sha256:
-        return not hmac.compare_digest(release.api_sha256, meta.sha256.lower())
-    # Skip fetching SHA256SUMS.txt when /releases returned 304 Not Modified.
-    if releases_not_modified or not release.checksums_url:
-        return False
+        return release.api_sha256
+    if not release.checksums_url:
+        return ""
+    if releases_not_modified:
+        if etag_cache is None:
+            return ""
+        cached_map = etag_cache.get_checksum_manifest(release.checksums_url)
+        return cached_map.get(release.asset_name, "").lower() if cached_map is not None else ""
     try:
         cs_bytes = _fetch_bytes(
             release.checksums_url,
@@ -226,12 +227,43 @@ def _is_rolling_same_version_update(  # noqa: PLR0913
             label=release.checksums_name,
         )
         cs_map = parse_sha256sums(cs_bytes.decode("utf-8-sig", errors="replace"))
-        remote_sha = cs_map.get(release.asset_name, "").lower()
     except PluginCatalogCancelledError:
         raise
     except (PluginCatalogError, OSError, urllib.error.URLError, ValueError):
-        return False
-    return bool(remote_sha and not hmac.compare_digest(remote_sha, meta.sha256.lower()))
+        return ""
+    if etag_cache is not None:
+        etag_cache.put_checksum_manifest(release.checksums_url, cs_map)
+    return cs_map.get(release.asset_name, "").lower()
+
+
+def _is_rolling_same_version_update(  # noqa: PLR0913
+    release: PluginReleaseInfo,
+    meta: PluginInstallMeta,
+    *,
+    releases_not_modified: bool,
+    timeout: float,
+    urlopen_fn: Callable[..., Any] | None,
+    opener_factory: Callable[[Callable[[str], bool]], Any] | None,
+    cancel_event: threading.Event | None,
+    etag_cache: ReleaseETagCache | None,
+) -> tuple[bool, str]:
+    if meta.release_tag and release.tag_name and meta.release_tag != release.tag_name:
+        return True, release.api_sha256
+    if not meta.sha256:
+        return False, release.api_sha256
+    remote_sha = _resolve_rolling_remote_sha256(
+        release,
+        releases_not_modified=releases_not_modified,
+        timeout=timeout,
+        urlopen_fn=urlopen_fn,
+        opener_factory=opener_factory,
+        cancel_event=cancel_event,
+        etag_cache=etag_cache,
+    )
+    return (
+        bool(remote_sha and not hmac.compare_digest(remote_sha, meta.sha256.lower())),
+        remote_sha,
+    )
 
 
 def _plugin_release_in_range(  # noqa: PLR0913
@@ -343,9 +375,10 @@ def _check_single_plugin_update(  # noqa: PLR0913
         )
         release = releases[0]
         remote_sv = parse_semver(release.version)
+        remote_sha = release.api_sha256
         is_update = remote_sv > local_sv
         if not is_update and remote_sv == local_sv and meta is not None:
-            is_update = _is_rolling_same_version_update(
+            is_update, rolling_sha = _is_rolling_same_version_update(
                 release,
                 meta,
                 releases_not_modified=not_modified,
@@ -355,6 +388,8 @@ def _check_single_plugin_update(  # noqa: PLR0913
                 cancel_event=cancel_event,
                 etag_cache=etag_cache,
             )
+            if rolling_sha:
+                remote_sha = rolling_sha
         status: UpdateStatus = "update_available" if is_update else "up_to_date"
         between: tuple[PluginReleaseInfo, ...] = ()
         changelog_md = ""
@@ -378,6 +413,7 @@ def _check_single_plugin_update(  # noqa: PLR0913
                 release.version,
                 release.tag_name,
                 skipped_releases,
+                sha256=remote_sha,
             )
         return PluginUpdateInfo(
             plugin_id=pid,
@@ -388,6 +424,7 @@ def _check_single_plugin_update(  # noqa: PLR0913
             github_repo=entry.github_repo,
             installed_tag=installed_tag,
             installed_sha256=installed_sha,
+            remote_sha256=remote_sha,
             releases_between=between,
             changelog_markdown=changelog_md,
             skipped=skipped,
@@ -406,6 +443,28 @@ def _check_single_plugin_update(  # noqa: PLR0913
             installed_sha256=installed_sha,
             display_name=display_name,
         )
+
+
+def has_installed_external_plugins(plugins_root: Path | str | None) -> bool:
+    """Return True when ``plugins_root`` contains at least one candidate external plugin."""
+    if plugins_root is None:
+        return False
+    root = Path(plugins_root)
+    if not root.is_dir():
+        return False
+    try:
+        for item in root.iterdir():
+            if item.name.startswith((".", "_")) or item.is_symlink():
+                continue
+            if item.is_dir() and (
+                (item / "plugin.toml").is_file() or (item / INSTALL_META_FILENAME).is_file()
+            ):
+                return True
+            if item.is_file() and item.suffix.lower() == ".zip":
+                return True
+    except OSError:
+        return False
+    return False
 
 
 def check_plugin_updates(  # noqa: PLR0913
@@ -535,6 +594,7 @@ def update_installed_plugin(  # noqa: PLR0913
         entry,
         root,
         release=release,
+        safety_check=safety_check,
         verify_contract=verify_contract,
         urlopen_fn=urlopen_fn,
         opener_factory=opener_factory,
@@ -593,6 +653,7 @@ __all__ = [
     "default_catalog_cache_path",
     "download_and_verify_plugin",
     "fetch_remote_catalog",
+    "has_installed_external_plugins",
     "install_from_catalog",
     "is_plugin_release_skipped",
     "load_bundled_catalog",
@@ -611,6 +672,7 @@ __all__ = [
     "resolve_plugin_releases",
     "save_catalog_cache",
     "update_installed_plugin",
+    "validate_apply_preconditions",
     "verify_file_sha256",
     "write_install_meta",
 ]

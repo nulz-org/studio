@@ -645,3 +645,239 @@ def test_two_phase_apply_toctou_rollback_and_startup_backup_recovery(tmp_path: P
     assert recovered == ["acme.tx"]
     assert (plugins_dir / "acme.tx" / "plugin.toml").is_file()
     assert not backup_orphan.exists()
+
+
+def test_rolling_update_without_api_digest_survives_304_and_digest_skip_key(
+    tmp_path: Path,
+) -> None:
+    plugins_dir = tmp_path / "plugins"
+    staging_root = tmp_path / "staging"
+    entry = catalog_models.CatalogEntry(
+        plugin_id="acme.fix",
+        name="Acme Fix",
+        github_repo="acme-org/acme-fix",
+        asset_prefix="acme-fix-",
+    )
+    api_url = "https://api.github.com/repos/acme-org/acme-fix/releases?per_page=30"
+
+    # Install initial v1.0.0 build #1 under fixed tag "v1.0.0".
+    zip_b1 = _make_plugin_zip(plugin_id="acme.fix", name="Acme Fix", version="1.0.0", marker="b1")
+    rel_b1, urls = _make_release(
+        repo=entry.github_repo,
+        tag="v1.0.0",
+        asset_name="acme-fix-1.0.0.zip",
+        asset_bytes=zip_b1,
+        include_api_digest=False,
+    )
+    urls[api_url] = json.dumps([rel_b1]).encode()
+    plugin_catalog.install_from_catalog(
+        entry,
+        plugins_dir,
+        urlopen_fn=lambda req, timeout=0.0: _StubResponse(urls[str(req.full_url)]),
+        staging_root=staging_root,
+    )
+
+    # Publish rolling build #2 on the SAME tag without asset.digest and without SHA256SUMS ETag.
+    zip_b2 = _make_plugin_zip(plugin_id="acme.fix", name="Acme Fix", version="1.0.0", marker="b2")
+    sha_b2 = hashlib.sha256(zip_b2).hexdigest()
+    rel_b2, urls_b2 = _make_release(
+        repo=entry.github_repo,
+        tag="v1.0.0",
+        asset_name="acme-fix-1.0.0.zip",
+        asset_bytes=zip_b2,
+        include_api_digest=False,
+    )
+    cur_etag = '"rel-b2"'
+    cur_body = json.dumps([rel_b2]).encode()
+    cur_routes: dict[str, bytes] = dict(urls_b2)
+    requests_log: list[str] = []
+
+    def _router(req: Any, timeout: float = 0.0) -> Any:
+        del timeout
+        url = str(req.full_url)
+        requests_log.append(url)
+        if url == api_url:
+            if req.get_header("If-none-match") == cur_etag:
+                raise urllib.error.HTTPError(url, 304, "Not Modified", Message(), None)
+            return _StubResponse(cur_body, headers={"ETag": cur_etag}, url=url)
+        return _StubResponse(cur_routes[url], url=url)
+
+    cache = gh_rel.ReleaseETagCache()
+    # First check (HTTP 200): fetches SHA256SUMS.txt and detects rolling update + caches manifest.
+    infos1 = plugin_catalog.check_plugin_updates(
+        plugins_dir, (entry,), urlopen_fn=_router, etag_cache=cache
+    )
+    assert len(infos1) == 1
+    assert infos1[0].status == "update_available"
+    assert infos1[0].effective_remote_sha256 == sha_b2
+    assert infos1[0].skip_key == f"1.0.0@v1.0.0#{sha_b2[:12]}"
+    assert any("SHA256SUMS" in u for u in requests_log)
+
+    # Second check (HTTP 304): zero SHA256SUMS requests, rolling update stays update_available!
+    requests_log.clear()
+    infos2 = plugin_catalog.check_plugin_updates(
+        plugins_dir,
+        (entry,),
+        urlopen_fn=_router,
+        etag_cache=cache,
+        skipped_releases={"acme.fix": infos1[0].skip_key},
+    )
+    assert len(infos2) == 1
+    assert infos2[0].status == "update_available"
+    assert infos2[0].skipped is True
+    assert not any("SHA256SUMS" in u for u in requests_log)
+
+    # Publish rolling build #3 on the SAME tag with a new SHA-256: old digest-scoped skip does NOT
+    # suppress the new build!
+    zip_b3 = _make_plugin_zip(plugin_id="acme.fix", name="Acme Fix", version="1.0.0", marker="b3")
+    sha_b3 = hashlib.sha256(zip_b3).hexdigest()
+    rel_b3, urls_b3 = _make_release(
+        repo=entry.github_repo,
+        tag="v1.0.0",
+        asset_name="acme-fix-1.0.0.zip",
+        asset_bytes=zip_b3,
+        include_api_digest=False,
+    )
+    cur_etag = '"rel-b3"'
+    cur_body = json.dumps([rel_b3]).encode()
+    cur_routes = dict(urls_b3)
+    infos3 = plugin_catalog.check_plugin_updates(
+        plugins_dir,
+        (entry,),
+        urlopen_fn=_router,
+        etag_cache=cache,
+        skipped_releases={"acme.fix": infos1[0].skip_key},
+    )
+    assert len(infos3) == 1
+    assert infos3[0].status == "update_available"
+    assert infos3[0].effective_remote_sha256 == sha_b3
+    assert infos3[0].skipped is False
+
+    # Legacy tokens without #sha remain backward compatible.
+    assert catalog_models.is_plugin_release_skipped(
+        "acme.fix", "1.0.0", "v1.0.0", {"acme.fix": "1.0.0@v1.0.0"}, sha256=sha_b3
+    )
+    assert catalog_models.is_plugin_release_skipped(
+        "acme.fix", "1.0.0", "v1.0.0", {"acme.fix": "v1.0.0"}, sha256=sha_b3
+    )
+    assert catalog_models.is_plugin_release_skipped(
+        "acme.fix", "1.0.0", "", {"acme.fix": "1.0.0"}, sha256=sha_b3
+    )
+    cache.clear()
+    assert infos1[0].release is not None
+    assert cache.get_checksum_manifest(infos1[0].release.checksums_url) is None
+
+
+def test_zip_plugin_swap_backup_preserves_zip_suffix_and_recovers(tmp_path: Path) -> None:
+    plugins_dir = tmp_path / "plugins"
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+
+    z1_path = src_dir / "acme.zipper-v1.zip"
+    z1_path.write_bytes(
+        _make_plugin_zip(plugin_id="acme.zipper", name="Acme Zipper", version="1.0.0", marker="v1")
+    )
+    z2_path = src_dir / "acme.zipper-v2.zip"
+    z2_path.write_bytes(
+        _make_plugin_zip(plugin_id="acme.zipper", name="Acme Zipper", version="2.0.0", marker="v2")
+    )
+
+    pkg1 = catalog_apply.prepare_local_plugin_package(z1_path)
+    tx1 = catalog_apply.apply_verified_plugin(pkg1, plugins_dir, overwrite=True)
+    tx1.commit()
+    assert (plugins_dir / "acme.zipper.zip").is_file()
+
+    # Overwriting .zip plugin retains backup with .zip extension.
+    pkg2 = catalog_apply.prepare_local_plugin_package(z2_path)
+    tx2 = catalog_apply.apply_verified_plugin(pkg2, plugins_dir, overwrite=True)
+    assert tx2.backup_path is not None
+    assert tx2.backup_path.suffix == ".zip"
+    # Simulate crash after moving backup and deleting target before swap completed.
+    (plugins_dir / "acme.zipper.zip").unlink()
+    recovered = recover_interrupted_plugin_swaps(plugins_dir)
+    assert recovered == ["acme.zipper"]
+    assert (plugins_dir / "acme.zipper.zip").is_file()
+    assert not tx2.backup_path.exists()
+
+    # Legacy extensionless backup of a zip plugin is also recovered via zipfile.is_zipfile().
+    legacy_backup = plugins_dir / ".plugin_backup_acme.zipper_legacy_no_ext"
+    (plugins_dir / "acme.zipper.zip").rename(legacy_backup)
+    recovered_legacy = recover_interrupted_plugin_swaps(plugins_dir)
+    assert recovered_legacy == ["acme.zipper"]
+    assert (plugins_dir / "acme.zipper.zip").is_file()
+    assert not legacy_backup.exists()
+
+
+def test_has_installed_external_plugins_detects_dirs_and_zips(tmp_path: Path) -> None:
+    assert not plugin_catalog.has_installed_external_plugins(None)
+    assert not plugin_catalog.has_installed_external_plugins(tmp_path / "missing")
+
+    plugins_dir = tmp_path / "plugins"
+    plugins_dir.mkdir()
+    (plugins_dir / "empty_folder").mkdir()
+    (plugins_dir / ".hidden.zip").write_bytes(b"zip")
+    (plugins_dir / "_ignored.zip").write_bytes(b"zip")
+    (plugins_dir / "notes.txt").write_text("hi", encoding="utf-8")
+    assert not plugin_catalog.has_installed_external_plugins(plugins_dir)
+
+    # Regular .zip plugin counts as an installed external plugin.
+    zip_plugin = plugins_dir / "acme.zip.zip"
+    zip_plugin.write_bytes(_make_plugin_zip(plugin_id="acme.zip", version="1.0.0"))
+    assert plugin_catalog.has_installed_external_plugins(plugins_dir)
+    zip_plugin.unlink()
+    assert not plugin_catalog.has_installed_external_plugins(plugins_dir)
+
+    # Directory plugin with plugin.toml counts too.
+    dir_plugin = plugins_dir / "acme.dir"
+    dir_plugin.mkdir()
+    (dir_plugin / "plugin.toml").write_text('[plugin]\nid = "acme.dir"\n', encoding="utf-8")
+    assert plugin_catalog.has_installed_external_plugins(plugins_dir)
+
+
+def test_update_installed_plugin_rechecks_safety_before_swap(tmp_path: Path) -> None:
+    plugins_dir = tmp_path / "plugins"
+    staging_root = tmp_path / "staging"
+    entry = catalog_models.CatalogEntry(
+        plugin_id="acme.safe",
+        name="Acme Safe",
+        github_repo="acme-org/acme-safe",
+        asset_prefix="acme-safe-",
+    )
+    api_url = "https://api.github.com/repos/acme-org/acme-safe/releases?per_page=30"
+
+    z1 = _make_plugin_zip(plugin_id="acme.safe", name="Acme Safe", version="1.0.0", marker="v1")
+    rel1, u1 = _make_release(
+        repo=entry.github_repo, tag="v1.0.0", asset_name="acme-safe-1.0.0.zip", asset_bytes=z1
+    )
+    u1[api_url] = json.dumps([rel1]).encode()
+    plugin_catalog.install_from_catalog(
+        entry,
+        plugins_dir,
+        urlopen_fn=lambda req, timeout=0.0: _StubResponse(u1[str(req.full_url)]),
+        staging_root=staging_root,
+    )
+
+    z2 = _make_plugin_zip(plugin_id="acme.safe", name="Acme Safe", version="2.0.0", marker="v2")
+    rel2, u2 = _make_release(
+        repo=entry.github_repo, tag="v2.0.0", asset_name="acme-safe-2.0.0.zip", asset_bytes=z2
+    )
+    u2[api_url] = json.dumps([rel2]).encode()
+
+    calls = {"n": 0}
+
+    def _safety_becomes_active() -> tuple[str, ...]:
+        calls["n"] += 1
+        return () if calls["n"] == 1 else ("Live CAN session active",)
+
+    with pytest.raises(catalog_net.PluginCatalogError, match="Live CAN session active"):
+        plugin_catalog.update_installed_plugin(
+            "acme.safe",
+            plugins_dir,
+            (entry,),
+            safety_check=_safety_becomes_active,
+            urlopen_fn=lambda req, timeout=0.0: _StubResponse(u2[str(req.full_url)]),
+            staging_root=staging_root,
+        )
+    assert calls["n"] >= 2
+    meta = catalog_models.read_install_meta(plugins_dir / "acme.safe")
+    assert meta is not None and meta.version == "1.0.0"

@@ -629,12 +629,16 @@ def _perform_atomic_swap(
     try:
         staged_item = None if in_place else _stage_verified_payload(verified, tmp_stage)
         if alt_path.exists() or alt_path.is_symlink():
-            alt_name = f".plugin_alt_backup_{verified.plugin_id}_{tmp_stage.name}"
+            alt_suffix = ".zip" if alt_path.suffix.lower() == ".zip" else ""
+            alt_name = f".plugin_alt_backup_{verified.plugin_id}_{tmp_stage.name}{alt_suffix}"
             alt_backup_path = dest_root / alt_name
             alt_path.rename(alt_backup_path)
         if not in_place:
             if dest_path.exists() or dest_path.is_symlink():
-                backup_path = dest_root / f".plugin_backup_{verified.plugin_id}_{tmp_stage.name}"
+                dest_suffix = ".zip" if dest_path.suffix.lower() == ".zip" else ""
+                backup_path = (
+                    dest_root / f".plugin_backup_{verified.plugin_id}_{tmp_stage.name}{dest_suffix}"
+                )
                 dest_path.rename(backup_path)
             if staged_item is None:
                 raise PluginCatalogError("internal staging error: missing staged plugin")  # noqa: TRY301
@@ -656,6 +660,22 @@ def _perform_atomic_swap(
     return backup_path, alt_backup_path
 
 
+def validate_apply_preconditions(
+    verified: VerifiedPluginPackage,
+    target_root: Path | str,
+    *,
+    overwrite: bool = True,
+    safety_check: Callable[[], Sequence[str] | str | bool | None] | None = None,
+) -> tuple[Path, Path, Path, bool]:
+    """Validate safety blockers, TOCTOU SHA-256, and target paths without mutating disk."""
+    _enforce_safety_check(verified.plugin_id, safety_check)
+    if verified.sha256:
+        verify_file_sha256(verified.package_path, verified.sha256)
+    dest_root = Path(target_root).resolve()
+    dest_path, alt_path, in_place = _resolve_apply_paths(verified, dest_root, overwrite=overwrite)
+    return dest_root, dest_path, alt_path, in_place
+
+
 def apply_verified_plugin(
     verified: VerifiedPluginPackage,
     target_root: Path | str,
@@ -665,13 +685,13 @@ def apply_verified_plugin(
     progress_cb: Callable[[str, int, int], None] | None = None,
 ) -> PluginApplyTransaction:
     """Phase B: re-verify SHA-256 and swap atomically while retaining backup for rollback."""
-    _enforce_safety_check(verified.plugin_id, safety_check)
-    if verified.sha256:
-        verify_file_sha256(verified.package_path, verified.sha256)
-
-    dest_root = Path(target_root).resolve()
+    dest_root, dest_path, alt_path, in_place = validate_apply_preconditions(
+        verified,
+        target_root,
+        overwrite=overwrite,
+        safety_check=safety_check,
+    )
     dest_root.mkdir(parents=True, exist_ok=True)
-    dest_path, alt_path, in_place = _resolve_apply_paths(verified, dest_root, overwrite=overwrite)
     upgraded, previous_version = _detect_previous_version(
         dest_root / verified.plugin_id,
         dest_root / f"{verified.plugin_id}.zip",
@@ -719,4 +739,5 @@ __all__ = [
     "plugin_staging_path",
     "prepare_local_plugin_package",
     "recover_interrupted_plugin_swaps",
+    "validate_apply_preconditions",
 ]

@@ -185,13 +185,15 @@ class PluginInstallMeta:
         )
 
 
-def plugin_skip_key(version: str, release_tag: str = "") -> str:
-    """Build the canonical per-plugin skip identifier including rolling release tags."""
+def plugin_skip_key(version: str, release_tag: str = "", sha256: str = "") -> str:
+    """Build the canonical per-plugin skip identifier including rolling tags and digests."""
     ver = str(version or "").strip()
     tag = str(release_tag or "").strip()
-    if ver and tag:
-        return f"{ver}@{tag}"
-    return tag or ver
+    sha = str(sha256 or "").strip().lower()
+    base = f"{ver}@{tag}" if (ver and tag) else (tag or ver)
+    if base and sha:
+        return f"{base}#{sha[:12]}"
+    return base
 
 
 def is_plugin_release_skipped(
@@ -199,23 +201,29 @@ def is_plugin_release_skipped(
     version: str,
     release_tag: str = "",
     skipped_releases: Mapping[str, str] | None = None,
+    *,
+    sha256: str = "",
 ) -> bool:
-    """Return True when ``(plugin_id, version, release_tag)`` matches the user's skipped token."""
+    """Return True when ``(plugin_id, version, release_tag, sha256)`` matches a skipped token."""
     if skipped_releases is None or not skipped_releases:
         return False
-    norm_pid = str(plugin_id or "").strip().lower()
-    raw_token = skipped_releases.get(norm_pid)
-    if not isinstance(raw_token, str):
-        return False
-    token = raw_token.strip()
+    raw_token = skipped_releases.get(str(plugin_id or "").strip().lower())
+    token = raw_token.strip() if isinstance(raw_token, str) else ""
     if not token:
         return False
-    composite = plugin_skip_key(version, release_tag)
-    if composite and token == composite:
-        return True
-    if release_tag and token == release_tag.strip():
-        return True
-    return bool(not release_tag and version and versions_equal(version, token))
+    norm_tag = str(release_tag or "").strip()
+    if "#" in token:
+        norm_sha = str(sha256 or "").strip().lower()
+        if not norm_sha:
+            return False
+        composite = plugin_skip_key(version, norm_tag, norm_sha)
+        return token == composite or bool(norm_tag and token == f"{norm_tag}#{norm_sha[:12]}")
+    base = plugin_skip_key(version, norm_tag)
+    return (
+        bool(base and token == base)
+        or bool(norm_tag and token == norm_tag)
+        or bool(not norm_tag and version and versions_equal(version, token))
+    )
 
 
 @dataclass(frozen=True)
@@ -253,7 +261,7 @@ class PluginReleaseInfo:
 
     @property
     def skip_key(self) -> str:
-        return plugin_skip_key(self.version, self.tag_name)
+        return plugin_skip_key(self.version, self.tag_name, self.api_sha256)
 
     def release_identity(self, *, sha256: str = "") -> PluginReleaseIdentity:
         return PluginReleaseIdentity(
@@ -277,15 +285,24 @@ class PluginUpdateInfo:
     error: str = ""
     installed_tag: str = ""
     installed_sha256: str = ""
+    remote_sha256: str = ""
     releases_between: tuple[PluginReleaseInfo, ...] = ()
     changelog_markdown: str = ""
     skipped: bool = False
     display_name: str = ""
 
     @property
+    def effective_remote_sha256(self) -> str:
+        if self.remote_sha256:
+            return self.remote_sha256.strip().lower()
+        if self.release is not None and self.release.api_sha256:
+            return self.release.api_sha256
+        return ""
+
+    @property
     def skip_key(self) -> str:
         tag = self.release.tag_name if self.release is not None else ""
-        return plugin_skip_key(self.latest_version, tag)
+        return plugin_skip_key(self.latest_version, tag, self.effective_remote_sha256)
 
     @property
     def should_notify(self) -> bool:
