@@ -6,21 +6,23 @@ import ast
 import builtins
 import importlib
 import importlib.util
-import sys
+import os
+import stat
 import threading
 import zipfile
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from nulz_studio_sdk.host_loader import _MAX_ZIP_TOTAL_BYTES, _parse_entrypoint
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
-    from pathlib import Path
     from types import ModuleType
 
 _QT_ROOT_MODULES: frozenset[str] = frozenset({"PySide6", "PySide6QtAds", "shiboken6"})
+_ZIP_READ_CHUNK_BYTES = 64 * 1024
 
 
 def is_qt_module(module_name: str) -> bool:
@@ -46,11 +48,36 @@ def is_forbidden_nulz_module(
     return module_name == "nulz" or module_name.startswith("nulz.")
 
 
-def find_new_qt_modules(pre_modules: set[str]) -> tuple[str, ...]:
-    """Return sorted Qt toolkit module names newly loaded into ``sys.modules``."""
-    return tuple(
-        sorted(name for name in sys.modules if name not in pre_modules and is_qt_module(name))
-    )
+def path_is_under_roots(raw_path: object, roots: tuple[Path, ...]) -> bool:
+    """Return True if ``raw_path`` is a filesystem path located under any root in ``roots``."""
+    if not isinstance(raw_path, (str, os.PathLike)):
+        return False
+    try:
+        candidate = Path(os.fspath(raw_path))
+    except (TypeError, ValueError):
+        return False
+    return any(candidate.is_relative_to(root) for root in roots)
+
+
+def module_belongs_to_roots(mod: object, roots: tuple[Path, ...]) -> bool:
+    """Return True if ``mod`` was loaded from a file, package path, or spec inside ``roots``."""
+    if path_is_under_roots(getattr(mod, "__file__", None), roots):
+        return True
+    mod_path = getattr(mod, "__path__", None)
+    if mod_path is not None:
+        with suppress(TypeError):
+            if any(path_is_under_roots(entry, roots) for entry in mod_path):
+                return True
+    spec = getattr(mod, "__spec__", None)
+    if spec is not None:
+        if path_is_under_roots(getattr(spec, "origin", None), roots):
+            return True
+        locs = getattr(spec, "submodule_search_locations", None)
+        if locs is not None:
+            with suppress(TypeError):
+                if any(path_is_under_roots(entry, roots) for entry in locs):
+                    return True
+    return False
 
 
 @dataclass
@@ -101,37 +128,41 @@ def _record_import_call(
                 rec.record_target(f"{name}.{item}")
 
 
-def _traced_builtin_import(
-    name: str,
-    globals: Mapping[str, object] | None = None,  # noqa: A002
-    locals: Mapping[str, object] | None = None,  # noqa: A002
-    fromlist: Sequence[str] | None = (),
-    level: int = 0,
-) -> ModuleType:
-    rec = _AUDIT_TLS.record
-    if rec is not None:
-        _record_import_call(rec, name, fromlist, level)
-    orig = _AUDIT_STATE.orig_import
-    if orig is None:
-        raise RuntimeError("import audit hook is not active")
-    return orig(name, globals, locals, fromlist, level)
+def _make_traced_builtin_import(
+    orig_import: Callable[..., ModuleType],
+) -> Callable[..., ModuleType]:
+    def _traced_builtin_import(
+        name: str,
+        globals: Mapping[str, object] | None = None,  # noqa: A002
+        locals: Mapping[str, object] | None = None,  # noqa: A002
+        fromlist: Sequence[str] | None = (),
+        level: int = 0,
+    ) -> ModuleType:
+        rec = _AUDIT_TLS.record
+        if rec is not None:
+            _record_import_call(rec, name, fromlist, level)
+        return orig_import(name, globals, locals, fromlist, level)
+
+    return _traced_builtin_import
 
 
-def _traced_import_module(name: str, package: str | None = None) -> ModuleType:
-    rec = _AUDIT_TLS.record
-    if rec is not None and name:
-        resolved = name
-        if name.startswith(".") and package is not None and package:
-            try:
-                resolved = importlib.util.resolve_name(name, package)
-            except (ImportError, ValueError):
-                resolved = name
-        if not resolved.startswith("."):
-            rec.record_target(resolved)
-    orig = _AUDIT_STATE.orig_import_module
-    if orig is None:
-        raise RuntimeError("import audit hook is not active")
-    return orig(name, package)
+def _make_traced_import_module(
+    orig_import_module: Callable[[str, str | None], ModuleType],
+) -> Callable[[str, str | None], ModuleType]:
+    def _traced_import_module(name: str, package: str | None = None) -> ModuleType:
+        rec = _AUDIT_TLS.record
+        if rec is not None and name:
+            resolved = name
+            if name.startswith(".") and package is not None and package:
+                try:
+                    resolved = importlib.util.resolve_name(name, package)
+                except (ImportError, ValueError):
+                    resolved = name
+            if not resolved.startswith("."):
+                rec.record_target(resolved)
+        return orig_import_module(name, package)
+
+    return _traced_import_module
 
 
 @contextmanager
@@ -145,10 +176,12 @@ def audit_core_imports(*, check_nulz: bool) -> Generator[CoreImportAuditResult, 
     prev_record = _AUDIT_TLS.record
     with _AUDIT_LOCK:
         if _AUDIT_STATE.count == 0:
-            _AUDIT_STATE.orig_import = builtins.__import__
-            _AUDIT_STATE.orig_import_module = importlib.import_module
-            builtins.__dict__["__import__"] = _traced_builtin_import
-            importlib.__dict__["import_module"] = _traced_import_module
+            orig_import = builtins.__import__
+            orig_import_module = importlib.import_module
+            _AUDIT_STATE.orig_import = orig_import
+            _AUDIT_STATE.orig_import_module = orig_import_module
+            builtins.__dict__["__import__"] = _make_traced_builtin_import(orig_import)
+            importlib.__dict__["import_module"] = _make_traced_import_module(orig_import_module)
         _AUDIT_STATE.count += 1
     _AUDIT_TLS.record = result
     try:
@@ -255,20 +288,46 @@ def _entrypoint_rel_paths(src: Path, entrypoint: str | None) -> set[str]:
     return paths
 
 
+def _read_zip_member_bounded(
+    archive: zipfile.ZipFile,
+    info: zipfile.ZipInfo,
+    remaining_budget: int,
+) -> bytes:
+    if info.file_size > remaining_budget:
+        raise ValueError(
+            "plugin archive Python sources exceed maximum uncompressed size "
+            f"({_MAX_ZIP_TOTAL_BYTES} bytes)"
+        )
+    chunks: list[bytes] = []
+    read_bytes = 0
+    with archive.open(info, "r") as fh:
+        while True:
+            step = min(_ZIP_READ_CHUNK_BYTES, remaining_budget + 1 - read_bytes)
+            chunk = fh.read(step)
+            if not chunk:
+                break
+            read_bytes += len(chunk)
+            if read_bytes > remaining_budget:
+                raise ValueError(
+                    "plugin archive Python sources exceed maximum uncompressed size "
+                    f"({_MAX_ZIP_TOTAL_BYTES} bytes)"
+                )
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
 def _iter_zip_python_sources(src: Path) -> Iterator[tuple[str, bytes]]:
     total_read = 0
     with zipfile.ZipFile(src, "r") as archive:
         for info in sorted(archive.infolist(), key=lambda i: i.filename):
-            if info.is_dir():
+            if info.is_dir() or stat.S_ISDIR(info.external_attr >> 16):
                 continue
             rel = info.filename.replace("\\", "/").lstrip("./")
             parts = [p for p in rel.split("/") if p]
             if not parts or "__pycache__" in parts or not rel.lower().endswith(".py"):
                 continue
-            raw = archive.read(info)
+            raw = _read_zip_member_bounded(archive, info, _MAX_ZIP_TOTAL_BYTES - total_read)
             total_read += len(raw)
-            if total_read > _MAX_ZIP_TOTAL_BYTES:
-                break
             yield "/".join(parts), raw
 
 
@@ -330,10 +389,11 @@ def scan_plugin_path_imports(
 __all__ = [
     "CoreImportAuditResult",
     "audit_core_imports",
-    "find_new_qt_modules",
     "find_nulz_imports",
     "find_top_level_qt_imports",
     "is_forbidden_nulz_module",
     "is_qt_module",
+    "module_belongs_to_roots",
+    "path_is_under_roots",
     "scan_plugin_path_imports",
 ]
