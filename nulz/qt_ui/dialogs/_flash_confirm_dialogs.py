@@ -556,13 +556,21 @@ def _compute_diff_write_mode_options(
     caps: object,
 ) -> tuple[list[tuple[str, str]], str]:
     block_size = int(getattr(caps, "block_size", 0) or 0)
+    erase_blocks = tuple(getattr(caps, "erase_blocks", ()) or ())
+    prot_prefix = max(0, int(getattr(caps, "protected_prefix_bytes", 0) or 0))
     cal_range_raw = getattr(caps, "cal_region_range", None)
     cal_range = (
         (int(cal_range_raw[0]), int(cal_range_raw[1]))
         if isinstance(cal_range_raw, (tuple, list)) and len(cal_range_raw) == 2
         else None
     )
-    cmp = compare_rom_images(ref, payload, block_size=block_size or 0x1000)
+    cmp = compare_rom_images(
+        ref,
+        payload,
+        block_size=block_size or 0x1000,
+        erase_blocks=erase_blocks,
+        ignore_prefix_bytes=prot_prefix,
+    )
     if cal_range is not None and cal_range[1] > cal_range[0]:
         cal_start, cal_end = cal_range
         cal_str = f"0x{cal_start:X}..0x{cal_end - 1:X}"
@@ -571,8 +579,13 @@ def _compute_diff_write_mode_options(
                 [(full_label, "full"), (f"Calibrations only ({cal_str})", "block_ref")],
                 "Image is byte-identical to baseline ROM.",
             )
-        outside_cal = any(
-            r.offset < cal_start or (r.offset + r.length) > cal_end for r in cmp.diff_regions
+        outside_cal = (
+            len(ref) != len(payload)
+            or (
+                cal_start > prot_prefix
+                and ref[prot_prefix:cal_start] != payload[prot_prefix:cal_start]
+            )
+            or ref[max(prot_prefix, cal_end) :] != payload[max(prot_prefix, cal_end) :]
         )
         if not outside_cal and not dlg._last_rom_id_warning:  # noqa: SLF001
             return (

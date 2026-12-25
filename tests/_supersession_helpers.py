@@ -206,8 +206,18 @@ class _SupersessionSimProvider(SimulatedFlashProvider):
         self, connection, image, blocks, *, confirmed=False, on_progress=None
     ) -> FlashResult:
         self.write_blocks_direct_calls += 1
+        prot = max(0, min(self._protected_prefix_bytes, len(self._memory)))
+        block_list = list(blocks)
+        if prot > 0:
+            protected = [b for b in block_list if (b + 1) * self.block_size <= prot]
+            if protected:
+                return FlashResult(
+                    ok=False,
+                    detail=f"block write rejected: blocks {protected} overlap protected prefix.",
+                    ecu_modified=False,
+                )
         return self._write_protected_blocks(
-            connection, image, blocks, confirmed=confirmed, on_progress=on_progress
+            connection, image, block_list, confirmed=confirmed, on_progress=on_progress
         )
 
     def write_rom(

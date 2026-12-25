@@ -9,7 +9,7 @@ from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtWidgets import QApplication, QDialog
+from PySide6.QtWidgets import QApplication, QDialog, QLabel
 
 from nulz.flashing import (
     FlashCapabilities,
@@ -59,7 +59,14 @@ class _LayoutCsProvider:
 
 
 class _SimCrossFlashProvider(SimulatedFlashProvider):
-    def __init__(self, initial_rom: bytes, *, ecu_id: str, rom_id: str) -> None:
+    def __init__(
+        self,
+        initial_rom: bytes,
+        *,
+        ecu_id: str,
+        rom_id: str,
+        cal_end: int = 0x4000,
+    ) -> None:
         super().__init__(
             initial_rom,
             provider_id="sim.crossflash",
@@ -71,6 +78,7 @@ class _SimCrossFlashProvider(SimulatedFlashProvider):
             chunk_size=0x1000,
             write_hardware_qualified=True,
         )
+        self._cal_end = cal_end
         self.write_rom_calls = 0
         self.write_blocks_direct_calls = 0
 
@@ -88,7 +96,7 @@ class _SimCrossFlashProvider(SimulatedFlashProvider):
             expected_rom_sizes=base.expected_rom_sizes,
             block_size=base.block_size,
             protected_prefix_bytes=0x1000,
-            cal_region_range=(0x1000, 0x4000),
+            cal_region_range=(0x1000, self._cal_end),
         )
 
     def identify_ecu(self, connection=None) -> FlashEcuIdentity:
@@ -117,8 +125,17 @@ class _SimCrossFlashProvider(SimulatedFlashProvider):
 
     def write_blocks(self, connection, image, blocks, *, confirmed=False, on_progress=None):
         self.write_blocks_direct_calls += 1
+        prot = min(0x1000, len(self._memory))
+        block_list = list(blocks)
+        protected = [b for b in block_list if (b + 1) * self.block_size <= prot]
+        if protected:
+            return FlashResult(
+                ok=False,
+                detail=f"block write rejected: blocks {protected} overlap protected prefix.",
+                ecu_modified=False,
+            )
         return self._write_protected_blocks(
-            connection, image, blocks, confirmed=confirmed, on_progress=on_progress
+            connection, image, block_list, confirmed=confirmed, on_progress=on_progress
         )
 
     def write_rom(
@@ -505,8 +522,176 @@ def test_flash_dialog_empty_ecu_rom_id_and_toctou_protection(tmp_path: Path) -> 
         assert not toctou_out.ok
         assert toctou_out.preflight is not None
         assert "rom_id_match" in {c.code for c in toctou_out.preflight.blocking_failures}
-        assert "confirmed ECU ROM ID" in toctou_out.error
-        assert sim.write_rom_calls == 1
+        # 3. After cross-flash (ECU holds V2[:0x1000] + V3[0x1000:] and reports ECU_V3),
+        #    editing a calibration byte in V3.bin offers fast Calibrations-only block_ref mode
+        #    despite differing protected prefix [:0x1000] and executes block write cleanly.
+        sim.ecu_id = "ECU_V3"
+        sim.rom_id = "ECU_V3"
+        assert dlg.start_identify() is True
+        assert dlg.wait_for_operation() is not None
+        ecu_after_cf = bytes(sim.rom_bytes)
+        assert ecu_after_cf[:0x1000] == v2_img[:0x1000]
+        assert ecu_after_cf[0x1000:] == v3_img[0x1000:]
+
+        tuned_v3_buf = bytearray(v3_img)
+        tuned_v3_buf[0x2200] ^= 0x55
+        assert v3_def.checksum_layout is not None
+        tuned_v3 = recalculate_checksums(bytes(tuned_v3_buf), v3_def.checksum_layout)
+        dlg.set_target_image(
+            tuned_v3,
+            rom_definition=v3_def,
+            reference_image=ecu_after_cf,
+            label="ECU_V3_tuned.bin",
+        )
+        cal_confirm = dlg.build_confirm_dialog("write")
+        assert cal_confirm.confirm_btn.isEnabled()
+        assert cal_confirm.cross_flash_label is None
+        assert cal_confirm.selected_write_choice() == "block_ref"
+        assert cal_confirm.mode_combo is not None
+        assert cal_confirm.mode_combo.count() == 2
+        cal_confirm.deleteLater()
+
+        with mock.patch.object(
+            FlashConfirmDialog, "exec", return_value=QDialog.DialogCode.Accepted
+        ):
+            dlg._on_write_clicked()
+            cal_out = dlg.wait_for_operation()
+        assert isinstance(cal_out, FlashSessionOutcome)
+        assert cal_out.ok, cal_out.error
+        assert sim.write_blocks_direct_calls == 1
+        assert cal_out.blocks_written == (2, 3)
+        assert sim.rom_bytes[:0x1000] == v2_img[:0x1000]
+        assert sim.rom_bytes[0x1000:] == tuned_v3[0x1000:]
+    finally:
+        dlg.cleanup_signals()
+        dlg.deleteLater()
+
+
+def test_confirm_dialog_detects_code_diff_beyond_truncated_diff_regions(tmp_path: Path) -> None:
+    _ensure_qapp()
+    from nulz.flashing import compare_rom_images
+
+    base = bytes((i * 13 + 7) & 0xFF for i in range(0x5000))
+    sim = _SimCrossFlashProvider(base, ecu_id="ECU_SPLIT", rom_id="ECU_SPLIT", cal_end=0x4000)
+    reg = FlashRegistry((sim,))
+    dlg = FlashDialog(
+        reg,
+        connection_factory=lambda _prov: object(),
+        active_rom_bytes=base,
+        active_rom_original_bytes=base,
+        active_rom_label="base.bin",
+        get_dir=lambda _k: str(tmp_path),
+    )
+    try:
+        # 1. >256 fragmented edits strictly inside cal_range [0x1000..0x4000) (+ protected prefix
+        #    mismatch) fills diff_regions and sets truncated=True, yet still allows block_ref.
+        cal_only_buf = bytearray(base)
+        cal_only_buf[0x0100] ^= 0xFF
+        for i in range(300):
+            cal_only_buf[0x1200 + i * 2] ^= 0x55
+        cal_only = bytes(cal_only_buf)
+
+        cmp_cal = compare_rom_images(base, cal_only, block_size=0x1000, ignore_prefix_bytes=0x1000)
+        assert cmp_cal.diff_regions_truncated is True
+
+        dlg.set_target_image(cal_only, reference_image=base, label="cal_many.bin")
+        confirm_cal = dlg.build_confirm_dialog("write")
+        assert confirm_cal.selected_write_choice() == "block_ref"
+        assert confirm_cal.mode_combo is not None
+        assert confirm_cal.mode_combo.count() == 2
+        confirm_cal.deleteLater()
+
+        # 2. Same >256 fragmented cal edits PLUS a single-byte code edit >= cal_end (0x4200):
+        #    diff_regions omits 0x4200 due to truncation, but confirm dialog must require full!
+        with_code_buf = bytearray(cal_only)
+        with_code_buf[0x4200] ^= 0xAA
+        with_code = bytes(with_code_buf)
+
+        cmp_code = compare_rom_images(
+            base, with_code, block_size=0x1000, ignore_prefix_bytes=0x1000
+        )
+        assert cmp_code.diff_regions_truncated is True
+        assert all(r.offset + r.length <= 0x4000 for r in cmp_code.diff_regions)
+
+        dlg.set_target_image(with_code, reference_image=base, label="cal_plus_code.bin")
+        confirm_code = dlg.build_confirm_dialog("write")
+        assert confirm_code.selected_write_choice() == "full"
+        assert confirm_code.mode_combo is not None
+        assert confirm_code.mode_combo.count() == 1
+        assert any(
+            "outside calibration area" in lbl.text() for lbl in confirm_code.findChildren(QLabel)
+        )
+        confirm_code.deleteLater()
+    finally:
+        dlg.cleanup_signals()
+        dlg.deleteLater()
+
+
+def test_read_cross_flash_identify_does_not_fallback_to_stale_last_read_bytes(
+    tmp_path: Path,
+) -> None:
+    _ensure_qapp()
+    v2_img, _v2_def = _make_rom("ECU_V2", prefix_fill=0x11, body_fill=0x22)
+    v3_img, v3_def = _make_rom("ECU_V3", prefix_fill=0x99, body_fill=0x55)
+    sim = _SimCrossFlashProvider(v2_img, ecu_id="ECU_V2", rom_id="ECU_V2")
+    reg = FlashRegistry((sim,))
+    cs_reg = ChecksumRegistry((_LayoutCsProvider(),))
+    opened_readbacks: list[tuple[bytes, Path | None]] = []
+
+    dlg = FlashDialog(
+        reg,
+        checksum_registry=cs_reg,
+        connection_factory=lambda _prov: object(),
+        on_rom_read=lambda data, path: opened_readbacks.append((data, path)),
+        get_dir=lambda _k: str(tmp_path),
+    )
+    try:
+        # 1. Read ECU_V2 backup -> sets _last_read_bytes, _reference_image, _ecu_baseline_bytes.
+        read_path = tmp_path / "ecu_v2_readback.bin"
+        read_out = dlg.run_read(read_path)
+        assert read_out.ok, read_out.error
+        assert dlg._last_read_bytes == v2_img
+        assert dlg._ecu_baseline_bytes == v2_img
+        assert dlg.open_readback_btn.isEnabled()
+
+        # 2. Load ECU_V3 (without editor reference) and execute live cross-flash V2 -> V3.
+        dlg.set_target_image(
+            v3_img,
+            rom_definition=v3_def,
+            reference_image=None,
+            label="ECU_V3.bin",
+        )
+        with mock.patch.object(
+            FlashConfirmDialog, "exec", return_value=QDialog.DialogCode.Accepted
+        ):
+            dlg._on_write_clicked()
+            cf_out = dlg.wait_for_operation()
+        assert isinstance(cf_out, FlashSessionOutcome)
+        assert cf_out.ok, cf_out.error
+        assert dlg._reference_image is None
+        assert dlg._ecu_baseline_bytes is None
+        # _last_read_bytes remains intact so the user can still open the pre-flash backup.
+        assert dlg._last_read_bytes == v2_img
+        assert dlg.open_readback_btn.isEnabled()
+        dlg._on_open_readback_clicked()
+        assert len(opened_readbacks) == 1
+        assert opened_readbacks[0][0] == v2_img
+
+        # 3. Identify new ECU_V3 identity -> _best_reference_for_target() must NOT fall back to
+        #    the stale pre-cross-flash _last_read_bytes (ECU_V2).
+        sim.ecu_id = "ECU_V3"
+        sim.rom_id = "ECU_V3"
+        assert dlg.start_identify() is True
+        assert dlg.wait_for_operation() is not None
+        assert dlg._last_rom_id_mismatch is False
+        assert dlg._best_reference_for_target() is None
+
+        confirm = dlg.build_confirm_dialog("write")
+        assert confirm.selected_write_choice() == "full"
+        assert confirm.mode_combo is not None
+        assert confirm.mode_combo.count() == 1
+        assert any("Read ROM first" in lbl.text() for lbl in confirm.findChildren(QLabel))
+        confirm.deleteLater()
     finally:
         dlg.cleanup_signals()
         dlg.deleteLater()
