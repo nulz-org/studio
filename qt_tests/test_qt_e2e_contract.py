@@ -12,7 +12,9 @@ from PySide6.QtCore import QObject
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QColorDialog, QFileDialog, QFrame, QWidget
 
+from nulz import model
 from nulz.plugins.dbc_can.plugin import DbcCanPlugin
+from nulz.qt_ui._docks_catalog import _format_catalog_value
 from nulz.qt_ui.agent.plugin import install_agent_plugin
 from nulz.qt_ui.dialogs.colors_dialog import ColorsDialog
 from nulz.qt_ui.dialogs.dtc_manager_dialog import DtcManagerDialog
@@ -437,6 +439,63 @@ def test_main_window_and_core_dialogs_expose_e2e_ids(tmp_path: Path) -> None:
             finally:
                 dlg.close()
                 dlg.deleteLater()
+    finally:
+        win.shutdown()
+        win.close()
+        win.deleteLater()
+        app.processEvents()
+
+
+def test_showing_channels_dock_refreshes_values_immediately(tmp_path: Path) -> None:
+    app = ensure_qt_app()
+    settings_path = tmp_path / "settings.json"
+    win = DashboardMainWindow(make_plan(settings_path, demo=False))
+    try:
+        win._pump_timer.stop()
+        win._paint_timer.stop()
+        assert not win._paint_timer.isActive()
+        assert not win.dock_host.is_dock_visible("channels")
+        assert win.controller.catalog is not None
+        assert "coolant_temp_c" in win.channel_dock._channel_items
+        item, spec = win.channel_dock._channel_items["coolant_temp_c"]
+        assert item.text(1) == ""
+        assert win._last_dock_refresh_mono == 0.0
+
+        win.controller.model.ingest_snapshot(
+            model.SnapshotRecord(timestamp=1.0, values={"coolant_temp_c": 90.0}),
+            now=1.0,
+        )
+        assert item.text(1) == ""
+
+        expected_90 = _format_catalog_value(90.0, spec)
+        assert expected_90.startswith("90")
+        before_first = win.controller.clock.monotonic()
+        win.dock_host.set_dock_visible("channels", True)
+        after_first = win.controller.clock.monotonic()
+
+        assert win.dock_host.is_dock_visible("channels")
+        assert item.text(1) == expected_90
+        assert before_first <= win._last_dock_refresh_mono <= after_first
+
+        first_mono = win._last_dock_refresh_mono
+        win.dock_host.set_dock_visible("channels", False)
+        assert win._last_dock_refresh_mono == first_mono
+
+        win.controller.model.ingest_snapshot(
+            model.SnapshotRecord(timestamp=2.0, values={"coolant_temp_c": 95.0}),
+            now=2.0,
+        )
+        assert item.text(1) == expected_90
+
+        expected_95 = _format_catalog_value(95.0, spec)
+        assert expected_95.startswith("95")
+        before_second = win.controller.clock.monotonic()
+        win.dock_host.set_dock_visible("channels", True)
+        after_second = win.controller.clock.monotonic()
+
+        assert item.text(1) == expected_95
+        assert before_second <= win._last_dock_refresh_mono <= after_second
+        assert win._last_dock_refresh_mono >= first_mono
     finally:
         win.shutdown()
         win.close()
