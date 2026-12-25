@@ -1,71 +1,97 @@
-"""HTTPS transport, allowlist validation, SemVer 2.0.0, and SHA-256 helpers for plugin catalog."""
+"""Thin re-export shim and catalog transport wrappers backed by ``nulz._github_releases``."""
 
 from __future__ import annotations
 
-import hashlib
-import hmac
-import inspect
-import logging
-import re
-import ssl
-import urllib.parse
-import urllib.request
-from contextlib import suppress
 from pathlib import Path
-from typing import IO, TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
+from nulz._github_releases import (
+    ALLOWED_API_HOSTS,
+    ALLOWED_DOWNLOAD_HOSTS,
+    ALLOWED_WEB_HOSTS,
+    CHECKSUM_FILENAMES,
+    DOWNLOAD_CHUNK_BYTES,
+    MAX_API_RESPONSE_BYTES,
+    MAX_MANIFEST_BYTES,
+    MAX_REDIRECTS,
+    ReleaseETagCache,
+    SafeHttpsRedirectHandler,
+    TransportErrors,
+    build_https_opener,
+    compute_file_sha256,
+    create_ssl_context,
+    download_verified_file,
+    fetch_bytes_conditional,
+    fetch_paginated_releases_json,
+    invoke_urlopen,
+    open_https_request,
+    parse_api_digest,
+    safe_cache_segment,
+    stream_response_to_handle,
+)
+from nulz._github_releases import (
+    parse_sha256sums as _shared_parse_sha256sums,
+)
+from nulz._github_releases import (
+    resolve_expected_sha256 as _shared_resolve_expected_sha256,
+)
+from nulz._github_releases import (
+    validate_github_repo as _shared_validate_github_repo,
+)
+from nulz._github_releases import (
+    validate_https_url as _shared_validate_https_url,
+)
+from nulz._github_releases import (
+    verify_file_sha256 as _shared_verify_file_sha256,
+)
 from nulz.version import SemVer, parse_semver
 
 if TYPE_CHECKING:
+    import ssl
+    import threading
+    import urllib.request
     from collections.abc import Callable, Mapping
-    from http.client import HTTPMessage
-
-_logger = logging.getLogger(__name__)
 
 CATALOG_SCHEMA_VERSION = "1.0"
 INSTALL_META_FILENAME = ".install-meta.json"
 
-ALLOWED_API_HOSTS: frozenset[str] = frozenset({"api.github.com"})
-ALLOWED_DOWNLOAD_HOSTS: frozenset[str] = frozenset(
-    {
-        "api.github.com",
-        "github.com",
-        "objects.githubusercontent.com",
-        "release-assets.githubusercontent.com",
-    }
-)
-CHECKSUM_FILENAMES: frozenset[str] = frozenset({"sha256sums.txt", "sha256sums"})
-
 DEFAULT_CATALOG_TIMEOUT = 10.0
 DEFAULT_RELEASE_TIMEOUT = 15.0
 DEFAULT_DOWNLOAD_TIMEOUT = 30.0
-MAX_API_RESPONSE_BYTES = 4 * 1024 * 1024
-MAX_CHECKSUM_BYTES = 1 * 1024 * 1024
+MAX_CHECKSUM_BYTES = MAX_MANIFEST_BYTES
 MAX_PLUGIN_ARCHIVE_BYTES = 32 * 1024 * 1024
-DOWNLOAD_CHUNK_BYTES = 64 * 1024
-MAX_REDIRECTS = 5
+DEFAULT_PLUGIN_RELEASES_PER_PAGE = 30
+MAX_PLUGIN_RELEASE_PAGES = 4
+CATALOG_USER_AGENT = "nulz-plugin-catalog/1.0"
 
-_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
-_SHA256_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})[ \t]+\*?(.+?)[ \t]*$")
-_SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
-
-UpdateStatus = Literal["up_to_date", "update_available", "error"]
+UpdateStatus = Literal["up_to_date", "update_available", "incompatible", "error"]
 
 
 class PluginCatalogError(RuntimeError):
     """Raised on plugin catalog validation, download, checksum, or install failure."""
 
 
+class PluginCatalogCancelledError(PluginCatalogError):
+    """Raised when a plugin catalog check or download is cancelled by the operator."""
+
+
+CATALOG_TRANSPORT_ERRORS = TransportErrors(
+    base=PluginCatalogError,
+    network=PluginCatalogError,
+    checksum=PluginCatalogError,
+    cancelled=PluginCatalogCancelledError,
+)
+
+
+def _host_predicate(allowed_hosts: frozenset[str]) -> Callable[[str], bool]:
+    def _check(host: str) -> bool:
+        return host.rstrip(".").lower() in allowed_hosts
+
+    return _check
+
+
 def _validate_github_repo(repo: str) -> str:
-    if not isinstance(repo, str):
-        raise PluginCatalogError("github_repo must be a string")
-    cleaned = repo.strip()
-    if not _REPO_RE.fullmatch(cleaned):
-        raise PluginCatalogError(f"invalid GitHub repository slug: {repo!r}")
-    owner, name = cleaned.split("/", 1)
-    if owner in {".", ".."} or name in {".", ".."}:
-        raise PluginCatalogError(f"invalid GitHub repository slug: {repo!r}")
-    return cleaned
+    return _shared_validate_github_repo(repo, error_cls=PluginCatalogError)
 
 
 def _validate_https_url(
@@ -74,105 +100,29 @@ def _validate_https_url(
     allowed_hosts: frozenset[str] = ALLOWED_DOWNLOAD_HOSTS,
     label: str = "URL",
 ) -> str:
-    if not isinstance(url, str) or not url.strip():
-        raise PluginCatalogError(f"missing {label}")
-    cleaned = url.strip()
-    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
-        raise PluginCatalogError(f"rejected control character in {label}")
-    try:
-        parsed = urllib.parse.urlsplit(cleaned)
-        port = parsed.port
-    except ValueError as exc:
-        raise PluginCatalogError(f"malformed {label}: {exc}") from exc
-    if parsed.scheme.lower() != "https":
-        raise PluginCatalogError(f"rejected non-HTTPS {label}: {cleaned!r}")
-    if parsed.username is not None or parsed.password is not None:
-        raise PluginCatalogError(f"rejected credentials in {label}")
-    host = (parsed.hostname or "").rstrip(".").lower()
-    if not host or host not in allowed_hosts:
-        raise PluginCatalogError(f"rejected untrusted host {host!r} for {label}")
-    if port not in (None, 443):
-        raise PluginCatalogError(f"rejected non-standard HTTPS port {port} for {label}")
-    return cleaned
+    return _shared_validate_https_url(
+        url,
+        host_allowed=_host_predicate(allowed_hosts),
+        label=label,
+        error_cls=PluginCatalogError,
+    )
 
 
 def _create_ssl_context() -> ssl.SSLContext:
-    ctx = ssl.create_default_context()
-    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-    ctx.check_hostname = True
-    ctx.verify_mode = ssl.CERT_REQUIRED
-    try:
-        ca_count = ctx.cert_store_stats().get("x509_ca", 0)
-    except Exception:  # noqa: BLE001
-        ca_count = 0
-    if ca_count == 0:
-        for candidate in ("/etc/ssl/cert.pem", "/etc/ssl/certs/ca-certificates.crt"):
-            if Path(candidate).is_file():
-                ctx.load_verify_locations(cafile=candidate)
-                break
-        else:
-            try:
-                import certifi  # noqa: PLC0415  # ty: ignore[import-not-found]
-
-                ca_file = certifi.where()
-                if ca_file and Path(ca_file).is_file():
-                    ctx.load_verify_locations(cafile=ca_file)
-            except Exception:
-                _logger.debug("Optional certifi CA bundle unavailable", exc_info=True)
-    return ctx
+    return create_ssl_context()
 
 
-class _SafeHttpsRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Allow bounded HTTPS redirects strictly onto allowlisted hosts."""
-
-    max_redirections = MAX_REDIRECTS
+class _SafeHttpsRedirectHandler(SafeHttpsRedirectHandler):
+    """Redirect handler shim preserving ``PluginCatalogError`` and set-based host allowlist."""
 
     def __init__(self, allowed_hosts: frozenset[str]) -> None:
-        super().__init__()
-        self._allowed_hosts = allowed_hosts
-
-    def redirect_request(  # noqa: PLR0913, PLR0917
-        self,
-        req: urllib.request.Request,
-        fp: IO[bytes],
-        code: int,
-        msg: str,
-        headers: HTTPMessage,
-        newurl: str,
-    ) -> urllib.request.Request | None:
-        resolved = urllib.parse.urljoin(req.full_url, newurl)
-        try:
-            validated = _validate_https_url(
-                resolved,
-                allowed_hosts=self._allowed_hosts,
-                label="redirect URL",
-            )
-        except Exception:
-            with suppress(Exception):
-                fp.close()
-            raise
-        new_req = super().redirect_request(req, fp, code, msg, headers, validated)
-        if new_req is not None:
-            orig_host = (urllib.parse.urlsplit(req.full_url).hostname or "").rstrip(".").lower()
-            next_host = (urllib.parse.urlsplit(validated).hostname or "").rstrip(".").lower()
-            if orig_host != next_host:
-                new_req.remove_header("Authorization")
-                new_req.remove_header("Cookie")
-                new_req.remove_header("X-github-api-version")
-                new_req.remove_header("X-GitHub-Api-Version")
-        return new_req
+        super().__init__(_host_predicate(allowed_hosts), error_cls=PluginCatalogError)
 
 
 def _build_https_opener(
     allowed_hosts: frozenset[str] = ALLOWED_DOWNLOAD_HOSTS,
 ) -> urllib.request.OpenerDirector:
-    opener = urllib.request.OpenerDirector()
-    opener.add_handler(urllib.request.HTTPSHandler(context=_create_ssl_context()))
-    opener.add_handler(_SafeHttpsRedirectHandler(allowed_hosts))
-    opener.add_handler(urllib.request.HTTPDefaultErrorHandler())
-    opener.add_handler(urllib.request.HTTPErrorProcessor())
-    opener.add_handler(urllib.request.UnknownHandler())
-    return opener
+    return build_https_opener(_host_predicate(allowed_hosts), error_cls=PluginCatalogError)
 
 
 def _invoke_urlopen(
@@ -182,22 +132,13 @@ def _invoke_urlopen(
     timeout: float,
     allowed_hosts: frozenset[str],
 ) -> Any:  # noqa: ANN401
-    if urlopen_fn is None:
-        opener = _build_https_opener(allowed_hosts)
-        return opener.open(req, timeout=timeout)
-    accepts_timeout = False
-    try:
-        sig = inspect.signature(urlopen_fn)
-        params = sig.parameters
-        if "timeout" in params or any(
-            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-        ):
-            accepts_timeout = True
-    except (TypeError, ValueError):
-        accepts_timeout = True
-    if accepts_timeout:
-        return urlopen_fn(req, timeout=timeout)
-    return urlopen_fn(req)
+    return invoke_urlopen(
+        urlopen_fn,
+        req,
+        timeout=timeout,
+        host_allowed=_host_predicate(allowed_hosts),
+        error_cls=PluginCatalogError,
+    )
 
 
 def _fetch_bytes(  # noqa: PLR0913
@@ -208,32 +149,30 @@ def _fetch_bytes(  # noqa: PLR0913
     allowed_hosts: frozenset[str],
     headers: Mapping[str, str] | None = None,
     urlopen_fn: Callable[..., Any] | None = None,
+    opener_factory: Callable[[Callable[[str], bool]], Any] | None = None,
+    cancel_event: threading.Event | None = None,
+    etag_cache: ReleaseETagCache | None = None,
+    repo: str = "",
     label: str = "URL",
 ) -> bytes:
-    validated = _validate_https_url(url, allowed_hosts=allowed_hosts, label=label)
-    req_headers = {"User-Agent": "nulz-plugin-catalog/1.0"}
+    req_headers = {"User-Agent": CATALOG_USER_AGENT}
     if headers is not None:
         req_headers.update(headers)
-    req = urllib.request.Request(validated, headers=req_headers)  # noqa: S310
-    resp = _invoke_urlopen(urlopen_fn, req, timeout=timeout, allowed_hosts=allowed_hosts)
-    try:
-        chunks: list[bytes] = []
-        total = 0
-        while True:
-            chunk = resp.read(min(DOWNLOAD_CHUNK_BYTES, max_bytes + 1 - total))
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > max_bytes:
-                raise PluginCatalogError(
-                    f"{label} response exceeds maximum allowed size ({max_bytes} bytes)"
-                )
-            chunks.append(chunk)
-        return b"".join(chunks)
-    finally:
-        close_fn = getattr(resp, "close", None)
-        if callable(close_fn):
-            close_fn()
+    raw_bytes, _next_link, _not_modified = fetch_bytes_conditional(
+        url,
+        max_bytes=max_bytes,
+        timeout=timeout,
+        host_allowed=_host_predicate(allowed_hosts),
+        headers=req_headers,
+        opener_factory=opener_factory,
+        urlopen_fn=urlopen_fn,
+        cancel_event=cancel_event,
+        etag_cache=etag_cache,
+        repo=repo,
+        label=label,
+        errors=CATALOG_TRANSPORT_ERRORS,
+    )
+    return raw_bytes
 
 
 def _download_to_file(  # noqa: PLR0913
@@ -245,115 +184,104 @@ def _download_to_file(  # noqa: PLR0913
     allowed_hosts: frozenset[str],
     expected_size: int = 0,
     urlopen_fn: Callable[..., Any] | None = None,
+    opener_factory: Callable[[Callable[[str], bool]], Any] | None = None,
     progress_cb: Callable[[str, int, int], None] | None = None,
+    cancel_event: threading.Event | None = None,
     stage: str = "download",
     label: str = "plugin asset",
 ) -> int:
-    validated = _validate_https_url(url, allowed_hosts=allowed_hosts, label=label)
-    req = urllib.request.Request(  # noqa: S310
-        validated,
+    response, not_modified, _etag = open_https_request(
+        url,
+        host_allowed=_host_predicate(allowed_hosts),
         headers={
-            "User-Agent": "nulz-plugin-catalog/1.0",
+            "User-Agent": CATALOG_USER_AGENT,
             "Accept": "application/octet-stream",
         },
+        timeout=timeout,
+        opener_factory=opener_factory,
+        urlopen_fn=urlopen_fn,
+        cancel_event=cancel_event,
+        label=label,
+        errors=CATALOG_TRANSPORT_ERRORS,
     )
-    resp = _invoke_urlopen(urlopen_fn, req, timeout=timeout, allowed_hosts=allowed_hosts)
-    total_expected = max(0, int(expected_size))
-    if total_expected <= 0:
-        hdrs = getattr(resp, "headers", None)
-        if hdrs is not None:
-            raw_len = hdrs.get("Content-Length")
-            if isinstance(raw_len, str) and raw_len.strip().isdigit():
-                total_expected = int(raw_len.strip())
-    written = 0
+    if not_modified or response is None:
+        raise PluginCatalogError(f"Unexpected empty HTTP 304 response downloading {label}")
     try:
-        with dest.open("wb") as out_fh:
-            while True:
-                chunk = resp.read(DOWNLOAD_CHUNK_BYTES)
-                if not chunk:
-                    break
-                written += len(chunk)
-                if written > max_bytes:
-                    raise PluginCatalogError(
-                        f"{label} exceeds maximum allowed size ({max_bytes} bytes)"
-                    )
-                out_fh.write(chunk)
-                if progress_cb is not None:
-                    progress_cb(stage, written, total_expected)
+        with Path(dest).open("wb") as out_fh:
+            downloaded, expected_len, _sha = stream_response_to_handle(
+                response,
+                out_fh,
+                asset_name=label,
+                asset_size=expected_size,
+                max_bytes=max_bytes,
+                on_progress=(
+                    (lambda done, total: progress_cb(stage, done, total))
+                    if progress_cb is not None
+                    else None
+                ),
+                cancel_event=cancel_event,
+                errors=CATALOG_TRANSPORT_ERRORS,
+            )
     finally:
-        close_fn = getattr(resp, "close", None)
+        close_fn = getattr(response, "close", None)
         if callable(close_fn):
             close_fn()
-    return written
+    if downloaded == 0:
+        raise PluginCatalogError(f"Downloaded 0 bytes for {label}")
+    if expected_len is not None and downloaded != expected_len:
+        raise PluginCatalogError(
+            f"Incomplete download for {label}: received {downloaded} of {expected_len} bytes"
+        )
+    return downloaded
 
 
 def parse_sha256sums(text: str) -> dict[str, str]:
     """Parse ``SHA256SUMS.txt`` content into ``{filename: lowercase_64hex}``."""
-    if not isinstance(text, str):
-        raise PluginCatalogError("SHA256SUMS content must be a string")
-    result: dict[str, str] = {}
-    for line_no, raw_line in enumerate(text.splitlines(), start=1):
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-        match = _SHA256_LINE_RE.fullmatch(line)
-        if match is None:
-            raise PluginCatalogError(f"malformed SHA256SUMS entry on line {line_no}")
-        digest = match.group(1).lower()
-        raw_name = match.group(2).strip().removeprefix("./")
-        if not raw_name or "/" in raw_name or "\\" in raw_name or "\x00" in raw_name:
-            raise PluginCatalogError(
-                f"unsafe filename {raw_name!r} in SHA256SUMS on line {line_no}"
-            )
-        if raw_name in result and not hmac.compare_digest(result[raw_name], digest):
-            raise PluginCatalogError(f"conflicting SHA-256 entries for {raw_name!r} in SHA256SUMS")
-        result[raw_name] = digest
-    if not result:
-        raise PluginCatalogError("SHA256SUMS manifest contains no checksum entries")
-    return result
+    return _shared_parse_sha256sums(text, error_cls=PluginCatalogError)
 
 
-def compute_file_sha256(path: Path | str) -> str:
-    """Return lowercase hex SHA-256 digest of ``path``."""
-    h = hashlib.sha256()
-    with Path(path).open("rb") as fh:
-        while True:
-            chunk = fh.read(DOWNLOAD_CHUNK_BYTES)
-            if not chunk:
-                break
-            h.update(chunk)
-    return h.hexdigest().lower()
+def resolve_expected_sha256(
+    manifest_text: str,
+    asset_name: str,
+    *,
+    api_digest: str = "",
+) -> str:
+    """Resolve and cross-check the expected SHA-256 hex digest for ``asset_name``."""
+    return _shared_resolve_expected_sha256(
+        manifest_text,
+        asset_name,
+        api_digest=api_digest,
+        error_cls=PluginCatalogError,
+    )
 
 
 def verify_file_sha256(path: Path | str, expected_sha256: str) -> str:
     """Verify ``path`` against ``expected_sha256`` (fail-closed) and return actual hex digest."""
-    expected = str(expected_sha256 or "").strip().lower()
-    if not _SHA256_HEX_RE.fullmatch(expected):
-        raise PluginCatalogError(f"invalid expected SHA-256 digest: {expected_sha256!r}")
-    actual = compute_file_sha256(path)
-    if not hmac.compare_digest(actual, expected):
-        raise PluginCatalogError(
-            f"SHA-256 mismatch for {Path(path).name}: "
-            f"expected {expected[:12]}..., got {actual[:12]}..."
-        )
-    return actual
+    return _shared_verify_file_sha256(path, expected_sha256, error_cls=PluginCatalogError)
 
 
 __all__ = [
     "ALLOWED_API_HOSTS",
     "ALLOWED_DOWNLOAD_HOSTS",
+    "ALLOWED_WEB_HOSTS",
     "CATALOG_SCHEMA_VERSION",
+    "CATALOG_TRANSPORT_ERRORS",
+    "CATALOG_USER_AGENT",
     "CHECKSUM_FILENAMES",
     "DEFAULT_CATALOG_TIMEOUT",
     "DEFAULT_DOWNLOAD_TIMEOUT",
+    "DEFAULT_PLUGIN_RELEASES_PER_PAGE",
     "DEFAULT_RELEASE_TIMEOUT",
     "DOWNLOAD_CHUNK_BYTES",
     "INSTALL_META_FILENAME",
     "MAX_API_RESPONSE_BYTES",
     "MAX_CHECKSUM_BYTES",
     "MAX_PLUGIN_ARCHIVE_BYTES",
+    "MAX_PLUGIN_RELEASE_PAGES",
     "MAX_REDIRECTS",
+    "PluginCatalogCancelledError",
     "PluginCatalogError",
+    "ReleaseETagCache",
     "SemVer",
     "UpdateStatus",
     "_SafeHttpsRedirectHandler",
@@ -365,7 +293,12 @@ __all__ = [
     "_validate_github_repo",
     "_validate_https_url",
     "compute_file_sha256",
+    "download_verified_file",
+    "fetch_paginated_releases_json",
+    "parse_api_digest",
     "parse_semver",
     "parse_sha256sums",
+    "resolve_expected_sha256",
+    "safe_cache_segment",
     "verify_file_sha256",
 ]
