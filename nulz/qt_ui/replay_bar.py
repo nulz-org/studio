@@ -24,9 +24,9 @@ from nulz.qt_ui._replay_scrubber import (
     event_color,
     format_eta,
 )
-from nulz.qt_ui.e2e import set_e2e_ids
 from nulz.qt_ui.icons import render_icon
 from nulz.qt_ui.theme import DARK_THEME, MONO_CSS, ThemeTokens, scaled_px
+from nulz.qt_ui.ui_ids import set_ui_ids
 from nulz.replay import SPEEDS, ReplayProgress
 
 if TYPE_CHECKING:
@@ -89,7 +89,7 @@ class ReplayTransportBar(QToolBar):
         outer.addWidget(self.load_progress_rail)
 
         self.addWidget(container)
-        set_e2e_ids(
+        set_ui_ids(
             (
                 (self, "replay.bar"),
                 (self._transport_row, "replay.row.transport"),

@@ -10,8 +10,8 @@ from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QWidget
 
-from nulz.qt_ui.e2e import set_e2e_id
 from nulz.qt_ui.theme import DARK_THEME, MONO_FONT_FAMILIES, ThemeTokens, scaled_px
+from nulz.qt_ui.ui_ids import set_ui_id
 
 if TYPE_CHECKING:
     from PySide6.QtGui import QPaintEvent
@@ -27,7 +27,7 @@ class FpsOverlay(QWidget):
 
     def __init__(self, parent: QWidget, *, inline: bool = False) -> None:
         super().__init__(parent)
-        set_e2e_id(self, "status.fps_overlay")
+        set_ui_id(self, "status.fps_overlay")
         self._inline: bool = bool(inline)
         if not self._inline:
             self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, on=True)

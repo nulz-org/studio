@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from nulz.qt_ui.rom._rom_e2e import tag_rom3d_card
+from nulz.qt_ui.rom._rom_ids import tag_rom3d_card
 from nulz.qt_ui.rom.card_3d_surface_paint import _Rom3DSurfaceCanvas
 from nulz.qt_ui.rom.card_common import _LiveBadgeState, _RomTableCardBase
 from nulz.qt_ui.rom.heatmap import set_tb_active

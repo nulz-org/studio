@@ -25,8 +25,8 @@ from nulz.qt_ui._docks_state import (
     encode_dock_layout_state,
     reset_dock_entries,
 )
-from nulz.qt_ui.e2e import set_e2e_id, set_e2e_ids
 from nulz.qt_ui.theme import DARK_THEME, ThemeTokens, scaled_px
+from nulz.qt_ui.ui_ids import set_ui_id, set_ui_ids
 
 __all__ = ["CHANNEL_MIME_TYPE", "DOCK_MIME_TYPE", "ChannelCatalogDock", "DockHost"]
 
@@ -94,7 +94,7 @@ class DockHost(QWidget):
 
         self._panes: dict[str, SidePane] = {}
         self._init_side_panes(left_rail, right_rail)
-        set_e2e_ids(
+        set_ui_ids(
             (
                 (self, "dock.host"),
                 (self._body, "dock.body"),
@@ -157,7 +157,7 @@ class DockHost(QWidget):
     def _make_dock_slot(self, side: str) -> tuple[QWidget, QVBoxLayout]:
         slot = QWidget(self._splitter)
         slot.setObjectName(f"DockSlot_{side}")
-        set_e2e_id(slot, f"dock.slot.{side}")
+        set_ui_id(slot, f"dock.slot.{side}")
         layout = QVBoxLayout(slot)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)

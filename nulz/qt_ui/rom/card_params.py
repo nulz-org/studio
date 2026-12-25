@@ -21,7 +21,6 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from nulz.qt_ui.e2e import set_e2e_ids
 from nulz.qt_ui.rom.card_params_rows import (
     _ParamRowEventFilter,
     _ParamRowRef,
@@ -31,6 +30,7 @@ from nulz.qt_ui.rom.card_params_rows import (
 from nulz.qt_ui.rom.dialogs import RomDiffSummaryDialog, TablePropertiesDialog
 from nulz.qt_ui.rom.ui_helpers import push_window_toast
 from nulz.qt_ui.theme import MONO_CSS, ThemeTokens, scaled_px
+from nulz.qt_ui.ui_ids import set_ui_ids
 from nulz.rom.ops import apply_pclink_math
 
 if TYPE_CHECKING:
@@ -73,7 +73,7 @@ class RomParamsWidgetCard(_RomParamsCardBase):
         )
         self.search_input.textChanged.connect(self.rebuild_list)
         self.mod_only_btn.toggled.connect(lambda c: self._on_mod_toggled(checked=c))
-        set_e2e_ids(
+        set_ui_ids(
             (
                 (self.search_input, "romparams.search"),
                 (self.mod_only_btn, "romparams.mod_only_btn"),

@@ -24,7 +24,6 @@ from PySide6.QtWidgets import (
 from nulz.qt_ui.card_base import QUICK_CLOSE_WIDGET_TYPES, WidgetCardBase
 from nulz.qt_ui.chrome import FpsOverlay, ProtocolFooter, ToastStack
 from nulz.qt_ui.docks import ChannelCatalogDock, DockHost
-from nulz.qt_ui.e2e import set_e2e_id, set_e2e_ids
 from nulz.qt_ui.grid import WorkspaceArea, WorkspaceTabBar
 from nulz.qt_ui.menubar import (
     build_menubar as build_window_menubar,
@@ -33,6 +32,7 @@ from nulz.qt_ui.menubar import (
     mount_menu_contribution as mount_window_menu_contribution,
 )
 from nulz.qt_ui.replay_bar import ReplayTransportBar
+from nulz.qt_ui.ui_ids import set_ui_id, set_ui_ids
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -210,7 +210,7 @@ class _ShellLayoutMixin:
         self.ext_bar.hide()
 
         self._apply_toolbar_button_style(self.controller.settings.toolbar_button_style)
-        set_e2e_ids(
+        set_ui_ids(
             (
                 (self.top_bar, "shell.toolbar.main"),
                 (self.ext_bar, "shell.toolbar.ext"),
@@ -258,7 +258,7 @@ class _ShellLayoutMixin:
         self.channels_btn.setToolTip("Toggle Channel Catalog (Ctrl+K)")
         self.channels_btn.clicked.connect(self.toggle_channel_catalog)
         self.channels_btn.hide()
-        set_e2e_id(self.channels_btn, "shell.btn.channels")
+        set_ui_id(self.channels_btn, "shell.btn.channels")
         ws_layout.addWidget(self.tab_bar)
 
         self.workspace_area = WorkspaceArea(

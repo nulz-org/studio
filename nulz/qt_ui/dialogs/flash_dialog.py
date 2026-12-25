@@ -104,6 +104,7 @@ if TYPE_CHECKING:
     from PySide6.QtGui import QCloseEvent
     from PySide6.QtWidgets import QLabel
 
+    from nulz.qt_ui.services import DialogService
     from nulz.rom.checksums import ChecksumRegistry, ChecksumReport
     from nulz.rom.defs import RomDefinition, RomSupersession
     from nulz.rom.engine import RomSession
@@ -150,9 +151,11 @@ class FlashDialog(FlashDialogFields, QDialog):
         on_notify: Callable[[str, str, str], None] | None = None,
         get_dir: Callable[[str], str] | None = None,
         remember_dir: Callable[[str, str | Path], None] | None = None,
+        dialogs: DialogService | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
+        self._dialogs = dialogs
         self._registry = flash_registry
         self._checksum_registry = checksum_registry
         self._transport_registry = transport_registry

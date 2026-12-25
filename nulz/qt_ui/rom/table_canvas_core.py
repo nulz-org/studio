@@ -10,13 +10,13 @@ from typing import TYPE_CHECKING
 from PySide6.QtCore import QEvent, QPoint, Qt, Signal
 from PySide6.QtWidgets import QApplication, QPushButton, QWidget
 
-from nulz.qt_ui.e2e import get_save_file_name
 from nulz.qt_ui.rom.help_popover import show_help_popover
 from nulz.qt_ui.rom.ui_helpers import (
     push_window_toast,
     remember_window_dialog_dir,
     window_dialog_dir,
 )
+from nulz.qt_ui.services import resolve_dialog_service
 from nulz.qt_ui.theme import DARK_THEME, ThemeTokens, scaled_px
 from nulz.rom.live_tuning import LiveSyncState
 from nulz.rom.ops import (
@@ -529,7 +529,7 @@ class _RomTableCanvasBase(QWidget):
         )
         default_name = f"{safe_stem}.csv"
         initial = str(Path(base_dir) / default_name) if base_dir else default_name
-        chosen, _ = get_save_file_name(
+        chosen, _ = resolve_dialog_service(self).save_file(
             self,
             f"Export {tbl.name} as CSV",
             initial,

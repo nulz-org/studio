@@ -23,7 +23,6 @@ from PySide6.QtWidgets import (
 )
 
 from nulz.qt_ui._chrome_fps import FpsOverlay
-from nulz.qt_ui.e2e import set_e2e_id, set_e2e_ids
 from nulz.qt_ui.icons import render_icon, render_pixmap
 from nulz.qt_ui.theme import (
     DARK_THEME,
@@ -31,6 +30,7 @@ from nulz.qt_ui.theme import (
     ThemeTokens,
     scaled_px,
 )
+from nulz.qt_ui.ui_ids import set_ui_id, set_ui_ids
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -122,7 +122,7 @@ class ProtocolFooter(QStatusBar):
 
         self.addWidget(self._build_status_container(), 1)
         self.addPermanentWidget(self._build_right_box())
-        set_e2e_ids(
+        set_ui_ids(
             (
                 (self, "status.bar"),
                 (self.status_badge, "status.badge"),
@@ -416,7 +416,7 @@ class ToastStack(QWidget):
     def __init__(self, parent: QWidget) -> None:
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, on=True)
-        set_e2e_id(self, "toast.stack")
+        set_ui_id(self, "toast.stack")
         self._interactive_count = 0
         self._keyed_removers: dict[str, Callable[[], None]] = {}
         self._entries: list[tuple[QFrame, QLabel, QPushButton | None, QToolButton | None]] = []
@@ -446,7 +446,7 @@ class ToastStack(QWidget):
     ) -> tuple[QFrame, QHBoxLayout, QLabel]:
         frame = QFrame(self)
         frame.setObjectName("ToastItem")
-        set_e2e_id(frame, "toast.item")
+        set_ui_id(frame, "toast.item")
         if toast_key is not None and toast_key != "":
             frame.setProperty("toast_key", toast_key)
         frame.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
@@ -472,7 +472,7 @@ class ToastStack(QWidget):
     ) -> QPushButton:
         action_btn = QPushButton(label, frame)
         action_btn.setObjectName("ToastActionBtn")
-        set_e2e_id(action_btn, "toast.action")
+        set_ui_id(action_btn, "toast.action")
         action_btn.setFixedHeight(scaled_px(22))
 
         def _trigger() -> None:
@@ -527,7 +527,7 @@ class ToastStack(QWidget):
     ) -> QToolButton:
         close_btn = QToolButton(frame)
         close_btn.setObjectName("ToastCloseBtn")
-        set_e2e_id(close_btn, "toast.close")
+        set_ui_id(close_btn, "toast.close")
         close_btn.setText("\u00d7")
         close_btn.setToolTip("Dismiss")
         close_sz = scaled_px(20)

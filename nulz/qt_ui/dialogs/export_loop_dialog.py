@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from PySide6.QtWidgets import (
     QDialog,
@@ -19,7 +20,11 @@ from PySide6.QtWidgets import (
 
 from nulz import excerpt as replay_excerpt
 from nulz.controller import DashboardController, format_replay_time
-from nulz.qt_ui.e2e import get_save_file_name, set_e2e_ids
+from nulz.qt_ui.services import resolve_dialog_service
+from nulz.qt_ui.ui_ids import set_ui_ids
+
+if TYPE_CHECKING:
+    from nulz.qt_ui.services import DialogService
 
 
 class ExportLoopDialog(QDialog):
@@ -30,9 +35,11 @@ class ExportLoopDialog(QDialog):
         controller: DashboardController,
         *,
         default_dir: str = "",
+        dialogs: DialogService | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
+        self._dialogs = dialogs
         self.controller = controller
         self._default_dir = default_dir.strip()
         self.setWindowTitle("Export Loop")
@@ -71,7 +78,7 @@ class ExportLoopDialog(QDialog):
         root.addWidget(box)
 
         self._update_default_path()
-        set_e2e_ids(
+        set_ui_ids(
             [
                 (self, "dialog.export_loop"),
                 (self.csv_radio, "dialog.export_loop.csv_radio"),
@@ -160,7 +167,7 @@ class ExportLoopDialog(QDialog):
             ".mlg": "MegaLogViewer (*.mlg)",
             ".trc": "PEAK TRC (*.trc)",
         }[suffix]
-        chosen, _ = get_save_file_name(
+        chosen, _ = resolve_dialog_service(self, self._dialogs).save_file(
             self,
             "Export Loop",
             self.path_edit.text(),

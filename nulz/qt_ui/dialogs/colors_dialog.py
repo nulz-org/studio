@@ -29,12 +29,14 @@ from nulz.channels import (
     assign_workspace_colors,
     normalize_color_spec,
 )
-from nulz.qt_ui.e2e import get_color, set_e2e_ids
+from nulz.qt_ui.services import resolve_dialog_service
 from nulz.qt_ui.theme import DARK_THEME, ThemeTokens
+from nulz.qt_ui.ui_ids import set_ui_ids
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from nulz.qt_ui.services import DialogService
     from nulz.workspace import Workspace
 
 PALETTE_PRESETS = ("neutral", *AUTO_TRACE_PALETTE)
@@ -67,9 +69,11 @@ class ColorPickerDialog(QDialog):
         value_preview: str = "",
         on_open_all_colors: Callable[[], None] | None = None,
         theme: ThemeTokens = DARK_THEME,
+        dialogs: DialogService | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
+        self._dialogs = dialogs
         self.setWindowTitle(f"Channel Color - {channel_label}")
         self.setMinimumWidth(360)
         self._theme = theme
@@ -100,7 +104,7 @@ class ColorPickerDialog(QDialog):
             all_btn.clicked.connect(self._open_all)
         box.rejected.connect(self.reject)
         root.addWidget(box)
-        set_e2e_ids(
+        set_ui_ids(
             [
                 (self, "dialog.color_picker"),
                 (self.hex_edit, "dialog.color_picker.hex"),
@@ -152,7 +156,9 @@ class ColorPickerDialog(QDialog):
 
     def _open_qcolor(self) -> None:
         initial = self._theme.trace_color(self.chosen_override or "blue")
-        color = get_color(initial, self, "Pick Channel Color")
+        color = resolve_dialog_service(self, self._dialogs).pick_color(
+            initial, self, "Pick Channel Color"
+        )
         if color.isValid():
             self.hex_edit.setText(color.name())
 
@@ -180,9 +186,11 @@ class ColorsDialog(QDialog):
         workspace: Workspace,
         catalog: ChannelCatalog,
         theme: ThemeTokens = DARK_THEME,
+        dialogs: DialogService | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
+        self._dialogs = dialogs
         self.setWindowTitle("Channel Colors")
         self.setMinimumSize(580, 440)
         self._workspace = workspace
@@ -199,7 +207,7 @@ class ColorsDialog(QDialog):
         root.addLayout(self._build_actions_row())
         root.addWidget(self._build_dialog_buttons())
 
-        set_e2e_ids(
+        set_ui_ids(
             [
                 (self, "dialog.colors"),
                 (self.mode_combo, "dialog.colors.mode"),
@@ -353,6 +361,7 @@ class ColorsDialog(QDialog):
             current_override=self.overrides.get(key),
             auto_spec=assignment.auto.get(key, "neutral"),
             theme=self._theme,
+            dialogs=self._dialogs,
             parent=self,
         )
         if dlg.exec() != dlg.DialogCode.Accepted:

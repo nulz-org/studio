@@ -1,18 +1,18 @@
-"""E2E test ID registration helpers for near-limit ROM UI modules."""
+"""Neutral UI identifier registration helpers for near-limit ROM UI modules."""
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from nulz.qt_ui.e2e import set_e2e_ids
+from nulz.qt_ui.ui_ids import set_ui_ids
 
 if TYPE_CHECKING:
     from nulz.qt_ui.rom.card_3d import Rom3DWidgetCard
 
 
 def tag_rom3d_card(card: Rom3DWidgetCard) -> None:
-    """Attach stable ``e2e_id`` properties to a ``Rom3DWidgetCard``."""
-    set_e2e_ids(
+    """Attach stable ``ui_id`` properties to a ``Rom3DWidgetCard``."""
+    set_ui_ids(
         (
             (card.surface_btn, "rom3d.surface_btn"),
             (card.heat_btn, "rom3d.heat_btn"),

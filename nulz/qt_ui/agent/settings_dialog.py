@@ -33,8 +33,9 @@ from nulz.agent.cli_discovery import (
     source_label,
 )
 from nulz.brand import MCP_DASHBOARD_SERVER_NAME
-from nulz.qt_ui.e2e import get_existing_directory, get_open_file_name, set_e2e_ids
+from nulz.qt_ui.services import resolve_dialog_service
 from nulz.qt_ui.theme import configure_form_layout
+from nulz.qt_ui.ui_ids import set_ui_ids
 from nulz.settings import (
     AGENT_ENGINES,
     CLI_TOOL_POLICIES,
@@ -47,6 +48,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from nulz.agent.types import ModelCatalog
+    from nulz.qt_ui.services import DialogService
 
 ENGINE_LABELS: dict[str, str] = {
     "": "(Select local CLI engine...)",
@@ -70,10 +72,12 @@ class AgentSettingsDialog(QDialog):
         current: AgentSettings,
         *,
         on_load_models: Callable[[str, str], ModelCatalog] | None = None,
+        dialogs: DialogService | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._initial = current
+        self._dialogs = dialogs
         self._cli_paths = dict(current.cli_paths)
         self._model_by_engine: dict[str, str] = {}
         self._effort_by_engine: dict[str, str] = {}
@@ -105,7 +109,7 @@ class AgentSettingsDialog(QDialog):
         root.addWidget(self._build_mcp_group(current))
         root.addWidget(self._build_button_box())
 
-        set_e2e_ids(
+        set_ui_ids(
             (
                 (self, "dialog.agent_settings"),
                 (self.engine_combo, "dialog.agent_settings.engine"),
@@ -483,7 +487,7 @@ class AgentSettingsDialog(QDialog):
         self.trigger_binary_probe(force_refresh=False)
 
     def _browse_binary(self) -> None:
-        chosen, _ = get_open_file_name(
+        chosen, _ = resolve_dialog_service(self, self._dialogs).open_file(
             self, "Select CLI Binary", self.binary_edit.text().strip() or ""
         )
         if chosen:
@@ -543,7 +547,7 @@ class AgentSettingsDialog(QDialog):
             )
 
     def _browse_repo_root(self) -> None:
-        chosen = get_existing_directory(
+        chosen = resolve_dialog_service(self, self._dialogs).select_directory(
             self, "Select Repository Root", self.repo_root_edit.text().strip() or ""
         )
         if chosen:

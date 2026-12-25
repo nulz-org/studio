@@ -33,7 +33,7 @@ from nulz.flashing import (
     provider_capabilities,
 )
 from nulz.flashing.engine import _format_size
-from nulz.qt_ui.dialogs._dialog_e2e import attach_flash_e2e_ids
+from nulz.qt_ui.dialogs._dialog_ids import attach_flash_ui_ids
 from nulz.qt_ui.theme import MONO_CSS
 
 if TYPE_CHECKING:
@@ -328,7 +328,7 @@ def build_flash_dialog_ui(dlg: FlashDialog) -> None:
     dlg.clear_log_btn.clicked.connect(dlg.log_box.clear)
     root.addWidget(dlg.log_box, 1)
     root.addWidget(dlg._close_box)  # noqa: SLF001
-    attach_flash_e2e_ids(dlg)
+    attach_flash_ui_ids(dlg)
 
 
 def refresh_kline_baud_controls(dlg: FlashDialog, prov: FlashProvider | None) -> None:

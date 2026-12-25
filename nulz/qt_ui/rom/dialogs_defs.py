@@ -24,8 +24,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from nulz.qt_ui.e2e import get_existing_directory, get_open_file_names, set_e2e_ids
+from nulz.qt_ui.services import resolve_dialog_service
 from nulz.qt_ui.theme import MONO_CSS
+from nulz.qt_ui.ui_ids import set_ui_ids
 from nulz.rom.def_manager import (
     DefinitionManager,
     DefinitionSourceDisplayInfo,
@@ -39,6 +40,7 @@ from nulz.rom.defs import RomDefinitionPack, default_definition_pack_path
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence
 
+    from nulz.qt_ui.services import DialogService
     from nulz.rom.engine import RomSession
     from nulz.rom.models import TableDef
 
@@ -61,6 +63,7 @@ class DefinitionManagerDialog(QDialog):
         on_remember_dir: Callable[[str], None] | None = None,
         default_packs_provider: Callable[[], Sequence[Path | None]] | None = None,
         source_info_resolver: Callable[[Path | str], DefinitionSourceDisplayInfo] | None = None,
+        dialogs: DialogService | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -69,6 +72,7 @@ class DefinitionManagerDialog(QDialog):
         self._on_remember_dir = on_remember_dir
         self._default_packs_provider = default_packs_provider
         self._source_info_resolver = source_info_resolver
+        self._dialogs = dialogs
         self._updating_table = False
         self._origin_column_user_resized = False
         self._resizing_origin_column = False
@@ -108,7 +112,7 @@ class DefinitionManagerDialog(QDialog):
         buttons.rejected.connect(self.reject)
         root.addWidget(buttons)
 
-        set_e2e_ids(
+        set_ui_ids(
             (
                 (self, "dialog.rom_defs"),
                 (self.table, "dialog.rom_defs.table"),
@@ -224,7 +228,7 @@ class DefinitionManagerDialog(QDialog):
         return ""
 
     def _prompt_add_files(self) -> None:
-        chosen, _ = get_open_file_names(
+        chosen, _ = resolve_dialog_service(self, self._dialogs).open_files(
             self,
             "Add ROM Definition Files",
             self._start_dir(),
@@ -240,7 +244,7 @@ class DefinitionManagerDialog(QDialog):
         self.add_paths(chosen)
 
     def _prompt_add_folder(self) -> None:
-        chosen = get_existing_directory(
+        chosen = resolve_dialog_service(self, self._dialogs).select_directory(
             self,
             "Add ROM Definitions Folder",
             self._start_dir(),
@@ -473,7 +477,7 @@ class TablePropertiesDialog(QDialog):
         btns.accepted.connect(self.accept)
         root.addWidget(btns)
 
-        set_e2e_ids(
+        set_ui_ids(
             (
                 (self, "dialog.rom_table_props"),
                 (self.region_combo, "dialog.rom_table_props.region"),

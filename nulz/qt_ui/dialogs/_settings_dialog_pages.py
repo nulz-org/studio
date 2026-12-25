@@ -55,8 +55,8 @@ from nulz.qt_ui.dialogs._settings_dialog_conn import (
     sync_connection_mode_ui,
     sync_provider_options_ui,
 )
-from nulz.qt_ui.e2e import set_e2e_id
 from nulz.qt_ui.theme import configure_form_layout
+from nulz.qt_ui.ui_ids import set_ui_id
 from nulz.settings import (
     DEFAULT_LOG_LEVEL,
     DEFAULT_TOOLBAR_BUTTON_STYLE,
@@ -175,7 +175,7 @@ class SoundOverridesDialog(QDialog):
         root.addWidget(hint)
         root.addLayout(self._build_cue_form(overrides))
         root.addWidget(self._build_buttons())
-        set_e2e_id(self, "dialog.sound_overrides")
+        set_ui_id(self, "dialog.sound_overrides")
 
     def _build_cue_form(self, overrides: dict[str, str]) -> QFormLayout:
         form = configure_form_layout(QFormLayout(), spacing=6)

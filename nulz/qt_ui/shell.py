@@ -31,27 +31,27 @@ from nulz.qt_ui._shell_updates import (
     _ShellUpdatesMixin,
 )
 from nulz.qt_ui._shell_workspace import _ShellWorkspaceMixin
-from nulz.qt_ui.e2e import set_e2e_id
 from nulz.qt_ui.grid import WidgetFactoryRegistry
 from nulz.qt_ui.icons import render_app_icon
 from nulz.qt_ui.notifications import DesktopNotifier
+from nulz.qt_ui.services import WorkbenchServices
 from nulz.qt_ui.theme import ThemeTokens, ensure_fusion_style, theme_tokens
+from nulz.qt_ui.ui_ids import set_ui_id
 from nulz.qt_ui.widgets import register_telemetry_widgets
-from nulz.updater import UpdateCheckResult, UpdateClient
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable
 
     from PySide6.QtGui import QAction, QCloseEvent, QResizeEvent, QShowEvent
     from PySide6.QtWidgets import QToolBar
 
     from nulz.cli import LaunchDashboard
     from nulz.extensions import DockRegistry, MenuRegistry, WidgetRegistry
-    from nulz.plugins.catalog import CatalogEntry
     from nulz.qt_ui.agent.plugin import AgentWorkbenchPlugin
     from nulz.qt_ui.dialogs import SettingsDialog, UpdateDialog
     from nulz.qt_ui.dialogs.flash_dialog import FlashDialog
     from nulz.qt_ui.rom.plugin import RomWorkbenchPlugin
+    from nulz.updater import UpdateCheckResult
     from nulz.workspace import WidgetSpec, Workspace
 
 _workspace_content_snapshot = workspace_content_snapshot
@@ -91,11 +91,13 @@ class DashboardMainWindow(
         widget_editor_opener: Callable[[WidgetSpec | None], None] | None = None,
         virtuals_dialog_opener: Callable[[], None] | None = None,
         colors_dialog_opener: Callable[[], None] | None = None,
+        services: WorkbenchServices | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         ensure_fusion_style()
-        set_e2e_id(self, "shell.window")
+        set_ui_id(self, "shell.window")
+        self.services: WorkbenchServices = services if services is not None else WorkbenchServices()
         self.plan = plan
         self.closed = False
         self._bitrate: int = int(plan.bitrate)
@@ -138,7 +140,7 @@ class DashboardMainWindow(
 
         self._build_ui()
         self._build_menubar()
-        set_e2e_id(self.menuBar(), "menu.bar")
+        set_ui_id(self.menuBar(), "menu.bar")
         self.plugin_host.load_ui(self)
         self.mount_plugin_ui_contributions()
         self._install_shortcuts()
@@ -148,6 +150,13 @@ class DashboardMainWindow(
         )
         self._sync_workspace_ui()
         self._start_timers_and_source()
+
+    def configure_services(self, services: WorkbenchServices) -> None:
+        """Replace the injectable UI-layer services bundle used by this window."""
+        if not isinstance(services, WorkbenchServices):
+            msg = f"services must be a WorkbenchServices instance, got {type(services).__name__}"
+            raise TypeError(msg)
+        self.services = services
 
     def _apply_saved_connection_defaults(
         self,
@@ -401,9 +410,6 @@ class DashboardMainWindow(
         self._update_bridge = _BackgroundUpdateBridge()
         self._update_bridge.update_found.connect(self._on_background_update_found)
         self._update_bridge.check_finished.connect(self._on_background_check_finished)
-        self._update_client_factory: Callable[[], UpdateClient] = UpdateClient
-        self._plugin_catalog_entries: Sequence[CatalogEntry] | None = None
-        self._plugin_urlopen_fn: Callable[..., Any] | None = None
 
     def _start_timers_and_source(self) -> None:
         self._pump_timer = QTimer(self)

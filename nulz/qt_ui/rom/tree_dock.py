@@ -21,7 +21,6 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from nulz.qt_ui.e2e import set_e2e_ids
 from nulz.qt_ui.icons import render_icon
 from nulz.qt_ui.rom.tree_widgets import (
     CAT_META_ROLE,
@@ -44,6 +43,7 @@ from nulz.qt_ui.rom.ui_helpers import (
     safe_table_live_state,
 )
 from nulz.qt_ui.theme import DARK_THEME, MONO_CSS, ThemeTokens, scaled_px
+from nulz.qt_ui.ui_ids import set_ui_ids
 from nulz.rom.live_tuning import LiveSyncState, LiveTuningManagerProtocol
 from nulz.rom.manager import ManagedRomSession, find_matching_table
 
@@ -127,7 +127,7 @@ class RomCalibrationTreeDock(QFrame):
 
         layout.addWidget(self._build_footer_bar())
 
-        set_e2e_ids(
+        set_ui_ids(
             (
                 (self, "dock.rom_tree"),
                 (self.open_btn, "dock.rom_tree.open_btn"),

@@ -31,8 +31,8 @@ from nulz.diagnostics import (
     LearningTableSnapshot,
     SsmLtvProfile,
 )
-from nulz.qt_ui.e2e import set_e2e_ids
 from nulz.qt_ui.theme import configure_form_layout
+from nulz.qt_ui.ui_ids import set_ui_ids
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator
@@ -78,7 +78,7 @@ class EcuToolsDialog(QDialog):
         root.addWidget(close_box)
 
         self.session_combo.currentIndexChanged.connect(self._on_session_changed)
-        set_e2e_ids(
+        set_ui_ids(
             [
                 (self, "dialog.ecu_tools"),
                 (self.session_combo, "dialog.ecu_tools.session"),

@@ -133,7 +133,7 @@ class _ShellUpdatesMixin:
         channel = s.update_channel
         skipped = s.skipped_version
         cancel_ev = self._update_cancel_event
-        client_factory = self._update_client_factory
+        client_factory = self.services.updates.create_client
         bridge = self._update_bridge
 
         def _worker() -> None:
@@ -381,11 +381,12 @@ class _ShellUpdatesMixin:
             skipped_version=skipped,
             initial_result=initial,
             auto_start_check=should_start_check,
-            client=client if client is not None else self._update_client_factory(),
+            client=client if client is not None else self.services.updates.create_client(),
             safety_provider=self.install_safety_state,
             on_save_preferences=self._save_update_preferences,
             on_confirm_quit=self.confirm_close_for_update,
             on_request_quit=None,
+            on_install_verified=self.services.updates.install_verified,
             parent=self if parent is None else parent,
         )
         self.toasts.dismiss(UPDATE_TOAST_KEY)

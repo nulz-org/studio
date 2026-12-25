@@ -35,13 +35,13 @@ from nulz.channels import (
     format_alert_rule,
     sanitize_alerts,
 )
-from nulz.qt_ui.dialogs._dialog_e2e import attach_widget_editor_e2e_ids
+from nulz.qt_ui.dialogs._dialog_ids import attach_widget_editor_ui_ids
 from nulz.qt_ui.dialogs._widget_editor_pages import (
     TIMER_PRESETS,
     build_options_pages,
     collect_widget_options,
 )
-from nulz.qt_ui.e2e import get_open_file_names
+from nulz.qt_ui.services import resolve_dialog_service
 from nulz.qt_ui.theme import DARK_THEME, ThemeTokens, configure_form_layout
 from nulz.qt_ui.widgets.note import (
     MAX_NOTE_IMAGES,
@@ -61,6 +61,7 @@ if TYPE_CHECKING:
     from PySide6.QtWidgets import QCheckBox, QDoubleSpinBox, QPlainTextEdit, QTableWidget
 
     from nulz.extensions import WidgetRegistry
+    from nulz.qt_ui.services import DialogService
 
 __all__ = ["TIMER_PRESETS", "WidgetEditorDialog"]
 
@@ -122,9 +123,11 @@ class WidgetEditorDialog(QDialog):
         theme: ThemeTokens = DARK_THEME,
         rom_tables: Sequence[tuple[str, str, str]] = (),
         on_pick_color: Callable[[str], str | None] | None = None,
+        dialogs: DialogService | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
+        self._dialogs = dialogs
         self._editing = widget
         self._catalog = catalog
         self._registry = widget_registry
@@ -171,7 +174,7 @@ class WidgetEditorDialog(QDialog):
         self._rebuild_channel_lists()
         self._rebuild_alerts()
         self._on_type_changed()
-        attach_widget_editor_e2e_ids(self)
+        attach_widget_editor_ui_ids(self)
 
     def _build_header(self, widget: WidgetSpec | None) -> QFormLayout:
         hdr = configure_form_layout(QFormLayout(), spacing=8)
@@ -318,7 +321,7 @@ class WidgetEditorDialog(QDialog):
             self.note_images_list.addItem(item)
 
     def _note_add_image(self) -> None:
-        files, _ = get_open_file_names(
+        files, _ = resolve_dialog_service(self, self._dialogs).open_files(
             self,
             "Insert Image into Note",
             "",

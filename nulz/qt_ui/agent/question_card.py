@@ -20,8 +20,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from nulz.qt_ui.e2e import set_e2e_ids
 from nulz.qt_ui.theme import DARK_THEME, ThemeTokens
+from nulz.qt_ui.ui_ids import set_ui_ids
 
 if TYPE_CHECKING:
     from PySide6.QtGui import QMouseEvent, QResizeEvent
@@ -196,7 +196,7 @@ class QuestionCard(QFrame):
         self._scroll.setWidget(self._body)
         root.addWidget(self._scroll)
         root.addLayout(self._build_footer_buttons())
-        set_e2e_ids(
+        set_ui_ids(
             (
                 (self, "agent.card.question"),
                 (self.cancel_btn, "agent.card.question.cancel_btn"),

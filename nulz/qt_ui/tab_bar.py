@@ -15,9 +15,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from nulz.qt_ui.e2e import set_e2e_ids
 from nulz.qt_ui.icons import render_icon
 from nulz.qt_ui.theme import DARK_THEME, ThemeTokens, scaled_px
+from nulz.qt_ui.ui_ids import set_ui_ids
 
 if TYPE_CHECKING:
     from nulz.workspace import TabSpec
@@ -85,7 +85,7 @@ class WorkspaceTabBar(QWidget):
         self._tools_box.setContentsMargins(4, 0, 0, 0)
         self._tools_box.setSpacing(6)
         self._layout.addLayout(self._tools_box)
-        set_e2e_ids(
+        set_ui_ids(
             (
                 (self, "tabs.bar"),
                 (self.qtabbar, "tabs.qtabbar"),

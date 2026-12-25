@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING
 from PySide6.QtCore import QSize, Qt
 from PySide6.QtWidgets import QPushButton, QToolButton, QWidget
 
-from nulz.qt_ui.e2e import set_e2e_id
 from nulz.qt_ui.rom.plugin_live_popover import (
     _LiveTuningPopover,
     _LiveTuningSignalBridge,
@@ -30,6 +29,7 @@ from nulz.qt_ui.rom.widgets import (
     RomParamsWidgetCard,
 )
 from nulz.qt_ui.theme import ThemeTokens, scaled_px
+from nulz.qt_ui.ui_ids import set_ui_id
 from nulz.rom.def_manager import (
     DefinitionManager,
     DefinitionSourceEntry,
@@ -150,7 +150,7 @@ class _RomPluginCore:
         window = self.window
         self.status_pill = QToolButton(window)
         self.status_pill.setObjectName("RomPillBtn")
-        set_e2e_id(self.status_pill, "rom.pill.status")
+        set_ui_id(self.status_pill, "rom.pill.status")
         self.status_pill.setAutoRaise(False)
         self.status_pill.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.status_pill.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
@@ -161,7 +161,7 @@ class _RomPluginCore:
 
         self.live_status_pill = QToolButton(window)
         self.live_status_pill.setObjectName("RomLivePillBtn")
-        set_e2e_id(self.live_status_pill, "rom.pill.live")
+        set_ui_id(self.live_status_pill, "rom.pill.live")
         self.live_status_pill.setAutoRaise(False)
         self.live_status_pill.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.live_status_pill.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
@@ -174,7 +174,7 @@ class _RomPluginCore:
 
         self.rom_toggle_btn = QPushButton("ROM", window.tab_bar)
         self.rom_toggle_btn.setObjectName("DockToolBtn")
-        set_e2e_id(self.rom_toggle_btn, "rom.btn.toggle")
+        set_ui_id(self.rom_toggle_btn, "rom.btn.toggle")
         self.rom_toggle_btn.setIconSize(QSize(14, 14))
         self.rom_toggle_btn.setFixedHeight(24)
         self.rom_toggle_btn.setToolTip("ROM Calibration Tree (Alt+M)")

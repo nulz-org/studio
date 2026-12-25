@@ -29,17 +29,18 @@ from nulz.flashing import (
     provider_capabilities,
 )
 from nulz.flashing.engine import _format_size
-from nulz.qt_ui.dialogs._dialog_e2e import (
-    attach_eeprom_confirm_e2e_ids,
-    attach_flash_confirm_e2e_ids,
+from nulz.qt_ui.dialogs._dialog_ids import (
+    attach_eeprom_confirm_ui_ids,
+    attach_flash_confirm_ui_ids,
 )
-from nulz.qt_ui.e2e import get_save_file_name
+from nulz.qt_ui.services import resolve_dialog_service
 from nulz.qt_ui.theme import MONO_CSS, configure_form_layout
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from nulz.qt_ui.dialogs.flash_dialog import FlashDialog
+    from nulz.qt_ui.services import DialogService
 
 _UNSET: object = object()
 _VBAT_WARN_THRESHOLD_V = 11.8
@@ -130,7 +131,7 @@ class FlashConfirmDialog(QDialog):
         )
         self._build_notices_and_buttons(root, warnings=warnings, is_recovery=is_recovery)
         self._refresh_blocker_state(blockers)
-        attach_flash_confirm_e2e_ids(self)
+        attach_flash_confirm_ui_ids(self)
         self.adjustSize()
 
     def _build_form(  # noqa: PLR0913
@@ -302,9 +303,11 @@ class EepromWriteConfirmDialog(QDialog):
         expected_eeprom_size: int = 0,
         eeprom_description: str = "",
         supports_reboot: bool = True,
+        dialogs: DialogService | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
+        self._dialogs = dialogs
         self._image_size = int(image_size)
         self._expected_eeprom_size = max(0, int(expected_eeprom_size))
         self.setWindowTitle("Confirm Write EEPROM")
@@ -327,7 +330,7 @@ class EepromWriteConfirmDialog(QDialog):
         )
         self._build_footer(root, warnings=warnings, eeprom_description=eeprom_description)
         self._refresh_blockers()
-        attach_eeprom_confirm_e2e_ids(self)
+        attach_eeprom_confirm_ui_ids(self)
         self.adjustSize()
 
     def _build_form(  # noqa: PLR0913
@@ -451,7 +454,7 @@ class EepromWriteConfirmDialog(QDialog):
 
     def _on_browse_backup(self) -> None:
         initial = self.backup_path_edit.text().strip() or "ecu_eeprom_backup.bin"
-        chosen, _ = get_save_file_name(
+        chosen, _ = resolve_dialog_service(self, self._dialogs).save_file(
             self,
             "Save Pre-Write EEPROM Backup",
             initial,
@@ -733,5 +736,6 @@ def build_eeprom_write_confirm_dialog(
         expected_eeprom_size=int(caps.eeprom_size) if caps is not None else 0,
         eeprom_description=(caps.eeprom_description if caps is not None else ""),
         supports_reboot=bool(caps.supports_reboot) if caps is not None else True,
+        dialogs=getattr(dlg, "_dialogs", None),
         parent=dlg,
     )

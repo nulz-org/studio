@@ -52,7 +52,7 @@ from nulz.qt_ui.agent.chat_feed_items import (
     _WorkGroupWidget,
 )
 from nulz.qt_ui.agent.chat_widgets import NEAR_BOTTOM_PX, plain_notification_preview
-from nulz.qt_ui.e2e import get_open_file_name
+from nulz.qt_ui.services import resolve_dialog_service
 from nulz.qt_ui.theme import ThemeTokens, current_ui_scale
 
 if TYPE_CHECKING:
@@ -65,6 +65,7 @@ if TYPE_CHECKING:
     from nulz.qt_ui.agent.can_confirm_card import CanTxConfirmCard
     from nulz.qt_ui.agent.question_card import QuestionCard
     from nulz.qt_ui.agent.tool_permission_card import ToolPermissionCard
+    from nulz.qt_ui.services import DialogService
     from nulz.qt_ui.shell import DashboardMainWindow
 
 
@@ -84,6 +85,7 @@ class AgentChatDock(QFrame):
         window: DashboardMainWindow,
         agent: ChatAgent,
         *,
+        dialogs: DialogService | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -91,6 +93,7 @@ class AgentChatDock(QFrame):
         self.setAcceptDrops(True)
         self._main_window = window
         self.agent = agent
+        self._dialogs = dialogs
         self._theme: ThemeTokens = window.theme
         self._active_turn_widgets: list[QWidget] = []
         self._active_work_group: _WorkGroupWidget | None = None
@@ -414,7 +417,9 @@ class AgentChatDock(QFrame):
         return self.add_attachment(make_pasted_png_attachment(self.agent, png_bytes, label=label))
 
     def prompt_attach_file(self) -> None:
-        chosen, _ = get_open_file_name(self, "Attach File to AI Chat", "")
+        chosen, _ = resolve_dialog_service(self, self._dialogs).open_file(
+            self, "Attach File to AI Chat", ""
+        )
         if chosen:
             self.attach_local_file(Path(chosen))
 
@@ -789,9 +794,4 @@ class AgentChatDock(QFrame):
         self._cards_panel.shutdown()
 
 
-__all__ = [
-    "AgentChatDock",
-    "_MessageBubble",
-    "_QuestionSummaryCard",
-    "_WorkGroupWidget",
-]
+__all__ = ["AgentChatDock", "_MessageBubble", "_QuestionSummaryCard", "_WorkGroupWidget"]

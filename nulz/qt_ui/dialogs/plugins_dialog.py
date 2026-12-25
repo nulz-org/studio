@@ -50,13 +50,14 @@ from nulz.qt_ui.dialogs._plugins_dialog_ui import (
     build_catalog_tab,
     build_installed_tab,
 )
-from nulz.qt_ui.e2e import set_e2e_id, set_e2e_ids
+from nulz.qt_ui.ui_ids import set_ui_id, set_ui_ids
 
 if TYPE_CHECKING:
     from PySide6.QtGui import QCloseEvent
     from PySide6.QtWidgets import QPlainTextEdit, QPushButton, QTableWidget
 
     from nulz.plugins.host import PluginHost, PluginRecord
+    from nulz.qt_ui.services import DialogService
 
 __all__ = ["PluginManagerDialog"]
 
@@ -97,9 +98,11 @@ class PluginManagerDialog(QDialog):
         include_prereleases: bool = False,
         get_dir: Callable[[str], str] | None = None,
         remember_dir: Callable[[str, str | Path], None] | None = None,
+        dialogs: DialogService | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
+        self._dialogs = dialogs
         self._host = plugin_host
         self._plugins_dir = Path(plugins_dir).resolve()
         self._plugin_dirs = tuple(Path(p).resolve() for p in plugin_dirs)
@@ -150,7 +153,7 @@ class PluginManagerDialog(QDialog):
 
         self.setWindowTitle("Plugin Manager")
         self.setMinimumSize(860, 580)
-        set_e2e_id(self, "dialog.plugins")
+        set_ui_id(self, "dialog.plugins")
         self._build_ui()
         self.refresh()
 
@@ -181,7 +184,7 @@ class PluginManagerDialog(QDialog):
         self.close_box = QDialogButtonBox(QDialogButtonBox.StandardButton.Close, self)
         self.close_box.rejected.connect(self.accept)
         root.addWidget(self.close_box)
-        set_e2e_ids(
+        set_ui_ids(
             (
                 (self.tabs, "dialog.plugins.tabs"),
                 (self.progress_bar, "dialog.plugins.progress"),

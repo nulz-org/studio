@@ -260,6 +260,7 @@ class _ShellFlashMixin:
             on_notify=self._notify_flash_dialog,
             get_dir=self.dialog_dir,
             remember_dir=self.remember_dialog_dir,
+            dialogs=self.services.dialogs,
             parent=self,
         )
         flash_dlg_ref.append(dlg)
