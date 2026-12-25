@@ -19,6 +19,29 @@ from nulz import (
     PRODUCT_SLUG,
 )
 from nulz import logfile as dashboard_log
+from nulz._github_releases import (
+    ALLOWED_API_HOSTS,  # noqa: F401
+    ALLOWED_WEB_HOSTS,  # noqa: F401
+    CHECKSUM_FILENAMES,
+    DOWNLOAD_CHUNK_BYTES,  # noqa: F401
+    MAX_API_RESPONSE_BYTES,  # noqa: F401
+    MAX_MANIFEST_BYTES,  # noqa: F401
+    MAX_REDIRECTS,  # noqa: F401
+    is_allowed_api_host,  # noqa: F401
+    is_allowed_download_host,
+    is_allowed_web_host,
+    parse_api_digest,
+    safe_asset_filename,
+)
+from nulz._github_releases import (
+    ALLOWED_DOWNLOAD_HOSTS as ALLOWED_ASSET_HOSTS,  # noqa: F401
+)
+from nulz._github_releases import (
+    validate_github_repo as _shared_validate_github_repo,
+)
+from nulz._github_releases import (
+    validate_https_url as _shared_validate_https_url,
+)
 from nulz.version import SemVer, parse_semver
 
 LOG = dashboard_log.logger()
@@ -31,33 +54,13 @@ DEFAULT_API_TIMEOUT = 10.0
 DEFAULT_DOWNLOAD_TIMEOUT = 30.0
 DEFAULT_RELEASES_PER_PAGE = 50
 MAX_RELEASE_PAGES = 4
-DOWNLOAD_CHUNK_BYTES = 64 * 1024
-MAX_API_RESPONSE_BYTES = 4 * 1024 * 1024
-MAX_MANIFEST_BYTES = 1 * 1024 * 1024
 MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024
 MAX_ZIP_UNCOMPRESSED_BYTES = 1024 * 1024 * 1024
 MAX_ZIP_ENTRIES = 50_000
 MAX_SYMLINK_TARGET_BYTES = 4096
 MAX_SYMLINK_DEPTH = 32
-MAX_REDIRECTS = 5
 
-ALLOWED_API_HOSTS: frozenset[str] = frozenset({"api.github.com"})
-ALLOWED_WEB_HOSTS: frozenset[str] = frozenset({"github.com"})
-ALLOWED_ASSET_HOSTS: frozenset[str] = frozenset(
-    {
-        "github.com",
-        "api.github.com",
-        "objects.githubusercontent.com",
-        "release-assets.githubusercontent.com",
-        "github-releases.githubusercontent.com",
-    }
-)
-
-CHECKSUM_FILENAMES: frozenset[str] = frozenset({"sha256sums.txt", "sha256sums"})
 HEADLESS_QPA_PLATFORMS: frozenset[str] = frozenset({"offscreen", "minimal", "vnc"})
-
-_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
-_SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 
 class UpdateError(RuntimeError):
@@ -104,15 +107,7 @@ def versions_equal(left: str, right: str) -> bool:
 
 def validate_github_repo(repo: str) -> str:
     """Validate an ``owner/repo`` GitHub repository slug."""
-    if not isinstance(repo, str):
-        raise ValueError("GitHub repository must be a string")
-    cleaned = repo.strip()
-    if not _REPO_RE.fullmatch(cleaned):
-        raise ValueError(f"invalid GitHub repository slug: {repo!r}")
-    owner, name = cleaned.split("/", 1)
-    if owner in {".", ".."} or name in {".", ".."}:
-        raise ValueError(f"invalid GitHub repository slug: {repo!r}")
-    return cleaned
+    return _shared_validate_github_repo(repo, error_cls=ValueError)
 
 
 def is_packaged_app() -> bool:
@@ -143,18 +138,6 @@ def resolve_update_repo(
     return validate_github_repo(GITHUB_REPO)
 
 
-def is_allowed_api_host(host: str) -> bool:
-    return host.rstrip(".").lower() in ALLOWED_API_HOSTS
-
-
-def is_allowed_web_host(host: str) -> bool:
-    return host.rstrip(".").lower() in ALLOWED_WEB_HOSTS
-
-
-def is_allowed_download_host(host: str) -> bool:
-    return host.rstrip(".").lower() in ALLOWED_ASSET_HOSTS
-
-
 def validate_https_url(
     url: str,
     *,
@@ -162,28 +145,12 @@ def validate_https_url(
     label: str = "URL",
 ) -> str:
     """Enforce strict HTTPS-only URLs without credentials or control chars on allowlisted hosts."""
-    import urllib.parse  # noqa: PLC0415
-
-    if not isinstance(url, str) or not url.strip():
-        raise UpdateError(f"missing {label}")
-    cleaned = url.strip()
-    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
-        raise UpdateError(f"rejected control character in {label}")
-    try:
-        parsed = urllib.parse.urlsplit(cleaned)
-        port = parsed.port
-    except ValueError as exc:
-        raise UpdateError(f"malformed {label}: {exc}") from exc
-    if parsed.scheme.lower() != "https":
-        raise UpdateError(f"rejected non-HTTPS {label}: {cleaned!r}")
-    if parsed.username is not None or parsed.password is not None:
-        raise UpdateError(f"rejected credentials in {label}")
-    host = (parsed.hostname or "").strip().lower()
-    if not host or not host_allowed(host):
-        raise UpdateError(f"rejected untrusted host {host!r} for {label}")
-    if port not in (None, 443):
-        raise UpdateError(f"rejected non-standard HTTPS port {port} for {label}")
-    return cleaned
+    return _shared_validate_https_url(
+        url,
+        host_allowed=host_allowed,
+        label=label,
+        error_cls=UpdateError,
+    )
 
 
 @dataclass(frozen=True)
@@ -330,11 +297,13 @@ class VerifiedDownload:
 
 @dataclass(frozen=True)
 class InstallSafetyState:
-    """Runtime session flags checked before launching any update installer."""
+    """Runtime session flags checked before launching any update or plugin hot-reload."""
 
     recording: bool = False
     flashing: bool = False
     live_connected: bool = False
+    live_tuning_armed: bool = False
+    plugin_settings_dialog_open: bool = False
 
 
 def check_install_safety(state: InstallSafetyState) -> tuple[str, ...]:
@@ -350,6 +319,19 @@ def check_install_safety(state: InstallSafetyState) -> tuple[str, ...]:
     if state.live_connected:
         reasons.append(
             "A live CAN/ECU/sensor session is active. Disconnect before installing an update."
+        )
+    if state.live_tuning_armed:
+        reasons.append("Live tuning is armed. Disarm live tuning before installing an update.")
+    return tuple(reasons)
+
+
+def check_plugin_install_safety(state: InstallSafetyState) -> tuple[str, ...]:
+    """Return human-readable reasons blocking live plugin hot-reload, or () when safe."""
+    reasons = list(check_install_safety(state))
+    if state.plugin_settings_dialog_open:
+        reasons.append(
+            "Settings dialog has active plugin sections open. "
+            "Close Settings before applying plugin updates."
         )
     return tuple(reasons)
 
@@ -375,23 +357,11 @@ def should_run_background_check(
 
 
 def _safe_asset_filename(name: str) -> str:
-    cleaned = name.strip()
-    if not cleaned or "/" in cleaned or "\\" in cleaned or "\x00" in cleaned:
-        raise UpdateError(f"unsafe release asset filename: {name!r}")
-    if cleaned in {".", ".."} or Path(cleaned).name != cleaned:
-        raise UpdateError(f"unsafe release asset filename: {name!r}")
-    return cleaned
+    return safe_asset_filename(name, error_cls=UpdateError)
 
 
 def _parse_api_digest(raw: object) -> str:
-    if not isinstance(raw, str):
-        return ""
-    cleaned = raw.strip()
-    if cleaned.lower().startswith("sha256:"):
-        hex_part = cleaned[7:].strip()
-        if _SHA256_HEX_RE.fullmatch(hex_part):
-            return f"sha256:{hex_part.lower()}"
-    return ""
+    return parse_api_digest(raw)
 
 
 def _parse_asset(raw: object) -> ReleaseAsset | None:
