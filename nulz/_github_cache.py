@@ -76,9 +76,20 @@ class ReleaseETagCache:
         with self._lock:
             self._checksum_manifests.pop(url, None)
 
-    def record_page_chain(self, first_url: str, following_urls: Sequence[str]) -> None:
-        chain = tuple(dict.fromkeys(u for u in following_urls if u and u != first_url))
+    def record_page_chain(
+        self,
+        first_url: str,
+        following_urls: Sequence[str],
+        *,
+        replace: bool = True,
+    ) -> None:
+        new_urls = tuple(dict.fromkeys(u for u in following_urls if u and u != first_url))
         with self._lock:
+            if replace:
+                chain = new_urls
+            else:
+                existing = self._page_chains.get(first_url, ())
+                chain = tuple(dict.fromkeys((*existing, *new_urls)))
             if chain:
                 self._page_chains[first_url] = chain
             else:

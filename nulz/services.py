@@ -55,11 +55,11 @@ class DefaultPluginCatalogService:
     remote_catalog_url: str = ""
     cache_path: Path | None = None
 
-    def load_entries(self) -> Sequence[CatalogEntry]:
+    def load_entries(self, *, include_prereleases: bool = False) -> Sequence[CatalogEntry]:
         """Return local catalog entries immediately without network I/O."""
         if self.catalog_entries is not None:
             return self.catalog_entries
-        return load_cached_catalog(self.cache_path)
+        return load_cached_catalog(self.cache_path, include_prereleases=include_prereleases)
 
     def refresh_remote_entries(
         self,
@@ -80,7 +80,7 @@ class DefaultPluginCatalogService:
                 etag_cache=etag_cache,
             )
         if not self.github_repo:
-            return load_cached_catalog(self.cache_path)
+            return load_cached_catalog(self.cache_path, include_prereleases=include_prereleases)
         return refresh_catalog_from_github_releases(
             self.github_repo,
             asset_name=self.asset_name,

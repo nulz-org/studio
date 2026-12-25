@@ -27,8 +27,10 @@ from nulz.plugins.catalog_net import (
     CATALOG_SCHEMA_VERSION,
     CATALOG_TRANSPORT_ERRORS,
     CATALOG_USER_AGENT,
+    CHECKSUM_FILENAMES,
     DEFAULT_CATALOG_TIMEOUT,
     MAX_API_RESPONSE_BYTES,
+    MAX_CHECKSUM_BYTES,
     PluginCatalogCancelledError,
     PluginCatalogError,
     ReleaseETagCache,
@@ -39,6 +41,8 @@ from nulz.plugins.catalog_net import (
     fetch_paginated_releases_json,
     parse_api_digest,
     parse_semver,
+    parse_sha256sums,
+    resolve_expected_sha256,
 )
 
 if TYPE_CHECKING:
@@ -64,6 +68,8 @@ class _CatalogReleaseCandidate:
     download_url: str
     api_sha256: str
     published_key: float
+    checksums_url: str = ""
+    checksums_name: str = ""
 
 
 def _merge_catalog_entries(
@@ -94,19 +100,21 @@ def _is_source_version_fresh(
     source_version: str,
     *,
     current_app_version: str | None = None,
+    include_prereleases: bool = False,
 ) -> bool:
     """Return True when ``source_version`` is allowed to overlay the bundled catalog."""
     app_sv = _resolve_app_semver(current_app_version)
-    if app_sv is None:
-        return True
+    effective_pre = bool(include_prereleases) or (app_sv is not None and app_sv.is_prerelease)
     cleaned = source_version.strip()
     if not cleaned:
-        return False
+        return app_sv is None
     try:
         src_sv = parse_semver(cleaned)
     except ValueError:
         return False
-    return src_sv >= app_sv
+    if src_sv.is_prerelease and not effective_pre:
+        return False
+    return app_sv is None or src_sv >= app_sv
 
 
 def _parse_and_validate_catalog_bytes(
@@ -168,17 +176,22 @@ def load_cached_catalog(
     cache_path: Path | None = None,
     *,
     current_app_version: str | None = None,
+    include_prereleases: bool = False,
 ) -> tuple[CatalogEntry, ...]:
     """Load bundled catalog merged with any fresh local disk cache (strictly local, non-blocking).
 
     Falls back fail-closed to the bundled catalog if the cache is absent, symlinked, corrupt,
-    or older than ``current_app_version`` (preventing stale cache rollback on app upgrades).
+    older than ``current_app_version``, or from a prerelease when ``include_prereleases`` is False.
     """
     bundled = load_bundled_catalog()
     doc = _read_cached_catalog_document(cache_path)
     if doc is None:
         return bundled
-    if not _is_source_version_fresh(doc.source_version, current_app_version=current_app_version):
+    if not _is_source_version_fresh(
+        doc.source_version,
+        current_app_version=current_app_version,
+        include_prereleases=include_prereleases,
+    ):
         return bundled
     return _merge_catalog_entries(bundled, doc.entries)
 
@@ -219,16 +232,35 @@ def save_catalog_cache(
     return target
 
 
-def _find_catalog_asset(assets: object, asset_name: str) -> tuple[str, str] | None:
+def _find_catalog_assets(
+    assets: object,
+    asset_name: str,
+) -> tuple[tuple[str, str] | None, tuple[str, str] | None]:
     if not isinstance(assets, list):
-        return None
+        return None, None
+    catalog_asset: tuple[str, str] | None = None
+    checksum_asset: tuple[str, str] | None = None
     for asset in assets:
         if not isinstance(asset, dict):
             continue
-        if str(asset.get("name") or "").strip() != asset_name:
-            continue
+        name = str(asset.get("name") or "").strip()
         raw_url = asset.get("browser_download_url")
-        if not isinstance(raw_url, str) or not raw_url.strip():
+        if not name or not isinstance(raw_url, str) or not raw_url.strip():
+            continue
+        lower_name = name.lower()
+        if lower_name in CHECKSUM_FILENAMES:
+            try:
+                cs_url = _validate_https_url(
+                    raw_url,
+                    allowed_hosts=ALLOWED_DOWNLOAD_HOSTS,
+                    label=f"remote catalog checksums URL ({name})",
+                )
+            except PluginCatalogError:
+                continue
+            if checksum_asset is None or lower_name == "sha256sums.txt":
+                checksum_asset = (name, cs_url)
+            continue
+        if catalog_asset is not None or name != asset_name:
             continue
         try:
             dl_url = _validate_https_url(
@@ -240,8 +272,8 @@ def _find_catalog_asset(assets: object, asset_name: str) -> tuple[str, str] | No
             continue
         api_digest = parse_api_digest(asset.get("digest"))
         api_sha256 = api_digest.split(":", 1)[1].lower() if api_digest else ""
-        return dl_url, api_sha256
-    return None
+        catalog_asset = (dl_url, api_sha256)
+    return catalog_asset, checksum_asset
 
 
 def _extract_catalog_release_candidate(
@@ -262,10 +294,11 @@ def _extract_catalog_release_candidate(
         return None
     if not include_prereleases and (bool(item.get("prerelease")) or sv.is_prerelease):
         return None
-    asset_match = _find_catalog_asset(item.get("assets"), asset_name)
+    asset_match, checksum_match = _find_catalog_assets(item.get("assets"), asset_name)
     if asset_match is None:
         return None
     dl_url, api_sha256 = asset_match
+    cs_name, cs_url = checksum_match if checksum_match is not None else ("", "")
     published_raw = str(item.get("published_at") or item.get("created_at") or "")
     return _CatalogReleaseCandidate(
         semver=sv,
@@ -273,6 +306,8 @@ def _extract_catalog_release_candidate(
         download_url=dl_url,
         api_sha256=api_sha256,
         published_key=_published_sort_key(published_raw),
+        checksums_url=cs_url,
+        checksums_name=cs_name,
     )
 
 
@@ -408,6 +443,70 @@ def refresh_remote_catalog_cache(  # noqa: PLR0913
     return merged
 
 
+def _resolve_catalog_expected_sha256(  # noqa: PLR0913
+    candidate: _CatalogReleaseCandidate,
+    *,
+    asset_name: str,
+    repo: str,
+    not_modified: bool,
+    timeout: float,
+    urlopen_fn: Callable[..., Any] | None,
+    opener_factory: Callable[[Callable[[str], bool]], Any] | None,
+    cancel_event: threading.Event | None,
+    etag_cache: ReleaseETagCache | None,
+) -> str:
+    if candidate.checksums_url:
+        if not not_modified and etag_cache is not None:
+            etag_cache.invalidate_checksum_manifest(candidate.checksums_url)
+        cs_bytes = _fetch_bytes(
+            candidate.checksums_url,
+            max_bytes=MAX_CHECKSUM_BYTES,
+            timeout=timeout,
+            allowed_hosts=ALLOWED_DOWNLOAD_HOSTS,
+            urlopen_fn=urlopen_fn,
+            opener_factory=opener_factory,
+            cancel_event=cancel_event,
+            etag_cache=etag_cache,
+            validate_fn=lambda data: parse_sha256sums(data.decode("utf-8-sig")),
+            repo=repo,
+            label=candidate.checksums_name or "SHA256SUMS.txt",
+        )
+        api_digest = f"sha256:{candidate.api_sha256}" if candidate.api_sha256 else ""
+        return resolve_expected_sha256(
+            cs_bytes.decode("utf-8-sig"),
+            asset_name,
+            api_digest=api_digest,
+        )
+    if candidate.api_sha256:
+        return candidate.api_sha256
+    raise PluginCatalogError(
+        f"release {candidate.tag_name} has neither checksum manifest nor digest for {asset_name}"
+    )
+
+
+def _cached_doc_matches_candidate(
+    doc: _CachedCatalogDocument | None,
+    candidate: _CatalogReleaseCandidate,
+    *,
+    not_modified: bool,
+    current_app_version: str | None,
+    include_prereleases: bool,
+) -> bool:
+    if doc is None or not doc.source_sha256 or doc.source_tag != candidate.tag_name:
+        return False
+    if not _is_source_version_fresh(
+        doc.source_version,
+        current_app_version=current_app_version,
+        include_prereleases=include_prereleases,
+    ):
+        return False
+    digest_matches = bool(candidate.api_sha256) and hmac.compare_digest(
+        doc.source_sha256, candidate.api_sha256
+    )
+    not_modified_hit = not_modified and (not candidate.api_sha256 or digest_matches)
+    return not_modified_hit or digest_matches
+
+
 def refresh_catalog_from_github_releases(  # noqa: PLR0913
     repo: str = GITHUB_REPO,
     *,
@@ -424,13 +523,21 @@ def refresh_catalog_from_github_releases(  # noqa: PLR0913
     """Resolve and refresh ``plugin-catalog.json`` via channel-aware GitHub Releases API.
 
     Uses ``api.github.com`` with ``If-None-Match`` / HTTP ``304`` (avoiding cross-host
-    redirect ETag stripping) and applies the remote catalog only when the release tag
-    version is ``>= current_app_version``.
+    redirect ETag stripping), verifies SHA-256 against ``SHA256SUMS.txt`` and/or GitHub
+    ``asset.digest`` (fail-closed if neither is present), and applies the remote catalog
+    only when the release tag version is ``>= current_app_version`` for the active channel.
     """
     validated_repo = _validate_github_repo(repo)
     bundled = load_bundled_catalog()
     app_sv = _resolve_app_semver(current_app_version)
     effective_pre = bool(include_prereleases) or (app_sv is not None and app_sv.is_prerelease)
+
+    def _fallback() -> tuple[CatalogEntry, ...]:
+        return load_cached_catalog(
+            cache_path,
+            current_app_version=current_app_version,
+            include_prereleases=effective_pre,
+        )
 
     try:
         raw_items, not_modified = fetch_paginated_releases_json(
@@ -456,35 +563,58 @@ def refresh_catalog_from_github_releases(  # noqa: PLR0913
     except PluginCatalogCancelledError:
         raise
     except (OSError, urllib.error.URLError, TimeoutError, ValueError, PluginCatalogError):
-        return load_cached_catalog(cache_path, current_app_version=current_app_version)
+        return _fallback()
 
     candidate = _select_catalog_release(
         raw_items,
         asset_name=asset_name,
         include_prereleases=effective_pre,
     )
-    if candidate is None or not _is_source_version_fresh(
-        candidate.semver.canonical,
-        current_app_version=current_app_version,
+    if (
+        candidate is None
+        or (not candidate.checksums_url and not candidate.api_sha256)
+        or not _is_source_version_fresh(
+            candidate.semver.canonical,
+            current_app_version=current_app_version,
+            include_prereleases=effective_pre,
+        )
     ):
-        return load_cached_catalog(cache_path, current_app_version=current_app_version)
+        return _fallback()
 
     doc = _read_cached_catalog_document(cache_path)
-    digest_matches = (
-        bool(candidate.api_sha256)
-        and doc is not None
-        and (doc.source_sha256 == candidate.api_sha256)
-    )
-    not_modified_hit = not_modified and (not candidate.api_sha256 or digest_matches)
-    if (
-        doc is not None
-        and _is_source_version_fresh(doc.source_version, current_app_version=current_app_version)
-        and doc.source_tag == candidate.tag_name
-        and (not_modified_hit or digest_matches)
+    if doc is not None and _cached_doc_matches_candidate(
+        doc,
+        candidate,
+        not_modified=not_modified,
+        current_app_version=current_app_version,
+        include_prereleases=effective_pre,
     ):
         return _merge_catalog_entries(bundled, doc.entries)
 
     try:
+        expected_sha256 = _resolve_catalog_expected_sha256(
+            candidate,
+            asset_name=asset_name,
+            repo=validated_repo,
+            not_modified=not_modified,
+            timeout=timeout,
+            urlopen_fn=urlopen_fn,
+            opener_factory=opener_factory,
+            cancel_event=cancel_event,
+            etag_cache=etag_cache,
+        )
+        if (
+            doc is not None
+            and doc.source_tag == candidate.tag_name
+            and doc.source_sha256
+            and _is_source_version_fresh(
+                doc.source_version,
+                current_app_version=current_app_version,
+                include_prereleases=effective_pre,
+            )
+            and hmac.compare_digest(doc.source_sha256, expected_sha256)
+        ):
+            return _merge_catalog_entries(bundled, doc.entries)
         payload = _fetch_bytes(
             candidate.download_url,
             max_bytes=MAX_API_RESPONSE_BYTES,
@@ -497,14 +627,14 @@ def refresh_catalog_from_github_releases(  # noqa: PLR0913
             etag_cache=etag_cache,
             validate_fn=lambda data: _parse_and_validate_catalog_bytes(
                 data,
-                expected_sha256=candidate.api_sha256,
+                expected_sha256=expected_sha256,
             ),
             repo=validated_repo,
             label=asset_name,
         )
         remote_entries = _parse_and_validate_catalog_bytes(
             payload,
-            expected_sha256=candidate.api_sha256,
+            expected_sha256=expected_sha256,
         )
     except PluginCatalogCancelledError:
         raise
@@ -517,7 +647,7 @@ def refresh_catalog_from_github_releases(  # noqa: PLR0913
         ValueError,
         PluginCatalogError,
     ):
-        return load_cached_catalog(cache_path, current_app_version=current_app_version)
+        return _fallback()
 
     actual_sha = hashlib.sha256(payload).hexdigest().lower()
     merged = _merge_catalog_entries(bundled, remote_entries)
