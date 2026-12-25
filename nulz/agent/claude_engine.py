@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 from nulz.agent.cli_discovery import (
     build_cli_command,
     build_subprocess_env,
+    command_has_cmd_unsafe_args,
     resolve_engine_binary,
     resolve_engine_binary_info,
     spawn_cli_process,
@@ -157,6 +158,18 @@ class _ClaudeTurnState:
     done: threading.Event = field(default_factory=threading.Event)
 
 
+def _validate_claude_command(binary: str, cmd: list[str]) -> None:
+    if command_has_cmd_unsafe_args(cmd):
+        raise EngineError(
+            f"Claude CLI '{binary}' is a Windows .cmd/.bat wrapper that could not be "
+            "unwrapped to a direct Node.js entrypoint (either the wrapper format is "
+            "unsupported, such as a custom or environment-mutating shim, or node.exe "
+            "was not found on PATH); cmd.exe truncates multi-line --append-system-prompt "
+            "arguments. Install the native claude.exe binary or configure a supported "
+            "Node.js entrypoint in Agent Settings."
+        )
+
+
 def _drain_stderr_lines(
     proc: subprocess.Popen[bytes],
     stderr_lines: list[str],
@@ -238,8 +251,8 @@ class ClaudeEngine:
             "stream-json",
             "--verbose",
         ]
-        cmd = build_cli_command(binary, args)
         env = build_subprocess_env(extra_env=config.extra_env)
+        cmd = build_cli_command(binary, args, env=env)
         proc = spawn_cli_process(cmd, cwd=config.cwd, env=env)
         models: list[ModelOption] = []
         default_model = ""
@@ -486,18 +499,21 @@ class ClaudeEngine:
         if request.mcp_servers:
             mcp_path, cleanup = _write_mcp_config_file(request.mcp_servers)
 
-        args = self._build_args(
-            config,
-            mcp_config_path=mcp_path,
-            thread_id=request.thread_id,
-            system_prompt=request.system_prompt,
-            read_only=request.read_only,
-        )
-        proc = spawn_cli_process(
-            build_cli_command(binary, args),
-            cwd=config.cwd,
-            env=build_subprocess_env(extra_env=config.extra_env),
-        )
+        try:
+            args = self._build_args(
+                config,
+                mcp_config_path=mcp_path,
+                thread_id=request.thread_id,
+                system_prompt=request.system_prompt,
+                read_only=request.read_only,
+            )
+            env = build_subprocess_env(extra_env=config.extra_env)
+            cmd = build_cli_command(binary, args, env=env)
+            _validate_claude_command(binary, cmd)
+            proc = spawn_cli_process(cmd, cwd=config.cwd, env=env)
+        except BaseException:
+            cleanup()
+            raise
         with self._lock:
             self._active_proc = proc
 

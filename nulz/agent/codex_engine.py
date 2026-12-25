@@ -372,7 +372,7 @@ class CodexEngine:
                 user_codex_home=self._user_codex_home,
             )
             env = build_subprocess_env(extra_env={**config.extra_env, **home_env})
-            cmd = build_cli_command(binary, ["app-server", "--listen", "stdio://"])
+            cmd = build_cli_command(binary, ["app-server", "--listen", "stdio://"], env=env)
             proc = spawn_cli_process(cmd, cwd=config.cwd, env=env)
             rpc = StdioJsonRpcClient(proc, name="codex-app-server")
             try:

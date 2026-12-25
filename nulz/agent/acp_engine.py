@@ -109,8 +109,8 @@ class AcpEngine:
                 self._last_used = now
                 return self._rpc, binary, binary_source
             self._close_rpc_locked()
-            cmd = build_cli_command(binary, args)
             env = build_subprocess_env(extra_env=env_extra)
+            cmd = build_cli_command(binary, args, env=env)
             proc = spawn_cli_process(cmd, cwd=config.cwd, env=env)
             rpc = StdioJsonRpcClient(proc, name=f"{self.engine_name}-acp")
             try:
