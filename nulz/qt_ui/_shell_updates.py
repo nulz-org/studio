@@ -22,6 +22,7 @@ from nulz.plugins.catalog import (
     VerifiedPluginPackage,
 )
 from nulz.qt_ui._shell_updates_helpers import (
+    _call_catalog_loader,
     _call_catalog_refresher,
     _format_unified_update_notice,
     _has_open_plugin_settings_dialog,
@@ -137,11 +138,33 @@ class _ShellUpdatesMixin:
                 return name
         return None
 
-    def _load_catalog_entries_local_safe(self: DashboardMainWindow) -> tuple[CatalogEntry, ...]:
+    def _load_catalog_entries_local_safe(
+        self: DashboardMainWindow,
+        *,
+        include_prereleases: bool | None = None,
+    ) -> tuple[CatalogEntry, ...]:
+        eff_pre = (
+            self.controller.settings.update_channel == "prerelease"
+            if include_prereleases is None
+            else bool(include_prereleases)
+        )
         try:
-            return tuple(self.services.plugin_catalog.load_entries())
+            return _call_catalog_loader(
+                self.services.plugin_catalog.load_entries,
+                include_prereleases=eff_pre,
+            )
         except Exception:  # noqa: BLE001
             return ()
+
+    def _invalidate_background_update_check(self: DashboardMainWindow) -> None:
+        """Cancel and invalidate any in-flight background update check generation."""
+        self._bg_update_seq += 1
+        self._bg_update_in_flight = False
+        self._bg_update_channel = ""
+        prev_cancel = self._bg_update_cancel
+        self._bg_update_cancel = None
+        if prev_cancel is not None:
+            prev_cancel.set()
 
     def _refresh_catalog_entries_worker(
         self: DashboardMainWindow,
@@ -168,7 +191,7 @@ class _ShellUpdatesMixin:
                     return refreshed
             except Exception:
                 LOG.debug("background remote catalog refresh failed", exc_info=True)
-        return self._load_catalog_entries_local_safe()
+        return self._load_catalog_entries_local_safe(include_prereleases=include_prereleases)
 
     def _maybe_start_background_update_check(
         self: DashboardMainWindow,
@@ -192,14 +215,19 @@ class _ShellUpdatesMixin:
             qpa_platform=self._effective_qpa_platform(qpa_platform),
         ):
             return False
-        self._bg_update_in_flight = True
         channel = s.update_channel
+        self._bg_update_seq += 1
+        seq = self._bg_update_seq
+        cancel_ev = threading.Event()
+        self._bg_update_cancel = cancel_ev
+        self._bg_update_channel = channel
+        self._bg_update_in_flight = True
         skipped = s.skipped_version
         skipped_plugins = dict(s.skipped_plugin_releases)
         plugins_dir = self._plugins_dir
         host_api = self.plugin_host.api_version
         include_pre = channel == "prerelease"
-        cancel_ev = self._update_cancel_event
+        shutdown_ev = self._update_cancel_event
         etag_cache = self._release_etag_cache
         client_factory = self.services.updates.create_client
         catalog_svc = self.services.plugin_catalog
@@ -231,9 +259,9 @@ class _ShellUpdatesMixin:
                     skipped_plugins=skipped_plugins,
                 )
             finally:
-                if not cancel_ev.is_set():
+                if not cancel_ev.is_set() and not shutdown_ev.is_set():
                     with contextlib.suppress(RuntimeError):
-                        bridge.check_finished.emit((app_result, plugin_results, channel))
+                        bridge.check_finished.emit((seq, app_result, plugin_results, channel))
 
         try:
             threading.Thread(
@@ -242,7 +270,7 @@ class _ShellUpdatesMixin:
                 daemon=True,
             ).start()
         except RuntimeError:
-            self._bg_update_in_flight = False
+            self._invalidate_background_update_check()
             return False
         return True
 
@@ -339,21 +367,21 @@ class _ShellUpdatesMixin:
             self._available_update = app_res
 
     def _on_background_check_finished(self: DashboardMainWindow, result: object) -> None:
-        self._bg_update_in_flight = False
-        if (
-            self.closed
-            or self._active_update_dialog is not None
-            or self._active_plugins_dialog is not None
-            or self._plugin_apply_in_flight
-        ):
-            return
-        s = self.controller.settings
-        if isinstance(result, UpdateCheckResult):
-            if result.channel != s.update_channel:
+        if isinstance(result, tuple) and len(result) == 4:
+            seq, app_res, plugin_res, checked_channel = result
+            if not isinstance(seq, int) or seq != self._bg_update_seq:
                 return
-            self._apply_app_update_check_result(result)
-        elif isinstance(result, tuple) and len(result) == 3:
-            app_res, plugin_res, checked_channel = result
+            self._bg_update_in_flight = False
+            self._bg_update_cancel = None
+            self._bg_update_channel = ""
+            if (
+                self.closed
+                or self._active_update_dialog is not None
+                or self._active_plugins_dialog is not None
+                or self._plugin_apply_in_flight
+            ):
+                return
+            s = self.controller.settings
             if checked_channel != s.update_channel:
                 return
             self._apply_app_update_check_result(app_res)
@@ -366,6 +394,19 @@ class _ShellUpdatesMixin:
                     if isinstance(info, PluginUpdateInfo)
                 }
                 self._plugin_updates_channel = checked_channel
+        elif isinstance(result, UpdateCheckResult):
+            if (
+                self._bg_update_in_flight
+                or self.closed
+                or self._active_update_dialog is not None
+                or self._active_plugins_dialog is not None
+                or self._plugin_apply_in_flight
+            ):
+                return
+            s = self.controller.settings
+            if result.channel != s.update_channel:
+                return
+            self._apply_app_update_check_result(result)
         else:
             return
         self._reconcile_available_update()
@@ -373,6 +414,12 @@ class _ShellUpdatesMixin:
 
     def _reconcile_available_update(self: DashboardMainWindow) -> None:
         s = self.controller.settings
+        if (
+            self._bg_update_in_flight
+            and self._bg_update_channel
+            and self._bg_update_channel != s.update_channel
+        ):
+            self._invalidate_background_update_check()
         if self._available_update is not None:
             latest = self._available_update.latest
             if (
@@ -440,11 +487,15 @@ class _ShellUpdatesMixin:
         update_channel: str,
         skipped_version: str,
     ) -> None:
+        prev_channel = self.controller.settings.update_channel
+        norm_channel = dashboard_settings.normalize_update_channel(update_channel)
         self.controller.store_settings(
             auto_check_updates=bool(auto_check_updates),
-            update_channel=dashboard_settings.normalize_update_channel(update_channel),
+            update_channel=norm_channel,
             skipped_version=dashboard_settings.normalize_skipped_version(skipped_version),
         )
+        if norm_channel != prev_channel:
+            self._invalidate_background_update_check()
         self._reconcile_available_update()
         self._sync_menu_states(force=True)
 
@@ -602,6 +653,7 @@ class _ShellUpdatesMixin:
             else:
                 return (False, False)
 
+        self._invalidate_background_update_check()
         s = self.controller.settings
         if initial_preferences is not None:
             auto_upd, channel, skipped = initial_preferences
@@ -647,7 +699,9 @@ class _ShellUpdatesMixin:
             install_popen_fn=self.services.updates.popen_fn,
             etag_cache=self._release_etag_cache,
             plugins_dir=self._plugins_dir,
-            catalog_entries=self._load_catalog_entries_local_safe(),
+            catalog_entries=self._load_catalog_entries_local_safe(
+                include_prereleases=(channel == "prerelease")
+            ),
             catalog_refresher=(
                 (
                     lambda ev, pre=False: self._refresh_catalog_entries_worker(

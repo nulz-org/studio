@@ -503,6 +503,8 @@ def _handle_verified_plugin_on_gui(
         )
         dlg._plugin_batch_applied.append(f"{pid} v{result.version}")  # noqa: SLF001
     else:
+        if not check_plugin_install_safety(dlg._safety_provider()):  # noqa: SLF001
+            dlg._verified_plugin_packages.pop(pid, None)  # noqa: SLF001
         dlg._plugin_batch_errors.append(f"{pid}: {err or 'apply failed'}")  # noqa: SLF001
 
 

@@ -614,6 +614,7 @@ class _ShellPluginsMixin:
         if pid == "core.workbench" or self.plugin_host.is_builtin_plugin(pid):
             return False, None, f"plugin ID {pid!r} is reserved by a built-in plugin"
 
+        self._invalidate_background_update_check()
         plan = self._compute_apply_toggle_plan(
             pid,
             enable_on_fresh=enable_on_fresh,
@@ -686,22 +687,21 @@ class _ShellPluginsMixin:
     ) -> None:
         if self._flashing_active:
             return
+        self._invalidate_background_update_check()
         from nulz.qt_ui.dialogs.plugins_dialog import PluginManagerDialog  # noqa: PLC0415
 
+        pm_channel = str(getattr(self.controller.settings, "update_channel", "stable") or "stable")
+        pm_include_pre = pm_channel == "prerelease"
         if catalog_entries is None:
-            try:
-                eff_catalog: Sequence[CatalogEntry] = self.services.plugin_catalog.load_entries()
-            except Exception:  # noqa: BLE001
-                eff_catalog = ()
+            eff_catalog: Sequence[CatalogEntry] = self._load_catalog_entries_local_safe(
+                include_prereleases=pm_include_pre
+            )
         else:
             eff_catalog = catalog_entries
         eff_urlopen = self.services.plugin_catalog.urlopen_fn if urlopen_fn is None else urlopen_fn
         can_refresh_remote = catalog_entries is None and callable(
             getattr(self.services.plugin_catalog, "refresh_remote_entries", None)
         )
-
-        pm_channel = str(getattr(self.controller.settings, "update_channel", "stable") or "stable")
-        pm_include_pre = pm_channel == "prerelease"
         dlg = PluginManagerDialog(
             self.plugin_host,
             plugins_dir=self._plugins_dir,
