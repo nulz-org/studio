@@ -365,12 +365,15 @@ class _ShellLayoutMixin:
 
     def _on_dock_visibility_changed(
         self: DashboardMainWindow,
-        _dock_id: str,
-        _visible: bool,  # noqa: FBT001
+        dock_id: str,
+        visible: bool,  # noqa: FBT001
     ) -> None:
         if not self.closed:
             self._refresh_top_icons()
             self._sync_menu_states(force=True)
+            if dock_id == "channels" and visible and hasattr(self, "channel_dock"):
+                self.channel_dock.refresh_values(self.controller)
+                self._last_dock_refresh_mono = self.controller.clock.monotonic()
 
     def toggle_dock_hover_open(self: DashboardMainWindow) -> None:
         """Toggle Visual Studio style Auto-Hide open-on-hover and persist it."""
