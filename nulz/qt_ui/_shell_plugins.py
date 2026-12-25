@@ -700,6 +700,8 @@ class _ShellPluginsMixin:
             getattr(self.services.plugin_catalog, "refresh_remote_entries", None)
         )
 
+        pm_channel = str(getattr(self.controller.settings, "update_channel", "stable") or "stable")
+        pm_include_pre = pm_channel == "prerelease"
         dlg = PluginManagerDialog(
             self.plugin_host,
             plugins_dir=self._plugins_dir,
@@ -714,18 +716,25 @@ class _ShellPluginsMixin:
             on_reload_plugins=self._reload_plugins_live,
             on_apply_verified_plugin=self.apply_verified_plugin_live,
             on_open_software_updates=lambda: self.open_update_dialog(auto_check=None),
-            on_update_info_changed=self._sync_plugin_updates_from_dialog,
+            on_update_info_changed=lambda updates, ch=pm_channel: (
+                self._sync_plugin_updates_from_dialog(updates, ch)
+            ),
             on_refresh_catalog=(
-                self._refresh_catalog_entries_worker if can_refresh_remote else None
+                (
+                    lambda ev, pre=pm_include_pre: self._refresh_catalog_entries_worker(
+                        ev,
+                        include_prereleases=pre,
+                    )
+                )
+                if can_refresh_remote
+                else None
             ),
             initial_update_info=self._available_plugin_updates,
             etag_cache=self._release_etag_cache,
             safety_check=self._plugin_update_safety_check,
             catalog_entries=eff_catalog,
             urlopen_fn=eff_urlopen,
-            include_prereleases=(
-                getattr(self.controller.settings, "update_channel", "stable") == "prerelease"
-            ),
+            include_prereleases=pm_include_pre,
             get_dir=self.dialog_dir,
             remember_dir=self.remember_dialog_dir,
             dialogs=self.services.dialogs,

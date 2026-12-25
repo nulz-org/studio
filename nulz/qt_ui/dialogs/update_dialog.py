@@ -57,6 +57,7 @@ from nulz.qt_ui.dialogs._update_dialog_ui import (
     _SafeNotesBrowser,
     _UpdateWorkerSignals,
     action_button_tooltip,
+    callable_accepts_second_arg,
     install_button_label,
 )
 from nulz.settings import (
@@ -125,7 +126,7 @@ class UpdateDialog(QDialog):
         etag_cache: ReleaseETagCache | None = None,
         plugins_dir: Path | None = None,
         catalog_entries: Sequence[CatalogEntry] | None = None,
-        catalog_refresher: Callable[[threading.Event], Sequence[CatalogEntry]] | None = None,
+        catalog_refresher: Callable[..., Sequence[CatalogEntry]] | None = None,
         plugin_urlopen_fn: Callable[..., Any] | None = None,
         host_api_version: str = PLUGIN_API_VERSION,
         initial_plugin_updates: (
@@ -136,7 +137,7 @@ class UpdateDialog(QDialog):
         on_apply_verified_plugin: (
             Callable[[VerifiedPluginPackage], tuple[bool, PluginInstallResult | None, str]] | None
         ) = None,
-        on_plugin_updates_changed: Callable[[dict[str, PluginUpdateInfo]], None] | None = None,
+        on_plugin_updates_changed: Callable[..., None] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -154,6 +155,12 @@ class UpdateDialog(QDialog):
         self._on_request_quit = on_request_quit
         self._etag_cache = etag_cache
 
+        self._init_app_state(
+            auto_check_updates=auto_check_updates,
+            update_channel=update_channel,
+            skipped_version=skipped_version,
+            initial_result=initial_result,
+        )
         self._init_plugin_state(
             plugins_dir=plugins_dir,
             catalog_entries=catalog_entries,
@@ -165,12 +172,6 @@ class UpdateDialog(QDialog):
             on_save_skipped_plugin_releases=on_save_skipped_plugin_releases,
             on_apply_verified_plugin=on_apply_verified_plugin,
             on_plugin_updates_changed=on_plugin_updates_changed,
-        )
-        self._init_app_state(
-            auto_check_updates=auto_check_updates,
-            update_channel=update_channel,
-            skipped_version=skipped_version,
-            initial_result=initial_result,
         )
         self._connect_worker_signals()
         self._build_ui()
@@ -196,7 +197,7 @@ class UpdateDialog(QDialog):
         *,
         plugins_dir: Path | None,
         catalog_entries: Sequence[CatalogEntry] | None,
-        catalog_refresher: Callable[[threading.Event], Sequence[CatalogEntry]] | None,
+        catalog_refresher: Callable[..., Sequence[CatalogEntry]] | None,
         plugin_urlopen_fn: Callable[..., Any] | None,
         host_api_version: str,
         initial_plugin_updates: (
@@ -207,7 +208,7 @@ class UpdateDialog(QDialog):
         on_apply_verified_plugin: (
             Callable[[VerifiedPluginPackage], tuple[bool, PluginInstallResult | None, str]] | None
         ),
-        on_plugin_updates_changed: Callable[[dict[str, PluginUpdateInfo]], None] | None,
+        on_plugin_updates_changed: Callable[..., None] | None,
     ) -> None:
         self._plugins_dir: Path | None = Path(plugins_dir).resolve() if plugins_dir else None
         self._catalog_entries: tuple[CatalogEntry, ...] = tuple(catalog_entries or ())
@@ -223,6 +224,7 @@ class UpdateDialog(QDialog):
         self._plugin_updates: dict[str, PluginUpdateInfo] = _normalize_initial_plugin_updates(
             initial_plugin_updates
         )
+        self._plugin_updates_channel: str = self._channel if self._plugin_updates else ""
         self._plugin_rows: list[PluginUpdateInfo] = []
         self._table_rows: list[tuple[str, str]] = []
         self._verified_plugin_packages: dict[str, VerifiedPluginPackage] = {}
@@ -286,6 +288,20 @@ class UpdateDialog(QDialog):
     @property
     def plugin_updates(self) -> dict[str, PluginUpdateInfo]:
         return dict(self._plugin_updates)
+
+    @property
+    def plugin_updates_channel(self) -> str:
+        return self._plugin_updates_channel
+
+    def _notify_plugin_updates_changed(self) -> None:
+        cb = self._on_plugin_updates_changed
+        if cb is None:
+            return
+        updates = dict(self._plugin_updates)
+        if callable_accepts_second_arg(cb, kw_name="channel"):
+            cb(updates, self._plugin_updates_channel)
+        else:
+            cb(updates)
 
     def _build_ui(self) -> None:
         ui = UpdateDialogWidgets(
@@ -362,9 +378,12 @@ class UpdateDialog(QDialog):
         self._result = None
         self._app_check_error = ""
         self._verified_download = None
+        self._plugin_updates = {}
+        self._plugin_updates_channel = ""
         self._verified_plugin_packages.clear()
         self._update_all_include_app = False
         self._auto_install_on_finish = False
+        refresh_updates_table(self)
         self.notes_browser.clear()
         self.notes_browser.hide()
         self.details_bar.hide()
@@ -405,12 +424,17 @@ class UpdateDialog(QDialog):
         if plugins_dir is None or cancel_ev.is_set():
             return
         if not has_installed_external_plugins(plugins_dir):
-            _safe_emit(self._signals.plugin_check_finished, seq, [], "")
+            _safe_emit(self._signals.plugin_check_finished, seq, channel, [], "")
             return
         entries = self._catalog_entries
         if self._catalog_refresher is not None:
             with contextlib.suppress(Exception):
-                refreshed = tuple(self._catalog_refresher(cancel_ev))
+                include_pre = channel == "prerelease"
+                refreshed = (
+                    tuple(self._catalog_refresher(cancel_ev, include_pre))
+                    if callable_accepts_second_arg(self._catalog_refresher)
+                    else tuple(self._catalog_refresher(cancel_ev))
+                )
                 if refreshed:
                     entries = refreshed
                     self._catalog_entries = refreshed
@@ -429,10 +453,10 @@ class UpdateDialog(QDialog):
             return
         except Exception as exc:  # noqa: BLE001
             if not cancel_ev.is_set():
-                _safe_emit(self._signals.plugin_check_finished, seq, [], str(exc))
+                _safe_emit(self._signals.plugin_check_finished, seq, channel, [], str(exc))
             return
         if not cancel_ev.is_set():
-            _safe_emit(self._signals.plugin_check_finished, seq, infos, "")
+            _safe_emit(self._signals.plugin_check_finished, seq, channel, infos, "")
 
     def start_check(self) -> None:
         if self._is_busy_mutating():
@@ -497,10 +521,23 @@ class UpdateDialog(QDialog):
 
         threading.Thread(target=_worker, name="nulz-update-check", daemon=True).start()
 
-    def _on_plugin_check_finished(self, seq: int, infos_obj: object, err_text: str) -> None:
+    def _on_plugin_check_finished(
+        self,
+        seq: int,
+        checked_channel: str,
+        infos_obj: object,
+        err_text: str,
+    ) -> None:
         if self._closed or seq != self._op_seq:
             return
+        norm_channel = normalize_update_channel(checked_channel)
         if err_text:
+            if self._plugin_updates_channel and self._plugin_updates_channel != norm_channel:
+                self._plugin_updates = {}
+                self._plugin_updates_channel = ""
+                refresh_updates_table(self)
+                self._sync_ui_state()
+                self._sync_dialog_size()
             self.progress_detail.setText(f"Plugin update check error: {err_text}")
             self.progress_detail.show()
             return
@@ -510,8 +547,8 @@ class UpdateDialog(QDialog):
             if isinstance(x, PluginUpdateInfo)
         ]
         self._plugin_updates = {info.plugin_id.strip().lower(): info for info in infos}
-        if self._on_plugin_updates_changed is not None:
-            self._on_plugin_updates_changed(dict(self._plugin_updates))
+        self._plugin_updates_channel = norm_channel
+        self._notify_plugin_updates_changed()
         refresh_updates_table(self)
         self._sync_ui_state()
         self._sync_dialog_size()

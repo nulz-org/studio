@@ -61,10 +61,10 @@ def format_plugin_available_label(info: PluginUpdateInfo) -> str:
 def format_plugin_status_label(info: PluginUpdateInfo, *, has_verified: bool) -> str:
     if info.status != "update_available":
         return _STATIC_STATUS_LABELS.get(info.status, "Error")
-    if has_verified:
-        return "Ready to apply"
     if info.skipped:
         return "Skipped"
+    if has_verified:
+        return "Ready to apply"
     if len(info.releases_between) > 1:
         return f"Update ({len(info.releases_between)} builds)"
     return "Update available"
@@ -359,12 +359,12 @@ def skip_selected_plugin_update(dlg: UpdateDialog) -> None:
     if info is None or info.status != "update_available" or info.release is None:
         return
     pid = info.plugin_id.strip().lower()
+    dlg._verified_plugin_packages.pop(pid, None)  # noqa: SLF001
     dlg._skipped_plugin_releases[pid] = info.skip_key  # noqa: SLF001
     dlg._plugin_updates[pid] = dataclasses.replace(info, skipped=True)  # noqa: SLF001
     if dlg._on_save_skipped_plugin_releases is not None:  # noqa: SLF001
         dlg._on_save_skipped_plugin_releases(dict(dlg._skipped_plugin_releases))  # noqa: SLF001
-    if dlg._on_plugin_updates_changed is not None:  # noqa: SLF001
-        dlg._on_plugin_updates_changed(dict(dlg._plugin_updates))  # noqa: SLF001
+    dlg._notify_plugin_updates_changed()  # noqa: SLF001
     refresh_updates_table(dlg, select_key=("plugin", pid))
     dlg._sync_ui_state()  # noqa: SLF001
 
@@ -449,13 +449,12 @@ def _finish_plugin_update_batch(dlg: UpdateDialog, *, cancelled: bool = False) -
         parts.append("Remaining downloads cancelled.")
     dlg.progress_detail.setText(" ".join(parts) if parts else "Plugin update finished.")
     dlg.progress_detail.show()
-    if dlg._on_plugin_updates_changed is not None:  # noqa: SLF001
-        dlg._on_plugin_updates_changed(dict(dlg._plugin_updates))  # noqa: SLF001
+    dlg._notify_plugin_updates_changed()  # noqa: SLF001
     refresh_updates_table(dlg)
     dlg._sync_ui_state()  # noqa: SLF001
     dlg._sync_dialog_size()  # noqa: SLF001
 
-    if continue_app and not cancelled and not errors and not dlg._closed:  # noqa: SLF001
+    if continue_app and not cancelled and not errors and not deferred and not dlg._closed:  # noqa: SLF001
         select_table_item(dlg, APP_ROW_KEY)
         if dlg._verified_download is not None:  # noqa: SLF001
             if not check_install_safety(dlg._safety_provider()):  # noqa: SLF001
@@ -638,6 +637,9 @@ def on_plugin_download_finished(
 ) -> None:
     if dlg._closed or seq != dlg._op_seq or not dlg._plugin_downloading:  # noqa: SLF001
         return
+    if dlg._cancel_event.is_set():  # noqa: SLF001
+        _finish_plugin_update_batch(dlg, cancelled=True)
+        return
     if isinstance(verified_obj, VerifiedPluginPackage):
         try:
             _handle_verified_plugin_on_gui(dlg, pid, verified_obj)
@@ -657,6 +659,9 @@ def on_plugin_download_failed(
     error_text: str,
 ) -> None:
     if dlg._closed or seq != dlg._op_seq or not dlg._plugin_downloading:  # noqa: SLF001
+        return
+    if dlg._cancel_event.is_set():  # noqa: SLF001
+        _finish_plugin_update_batch(dlg, cancelled=True)
         return
     dlg._plugin_batch_errors.append(f"{pid}: {error_text}")  # noqa: SLF001
     advance_plugin_update_queue(dlg)

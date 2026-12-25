@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import inspect
 from typing import TYPE_CHECKING, Protocol
 
 from PySide6.QtCore import QObject, Qt, QUrl, Signal
@@ -47,6 +48,24 @@ def _safe_emit(signal: _SignalEmitter, *args: object) -> None:
         signal.emit(*args)
 
 
+def callable_accepts_second_arg(cb: object, *, kw_name: str = "") -> bool:
+    """Return True when ``cb`` accepts at least two positional args or ``kw_name``."""
+    if not callable(cb):
+        return False
+    try:
+        sig = inspect.signature(cb)
+        params = list(sig.parameters.values())
+    except (TypeError, ValueError):
+        return False
+    positional = [
+        p
+        for p in params
+        if p.kind in {inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD}
+    ]
+    has_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
+    return has_varargs or len(positional) >= 2 or (bool(kw_name) and kw_name in sig.parameters)
+
+
 def set_button_accent(btn: QPushButton, *, accent: bool) -> None:
     """Toggle the theme accent property on ``btn`` and refresh its QSS polish when changed."""
     desired = "true" if accent else "false"
@@ -68,7 +87,7 @@ class _SafeNotesBrowser(QTextBrowser):
 class _UpdateWorkerSignals(QObject):
     check_finished = Signal(int, object)
     check_failed = Signal(int, str)
-    plugin_check_finished = Signal(int, object, str)
+    plugin_check_finished = Signal(int, str, object, str)
     download_progress = Signal(int, object, object)
     download_finished = Signal(int, object)
     download_failed = Signal(int, str)

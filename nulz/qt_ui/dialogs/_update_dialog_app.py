@@ -52,6 +52,28 @@ def _summary_text_app_only(res: UpdateCheckResult | None) -> str:
     return f"You're up to date (v{res.current_version})."
 
 
+def _summary_with_app_update(
+    res: UpdateCheckResult,
+    latest: ReleaseInfo,
+    active_plugin_count: int,
+) -> str:
+    if not res.skipped and active_plugin_count > 0:
+        total = 1 + active_plugin_count
+        noun = "plugin" if active_plugin_count == 1 else "plugins"
+        return (
+            f"{total} updates available: {PRODUCT_NAME} v{latest.version} "
+            f"and {active_plugin_count} {noun}."
+        )
+    if res.skipped and active_plugin_count > 0:
+        noun = "plugin update" if active_plugin_count == 1 else "plugin updates"
+        return (
+            f"{active_plugin_count} {noun} available. "
+            f"Application v{latest.version} is previously skipped."
+        )
+    skip_note = " (previously skipped)" if res.skipped else ""
+    return f"Application update available: v{latest.version}{skip_note}."
+
+
 def _summary_text_with_plugins(dlg: UpdateDialog, res: UpdateCheckResult | None) -> str:
     latest = res.latest if res is not None else None
     active_plugins = [
@@ -62,15 +84,7 @@ def _summary_text_with_plugins(dlg: UpdateDialog, res: UpdateCheckResult | None)
     any_plugins = [u for u in dlg._plugin_updates.values() if u.status == "update_available"]  # noqa: SLF001
 
     if res is not None and latest is not None and res.update_available:
-        if not res.skipped and active_plugins:
-            total = 1 + len(active_plugins)
-            noun = "plugin" if len(active_plugins) == 1 else "plugins"
-            return (
-                f"{total} updates available: {PRODUCT_NAME} v{latest.version} "
-                f"and {len(active_plugins)} {noun}."
-            )
-        skip_note = " (previously skipped)" if res.skipped else ""
-        return f"Application update available: v{latest.version}{skip_note}."
+        return _summary_with_app_update(res, latest, len(active_plugins))
     if active_plugins:
         noun = "plugin update" if len(active_plugins) == 1 else "plugin updates"
         if res is not None:
@@ -83,9 +97,17 @@ def _summary_text_with_plugins(dlg: UpdateDialog, res: UpdateCheckResult | None)
             "Click Check Again to check for application updates."
         )
     if any_plugins:
-        return f"All pending plugin updates are skipped ({len(any_plugins)} skipped)."
-    ver = res.current_version if res is not None else dlg._client.current_version  # noqa: SLF001
-    return f"Everything is up to date (v{ver}, {len(dlg._plugin_updates)} plugin(s) checked)."  # noqa: SLF001
+        tail = " Click Check Again to check for application updates." if res is None else ""
+        return f"All pending plugin updates are skipped ({len(any_plugins)} skipped).{tail}"
+    if res is None:
+        return (
+            f"All {len(dlg._plugin_updates)} checked plugin(s) are up to date. "  # noqa: SLF001
+            "Click Check Again to check for application updates."
+        )
+    return (
+        f"Everything is up to date (v{res.current_version}, "
+        f"{len(dlg._plugin_updates)} plugin(s) checked)."  # noqa: SLF001
+    )
 
 
 def sync_summary_status(dlg: UpdateDialog) -> None:
@@ -213,6 +235,9 @@ def on_app_download_progress(dlg: UpdateDialog, seq: int, done: object, total: o
 def on_app_download_finished(dlg: UpdateDialog, seq: int, verified: object) -> None:
     if dlg._closed or seq != dlg._op_seq:  # noqa: SLF001
         return
+    if dlg._cancel_event.is_set():  # noqa: SLF001
+        on_app_download_cancelled(dlg, seq)
+        return
     dlg._downloading = False  # noqa: SLF001
     auto_install = dlg._auto_install_on_finish  # noqa: SLF001
     dlg._auto_install_on_finish = False  # noqa: SLF001
@@ -240,6 +265,9 @@ def on_app_download_finished(dlg: UpdateDialog, seq: int, verified: object) -> N
 
 def on_app_download_failed(dlg: UpdateDialog, seq: int, error_text: str) -> None:
     if dlg._closed or seq != dlg._op_seq:  # noqa: SLF001
+        return
+    if dlg._cancel_event.is_set():  # noqa: SLF001
+        on_app_download_cancelled(dlg, seq)
         return
     dlg._downloading = False  # noqa: SLF001
     dlg._verified_download = None  # noqa: SLF001
@@ -512,16 +540,20 @@ def _sync_update_all_button(
         dlg.update_all_btn.hide()
         return False
 
-    all_plugins_deferred = all(
-        pid.strip().lower() in dlg._verified_plugin_packages  # noqa: SLF001
-        for pid in plugin_ids
+    plugins_all_deferred_and_blocked = (
+        bool(plugin_ids)
+        and all(
+            pid.strip().lower() in dlg._verified_plugin_packages  # noqa: SLF001
+            for pid in plugin_ids
+        )
+        and bool(plugin_blockers)
     )
     app_deferred_and_blocked = (not include_app) or (
         dlg._verified_download is not None and bool(app_blockers)  # noqa: SLF001
     )
-    nothing_actionable_now = (
-        all_plugins_deferred and (not plugin_ids or bool(plugin_blockers))
-    ) and app_deferred_and_blocked
+    nothing_actionable_now = plugins_all_deferred_and_blocked or (
+        (not plugin_ids) and app_deferred_and_blocked
+    )
 
     dlg.update_all_btn.setText(f"Update All ({total})")
     if include_app and plugin_ids:
@@ -541,6 +573,10 @@ def sync_update_dialog_ui_state(dlg: UpdateDialog) -> None:
     rel = dlg._result.latest if dlg._result is not None else None  # noqa: SLF001
     has_update = bool(dlg._result is not None and dlg._result.update_available and rel is not None)  # noqa: SLF001
     has_plugin_update = any(
+        u.status == "update_available" and not u.skipped
+        for u in dlg._plugin_updates.values()  # noqa: SLF001
+    )
+    has_any_plugin_update = any(
         u.status == "update_available"
         for u in dlg._plugin_updates.values()  # noqa: SLF001
     )
@@ -559,7 +595,7 @@ def sync_update_dialog_ui_state(dlg: UpdateDialog) -> None:
 
     dlg.check_btn.setEnabled(not busy)
     dlg.channel_combo.setEnabled(not downloading_any and not applying_any)
-    dlg.later_btn.setText("Remind Later" if (has_update or has_plugin_update) else "Close")
+    dlg.later_btn.setText("Remind Later" if (has_update or has_any_plugin_update) else "Close")
     dlg.later_btn.setVisible(not downloading_any and not applying_any)
     dlg.cancel_dl_btn.setVisible(downloading_any and not dlg._plugin_applying)  # noqa: SLF001
 
