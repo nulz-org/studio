@@ -21,13 +21,15 @@ from PySide6.QtWidgets import (
 )
 
 from nulz import presets as dashboard_presets
-from nulz.qt_ui.e2e import get_open_file_name, get_save_file_name, set_e2e_ids
+from nulz.qt_ui.services import resolve_dialog_service
+from nulz.qt_ui.ui_ids import set_ui_ids
 from nulz.workspace import SessionPreset, Workspace
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from nulz.extensions import WidgetRegistry
+    from nulz.qt_ui.services import DialogService
 
 
 class PresetsDialog(QDialog):
@@ -52,9 +54,11 @@ class PresetsDialog(QDialog):
         builtin_presets: tuple[SessionPreset, ...] | None = None,
         get_dir: Callable[[str], str] | None = None,
         remember_dir: Callable[[str, str | Path], None] | None = None,
+        dialogs: DialogService | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
+        self._dialogs = dialogs
         self.setWindowTitle("Sessions")
         self.setMinimumSize(640, 350)
         self._current = current_workspace
@@ -98,7 +102,7 @@ class PresetsDialog(QDialog):
         close_box.rejected.connect(self.accept)
         root.addWidget(close_box)
 
-        set_e2e_ids(
+        set_ui_ids(
             [
                 (self, "dialog.presets"),
                 (self.list_widget, "dialog.presets.list"),
@@ -309,7 +313,9 @@ class PresetsDialog(QDialog):
 
     def _import_json(self) -> None:
         start = self._get_dir("session") if self._get_dir is not None else ""
-        chosen, _ = get_open_file_name(self, "Import Session JSON", start, "JSON files (*.json)")
+        chosen, _ = resolve_dialog_service(self, self._dialogs).open_file(
+            self, "Import Session JSON", start, "JSON files (*.json)"
+        )
         if not chosen:
             return
         if self._remember_dir is not None:
@@ -335,7 +341,9 @@ class PresetsDialog(QDialog):
     def _export_json(self) -> None:
         start_dir = self._get_dir("session") if self._get_dir is not None else ""
         initial = str(Path(start_dir) / "nulz-session.json") if start_dir else "nulz-session.json"
-        chosen, _ = get_save_file_name(self, "Export Session JSON", initial, "JSON files (*.json)")
+        chosen, _ = resolve_dialog_service(self, self._dialogs).save_file(
+            self, "Export Session JSON", initial, "JSON files (*.json)"
+        )
         if not chosen:
             return
         if self._remember_dir is not None:

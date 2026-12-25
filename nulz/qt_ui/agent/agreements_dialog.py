@@ -21,8 +21,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from nulz.qt_ui.e2e import set_e2e_ids
 from nulz.qt_ui.theme import DARK_THEME, ThemeTokens
+from nulz.qt_ui.ui_ids import set_ui_ids
 
 if TYPE_CHECKING:
     from nulz.agent.chat_agent import ChatAgent
@@ -68,7 +68,7 @@ class AgreementsDialog(QDialog):
         self._build_left_pane(splitter)
         self._build_right_pane(splitter)
         splitter.setSizes([240, 360])
-        set_e2e_ids(
+        set_ui_ids(
             (
                 (self, "dialog.agreements"),
                 (self.list_widget, "dialog.agreements.list"),

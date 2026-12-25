@@ -1,10 +1,10 @@
-"""Centralized E2E identifier registration helpers for core workbench dialogs."""
+"""Centralized UI identifier registration helpers for core workbench dialogs."""
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from nulz.qt_ui.e2e import set_e2e_ids
+from nulz.qt_ui.ui_ids import set_ui_ids
 
 if TYPE_CHECKING:
     from nulz.qt_ui.dialogs._flash_confirm_dialogs import (
@@ -18,9 +18,9 @@ if TYPE_CHECKING:
     from nulz.qt_ui.dialogs.widget_editor import WidgetEditorDialog
 
 
-def attach_settings_e2e_ids(dlg: SettingsDialog) -> None:
-    """Attach stable ``e2e_id`` properties to SettingsDialog controls."""
-    set_e2e_ids(
+def attach_settings_ui_ids(dlg: SettingsDialog) -> None:
+    """Attach stable ``ui_id`` properties to SettingsDialog controls."""
+    set_ui_ids(
         [
             (dlg, "dialog.settings"),
             (dlg.nav_list, "dialog.settings.nav"),
@@ -53,7 +53,7 @@ def attach_settings_e2e_ids(dlg: SettingsDialog) -> None:
             # Recording
             (dlg.logs_dir_edit, "dialog.settings.logs_dir"),
             (dlg.browse_logs_btn, "dialog.settings.browse_logs_btn"),
-            (dlg.open_recordings_dir_btn, "dialog.settings.open_recordings_btn"),
+            (dlg.open_recordings_dir_btn, "dialog.settings.open_recordings_dir_btn"),
             (dlg.trc_check, "dialog.settings.trc_check"),
             # Updates
             (dlg.update_channel_combo, "dialog.settings.update_channel"),
@@ -68,9 +68,9 @@ def attach_settings_e2e_ids(dlg: SettingsDialog) -> None:
     )
 
 
-def attach_flash_e2e_ids(dlg: FlashDialog) -> None:
-    """Attach stable ``e2e_id`` properties to FlashDialog controls."""
-    set_e2e_ids(
+def attach_flash_ui_ids(dlg: FlashDialog) -> None:
+    """Attach stable ``ui_id`` properties to FlashDialog controls."""
+    set_ui_ids(
         [
             (dlg, "dialog.flash"),
             (dlg.disconnect_bus_btn, "dialog.flash.disconnect_bus_btn"),
@@ -101,9 +101,9 @@ def attach_flash_e2e_ids(dlg: FlashDialog) -> None:
     )
 
 
-def attach_flash_confirm_e2e_ids(dlg: FlashConfirmDialog) -> None:
-    """Attach stable ``e2e_id`` properties to FlashConfirmDialog controls."""
-    set_e2e_ids(
+def attach_flash_confirm_ui_ids(dlg: FlashConfirmDialog) -> None:
+    """Attach stable ``ui_id`` properties to FlashConfirmDialog controls."""
+    set_ui_ids(
         [
             (dlg, "dialog.flash_confirm"),
             (dlg.recalc_btn, "dialog.flash_confirm.recalc_btn"),
@@ -114,9 +114,9 @@ def attach_flash_confirm_e2e_ids(dlg: FlashConfirmDialog) -> None:
     )
 
 
-def attach_eeprom_confirm_e2e_ids(dlg: EepromWriteConfirmDialog) -> None:
-    """Attach stable ``e2e_id`` properties to EepromWriteConfirmDialog controls."""
-    set_e2e_ids(
+def attach_eeprom_confirm_ui_ids(dlg: EepromWriteConfirmDialog) -> None:
+    """Attach stable ``ui_id`` properties to EepromWriteConfirmDialog controls."""
+    set_ui_ids(
         [
             (dlg, "dialog.eeprom_confirm"),
             (dlg.backup_path_edit, "dialog.eeprom_confirm.backup_path"),
@@ -129,9 +129,9 @@ def attach_eeprom_confirm_e2e_ids(dlg: EepromWriteConfirmDialog) -> None:
     )
 
 
-def attach_dtc_e2e_ids(dlg: DtcManagerDialog) -> None:
-    """Attach stable ``e2e_id`` properties to DtcManagerDialog controls."""
-    set_e2e_ids(
+def attach_dtc_ui_ids(dlg: DtcManagerDialog) -> None:
+    """Attach stable ``ui_id`` properties to DtcManagerDialog controls."""
+    set_ui_ids(
         [
             (dlg, "dialog.dtc"),
             (dlg.connection_btn, "dialog.dtc.connection_btn"),
@@ -148,9 +148,9 @@ def attach_dtc_e2e_ids(dlg: DtcManagerDialog) -> None:
     )
 
 
-def attach_update_e2e_ids(dlg: UpdateDialog) -> None:
-    """Attach stable ``e2e_id`` properties to UpdateDialog controls."""
-    set_e2e_ids(
+def attach_update_ui_ids(dlg: UpdateDialog) -> None:
+    """Attach stable ``ui_id`` properties to UpdateDialog controls."""
+    set_ui_ids(
         [
             (dlg, "dialog.update"),
             (dlg.channel_combo, "dialog.update.channel"),
@@ -167,9 +167,9 @@ def attach_update_e2e_ids(dlg: UpdateDialog) -> None:
     )
 
 
-def attach_widget_editor_e2e_ids(dlg: WidgetEditorDialog) -> None:
-    """Attach stable ``e2e_id`` properties to WidgetEditorDialog controls."""
-    set_e2e_ids(
+def attach_widget_editor_ui_ids(dlg: WidgetEditorDialog) -> None:
+    """Attach stable ``ui_id`` properties to WidgetEditorDialog controls."""
+    set_ui_ids(
         [
             (dlg, "dialog.widget_editor"),
             (dlg.type_combo, "dialog.widget_editor.type"),

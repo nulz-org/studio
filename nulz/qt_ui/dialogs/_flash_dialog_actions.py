@@ -26,7 +26,7 @@ from nulz.qt_ui.dialogs._flash_confirm_dialogs import (
     _FlashWorkerSignals,
 )
 from nulz.qt_ui.dialogs.settings_dialog import SettingsDialog
-from nulz.qt_ui.e2e import get_open_file_name, get_save_file_name
+from nulz.qt_ui.services import QtDialogService, resolve_dialog_service
 from nulz.rom.defs import RomDefinition
 from nulz.rom.engine import MAX_ROM_IMAGE_BYTES, RomSession, safe_read_file_bytes
 
@@ -53,6 +53,7 @@ if TYPE_CHECKING:
     )
     from nulz.plugins.api import FlashProvider
     from nulz.qt_ui.dialogs.flash_dialog import FlashDialog
+    from nulz.qt_ui.services import DialogService
     from nulz.rom.checksums import ChecksumReport
     from nulz.rom.defs import RomSupersession
 
@@ -318,6 +319,7 @@ def open_flash_settings_dialog(dlg: FlashDialog) -> None:
         transport_options=dict(dlg._transport_options),  # noqa: SLF001
         transport_registry=dlg._transport_registry,  # noqa: SLF001
         initial_section="connection",
+        dialogs=getattr(dlg, "_dialogs", None),
         parent=dlg,
     )
     if sdlg.exec() == sdlg.DialogCode.Accepted and sdlg.result_value is not None:
@@ -434,6 +436,12 @@ def build_current_policy(
     )
 
 
+def _flash_dialogs(dlg: FlashDialog, file_dialog_cls: type[QFileDialog]) -> DialogService:
+    if file_dialog_cls is not QFileDialog:
+        return QtDialogService(file_dialog_cls=file_dialog_cls)
+    return resolve_dialog_service(dlg, getattr(dlg, "_dialogs", None))
+
+
 def on_read_clicked(dlg: FlashDialog, file_dialog_cls: type[QFileDialog] = QFileDialog) -> None:
     prov = dlg.selected_provider()
     if prov is None:
@@ -451,12 +459,11 @@ def on_read_clicked(dlg: FlashDialog, file_dialog_cls: type[QFileDialog] = QFile
         image_size=fallback_size,
     )
     initial = str(Path(start_dir) / default_name) if start_dir else default_name
-    chosen, _ = get_save_file_name(
+    chosen, _ = _flash_dialogs(dlg, file_dialog_cls).save_file(
         dlg,
         "Save ECU ROM Readback",
         initial,
         "ROM Images (*.bin);;All files (*)",
-        dialog_cls=file_dialog_cls,
     )
     if not chosen:
         dlg._append_log("ROM read cancelled (no output file selected).")  # noqa: SLF001
@@ -491,12 +498,11 @@ def on_read_eeprom_clicked(
         image_size=eep_size,
     )
     initial = str(Path(start_dir) / default_name) if start_dir else default_name
-    chosen, _ = get_save_file_name(
+    chosen, _ = _flash_dialogs(dlg, file_dialog_cls).save_file(
         dlg,
         title,
         initial,
         "EEPROM Images (*.bin);;All files (*)",
-        dialog_cls=file_dialog_cls,
     )
     if not chosen:
         dlg._append_log("EEPROM read cancelled (no output file selected).")  # noqa: SLF001
@@ -522,12 +528,11 @@ def on_write_eeprom_clicked(
         else "Select Serial EEPROM Image to Write"
     )
     start_dir = dlg._get_dir("rom") if dlg._get_dir is not None else ""  # noqa: SLF001
-    chosen, _ = get_open_file_name(
+    chosen, _ = _flash_dialogs(dlg, file_dialog_cls).open_file(
         dlg,
         title,
         start_dir,
         "EEPROM Images (*.bin);;All files (*)",
-        dialog_cls=file_dialog_cls,
     )
     if not chosen:
         dlg._append_log("EEPROM write cancelled (no input file selected).")  # noqa: SLF001
@@ -616,12 +621,11 @@ def on_open_readback_clicked(dlg: FlashDialog) -> None:
 
 def on_browse_image(dlg: FlashDialog, file_dialog_cls: type[QFileDialog] = QFileDialog) -> None:
     start_dir = dlg._get_dir("rom") if dlg._get_dir is not None else ""  # noqa: SLF001
-    chosen, _ = get_open_file_name(
+    chosen, _ = _flash_dialogs(dlg, file_dialog_cls).open_file(
         dlg,
         "Select Target ROM Image",
         start_dir,
         "ROM Images (*.bin);;All files (*)",
-        dialog_cls=file_dialog_cls,
     )
     if not chosen:
         return

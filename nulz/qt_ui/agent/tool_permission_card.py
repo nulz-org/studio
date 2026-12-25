@@ -15,8 +15,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from nulz.qt_ui.e2e import set_e2e_ids
 from nulz.qt_ui.theme import DARK_THEME, MONO_CSS, ThemeTokens
+from nulz.qt_ui.ui_ids import set_ui_ids
 
 
 class ToolPermissionCard(QFrame):
@@ -68,7 +68,7 @@ class ToolPermissionCard(QFrame):
             self.args_label = lbl
 
         self._add_action_rows(root, is_mcp=is_mcp, server_name=server_name, tool_name=tool_name)
-        set_e2e_ids(
+        set_ui_ids(
             (
                 (self, "agent.card.tool_permission"),
                 (self.deny_btn, "agent.card.tool_permission.deny_btn"),

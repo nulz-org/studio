@@ -21,7 +21,7 @@ from nulz.qt_ui.dialogs._plugins_dialog_ui import (
     format_installed_row,
     format_plugin_details,
 )
-from nulz.qt_ui.e2e import get_existing_directory, get_open_file_name
+from nulz.qt_ui.services import resolve_dialog_service
 
 if TYPE_CHECKING:
     from nulz.plugins.host import PluginRecord
@@ -262,7 +262,7 @@ def browse_install_zip(dlg: PluginManagerDialog) -> None:
     if dlg._busy:  # noqa: SLF001
         return
     start_dir = dlg._get_dir("plugins") if dlg._get_dir is not None else ""  # noqa: SLF001
-    chosen, _ = get_open_file_name(
+    chosen, _ = resolve_dialog_service(dlg, getattr(dlg, "_dialogs", None)).open_file(
         dlg,
         "Install Plugin Archive",
         start_dir,
@@ -279,7 +279,9 @@ def browse_install_dir(dlg: PluginManagerDialog) -> None:
     if dlg._busy:  # noqa: SLF001
         return
     start_dir = dlg._get_dir("plugins") if dlg._get_dir is not None else ""  # noqa: SLF001
-    chosen = get_existing_directory(dlg, "Install Plugin Directory", start_dir)
+    chosen = resolve_dialog_service(dlg, getattr(dlg, "_dialogs", None)).select_directory(
+        dlg, "Install Plugin Directory", start_dir
+    )
     if not chosen:
         return
     if dlg._remember_dir is not None:  # noqa: SLF001

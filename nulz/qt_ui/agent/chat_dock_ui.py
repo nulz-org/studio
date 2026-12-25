@@ -32,9 +32,10 @@ from nulz.qt_ui.agent.chat_widgets import (
     _PromptInput,
     plain_notification_preview,
 )
-from nulz.qt_ui.e2e import get_open_file_name, get_save_file_name, set_e2e_ids
 from nulz.qt_ui.icons import render_icon
+from nulz.qt_ui.services import resolve_dialog_service
 from nulz.qt_ui.theme import MONO_CSS, ThemeTokens, scaled_px
+from nulz.qt_ui.ui_ids import set_ui_ids
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -95,7 +96,7 @@ def build_dock_chrome(parent: QWidget, *, on_configure: Callable[[], None]) -> _
         build_quick_attach_bar(parent)
     )
     composer, prompt_edit, queue_send_btn, send_btn = build_composer(parent)
-    set_e2e_ids(
+    set_ui_ids(
         (
             (parent, "dock.agent_chat"),
             (session_combo, "dock.agent_chat.session_combo"),
@@ -643,7 +644,7 @@ def prompt_rename_session(parent: QWidget, agent: ChatAgent) -> bool:
 
 
 def prompt_export_session(parent: QWidget, window: DashboardMainWindow, agent: ChatAgent) -> None:
-    chosen, _ = get_save_file_name(
+    chosen, _ = resolve_dialog_service(parent, getattr(parent, "_dialogs", None)).save_file(
         parent,
         "Export Chat Session",
         f"{agent.active_session_id}.tar.gz",
@@ -655,7 +656,8 @@ def prompt_export_session(parent: QWidget, window: DashboardMainWindow, agent: C
 
 
 def prompt_import_session(parent: QWidget, window: DashboardMainWindow, agent: ChatAgent) -> bool:
-    chosen, _ = get_open_file_name(parent, "Import Chat Session", "", "Archives (*.tar.gz)")
+    dialogs = resolve_dialog_service(parent, getattr(parent, "_dialogs", None))
+    chosen, _ = dialogs.open_file(parent, "Import Chat Session", "", "Archives (*.tar.gz)")
     if not chosen:
         return False
     try:

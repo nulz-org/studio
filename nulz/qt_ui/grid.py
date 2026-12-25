@@ -32,9 +32,9 @@ from nulz.qt_ui.card_base import (
     WidgetFactoryRegistry,
     WidgetRenderContext,
 )
-from nulz.qt_ui.e2e import set_e2e_ids
 from nulz.qt_ui.tab_bar import WorkspaceTabBar
 from nulz.qt_ui.theme import DARK_THEME, ThemeTokens, scaled_px
+from nulz.qt_ui.ui_ids import set_ui_ids
 
 if TYPE_CHECKING:
     from PySide6.QtGui import QResizeEvent
@@ -105,7 +105,7 @@ class WorkspaceArea(QWidget):
         self.empty_tab_banner = self._build_empty_tab_banner()
         self.empty_state = self._build_empty_state()
         self._layout.addWidget(self.empty_state, 1)
-        set_e2e_ids(
+        set_ui_ids(
             (
                 (self, "workspace.area"),
                 (self._scroll_area, "workspace.scroll"),

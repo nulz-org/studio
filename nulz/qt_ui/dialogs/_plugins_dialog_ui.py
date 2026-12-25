@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (
 
 from nulz.plugins.api import is_api_compatible
 from nulz.plugins.catalog import CatalogEntry, PluginUpdateInfo, read_install_meta
-from nulz.qt_ui.e2e import set_e2e_ids
+from nulz.qt_ui.ui_ids import set_ui_ids
 
 if TYPE_CHECKING:
     from nulz.plugins.host import PluginRecord
@@ -136,7 +136,7 @@ def build_installed_tab(dlg: PluginManagerDialog) -> QWidget:
     inst_layout.addWidget(dlg.details_box, 1)
 
     inst_layout.addLayout(_build_installed_actions(dlg, installed_tab))
-    set_e2e_ids(
+    set_ui_ids(
         (
             (dlg.table, "dialog.plugins.table"),
             (dlg.details_box, "dialog.plugins.details"),
@@ -199,7 +199,7 @@ def build_catalog_tab(dlg: PluginManagerDialog) -> QWidget:
     cat_actions.addWidget(dlg.install_catalog_btn)
     cat_actions.addStretch(1)
     cat_layout.addLayout(cat_actions)
-    set_e2e_ids(
+    set_ui_ids(
         (
             (dlg.catalog_table, "dialog.plugins.catalog_table"),
             (dlg.catalog_details_box, "dialog.plugins.catalog_details"),

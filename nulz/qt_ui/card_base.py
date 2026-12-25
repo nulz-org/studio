@@ -35,7 +35,6 @@ from PySide6.QtWidgets import (
 from nulz.channels import ChannelCatalog, evaluate_alert_rules
 from nulz.extensions import WidgetRegistry, default_widget_registry
 from nulz.qt_ui.docks import CHANNEL_MIME_TYPE
-from nulz.qt_ui.e2e import set_e2e_id, set_e2e_ids
 from nulz.qt_ui.icons import render_icon
 from nulz.qt_ui.theme import (
     DARK_THEME,
@@ -43,6 +42,7 @@ from nulz.qt_ui.theme import (
     ThemeTokens,
     scaled_px,
 )
+from nulz.qt_ui.ui_ids import set_ui_id, set_ui_ids
 from nulz.workspace import GRID_COLS, WidgetSpec
 
 if TYPE_CHECKING:
@@ -230,11 +230,11 @@ class WidgetCardBase(QFrame):
             for edge in ("l", "r", "t", "b", "tl", "tr", "bl", "br")
         }
         for edge, handle in self._resize_handles.items():
-            set_e2e_id(handle, f"card.{spec.id}.resize.{edge}")
+            set_ui_id(handle, f"card.{spec.id}.resize.{edge}")
             handle.hide()
         self._grip = self._resize_handles["br"]
         self._grip.setToolTip("Drag any edge or corner to resize widget")
-        set_e2e_ids(
+        set_ui_ids(
             (
                 (self, f"card.{spec.id}"),
                 (self._header, f"card.{spec.id}.header"),

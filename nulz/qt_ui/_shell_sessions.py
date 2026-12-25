@@ -15,7 +15,6 @@ from PySide6.QtWidgets import QInputDialog, QMessageBox
 from nulz import PRODUCT_NAME, __version__
 from nulz import settings as dashboard_settings
 from nulz.controller import default_recording_name, format_replay_time
-from nulz.qt_ui.e2e import get_open_file_name, get_save_file_name
 from nulz.qt_ui.icons import render_icon
 from nulz.qt_ui.theme import scaled_px
 from nulz.workspace import SessionPreset, Workspace
@@ -487,7 +486,7 @@ class _ShellSessionsMixin:
             return
         start_dir = self.dialog_dir("logs")
         initial = str(Path(start_dir) / src.name) if start_dir else src.name
-        chosen, _ = get_save_file_name(
+        chosen, _ = self.services.dialogs.save_file(
             self,
             "Save Recording As",
             initial,
@@ -574,7 +573,7 @@ class _ShellSessionsMixin:
             logs_dir.mkdir(parents=True, exist_ok=True)
         start_dir = self.dialog_dir("logs") or str(logs_dir)
         initial = str(Path(start_dir) / f"{default_recording_name(self.controller.clock)}.csv")
-        chosen, selected_filter = get_save_file_name(
+        chosen, selected_filter = self.services.dialogs.save_file(
             self,
             "Record CSV Log",
             initial,
@@ -607,7 +606,7 @@ class _ShellSessionsMixin:
     def open_replay_file_dialog(self: DashboardMainWindow) -> None:
         if self._flashing_active:
             return
-        chosen, _ = get_open_file_name(
+        chosen, _ = self.services.dialogs.open_file(
             self,
             "Open Recording for Replay",
             self.dialog_dir("replay"),
@@ -628,7 +627,7 @@ class _ShellSessionsMixin:
     def export_session_json(self: DashboardMainWindow) -> None:
         start_dir = self.dialog_dir("session")
         initial = str(Path(start_dir) / "nulz-session.json") if start_dir else "nulz-session.json"
-        chosen, _ = get_save_file_name(
+        chosen, _ = self.services.dialogs.save_file(
             self,
             "Export Session Layout",
             initial,
@@ -645,7 +644,7 @@ class _ShellSessionsMixin:
         self.toasts.push(f"Exported session \u00b7 {path.name}")
 
     def import_session_json(self: DashboardMainWindow, *, confirm: bool = True) -> None:
-        chosen, _ = get_open_file_name(
+        chosen, _ = self.services.dialogs.open_file(
             self,
             "Import Session Layout",
             self.dialog_dir("session"),

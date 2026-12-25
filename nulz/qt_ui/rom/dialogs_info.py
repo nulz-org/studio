@@ -20,8 +20,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from nulz.qt_ui.e2e import set_e2e_ids
 from nulz.qt_ui.theme import format_axis_value
+from nulz.qt_ui.ui_ids import set_ui_ids
 from nulz.rom.checksums import ChecksumError, ChecksumProvider
 from nulz.rom.ops import TableDiffSummary, compute_diff_summary
 
@@ -64,7 +64,7 @@ class RomDiffSummaryDialog(QDialog):
         root.addWidget(self.table, 1)
         root.addLayout(self._build_action_bar(on_jump=on_jump))
 
-        set_e2e_ids(
+        set_ui_ids(
             (
                 (self, "dialog.rom_diff"),
                 (self.against_combo, "dialog.rom_diff.against"),
@@ -246,7 +246,7 @@ class RomInfoDialog(QDialog):
         root.addWidget(self._build_checksum_box(), 1)
         root.addLayout(self._build_footer_buttons())
 
-        set_e2e_ids(
+        set_ui_ids(
             (
                 (self, "dialog.rom_info"),
                 (self.mirror_status, "dialog.rom_info.mirror_status"),

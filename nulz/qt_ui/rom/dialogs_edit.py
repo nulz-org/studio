@@ -26,7 +26,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from nulz.qt_ui.e2e import set_e2e_ids
+from nulz.qt_ui.ui_ids import set_ui_ids
 from nulz.rom.ops import (
     _parse_numeric_token,
     apply_pclink_math,
@@ -106,7 +106,7 @@ class PclinkMathDialog(QDialog):
         buttons.rejected.connect(self.reject)
         root.addWidget(buttons)
 
-        set_e2e_ids(
+        set_ui_ids(
             (
                 (self, "dialog.rom_math"),
                 (self.expr_input, "dialog.rom_math.expr"),
@@ -232,7 +232,7 @@ class AxisSetupDialog(QDialog):
         buttons.accepted.connect(self._save_and_accept)
         buttons.rejected.connect(self.reject)
         root.addWidget(buttons)
-        set_e2e_ids(
+        set_ui_ids(
             (
                 (self, "dialog.rom_axis"),
                 (self.tabs, "dialog.rom_axis.tabs"),

@@ -11,7 +11,7 @@ from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QDialog, QWidget
 
 from nulz import PRODUCT_NAME
-from nulz.qt_ui.dialogs._dialog_e2e import attach_update_e2e_ids
+from nulz.qt_ui.dialogs._dialog_ids import attach_update_ui_ids
 from nulz.qt_ui.dialogs._update_dialog_ui import (
     UpdateDialogWidgets,
     _format_bytes,
@@ -172,7 +172,7 @@ class UpdateDialog(QDialog):
         self.later_btn.clicked.connect(self.reject)
         self.cancel_dl_btn.clicked.connect(self.cancel_active_operation)
         self.action_btn.clicked.connect(self._on_primary_action)
-        attach_update_e2e_ids(self)
+        attach_update_ui_ids(self)
 
     def _persist_preferences(self) -> None:
         self.preferences_modified = True

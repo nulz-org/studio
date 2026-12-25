@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
 )
 
 from nulz.model import DEFAULT_BITRATE
-from nulz.qt_ui.dialogs._dialog_e2e import attach_settings_e2e_ids
+from nulz.qt_ui.dialogs._dialog_ids import attach_settings_ui_ids
 from nulz.qt_ui.dialogs._settings_dialog_apply import (
     ConnectionSettingsValues,
     GeneralSettingsValues,
@@ -63,7 +63,7 @@ from nulz.qt_ui.dialogs._settings_dialog_pages import (
     sync_connection_mode_ui,
     sync_provider_options_ui,
 )
-from nulz.qt_ui.e2e import get_existing_directory, get_open_file_name
+from nulz.qt_ui.services import resolve_dialog_service
 from nulz.settings import (
     DEFAULT_LOG_LEVEL,
     DEFAULT_TOOLBAR_BUTTON_STYLE,
@@ -90,6 +90,7 @@ if TYPE_CHECKING:
     from PySide6.QtWidgets import QCheckBox, QComboBox, QFormLayout, QLineEdit, QRadioButton
 
     from nulz.audio import AudioCuePlayer
+    from nulz.qt_ui.services import DialogService
 
 logger = logging.getLogger(__name__)
 
@@ -195,9 +196,11 @@ class SettingsDialog(QDialog):
         on_persist_connection_settings: Callable[[ConnectionSettingsValues], None] | None = None,
         plugin_sections: Sequence[object] = (),
         initial_section: str | int | None = None,
+        dialogs: DialogService | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
+        self._dialogs = dialogs
         del ui_rate
         self.setWindowTitle("Settings")
         self.setMinimumWidth(820)
@@ -404,7 +407,7 @@ class SettingsDialog(QDialog):
             self.apply_btn.clicked.connect(self._on_apply)
         if self.cancel_btn is not None:
             self.cancel_btn.clicked.connect(self.reject)
-        attach_settings_e2e_ids(self)
+        attach_settings_ui_ids(self)
         return self.button_box
 
     def _sync_sound_controls(self) -> None:
@@ -480,7 +483,9 @@ class SettingsDialog(QDialog):
 
     def _browse_logs_dir(self) -> None:
         start = self.logs_dir_edit.text().strip() or str(default_logs_dir())
-        chosen = get_existing_directory(self, "Select Recordings Folder", start)
+        chosen = resolve_dialog_service(self, self._dialogs).select_directory(
+            self, "Select Recordings Folder", start
+        )
         if chosen:
             self.logs_dir_edit.setText(chosen)
 
@@ -545,7 +550,7 @@ class SettingsDialog(QDialog):
             if isinstance(cur_data, DiscoveredDevice)
             else self.channel_combo.currentText().strip()
         )
-        chosen, _flt = get_open_file_name(
+        chosen, _flt = resolve_dialog_service(self, self._dialogs).open_file(
             self,
             "Select J2534 PassThru DLL",
             start,

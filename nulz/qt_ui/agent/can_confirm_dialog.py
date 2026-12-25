@@ -20,7 +20,7 @@ from nulz.mcp.bridge import (
     CanTxApprovalDecision,
     CanTxConfirmationRequest,
 )
-from nulz.qt_ui.e2e import set_e2e_ids
+from nulz.qt_ui.ui_ids import set_ui_ids
 
 
 class CanTxConfirmDialog(QDialog):
@@ -66,7 +66,7 @@ class CanTxConfirmDialog(QDialog):
         self.table = self._build_frames_table(request)
         root.addWidget(self.table, 1)
         root.addLayout(self._build_buttons(request))
-        set_e2e_ids(
+        set_ui_ids(
             (
                 (self, "dialog.can_confirm"),
                 (self.table, "dialog.can_confirm.table"),

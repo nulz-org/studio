@@ -30,8 +30,8 @@ from nulz.mcp.connect_snippets import (
     snippet_filename,
 )
 from nulz.qt_ui.agent._helpers import opt_clipboard
-from nulz.qt_ui.e2e import set_e2e_ids
 from nulz.qt_ui.theme import MONO_CSS
+from nulz.qt_ui.ui_ids import set_ui_ids
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -69,7 +69,7 @@ class ExternalAgentDialog(QDialog):
 
         self._build_status_and_pickers(root)
         self._build_snippet_and_footer(root)
-        set_e2e_ids(
+        set_ui_ids(
             (
                 (self, "dialog.external_agent"),
                 (self.status_label, "dialog.external_agent.status"),

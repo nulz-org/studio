@@ -25,8 +25,8 @@ from PySide6.QtWidgets import (
 )
 
 from nulz.channels import ChannelCatalog, sanitize_alias
-from nulz.qt_ui.e2e import set_e2e_ids
 from nulz.qt_ui.theme import MONO_CSS, configure_form_layout
+from nulz.qt_ui.ui_ids import set_ui_ids
 from nulz.virtuals import (
     VirtualEngine,
     VirtualParam,
@@ -93,7 +93,7 @@ class VirtualsDialog(QDialog):
         self.digits_spin.valueChanged.connect(self._on_form_edited)
         self.formula_edit.textChanged.connect(self._on_form_edited)
 
-        set_e2e_ids(
+        set_ui_ids(
             [
                 (self, "dialog.virtuals"),
                 (self.list_widget, "dialog.virtuals.list"),

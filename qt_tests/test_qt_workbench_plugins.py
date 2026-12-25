@@ -25,8 +25,9 @@ from nulz.plugins.catalog import (
     write_install_meta,
 )
 from nulz.qt_ui.dialogs.plugins_dialog import PluginManagerDialog
-from nulz.qt_ui.e2e import E2E_ID_PROPERTY
+from nulz.qt_ui.services import DefaultPluginCatalogService
 from nulz.qt_ui.shell import DashboardMainWindow
+from nulz.qt_ui.ui_ids import UI_ID_PROPERTY
 from nulz.workspace import TabSpec, WidgetSpec, Workspace
 from qt_tests._qt_workbench_helpers import ensure_qt_app, make_plan
 
@@ -559,7 +560,7 @@ class QtWorkbenchPluginManagerTest(unittest.TestCase):
                 live_win.deleteLater()
                 self.app.processEvents()
 
-    def test_open_plugins_dialog_e2e_ids_and_urlopen_fn_forwarding(self) -> None:
+    def test_open_plugins_dialog_ui_ids_and_service_forwarding(self) -> None:
         def _wait_until(predicate: Any, timeout_s: float = 4.0) -> None:
             deadline = time.monotonic() + timeout_s
             while time.monotonic() < deadline:
@@ -618,8 +619,8 @@ class QtWorkbenchPluginManagerTest(unittest.TestCase):
             win = DashboardMainWindow(make_plan(settings_path))
             try:
                 self.app.processEvents()
-                self.assertEqual(win.property(E2E_ID_PROPERTY), "shell.window")
-                self.assertEqual(win.menuBar().property(E2E_ID_PROPERTY), "menu.bar")
+                self.assertEqual(win.property(UI_ID_PROPERTY), "shell.window")
+                self.assertEqual(win.menuBar().property(UI_ID_PROPERTY), "menu.bar")
 
                 def _default_urlopen(_req: Any, **_kwargs: Any) -> io.BytesIO:
                     return io.BytesIO(b"[]")
@@ -652,17 +653,25 @@ class QtWorkbenchPluginManagerTest(unittest.TestCase):
                     self.assertEqual(captured_calls[-1]["catalog_entries"], (cat_entry,))
                     self.assertIs(captured_calls[-1]["urlopen_fn"], _override_urlopen)
 
-                    # Window defaults are used when called with no args or via menu action.
-                    win._plugin_catalog_entries = (default_entry,)
-                    win._plugin_urlopen_fn = _default_urlopen
+                    # Configured WorkbenchServices.plugin_catalog is used by default and via menu.
+                    win.configure_services(
+                        win.services.with_overrides(
+                            plugin_catalog=DefaultPluginCatalogService(
+                                catalog_entries=(default_entry,),
+                                urlopen_fn=_default_urlopen,
+                            )
+                        )
+                    )
                     win.open_plugins_dialog()
                     self.assertEqual(captured_calls[-1]["catalog_entries"], (default_entry,))
                     self.assertIs(captured_calls[-1]["urlopen_fn"], _default_urlopen)
+                    self.assertIs(captured_calls[-1]["dialogs"], win.services.dialogs)
 
                     win._menu_actions["tools.plugins"].trigger()
                     self.assertEqual(len(captured_calls), 3)
                     self.assertEqual(captured_calls[-1]["catalog_entries"], (default_entry,))
                     self.assertIs(captured_calls[-1]["urlopen_fn"], _default_urlopen)
+                    self.assertIs(captured_calls[-1]["dialogs"], win.services.dialogs)
 
                     # Explicit kwargs override window defaults.
                     win.open_plugins_dialog(
@@ -734,7 +743,7 @@ class QtWorkbenchPluginManagerTest(unittest.TestCase):
                         dlg.close_box: "dialog.plugins.close_box",
                     }
                     for widget, expected_id in expected_ids.items():
-                        self.assertEqual(widget.property(E2E_ID_PROPERTY), expected_id)
+                        self.assertEqual(widget.property(UI_ID_PROPERTY), expected_id)
 
                     # End-to-end check_plugin_updates uses the injected urlopen_fn.
                     self.assertTrue(dlg.start_check_updates())

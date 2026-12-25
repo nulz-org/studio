@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (
 
 from nulz.diagnostics import DiagnosticTargetSpec, FreezeFrameSnapshot, format_target_tooltip
 from nulz.protocols.base import DtcEntry, ProtocolSession, decode_j2012_dtc
-from nulz.qt_ui.dialogs._dialog_e2e import attach_dtc_e2e_ids
+from nulz.qt_ui.dialogs._dialog_ids import attach_dtc_ui_ids
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -197,7 +197,7 @@ def build_dtc_dialog_ui(dlg: DtcManagerDialog) -> None:
     close_box = QDialogButtonBox(QDialogButtonBox.StandardButton.Close, dlg)
     close_box.rejected.connect(dlg.reject)
     root.addWidget(close_box)
-    attach_dtc_e2e_ids(dlg)
+    attach_dtc_ui_ids(dlg)
 
 
 def populate_dtc_table(

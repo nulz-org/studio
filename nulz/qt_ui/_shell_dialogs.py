@@ -384,6 +384,7 @@ class _ShellDialogsMixin:
             on_persist_connection_settings=_persist_connection_live,
             plugin_sections=self.settings_section_registry.all(),
             initial_section=section,
+            dialogs=self.services.dialogs,
             parent=parent or self,
         )
         dlg_ref.append(dlg)
@@ -490,8 +491,12 @@ class _ShellDialogsMixin:
             return
         from nulz.qt_ui.dialogs.plugins_dialog import PluginManagerDialog  # noqa: PLC0415
 
-        eff_catalog = self._plugin_catalog_entries if catalog_entries is None else catalog_entries
-        eff_urlopen = self._plugin_urlopen_fn if urlopen_fn is None else urlopen_fn
+        eff_catalog = (
+            self.services.plugin_catalog.load_entries()
+            if catalog_entries is None
+            else catalog_entries
+        )
+        eff_urlopen = self.services.plugin_catalog.urlopen_fn if urlopen_fn is None else urlopen_fn
 
         dlg = PluginManagerDialog(
             self.plugin_host,
@@ -513,6 +518,7 @@ class _ShellDialogsMixin:
             ),
             get_dir=self.dialog_dir,
             remember_dir=self.remember_dialog_dir,
+            dialogs=self.services.dialogs,
             parent=self,
         )
         try:
@@ -535,6 +541,7 @@ class _ShellDialogsMixin:
         dlg = ExportLoopDialog(
             self.controller,
             default_dir=self.dialog_dir("export_loop"),
+            dialogs=self.services.dialogs,
             parent=self,
         )
         if dlg.exec() == dlg.DialogCode.Accepted and dlg.exported_path is not None:
@@ -590,6 +597,7 @@ class _ShellDialogsMixin:
             on_preset_deleted=_on_deleted,
             get_dir=self.dialog_dir,
             remember_dir=self.remember_dialog_dir,
+            dialogs=self.services.dialogs,
             parent=self,
         )
         dlg.exec()
@@ -671,6 +679,7 @@ class _ShellDialogsMixin:
             theme=self._theme,
             rom_tables=self._collect_rom_table_choices(),
             on_pick_color=_pick_inline_color,
+            dialogs=self.services.dialogs,
             parent=self,
         )
         if dlg.exec() != dlg.DialogCode.Accepted:
@@ -717,6 +726,7 @@ class _ShellDialogsMixin:
             workspace=self._workspace,
             catalog=self.controller.catalog,
             theme=self._theme,
+            dialogs=self.services.dialogs,
             parent=self,
         )
         if dlg.exec() != dlg.DialogCode.Accepted:
@@ -758,6 +768,7 @@ class _ShellDialogsMixin:
             value_preview=preview,
             on_open_all_colors=self.open_colors_dialog,
             theme=self._theme,
+            dialogs=self.services.dialogs,
             parent=self,
         )
         if dlg.exec() != dlg.DialogCode.Accepted:
