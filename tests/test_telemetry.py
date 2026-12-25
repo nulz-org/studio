@@ -5,10 +5,7 @@ from __future__ import annotations
 import unittest
 from typing import Any
 
-from nulz.channels import ChannelCatalog
-from nulz.plugins.dbc_can.parser import parse_dbc_text
-from nulz.plugins.host import PluginHost
-from nulz.sdk import (
+from nulz_studio_sdk import (
     TELEMETRY_DEF_SCHEMA,
     BitmaskCodec,
     ChannelDef,
@@ -26,7 +23,6 @@ from nulz.sdk import (
     PluginManifest,
     TelemetryDefError,
     TelemetryFrameDecoder,
-    channel_def_to_spec,
     codec_from_dict,
     codec_to_dict,
     compute_wire_crc16,
@@ -37,6 +33,11 @@ from nulz.sdk import (
     pack_dynamic_groups,
     resolve_variant,
 )
+
+from nulz.channels import ChannelCatalog
+from nulz.plugins.dbc_can.parser import parse_dbc_text
+from nulz.plugins.host import PluginHost
+from nulz.telemetry import channel_def_to_spec
 
 
 class BitExtractionAndCodecTest(unittest.TestCase):
@@ -691,7 +692,9 @@ class DynamicWatchLayer2Test(unittest.TestCase):
         # decode_bytes honors binding.offset inside a DID payload
         sig = cat.get("did_val")
         assert sig is not None
-        self.assertAlmostEqual(sig.decode_bytes(bytes([0xAA, 0xBB, 0x00, 0x14])), 10.0)
+        decoded = sig.decode_bytes(bytes([0xAA, 0xBB, 0x00, 0x14]))
+        assert isinstance(decoded, (int, float))
+        self.assertAlmostEqual(decoded, 10.0)
 
         # pack_dynamic_groups checks end address (address + width - 1 <= hi)
         caps = DynamicWatchCapabilities(

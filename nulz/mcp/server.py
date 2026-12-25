@@ -12,10 +12,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING, Any, NoReturn, cast
 from urllib.parse import urlparse
 
-from nulz import PRODUCT_NAME, __version__
+from nulz import PRODUCT_NAME, PRODUCT_SLUG, __version__
 from nulz.mcp.connect_snippets import default_stdio_command
 from nulz.mcp.grants import AgentGrants, AuthStore
 from nulz.mcp.protocol import (
+    SERVER_INSTRUCTIONS,
     SUPPORTED_PROTOCOL_VERSIONS,
     McpProtocolHandler,
     ToolRegistry,
@@ -307,7 +308,12 @@ class DashboardMcpServer:
                 mcp_extensions = default_plugin_host().mcp_extensions
         self._mcp_extensions = mcp_extensions
         self._mcp_extensions.register_all_tools(self.registry, self.bridge)
-        self.protocol = McpProtocolHandler(self.registry)
+        self.protocol = McpProtocolHandler(
+            self.registry,
+            server_name=PRODUCT_SLUG,
+            server_version=__version__,
+            instructions=SERVER_INSTRUCTIONS,
+        )
         self._auto_register_plugin_servers = (
             bool(auto_register_repo_proxies)
             if auto_register_plugin_servers is None

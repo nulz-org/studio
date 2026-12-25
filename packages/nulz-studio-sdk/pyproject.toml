@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=77.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nulz-studio-sdk"
+version = "1.0.0"
+description = "Toolkit-free Plugin API v1.0 SDK, contracts, registries, PluginHost, UDS/ISO-TP base, MCP contracts, and contract verifier for nulz studio plugins"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+dependencies = [
+    "nulz-telemetry>=0.1.2,<1",
+]
+keywords = ["can", "ecu", "automotive", "uds", "isotp", "telemetry", "plugins", "sdk", "nulz"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Developers",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: System :: Hardware :: Hardware Drivers",
+    "Typing :: Typed",
+]
+
+[project.urls]
+Homepage = "https://github.com/nulz-org/studio"
+Repository = "https://github.com/nulz-org/studio"
+Issues = "https://github.com/nulz-org/studio/issues"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.deptry]
+known_first_party = ["nulz_studio_sdk"]
+extend_exclude = ['tests', '.*[/\\]tests([/\\]|$)']

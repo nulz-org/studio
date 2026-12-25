@@ -8,6 +8,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
     from pathlib import Path
 
+from nulz.brand import PLUGIN_ENTRYPOINT_GROUP
 from nulz.formats.providers import builtin_log_format_providers
 from nulz.plugins.api import (
     PLUGIN_API_VERSION,
@@ -83,7 +84,7 @@ def create_plugin_host(  # noqa: PLR0913
     enabled_ids: Iterable[str] = (),
 ) -> PluginHost:
     """Create and load a fresh ``PluginHost`` with core and optional built-in plugins."""
-    host = PluginHost()
+    host = PluginHost(entry_point_group=PLUGIN_ENTRYPOINT_GROUP)
     host.register_builtin(BuiltinCorePlugin())
     if include_dbc:
         host.register_builtin(DbcCanPlugin())

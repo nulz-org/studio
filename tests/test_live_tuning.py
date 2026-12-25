@@ -9,8 +9,10 @@ from pathlib import Path
 from typing import Any, cast
 from unittest import mock
 
+import nulz_studio_sdk as sdk
+
 from nulz import controller as dashboard_controller
-from nulz import model, sdk, sources
+from nulz import model, sources
 from nulz import settings as dashboard_settings
 from nulz.inbox import Inbox, WorkerExited
 from nulz.model import FrameRecord
@@ -564,7 +566,7 @@ class LiveTuningMetadataAndContractsTest(unittest.TestCase):
             "LiveTuningRomMeta",
             "TransactionListener",
         ):
-            self.assertTrue(hasattr(sdk, name), f"nulz.sdk missing {name}")
+            self.assertTrue(hasattr(sdk, name), f"nulz_studio_sdk missing {name}")
             self.assertIn(name, sdk.__all__)
         self.assertFalse(hasattr(sdk, "LiveTuningDirectScalarMeta"))
         self.assertFalse(hasattr(sdk, "LiveSlotAllocation"))

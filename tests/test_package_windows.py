@@ -39,7 +39,9 @@ class WindowsPackageTest(unittest.TestCase):
         self.assertIn("nulz.mcp", spec)
         self.assertIn("nulz.agent", spec)
         self.assertIn("nulz.qt_ui.agent", spec)
-        self.assertIn('"nulz.sdk"', spec)
+        self.assertIn('"nulz_studio_sdk"', spec)
+        self.assertIn('collect_submodules("nulz_studio_sdk")', spec)
+        self.assertNotIn('"nulz.sdk"', spec)
         self.assertIn("nulz.protocols", spec)
         self.assertIn("nulz.transport", spec)
         self.assertIn("j2534_bridge", spec)
@@ -139,8 +141,8 @@ class WindowsPackageTest(unittest.TestCase):
             Path("env/Scripts/python.exe"),
             Path("env/bootstrap-requirements.txt"),
         )
-        self.assertEqual(len(commands), 2)
-        bootstrap, full = commands
+        self.assertEqual(len(commands), 3)
+        bootstrap, full, sdk_cmd = commands
         for command in (bootstrap, full):
             self.assertIn("--require-hashes", command)
             self.assertIn("--no-deps", command)
@@ -148,6 +150,9 @@ class WindowsPackageTest(unittest.TestCase):
         self.assertIn("--no-build-isolation", full)
         self.assertIn("--no-binary", full)
         self.assertIn("uptime", full)
+        self.assertIn("--no-deps", sdk_cmd)
+        self.assertIn("--no-build-isolation", sdk_cmd)
+        self.assertEqual(sdk_cmd[-1], str(package_windows.SDK_PACKAGE_DIR))
 
     def test_validate_bundle_enforces_data_files_and_qt_plugin_allowlist(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -255,12 +260,24 @@ class WindowsPackageTest(unittest.TestCase):
             name: package_locks.expected_installed_version(entry)
             for name, entry in package_locks.parse_lock(lock_text).items()
         }
+        sdk_ver = package_windows.sdk_expected_version()
         self.assertEqual(locked["nulz-gsusb"], "0.1.1")
-        self.assertEqual(package_windows.environment_differences(locked, lock_text), [])
-        drifted = {**locked, "pyinstaller": "0.0.0", "nulz-gsusb": "0.2.0"}
+        self.assertEqual(
+            package_windows.environment_differences(locked, lock_text),
+            [f"missing nulz-studio-sdk {sdk_ver}"],
+        )
+        with_sdk = {**locked, "nulz-studio-sdk": sdk_ver}
+        self.assertEqual(package_windows.environment_differences(with_sdk, lock_text), [])
+        drifted = {
+            **with_sdk,
+            "pyinstaller": "0.0.0",
+            "nulz-gsusb": "0.2.0",
+            "nulz-studio-sdk": "0.0.1",
+        }
         diffs = package_windows.environment_differences(drifted, lock_text)
         self.assertTrue(any("pyinstaller 0.0.0" in item for item in diffs))
         self.assertIn("nulz-gsusb 0.2.0 instead of 0.1.1", diffs)
+        self.assertIn(f"nulz-studio-sdk 0.0.1 instead of {sdk_ver}", diffs)
 
     def test_find_iscc_uses_explicit_override_or_fails_cleanly(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -92,7 +92,7 @@ jobs:
       - name: Verify hash-locked requirements
         run: uv run --no-project python nulz/package_locks.py --check
       - name: Run toolkit-free unit tests
-        run: uv run --frozen pytest -q -n auto tests
+        run: uv run --frozen pytest -q -n auto tests packages/nulz-studio-sdk/tests
       - name: Install headless Qt system libraries
         run: |
           sudo apt-get update
@@ -104,6 +104,8 @@ jobs:
           uv pip install --no-config --python tmp/qt-test-env/bin/python \
             --require-hashes --no-deps --only-binary :all: \
             -r nulz/requirements-qt-test-linux.lock
+          uv pip install --no-config --python tmp/qt-test-env/bin/python \
+            --no-deps ./packages/nulz-studio-sdk
           uv pip install --no-config --python tmp/qt-test-env/bin/python "pytest>=8.3,<9"
       - name: Typecheck Qt UI and Qt tests against locked PySide6 stubs
         run: |

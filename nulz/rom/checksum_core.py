@@ -4,51 +4,25 @@ from __future__ import annotations
 
 import sys
 from array import array
-from dataclasses import dataclass
 from functools import reduce
 from hashlib import sha256
 from operator import xor
-from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from typing import TYPE_CHECKING
+
+from nulz_studio_sdk.rom import (
+    ChecksumDomainStatus,
+    ChecksumError,
+    ChecksumProvider,  # noqa: F401
+    ChecksumRegistry,  # noqa: F401
+    ChecksumReport,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from nulz.rom.models import ChecksumLayoutDef, RomDefinition, Sum16DomainDef, XmlChecksumDef
+    from nulz.rom.models import ChecksumLayoutDef, Sum16DomainDef, XmlChecksumDef
 
 DomainSpec = tuple[str, tuple[tuple[int, int], ...], int, int, frozenset[int], int]
-
-
-class ChecksumError(ValueError):
-    """Raised when an image or checksum layout fails verification."""
-
-
-@dataclass(frozen=True)
-class ChecksumDomainStatus:
-    key: str
-    kind: str  # "sum16" | "runtime32_sum" | "runtime32_xor"
-    field: int
-    stored: int
-    calculated: int
-    retained: bool = False
-
-    @property
-    def valid(self) -> bool:
-        return self.retained or self.stored == self.calculated
-
-
-@dataclass(frozen=True)
-class ChecksumReport:
-    layout_key: str
-    domains: tuple[ChecksumDomainStatus, ...]
-    provider_id: str = ""
-
-    @property
-    def valid(self) -> bool:
-        return all(domain.valid for domain in self.domains)
-
-    @property
-    def mismatches(self) -> tuple[ChecksumDomainStatus, ...]:
-        return tuple(domain for domain in self.domains if not domain.valid)
 
 
 def _read_u(data: bytes | bytearray, offset: int, width: int) -> int:
@@ -338,21 +312,6 @@ def recalculate_checksums(image: bytes | bytearray, layout: ChecksumLayoutDef) -
     return result
 
 
-@runtime_checkable
-class ChecksumProvider(Protocol):
-    """Protocol implemented by every pluggable ECU checksum backend."""
-
-    provider_id: str
-    display_name: str
-    aliases: tuple[str, ...]
-
-    def can_handle(self, definition: RomDefinition) -> bool: ...
-
-    def verify(self, image: bytes | bytearray, definition: RomDefinition) -> ChecksumReport: ...
-
-    def recalculate(self, image: bytes | bytearray, definition: RomDefinition) -> bytes: ...
-
-
 def _normalize_xml_end(start: int, end: int, width: int, img_len: int) -> int:
     """Resolve RomRaider XML inclusive/half-open ``end`` into an exclusive aligned end."""
     if start < 0 or end < start or start % width != 0:
@@ -463,33 +422,3 @@ def _order_and_validate_domains(
         stuck = ", ".join(domains[i][0] for i in range(n) if in_deg[i] > 0)
         raise ChecksumError(f"{layout_label}: cyclic checksum domain dependency involving {stuck}")
     return order
-
-
-class ChecksumRegistry:
-    """Ordered registry of pluggable ``ChecksumProvider`` backends."""
-
-    def __init__(self, providers: tuple[ChecksumProvider, ...] = ()) -> None:
-        self._providers: list[ChecksumProvider] = list(providers)
-
-    def register(self, provider: ChecksumProvider, *, replace: bool = True) -> None:
-        for idx, existing in enumerate(self._providers):
-            if existing.provider_id == provider.provider_id:
-                if not replace:
-                    raise ValueError(
-                        f"checksum provider {provider.provider_id!r} already registered"
-                    )
-                self._providers[idx] = provider
-                return
-        self._providers.append(provider)
-
-    def unregister(self, provider_id: str) -> None:
-        self._providers = [p for p in self._providers if p.provider_id != provider_id]
-
-    def providers(self) -> tuple[ChecksumProvider, ...]:
-        return tuple(self._providers)
-
-    def resolve(self, definition: RomDefinition) -> ChecksumProvider | None:
-        for provider in self._providers:
-            if provider.can_handle(definition):
-                return provider
-        return None

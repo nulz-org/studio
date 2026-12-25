@@ -75,6 +75,49 @@ class HygieneChecksTest(unittest.TestCase):
             [(1, "nulz.qt_ui"), (2, ".qt_ui")],
         )
 
+    def test_sdk_boundaries_and_single_source_class_identity(self) -> None:
+        import nulz_studio_sdk
+
+        from nulz.events import EventRecord
+        from nulz.flashing.types import FlashCapabilities
+        from nulz.mcp.errors import McpToolError
+        from nulz.mcp.protocol import McpProtocolHandler
+        from nulz.model import FrameRecord, SnapshotRecord
+        from nulz.plugins.api import PluginManifest
+        from nulz.plugins.host import PluginHost
+        from nulz.protocols.uds import UdsProtocol, UdsSession
+        from nulz.rom.checksums import ChecksumError, default_checksum_registry
+        from nulz.transport.isotp import IsoTpError, IsoTpTimeoutError
+        from nulz.workspace import TabSpec, WidgetSpec, Workspace
+
+        self.assertEqual(check_hygiene.check_sdk_boundaries(), [])
+        bad_sdk = ast.parse("import nulz\nfrom nulz.rom import models\nimport nulz_telemetry\n")
+        violations = check_hygiene._sdk_file_nulz_imports("sample.py", bad_sdk)
+        self.assertEqual(len(violations), 2)
+        self.assertTrue(all("SDK boundary violation" in v for v in violations))
+
+        # Single-source identity: host classes and SDK classes must be identical objects.
+        for host_obj, sdk_obj in (
+            (FrameRecord, nulz_studio_sdk.FrameRecord),
+            (SnapshotRecord, nulz_studio_sdk.SnapshotRecord),
+            (EventRecord, nulz_studio_sdk.EventRecord),
+            (PluginManifest, nulz_studio_sdk.PluginManifest),
+            (PluginHost, nulz_studio_sdk.PluginHost),
+            (FlashCapabilities, nulz_studio_sdk.FlashCapabilities),
+            (McpToolError, nulz_studio_sdk.McpToolError),
+            (McpProtocolHandler, nulz_studio_sdk.McpProtocolHandler),
+            (UdsSession, nulz_studio_sdk.UdsSession),
+            (UdsProtocol, nulz_studio_sdk.UdsProtocol),
+            (IsoTpError, nulz_studio_sdk.IsoTpError),
+            (IsoTpTimeoutError, nulz_studio_sdk.IsoTpTimeoutError),
+            (ChecksumError, nulz_studio_sdk.ChecksumError),
+            (Workspace, nulz_studio_sdk.Workspace),
+            (TabSpec, nulz_studio_sdk.TabSpec),
+            (WidgetSpec, nulz_studio_sdk.WidgetSpec),
+        ):
+            self.assertIs(host_obj, sdk_obj)
+        self.assertIs(default_checksum_registry(), nulz_studio_sdk.default_checksum_registry())
+
     def test_exempt_paths_are_minimal_and_explicit(self) -> None:
         self.assertEqual(
             check_hygiene.EXEMPT_PATHS,

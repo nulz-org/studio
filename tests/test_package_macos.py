@@ -89,7 +89,9 @@ class MacosPackageTest(unittest.TestCase):
         self.assertIn("nulz.mcp", spec)
         self.assertIn("nulz.agent", spec)
         self.assertIn("nulz.qt_ui.agent", spec)
-        self.assertIn('"nulz.sdk"', spec)
+        self.assertIn('"nulz_studio_sdk"', spec)
+        self.assertIn('collect_submodules("nulz_studio_sdk")', spec)
+        self.assertNotIn('"nulz.sdk"', spec)
         self.assertIn("nulz.protocols", spec)
         self.assertIn("nulz.transport", spec)
         self.assertIn("j2534_bridge", spec)
@@ -174,7 +176,7 @@ class MacosPackageTest(unittest.TestCase):
             self.assertIn("unresolved @rpath dependency", bad_problems[1])
 
     def test_the_build_environment_installs_the_lock_without_resolving(self):
-        bootstrap, lock = package_macos.install_commands(
+        bootstrap, lock, sdk_cmd = package_macos.install_commands(
             Path("env/bin/python"), Path("env/bootstrap-requirements.txt")
         )
         for command in (bootstrap, lock):
@@ -190,6 +192,10 @@ class MacosPackageTest(unittest.TestCase):
             lock[-2:],
             ("-r", str(package_macos.ROOT / package_macos.LOCK_TARGET.lock)),
         )
+        self.assertEqual(sdk_cmd[:3], ("uv", "pip", "install"))
+        self.assertIn("--no-deps", sdk_cmd)
+        self.assertIn("--no-build-isolation", sdk_cmd)
+        self.assertEqual(sdk_cmd[-1], str(package_macos.SDK_PACKAGE_DIR))
 
     def test_the_build_environment_must_match_the_lock(self):
         hash_ = "--hash=sha256:" + "a" * 64
@@ -200,15 +206,18 @@ class MacosPackageTest(unittest.TestCase):
             f"pyinstaller==6.21.0 {hash_}\n"
             f"uptime==3.0.1 {hash_}\n"
         )
+        sdk_ver = package_macos.sdk_expected_version()
         installed = {
             "altgraph": "0.17.5",
             "nulz-gsusb": "0.1.0",
+            "nulz-studio-sdk": sdk_ver,
             "pyinstaller": "6.21.0",
             "uptime": "3.0.1",
         }
         self.assertEqual(package_macos.environment_differences(installed, lock), [])
         installed = {
             "nulz-gsusb": "0.2.0",
+            "nulz-studio-sdk": "0.0.1",
             "pyinstaller": "6.20.0",
             "uptime": "3.0.1",
             "pip": "26.2.2",
@@ -218,6 +227,7 @@ class MacosPackageTest(unittest.TestCase):
             [
                 "missing altgraph 0.17.5",
                 "nulz-gsusb 0.2.0 instead of 0.1.0",
+                f"nulz-studio-sdk 0.0.1 instead of {sdk_ver}",
                 "unlocked pip 26.2.2",
                 "pyinstaller 6.20.0 instead of 6.21.0",
             ],

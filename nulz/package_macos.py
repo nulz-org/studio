@@ -10,14 +10,18 @@ import stat
 import subprocess
 import sys
 import tempfile
+import tomllib
 import zipfile
 from importlib import metadata
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+SDK_PACKAGE_DIR = ROOT / "packages/nulz-studio-sdk"
+SDK_SRC_DIR = SDK_PACKAGE_DIR / "src"
+for _path in (str(SDK_SRC_DIR), str(ROOT)):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
 
 from nulz import BUNDLE_IDENTIFIER, PRODUCT_NAME, PRODUCT_SLUG, __version__  # noqa: E402
 from nulz._package_macos_validate import (  # noqa: E402
@@ -183,6 +187,7 @@ hiddenimports = [
     "libusb_package",
     "nulz_gsusb",
     "nulz_sm2",
+    "nulz_studio_sdk",
     "nulz_telemetry",
     "serial",
     "sqlite3",
@@ -192,11 +197,11 @@ hiddenimports = [
     *collect_submodules("libusb_package", filter=lambda name: "__pyinstaller" not in name),
     *collect_submodules("nulz_gsusb"),
     *collect_submodules("nulz_sm2"),
+    *collect_submodules("nulz_studio_sdk"),
     *collect_submodules("serial"),
     *collect_submodules("nulz.mcp"),
     *collect_submodules("nulz.agent"),
     *collect_submodules("nulz.qt_ui.agent"),
-    "nulz.sdk",
     *collect_submodules("nulz_telemetry"),
     *collect_submodules("nulz.telemetry"),
     *collect_submodules("nulz.protocols"),
@@ -217,7 +222,7 @@ datas = {datas!r}
 
 a = Analysis(
     [{str(ENTRY_POINT)!r}],
-    pathex=[{str(ROOT)!r}],
+    pathex=[{str(ROOT)!r}, {str(SDK_SRC_DIR)!r}],
     binaries=binaries,
     datas=datas,
     hiddenimports=hiddenimports,
@@ -284,12 +289,21 @@ def pyinstaller_arguments(dist_path: Path, work_path: Path, spec_file: Path) -> 
     ]
 
 
+def sdk_expected_version() -> str:
+    """Read the expected local workspace ``nulz-studio-sdk`` version."""
+    data = tomllib.loads((SDK_PACKAGE_DIR / "pyproject.toml").read_text(encoding="utf-8"))
+    version = str(data.get("project", {}).get("version", "")).strip()
+    if not version:
+        raise ValueError("packages/nulz-studio-sdk/pyproject.toml is missing [project].version")
+    return version
+
+
 def install_commands(interpreter: Path, bootstrap: Path) -> list[tuple[str, ...]]:
-    """Return the uv commands that install the build lock into an environment.
+    """Return the uv commands that install the build lock and local SDK into an environment.
 
     The bootstrap wheels install first, so the pinned setuptools builds the
-    source builds of the lock without build isolation; nothing is resolved
-    beyond the lock.
+    source builds of the lock and the local workspace SDK without build
+    isolation; nothing is resolved beyond the lock.
     """
     common = (
         "uv",
@@ -315,6 +329,17 @@ def install_commands(interpreter: Path, bootstrap: Path) -> list[tuple[str, ...]
             "-r",
             str(ROOT / LOCK_TARGET.lock),
         ),
+        (
+            "uv",
+            "pip",
+            "install",
+            "--no-config",
+            "--python",
+            str(interpreter),
+            "--no-deps",
+            "--no-build-isolation",
+            str(SDK_PACKAGE_DIR),
+        ),
     ]
 
 
@@ -337,10 +362,11 @@ def prepare_environment(path: str | Path) -> Path:
 
 
 def environment_differences(installed: Mapping[str, str], lock_text: str) -> list[str]:
-    """Describe how installed distributions differ from the lock entries."""
+    """Describe how installed distributions differ from the lock entries and local SDK."""
     locked = {
         name: expected_installed_version(entry) for name, entry in parse_lock(lock_text).items()
     }
+    locked["nulz-studio-sdk"] = sdk_expected_version()
     differences: list[str] = []
     for name in sorted(set(locked) | set(installed)):
         if name not in installed:

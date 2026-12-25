@@ -13,8 +13,10 @@ Provides:
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+from nulz_studio_sdk.diagnostics import DiagnosticTargetSpec
 
 from nulz._diagnostics_ltv import (
     ConfirmationRequiredError,
@@ -62,21 +64,6 @@ __all__ = [
     "format_diagnostic_error",
     "format_target_tooltip",
 ]
-
-
-@dataclass(frozen=True)
-class DiagnosticTargetSpec:
-    """One addressable vehicle control module / diagnostic target for the generic DTC Manager."""
-
-    target_id: str
-    name: str
-    protocol_id: str
-    transport_hint: str = "can"  # "can" | "kline" | ""
-    protocol_options: Mapping[str, Any] = field(default_factory=dict)
-    supports_clear: bool = True
-    supports_freeze_frame: bool = False
-    description: str = ""
-    order: int = 100
 
 
 BUILTIN_OBD2_TARGET = DiagnosticTargetSpec(

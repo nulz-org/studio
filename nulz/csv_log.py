@@ -15,10 +15,11 @@ import math
 import os
 import tempfile
 import threading
-from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, TextIO
+
+from nulz_studio_sdk.log_formats import LogFormatProvider, LogFormatRegistry
 
 from nulz import units as dashboard_units
 from nulz._csv_log_parser import (
@@ -292,33 +293,6 @@ class CsvLogRecorder:
             return None
 
 
-class LogFormatProvider(ABC):
-    """Plugin interface for registering log recording/replay/excerpt formats."""
-
-    format_id: str = ""
-    display_name: str = ""
-    extensions: tuple[str, ...] = ()
-    supports_record: bool = False
-    supports_replay: bool = False
-    supports_excerpt: bool = False
-
-    def matches_path(self, path: Path | str) -> bool:
-        suffix = Path(path).suffix.lower()
-        return suffix in self.extensions
-
-    @abstractmethod
-    def load_timeline(
-        self,
-        path: Path | str,
-        *,
-        catalog: dashboard_channels.ChannelCatalog | None = None,
-        can_decoders: Any = None,  # noqa: ANN401
-        rule_registry: Any = None,  # noqa: ANN401
-        progress: Any = None,  # noqa: ANN401
-    ) -> Timeline:
-        """Load ``path`` into a seekable ``Timeline``."""
-
-
 class CsvLogProvider(LogFormatProvider):
     """LogFormatProvider for native dashboard and RomRaider Logger CSV files."""
 
@@ -385,47 +359,6 @@ class CsvLogProvider(LogFormatProvider):
             rule_registry=rule_registry,
             progress=progress,
         )
-
-
-class LogFormatRegistry:
-    """Registry of ``LogFormatProvider`` plugins keyed by format_id and suffix."""
-
-    def __init__(self) -> None:
-        self._providers: dict[str, LogFormatProvider] = {}
-
-    def register(self, provider: LogFormatProvider) -> None:
-        fid = provider.format_id.strip().lower()
-        if not fid:
-            raise ValueError("LogFormatProvider.format_id cannot be empty")
-        self._providers[fid] = provider
-
-    def unregister(self, format_id: str) -> None:
-        self._providers.pop(format_id.strip().lower(), None)
-
-    def get(self, format_id: str) -> LogFormatProvider:
-        key = format_id.strip().lower()
-        if key not in self._providers:
-            raise KeyError(f"unknown log format provider {format_id!r}")
-        return self._providers[key]
-
-    def for_path(self, path: Path | str) -> LogFormatProvider | None:
-        p = Path(path)
-        for prov in self._providers.values():
-            if prov.matches_path(p):
-                return prov
-        return None
-
-    def all(self) -> tuple[LogFormatProvider, ...]:
-        return tuple(self._providers.values())
-
-    def replay_extensions(self) -> tuple[str, ...]:
-        exts: list[str] = []
-        for prov in self._providers.values():
-            if prov.supports_replay:
-                for ext in prov.extensions:
-                    if ext not in exts:
-                        exts.append(ext)
-        return tuple(exts)
 
 
 def default_log_format_registry() -> LogFormatRegistry:

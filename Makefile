@@ -60,7 +60,7 @@ _qt-env:
 	case "$$os_name" in MINGW*|MSYS*|CYGWIN*) qt_py="$(QT_ENV)/Scripts/python.exe" ;; *) qt_py="$(QT_ENV)/bin/python" ;; esac; \
 	pytest_spec="pytest>=8.3,<9"; \
 	py_ver="$$($(UV_RUN) python -c 'from nulz.package_locks import python_version; print(python_version())')"; \
-	spec_hash="$$($(UV_RUN) python -c 'import hashlib, pathlib, sys; h = hashlib.sha256(); [h.update((a + "\0").encode()) for a in sys.argv[1:]]; [h.update(pathlib.Path(p).read_bytes()) for p in ("nulz/requirements-qt.txt", "nulz/requirements-qt-test-linux.lock")]; print(h.hexdigest())' "$$py_ver" "$$os_name" "$$arch_name" "$$pytest_spec")"; \
+	spec_hash="$$($(UV_RUN) python -c 'import hashlib, pathlib, sys; h = hashlib.sha256(); [h.update((a + "\0").encode()) for a in sys.argv[1:]]; [h.update(pathlib.Path(p).read_bytes()) for p in ("nulz/requirements-qt.txt", "nulz/requirements-qt-test-linux.lock", "packages/nulz-studio-sdk/pyproject.toml")]; print(h.hexdigest())' "$$py_ver" "$$os_name" "$$arch_name" "$$pytest_spec")"; \
 	if [[ ! -x "$$qt_py" ]] || [[ ! -f "$(QT_ENV_STAMP)" ]] || [[ "$$(cat "$(QT_ENV_STAMP)")" != "$$spec_hash" ]]; then \
 		rm -rf "$(QT_ENV)"; \
 		$(UV) venv --no-config --python "$$py_ver" "$(QT_ENV)"; \
@@ -72,6 +72,7 @@ _qt-env:
 			$(UV) pip install --no-config --python "$$qt_py" \
 				-r nulz/requirements-qt.txt; \
 		fi; \
+		$(UV) pip install --no-config --python "$$qt_py" --no-deps -e ./packages/nulz-studio-sdk; \
 		$(UV) pip install --no-config --python "$$qt_py" "$$pytest_spec"; \
 		printf '%s\n' "$$spec_hash" > "$(QT_ENV_STAMP)"; \
 	fi
@@ -82,6 +83,7 @@ typecheck-qt: _qt-env
 
 check-deps:
 	$(UV_RUN) deptry .
+	$(UV_RUN) deptry --config packages/nulz-studio-sdk/pyproject.toml packages/nulz-studio-sdk
 
 check-deadcode:
 	$(UV_RUN) vulture

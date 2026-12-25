@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from nulz_studio_sdk.rom_supersession import PluginRomDefSource
+
 from nulz.rom.def_sharded import MAX_DEF_ZIP_ENTRIES, safe_read_zip_member
 from nulz.rom.models import DEFAULT_INDEX_NAME, DEFAULT_PACK_NAME
 
@@ -24,18 +26,6 @@ _GENERIC_PACK_NAMES: frozenset[str] = frozenset(
     {"rom-defs", "rom_defs", "defs", "rom-defs.json", "index.json"}
 )
 _LOCAL_FILE_SUFFIXES: frozenset[str] = frozenset({".xml", ".json", ".zip"})
-
-
-@dataclass(frozen=True)
-class PluginRomDefSource:
-    """Ownership metadata linking a ROM definition path to its providing plugin."""
-
-    path: Path
-    plugin_id: str
-    plugin_name: str
-    plugin_version: str = ""
-    builtin: bool = False
-    plugin_root: Path | None = None
 
 
 @dataclass(frozen=True)

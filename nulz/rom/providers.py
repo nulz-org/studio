@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import zipfile
 from pathlib import Path
-from typing import Protocol, runtime_checkable
+from typing import cast
+
+from nulz_studio_sdk.rom import RomFormatProvider, RomFormatRegistry
 
 from nulz.rom.def_sharded import (
     is_sharded_index_file,
@@ -27,23 +29,6 @@ from nulz.rom.models import (
     merge_supersessions,
 )
 from nulz.rom.romraider_xml import RomRaiderXmlProvider
-
-
-@runtime_checkable
-class RomFormatProvider(Protocol):
-    """Contract implemented by every ROM definition format loader."""
-
-    format_id: str
-    display_name: str
-    extensions: tuple[str, ...]
-
-    def can_load(self, path: Path) -> bool:
-        """Return True if this provider can load ``path``."""
-        ...
-
-    def load(self, path: Path) -> RomDefinitionPack:
-        """Parse ``path`` into a canonical ``RomDefinitionPack``."""
-        ...
 
 
 def _is_ignored_zip_path(norm: str) -> bool:
@@ -102,53 +87,11 @@ class NativeJsonProvider:
         return load_json_definition_pack(path)
 
 
-class RomFormatRegistry:
-    """Ordered registry of ``RomFormatProvider`` implementations."""
-
-    def __init__(self, providers: tuple[RomFormatProvider, ...] = ()) -> None:
-        self._providers: list[RomFormatProvider] = list(providers)
-
-    def register(self, provider: RomFormatProvider, *, replace: bool = True) -> None:
-        for idx, existing in enumerate(self._providers):
-            if existing.format_id == provider.format_id:
-                if not replace:
-                    raise ValueError(
-                        f"ROM format provider {provider.format_id!r} already registered"
-                    )
-                self._providers[idx] = provider
-                return
-        self._providers.append(provider)
-
-    def unregister(self, format_id: str) -> None:
-        self._providers = [p for p in self._providers if p.format_id != format_id]
-
-    def providers(self) -> tuple[RomFormatProvider, ...]:
-        return tuple(self._providers)
-
-    def get(self, format_id: str) -> RomFormatProvider | None:
-        for provider in self._providers:
-            if provider.format_id == format_id:
-                return provider
-        return None
-
-    def provider_for(self, path: Path) -> RomFormatProvider | None:
-        for provider in self._providers:
-            if provider.can_load(path):
-                return provider
-        return None
-
-    def detect_format(self, path: Path) -> str:
-        provider = self.provider_for(path)
-        return provider.format_id if provider is not None else ""
+class StudioRomFormatRegistry(RomFormatRegistry):
+    """Studio ROM format registry extending ``RomFormatRegistry`` with mixed-pack loading."""
 
     def load(self, path: Path | str) -> RomDefinitionPack:
-        source = Path(path)
-        if not source.exists():
-            raise FileNotFoundError(f"definition pack not found: {source}")
-        provider = self.provider_for(source)
-        if provider is None:
-            raise ValueError(f"no registered ROM definition provider can load {source.name!r}")
-        return provider.load(source)
+        return cast("RomDefinitionPack", super().load(path))
 
     def load_mixed(self, path: Path | str) -> RomDefinitionPack:
         """Load a directory or ZIP that may contain both JSON and XML definitions."""
@@ -169,7 +112,7 @@ class RomFormatRegistry:
         for provider in self._providers:
             if provider.can_load(source):
                 matched_any = True
-                sub = provider.load(source)
+                sub = cast("RomDefinitionPack", provider.load(source))
                 if sub.supersessions:
                     merged_supersessions = merge_supersessions(
                         merged_supersessions, sub.supersessions
@@ -189,9 +132,18 @@ class RomFormatRegistry:
         )
 
 
-_DEFAULT_REGISTRY = RomFormatRegistry((NativeJsonProvider(), RomRaiderXmlProvider()))
+_DEFAULT_REGISTRY = StudioRomFormatRegistry((NativeJsonProvider(), RomRaiderXmlProvider()))
 
 
-def default_format_registry() -> RomFormatRegistry:
+def default_format_registry() -> StudioRomFormatRegistry:
     """Return the singleton registry with native JSON and RomRaider XML providers."""
     return _DEFAULT_REGISTRY
+
+
+__all__ = [
+    "NativeJsonProvider",
+    "RomFormatProvider",
+    "RomFormatRegistry",
+    "StudioRomFormatRegistry",
+    "default_format_registry",
+]

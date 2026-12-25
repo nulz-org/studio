@@ -2,6 +2,12 @@ version = 1
 revision = 3
 requires-python = "==3.11.*"
 
+[manifest]
+members = [
+    "nulz",
+    "nulz-studio-sdk",
+]
+
 [[package]]
 name = "actionlint-py"
 version = "1.7.12.25"
@@ -124,6 +130,7 @@ name = "nulz"
 version = "0.0.0"
 source = { editable = "." }
 dependencies = [
+    { name = "nulz-studio-sdk" },
     { name = "nulz-telemetry" },
 ]
 
@@ -144,7 +151,10 @@ dev = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "nulz-telemetry", specifier = ">=0.1.2,<1" }]
+requires-dist = [
+    { name = "nulz-studio-sdk", editable = "packages/nulz-studio-sdk" },
+    { name = "nulz-telemetry", specifier = ">=0.1.2,<1" },
+]
 
 [package.metadata.requires-dev]
 dev = [
@@ -185,6 +195,17 @@ sdist = { url = "https://files.pythonhosted.org/packages/98/86/5265cd3bfec738991
 wheels = [
     { url = "https://files.pythonhosted.org/packages/d3/f2/5f6675633446f8dd57154409e4f291cbbb27f4d941b1526f319c76225c57/nulz_sm2-0.1.2-py3-none-any.whl", hash = "sha256:cb4a1ff737c36b448b94fd05bf95a02d1c042273e04ced2d67751acd1276ee0a", size = 52381, upload-time = "2026-12-25T17:57:16.765Z" },
 ]
+
+[[package]]
+name = "nulz-studio-sdk"
+version = "1.0.0"
+source = { editable = "packages/nulz-studio-sdk" }
+dependencies = [
+    { name = "nulz-telemetry" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "nulz-telemetry", specifier = ">=0.1.2,<1" }]
 
 [[package]]
 name = "nulz-telemetry"

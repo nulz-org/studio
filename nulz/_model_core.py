@@ -4,15 +4,20 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
+
+from nulz_studio_sdk.records import (
+    DEFAULT_BITRATE,  # noqa: F401
+    FrameRecord,  # noqa: TC002
+    SnapshotRecord,  # noqa: F401
+)
 
 from nulz.acceleration import AccelerationTimer
 
 if TYPE_CHECKING:
     from collections import deque
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Sequence
 
-DEFAULT_BITRATE = 500_000
 MIN_CAN_BITRATE = 20_000
 MAX_CAN_BITRATE = 8_000_000
 LEGACY_KLINE_BAUDRATES: frozenset[int] = frozenset({4_800, 9_600, 10_400, 19_200, 38_400, 57_600})
@@ -72,33 +77,6 @@ def _window_rate(
     span = float(now) - times[0]
     effective = max(span, min(float(window), 0.25))
     return (count - 1) / effective if effective > 0.0 else 0.0
-
-
-@dataclass(frozen=True, slots=True)
-class FrameRecord:
-    """One captured or replayed CAN frame."""
-
-    arbitration_id: int
-    data: bytes
-    timestamp: float | None = None
-    received_monotonic: float | None = None
-    is_extended_id: bool = False
-    is_remote_frame: bool = False
-    is_error_frame: bool = False
-    dlc: int | None = None
-    recording_started: float | None = None
-    recording_elapsed: float | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class SnapshotRecord:
-    """One decoded telemetry snapshot row (from replay, demo, or protocol poll)."""
-
-    timestamp: float
-    values: Mapping[str, Any]
-    received_monotonic: float | None = None
-    logparam_values: Mapping[str, Any] | None = None
-    decoded: bool = False
 
 
 class FrameClock:

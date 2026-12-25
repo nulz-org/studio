@@ -27,6 +27,8 @@ from nulz.rom.live_tuning import (
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from nulz_studio_sdk.rom import TableDefProtocol
+
     from nulz.rom.defs import RomDefinition, TableDef
     from nulz.rom.engine import RomSession, Transaction
 
@@ -611,7 +613,7 @@ class MockLiveTuningManager:
     def cell_state(self, rom_addr: int) -> LiveSyncState:
         return self._cell_states.get(rom_addr, LiveSyncState.IDLE)
 
-    def table_state(self, table: TableDef) -> LiveSyncState:
+    def table_state(self, table: TableDefProtocol) -> LiveSyncState:
         has_pending = False
         has_synced = False
         for base in table.all_addresses:

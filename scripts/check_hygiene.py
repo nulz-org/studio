@@ -21,8 +21,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+SDK_ROOT = ROOT / "packages/nulz-studio-sdk"
+SDK_SRC = SDK_ROOT / "src"
+for _path in (str(SDK_SRC), str(ROOT)):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
+
+import nulz_studio_sdk  # noqa: E402
 
 import nulz  # noqa: E402
 from nulz import brand, package_locks  # noqa: E402
@@ -45,6 +50,7 @@ REQUIRED_BRAND_CONSTANTS = (
 
 SCAN_TARGETS = (
     "nulz",
+    "packages/nulz-studio-sdk",
     "tests",
     "qt_tests",
     "scripts",
@@ -302,15 +308,98 @@ def _top_level_toolkit_imports(
 
 def check_toolkit_free_boundary() -> list[str]:
     problems: list[str] = []
-    nulz_dir = ROOT / "nulz"
-    for path in sorted(nulz_dir.rglob("*.py")):
+    scan_roots = (
+        (ROOT / "nulz", True),
+        (SDK_SRC, False),
+    )
+    for scan_dir, skip_qt_ui in scan_roots:
+        if not scan_dir.is_dir():
+            continue
+        for path in sorted(scan_dir.rglob("*.py")):
+            rel_path = path.relative_to(ROOT)
+            if any(part in SKIP_DIR_NAMES for part in rel_path.parts):
+                continue
+            if path.is_symlink() or not path.is_file():
+                continue
+            rel_sub = path.relative_to(scan_dir)
+            if skip_qt_ui and rel_sub.parts and rel_sub.parts[0] == "qt_ui":
+                continue
+            rel = rel_path.as_posix()
+            try:
+                tree = ast.parse(path.read_bytes(), filename=rel)
+            except (OSError, ValueError) as exc:
+                problems.append(f"unreadable file {rel}: {exc}")
+                continue
+            except SyntaxError as exc:
+                problems.append(f"syntax error in {rel}:{exc.lineno}: {exc.msg}")
+                continue
+            rel_dir_depth = len(rel_sub.parts) - 1 if skip_qt_ui else -1
+            for lineno, module in _top_level_toolkit_imports(
+                tree.body, rel_dir_depth=rel_dir_depth
+            ):
+                problems.append(
+                    f"toolkit-free boundary violation: {rel}:{lineno} "
+                    f"imports {module!r} at module top level"
+                )
+    return problems
+
+
+def _check_sdk_version_parity() -> list[str]:
+    sdk_pyproject = SDK_ROOT / "pyproject.toml"
+    if not sdk_pyproject.is_file():
+        return ["missing packages/nulz-studio-sdk/pyproject.toml"]
+    data = tomllib.loads(sdk_pyproject.read_text(encoding="utf-8"))
+    sdk_version = str(data.get("project", {}).get("version", "")).strip()
+    if not sdk_version or nulz_version.normalize_semver(sdk_version) != sdk_version:
+        return [
+            (
+                "packages/nulz-studio-sdk/pyproject.toml [project].version "
+                f"is not valid SemVer: {sdk_version!r}"
+            )
+        ]
+    problems: list[str] = []
+    runtime_ver = str(getattr(nulz_studio_sdk, "__version__", "")).strip()
+    if runtime_ver != sdk_version:
+        problems.append(
+            f"nulz_studio_sdk.__version__ ({runtime_ver!r}) does not match "
+            f"packages/nulz-studio-sdk/pyproject.toml ({sdk_version!r})"
+        )
+    major_minor = ".".join(sdk_version.split(".", 2)[:2])
+    api_ver = str(getattr(nulz_studio_sdk, "PLUGIN_API_VERSION", "")).strip()
+    if api_ver != major_minor:
+        problems.append(
+            f"nulz_studio_sdk.PLUGIN_API_VERSION ({api_ver!r}) does not match "
+            f"SDK major.minor ({major_minor!r})"
+        )
+    return problems
+
+
+def _sdk_file_nulz_imports(rel: str, tree: ast.Module) -> list[str]:
+    found: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            found.extend(
+                f"SDK boundary violation: {rel}:{node.lineno} imports {alias.name!r}"
+                for alias in node.names
+                if alias.name == "nulz" or alias.name.startswith("nulz.")
+            )
+        elif (
+            isinstance(node, ast.ImportFrom)
+            and node.level == 0
+            and node.module is not None
+            and (node.module == "nulz" or node.module.startswith("nulz."))
+        ):
+            found.append(f"SDK boundary violation: {rel}:{node.lineno} imports {node.module!r}")
+    return found
+
+
+def check_sdk_boundaries() -> list[str]:
+    problems = _check_sdk_version_parity()
+    for path in sorted(SDK_SRC.rglob("*.py")):
         rel_path = path.relative_to(ROOT)
         if any(part in SKIP_DIR_NAMES for part in rel_path.parts):
             continue
         if path.is_symlink() or not path.is_file():
-            continue
-        rel_nulz = path.relative_to(nulz_dir)
-        if rel_nulz.parts and rel_nulz.parts[0] == "qt_ui":
             continue
         rel = rel_path.as_posix()
         try:
@@ -321,12 +410,7 @@ def check_toolkit_free_boundary() -> list[str]:
         except SyntaxError as exc:
             problems.append(f"syntax error in {rel}:{exc.lineno}: {exc.msg}")
             continue
-        rel_dir_depth = len(rel_nulz.parts) - 1
-        for lineno, module in _top_level_toolkit_imports(tree.body, rel_dir_depth=rel_dir_depth):
-            problems.append(
-                f"toolkit-free boundary violation: {rel}:{lineno} "
-                f"imports {module!r} at module top level"
-            )
+        problems.extend(_sdk_file_nulz_imports(rel, tree))
     return problems
 
 
@@ -346,6 +430,7 @@ def run_all_checks() -> list[str]:
     problems.extend(check_package_locks())
     problems.extend(check_legacy_tails())
     problems.extend(check_toolkit_free_boundary())
+    problems.extend(check_sdk_boundaries())
     problems.extend(check_file_limits())
     return problems
 
@@ -358,8 +443,9 @@ def main() -> int:
         print(f"hygiene: FAILED ({len(problems)} issue(s))", file=sys.stderr)
         return 1
     print(
-        f"hygiene: PASS (version={nulz.__version__}, product={brand.PRODUCT_NAME}, "
-        "locks=ok, legacy=clean, toolkit-free=ok, file-limits=ok)"
+        f"hygiene: PASS (version={nulz.__version__}, sdk={nulz_studio_sdk.__version__}, "
+        f"product={brand.PRODUCT_NAME}, locks=ok, legacy=clean, "
+        "toolkit-free=ok, sdk-boundaries=ok, file-limits=ok)"
     )
     return 0
 
