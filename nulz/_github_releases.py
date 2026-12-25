@@ -685,7 +685,11 @@ def fetch_paginated_releases_json(  # noqa: PLR0913
         next_url = page_next
 
     if etag_cache is not None and (first_page_was_200 or following_urls):
-        etag_cache.record_page_chain(first_url, following_urls)
+        etag_cache.record_page_chain(
+            first_url,
+            following_urls,
+            replace=first_page_was_200,
+        )
     return raw_items, (all_not_modified and bool(visited_urls))
 
 
