@@ -22,6 +22,7 @@ from nulz.plugins.catalog import (
     ReleaseETagCache,
     VerifiedPluginPackage,
     check_plugin_updates,
+    has_installed_external_plugins,
 )
 from nulz.qt_ui.dialogs._dialog_ids import attach_update_ui_ids
 from nulz.qt_ui.dialogs._update_dialog_app import (
@@ -86,20 +87,6 @@ __all__ = [
     "_format_bytes",
     "_safe_emit",
 ]
-
-
-def _has_installed_external_plugins(plugins_dir: Path | None) -> bool:
-    if plugins_dir is None or not plugins_dir.is_dir():
-        return False
-    try:
-        for child in plugins_dir.iterdir():
-            if child.name.startswith(".") or not child.is_dir():
-                continue
-            if (child / "plugin.toml").is_file() or (child / ".install-meta.json").is_file():
-                return True
-    except OSError:
-        return False
-    return False
 
 
 def _normalize_initial_plugin_updates(
@@ -200,8 +187,8 @@ class UpdateDialog(QDialog):
         else:
             if any(u.status == "update_available" for u in self._plugin_updates.values()):
                 self.status_label.setText(
-                    f"Application is up to date (v{self._client.current_version}). "
-                    "Plugin updates are available below."
+                    "Plugin updates are available below. "
+                    "Click Check Again to check for application updates."
                 )
             self._sync_ui_state()
             self._sync_dialog_size()
@@ -434,7 +421,7 @@ class UpdateDialog(QDialog):
         plugins_dir = self._plugins_dir
         if plugins_dir is None or cancel_ev.is_set():
             return
-        if not _has_installed_external_plugins(plugins_dir):
+        if not has_installed_external_plugins(plugins_dir):
             _safe_emit(self._signals.plugin_check_finished, seq, [], "")
             return
         entries = self._catalog_entries
@@ -475,6 +462,7 @@ class UpdateDialog(QDialog):
         self._checking = True
         self._result = None
         self._verified_download = None
+        self._verified_plugin_packages.clear()
         self._auto_install_on_finish = False
         self.notes_browser.clear()
         self.notes_browser.hide()

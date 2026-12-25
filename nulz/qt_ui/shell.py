@@ -168,6 +168,11 @@ class DashboardMainWindow(
         etag_cache = getattr(self, "_release_etag_cache", None)
         if etag_cache is not None:
             etag_cache.clear()
+        plugin_updates = getattr(self, "_available_plugin_updates", None)
+        if isinstance(plugin_updates, dict):
+            plugin_updates.clear()
+        if hasattr(self, "_plugin_updates_channel"):
+            self._plugin_updates_channel = ""
 
     def configure_services(self, services: WorkbenchServices) -> None:
         """Replace the base injectable UI-layer services bundle used by this window."""
@@ -458,6 +463,7 @@ class DashboardMainWindow(
         self._release_etag_cache = ReleaseETagCache()
         self._available_update: UpdateCheckResult | None = None
         self._available_plugin_updates: dict[str, PluginUpdateInfo] = {}
+        self._plugin_updates_channel: str = ""
         self._notified_update_key: tuple[object, ...] | None = None
         self._bg_update_in_flight: bool = False
         self._active_update_dialog: UpdateDialog | None = None

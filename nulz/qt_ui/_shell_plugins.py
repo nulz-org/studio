@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any
 
@@ -15,6 +16,7 @@ from nulz.plugins.catalog import (
     PluginInstallResult,
     VerifiedPluginPackage,
     apply_verified_plugin,
+    validate_apply_preconditions,
 )
 from nulz.qt_ui.theme import scaled_px
 from nulz.qt_ui.ui_ids import set_ui_id
@@ -26,7 +28,7 @@ if TYPE_CHECKING:
     from PySide6.QtGui import QAction
 
     from nulz.controller import ViewSnapshot
-    from nulz.plugins.catalog import CatalogEntry
+    from nulz.plugins.catalog import CatalogEntry, PluginApplyTransaction
     from nulz.qt_ui.shell import DashboardMainWindow
     from nulz.qt_ui.theme import ThemeTokens
 
@@ -501,6 +503,36 @@ class _ShellPluginsMixin:
             next_enabled,
         )
 
+    def _safe_reload_plugins_live(
+        self: DashboardMainWindow,
+        disabled_ids: tuple[str, ...],
+        enabled_ids: tuple[str, ...],
+        *,
+        context: str,
+    ) -> None:
+        try:
+            self._reload_plugins_live(disabled_ids, enabled_ids)
+        except Exception:
+            LOG.warning("%s", context, exc_info=True)
+
+    def _rollback_live_plugin_swap(
+        self: DashboardMainWindow,
+        pid: str,
+        tx: PluginApplyTransaction,
+        prev_disabled: tuple[str, ...],
+        prev_enabled: tuple[str, ...],
+    ) -> None:
+        with contextlib.suppress(Exception):
+            self.plugin_host.unload_plugin(pid)
+        with contextlib.suppress(Exception):
+            self.plugin_host.forget_plugin(pid)
+        tx.rollback()
+        self._safe_reload_plugins_live(
+            prev_disabled,
+            prev_enabled,
+            context=f"failed to reload plugins after rollback of {pid}",
+        )
+
     def _execute_live_plugin_swap(
         self: DashboardMainWindow,
         verified: VerifiedPluginPackage,
@@ -512,22 +544,41 @@ class _ShellPluginsMixin:
         was_loaded, should_be_active, prev_disabled, prev_enabled, next_disabled, next_enabled = (
             plan
         )
+        try:
+            validate_apply_preconditions(verified, self._plugins_dir, overwrite=overwrite)
+        except Exception as exc:  # noqa: BLE001
+            return False, None, str(exc)
+
         if was_loaded:
             self.plugin_host.unload_plugin(pid)
         try:
             tx = apply_verified_plugin(verified, self._plugins_dir, overwrite=overwrite)
         except Exception as exc:  # noqa: BLE001
             if was_loaded:
-                self._reload_plugins_live(prev_disabled, prev_enabled)
+                self._safe_reload_plugins_live(
+                    prev_disabled,
+                    prev_enabled,
+                    context=f"failed to restore plugin {pid} after swap error",
+                )
             return False, None, str(exc)
 
         if not should_be_active:
             result = tx.commit()
-            self._reload_plugins_live(prev_disabled, prev_enabled)
+            self._safe_reload_plugins_live(
+                prev_disabled,
+                prev_enabled,
+                context=f"post-commit reload failed for inactive plugin {pid}",
+            )
             self._mark_plugin_updated_in_cache(result)
             return True, result, ""
 
-        self._reload_plugins_live(next_disabled, next_enabled)
+        try:
+            self._reload_plugins_live(next_disabled, next_enabled)
+        except Exception as exc:
+            LOG.warning("live plugin reload failed for %s; rolling back", pid, exc_info=True)
+            self._rollback_live_plugin_swap(pid, tx, prev_disabled, prev_enabled)
+            return False, None, str(exc)
+
         rec = self.plugin_host.status(pid)
         if rec is not None and rec.state == "loaded" and not rec.ui_error:
             result = tx.commit()
@@ -541,10 +592,7 @@ class _ShellPluginsMixin:
             if rec is not None
             else "plugin failed to load after installation"
         )
-        self.plugin_host.unload_plugin(pid)
-        self.plugin_host.forget_plugin(pid)
-        tx.rollback()
-        self._reload_plugins_live(prev_disabled, prev_enabled)
+        self._rollback_live_plugin_swap(pid, tx, prev_disabled, prev_enabled)
         return False, None, err_detail
 
     def apply_verified_plugin_live(
