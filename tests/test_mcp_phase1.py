@@ -600,6 +600,35 @@ def test_preferred_port_conflict_falls_back_to_ephemeral(tmp_path):
         ctrl.close()
 
 
+def test_loopback_bind_skips_reverse_dns_lookup(tmp_path, monkeypatch):
+    def _forbid_dns(*args: Any, **kwargs: Any) -> Any:
+        del args, kwargs
+        raise AssertionError("must not perform reverse DNS on loopback bind")
+
+    monkeypatch.setattr(socket, "getfqdn", _forbid_dns)
+    monkeypatch.setattr(socket, "gethostbyaddr", _forbid_dns)
+
+    ctrl = _make_controller(tmp_path)
+    try:
+        bridge = HeadlessWorkbenchBridge(ctrl)
+        auth = AuthStore(config_dir=tmp_path / "cfg")
+        server = DashboardMcpServer(bridge, auth=auth, port=0, write_runtime_file=False)
+        url = server.start()
+        try:
+            assert server.running is True
+            assert server.port is not None and server.port > 0
+            assert server._httpd is not None
+            assert server._httpd.server_name == "127.0.0.1"
+            assert server._httpd.server_port == server.port
+            status, body = _http_json(f"{url}/health")
+            assert status == 200
+            assert body["status"] == "ok"
+        finally:
+            server.stop()
+    finally:
+        ctrl.close()
+
+
 def test_cli_mcp_stdio_parsing_and_conflicts(tmp_path):
     plan = cli.parse_cli(["--mcp-stdio", "--settings", str(tmp_path / "settings.json")])
     assert isinstance(plan, cli.McpStdioProxy)

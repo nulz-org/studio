@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import socketserver
 import threading
 import time
 from http import HTTPStatus
@@ -68,6 +69,14 @@ class _LoopbackHttpServer(ThreadingHTTPServer):
     ) -> None:
         self.owner = owner
         super().__init__(server_address, handler_cls)
+
+    def server_bind(self) -> None:
+        # Bypass HTTPServer.server_bind's socket.getfqdn(host), which triggers a
+        # blocking reverse DNS lookup for 127.0.0.1 on macOS .local/offline hosts.
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = str(host)
+        self.server_port = int(port)
 
 
 class _McpRequestHandler(BaseHTTPRequestHandler):
