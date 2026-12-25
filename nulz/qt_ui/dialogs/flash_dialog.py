@@ -416,12 +416,14 @@ class FlashDialog(FlashDialogFields, QDialog):
         dry_run: bool = False,
         operation: FlashOperation = "write",
         allow_rom_id_mismatch: bool = False,
+        expected_ecu_rom_id: str = "",
     ) -> FlashPolicy:
         return build_current_policy(
             self,
             dry_run=dry_run,
             operation=operation,
             allow_rom_id_mismatch=allow_rom_id_mismatch,
+            expected_ecu_rom_id=expected_ecu_rom_id,
         )
 
     def _safe_resolve_definition(self, data: bytes) -> RomDefinition | None:
@@ -548,7 +550,7 @@ class FlashDialog(FlashDialogFields, QDialog):
     def run_compare(self) -> FlashSessionOutcome:
         return self._await_outcome("compare", self.start_compare())
 
-    def start_write(
+    def start_write(  # noqa: PLR0913
         self,
         *,
         confirmed: bool = True,
@@ -556,6 +558,7 @@ class FlashDialog(FlashDialogFields, QDialog):
         reference_image: bytes | None = None,
         policy: FlashPolicy | None = None,
         allow_rom_id_mismatch: bool = False,
+        expected_ecu_rom_id: str = "",
     ) -> bool:
         return start_write_op(
             self,
@@ -564,9 +567,10 @@ class FlashDialog(FlashDialogFields, QDialog):
             reference_image=reference_image,
             policy=policy,
             allow_rom_id_mismatch=allow_rom_id_mismatch,
+            expected_ecu_rom_id=expected_ecu_rom_id,
         )
 
-    def run_write(
+    def run_write(  # noqa: PLR0913
         self,
         *,
         confirmed: bool = True,
@@ -574,6 +578,7 @@ class FlashDialog(FlashDialogFields, QDialog):
         reference_image: bytes | None = None,
         policy: FlashPolicy | None = None,
         allow_rom_id_mismatch: bool = False,
+        expected_ecu_rom_id: str = "",
     ) -> FlashSessionOutcome:
         return self._await_outcome(
             "write",
@@ -583,6 +588,7 @@ class FlashDialog(FlashDialogFields, QDialog):
                 reference_image=reference_image,
                 policy=policy,
                 allow_rom_id_mismatch=allow_rom_id_mismatch,
+                expected_ecu_rom_id=expected_ecu_rom_id,
             ),
         )
 

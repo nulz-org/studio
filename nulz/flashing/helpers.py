@@ -280,34 +280,6 @@ def _as_flash_result(value: object, call_name: str) -> FlashResult:
     raise TypeError(f"{call_name} returned {type(value).__name__}, expected FlashResult")
 
 
-def _call_write_rom(  # noqa: PLR0913
-    provider: Any,  # noqa: ANN401
-    connection: Any,  # noqa: ANN401
-    image: bytes,
-    *,
-    confirmed: bool = False,
-    on_progress: Callable[[int, int], None] | None = None,
-    allow_rom_id_mismatch: bool = False,
-) -> FlashResult:
-    write_fn = provider.write_rom
-    kwargs: dict[str, Any] = {
-        "confirmed": confirmed,
-        "on_progress": on_progress,
-    }
-    if allow_rom_id_mismatch:
-        try:
-            sig = inspect.signature(write_fn)
-            params = sig.parameters
-            accepts_flag = "allow_rom_id_mismatch" in params or any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-            )
-        except (TypeError, ValueError):
-            accepts_flag = False
-        if accepts_flag:
-            kwargs["allow_rom_id_mismatch"] = True
-    return _as_flash_result(write_fn(connection, image, **kwargs), "write_rom")
-
-
 def _call_verify_rom(
     provider: Any,  # noqa: ANN401
     connection: Any,  # noqa: ANN401
@@ -452,7 +424,6 @@ __all__ = [
     "_atomic_write_bytes",
     "_block_index_for_offset",
     "_call_verify_rom",
-    "_call_write_rom",
     "_check_backup_dir_writable",
     "_compute_block_progress",
     "_extract_embedded_rom_id",

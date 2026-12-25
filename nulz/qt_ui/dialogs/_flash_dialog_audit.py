@@ -351,11 +351,10 @@ def _audit_rom_id(
         return
     xmlid = rom_def.rom_id.xmlid
     embedded = _extract_embedded_rom_id(img, rom_def) if img else ""
-    ecu_tag = ident.rom_id or ident.ecu_id
+    ecu_tag = (ident.rom_id or ident.ecu_id).strip()
     part_prefixes = caps.ecu_part_prefixes if caps is not None else ()
-    id_compatible = (
-        not ecu_tag
-        or _ids_compatible(ecu_tag, xmlid, part_prefixes=part_prefixes)
+    id_compatible = bool(ecu_tag) and (
+        _ids_compatible(ecu_tag, xmlid, part_prefixes=part_prefixes)
         or (bool(embedded) and _ids_compatible(ecu_tag, embedded, part_prefixes=part_prefixes))
         or (
             bool(rom_def.rom_id.ecu_id)
@@ -370,15 +369,36 @@ def _audit_rom_id(
     dlg._last_rom_id_mismatch = True  # noqa: SLF001
     dlg._last_ecu_rom_id = ecu_tag  # noqa: SLF001
     dlg._last_target_rom_id = xmlid  # noqa: SLF001
-    matched_sup = resolve_advisory_supersession(
-        dlg._supersessions,  # noqa: SLF001
-        ecu_tag,
-        image_rom_id=embedded,
-        rom_definition=rom_def,
-        part_prefixes=part_prefixes,
+    matched_sup = (
+        resolve_advisory_supersession(
+            dlg._supersessions,  # noqa: SLF001
+            ecu_tag,
+            image_rom_id=embedded,
+            rom_definition=rom_def,
+            part_prefixes=part_prefixes,
+        )
+        if ecu_tag
+        else None
     )
     dlg._detected_supersession = matched_sup  # noqa: SLF001
-    if matched_sup is not None:
+    if not ecu_tag:
+        warn = (
+            f"ECU did not report a ROM/ECU identifier (target image: {xmlid}). "
+            "Verify hardware compatibility; full flash write is required."
+        )
+        dlg._supersession_detail = ""  # noqa: SLF001
+        dlg._last_rom_id_warning = warn  # noqa: SLF001
+        dlg.supersession_detail_label.setText(
+            f"Cross-flash: <unknown ECU> -> {xmlid} "
+            "(ECU did not report a ROM ID; full write required)."
+        )
+        dlg.supersession_detail_label.setStyleSheet(
+            f"font-family: {MONO_CSS}; font-size: 11px; color: #FBBF24;"
+        )
+        dlg.supersession_detail_label.setVisible(True)
+        badge_tip = warn
+        badge_ecu = "unknown"
+    elif matched_sup is not None:
         detail = format_advisory_supersession(matched_sup)
         dlg._supersession_detail = detail  # noqa: SLF001
         dlg._last_rom_id_warning = ""  # noqa: SLF001
@@ -386,6 +406,7 @@ def _audit_rom_id(
         dlg.supersession_detail_label.setStyleSheet(f"font-family: {MONO_CSS}; font-size: 11px;")
         dlg.supersession_detail_label.setVisible(True)
         badge_tip = detail
+        badge_ecu = ecu_tag
     else:
         warn = format_unknown_cross_flash_warning(ecu_tag, xmlid)
         dlg._supersession_detail = ""  # noqa: SLF001
@@ -399,9 +420,10 @@ def _audit_rom_id(
         )
         dlg.supersession_detail_label.setVisible(True)
         badge_tip = warn
+        badge_ecu = ecu_tag
     set_badge(
         dlg.check_id_badge,
-        f"ROM ID: {xmlid} (ECU: {ecu_tag})",
+        f"ROM ID: {xmlid} (ECU: {badge_ecu})",
         "warn",
         badge_tip,
     )

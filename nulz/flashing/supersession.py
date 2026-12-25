@@ -10,7 +10,7 @@ from nulz.flashing.types import (
     FlashPreflightCheck,
     FlashWriteMode,
 )
-from nulz.rom.defs import RomDefinition, RomSupersession, find_supersession
+from nulz.rom.defs import RomDefinition, RomSupersession, find_supersession, rom_ids_compatible
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -66,6 +66,40 @@ def format_unknown_cross_flash_warning(ecu_rom_id: str, target_rom_id: str) -> s
         "and this transition is not listed in the compatibility catalog. "
         "Proceed only if the target software is compatible with this ECU hardware."
     )
+
+
+def check_expected_ecu_rom_id(
+    ecu_rom_id: str,
+    expected_ecu_rom_id: str,
+    *,
+    part_prefixes: tuple[str, ...] = (),
+) -> FlashPreflightCheck | None:
+    """Verify that the live ECU ROM ID matches the confirmed ``expected_ecu_rom_id``."""
+    expected = (expected_ecu_rom_id or "").strip()
+    if not expected:
+        return None
+    if not ecu_rom_id:
+        return FlashPreflightCheck(
+            code="rom_id_match",
+            passed=False,
+            blocking=True,
+            detail=(
+                "Live ECU did not report a ROM/ECU identifier "
+                f"(confirmed ECU ROM ID was {expected!r}); "
+                "re-identify ECU and confirm again."
+            ),
+        )
+    if not rom_ids_compatible(ecu_rom_id, expected, part_prefixes=part_prefixes):
+        return FlashPreflightCheck(
+            code="rom_id_match",
+            passed=False,
+            blocking=True,
+            detail=(
+                f"Live ECU ROM ID {ecu_rom_id!r} does not match confirmed ECU ROM ID "
+                f"{expected!r}; re-identify ECU and confirm again."
+            ),
+        )
+    return None
 
 
 def _write_mode_check_for_mismatch(
@@ -248,6 +282,7 @@ def evaluate_rom_id_mismatch_checks(
 
 
 __all__ = [
+    "check_expected_ecu_rom_id",
     "evaluate_missing_ecu_rom_id_checks",
     "evaluate_missing_rom_definition_checks",
     "evaluate_rom_id_mismatch_checks",

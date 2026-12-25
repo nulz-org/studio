@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import hashlib
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from nulz.flashing import (
     FlashCapabilities,
     FlashEcuIdentity,
     SimulatedFlashProvider,
 )
+from nulz.plugins.api import FlashResult
 from nulz.rom import (
     ChecksumLayoutDef,
     RomDefinition,
@@ -19,9 +20,6 @@ from nulz.rom import (
     Sum16DomainDef,
 )
 from nulz.rom.checksums import ChecksumReport, recalculate_checksums, verify_checksums
-
-if TYPE_CHECKING:
-    from nulz.plugins.api import FlashResult
 
 
 def _sample_table(table_id: str = "tbl_fuel", addr: int = 0x200) -> dict[str, Any]:
@@ -155,7 +153,6 @@ class _SupersessionSimProvider(SimulatedFlashProvider):
         self._protected_prefix_bytes = protected_prefix_bytes
         self.write_rom_calls = 0
         self.write_blocks_direct_calls = 0
-        self.last_allow_rom_id_mismatch = False
         self.last_written_image: bytes | None = None
 
     def capabilities(self) -> FlashCapabilities:
@@ -190,11 +187,26 @@ class _SupersessionSimProvider(SimulatedFlashProvider):
             extra=extra,
         )
 
+    def _write_protected_blocks(
+        self, connection, image, blocks, *, confirmed=False, on_progress=None
+    ) -> FlashResult:
+        prot = max(0, min(self._protected_prefix_bytes, len(self._memory)))
+        saved_prefix = bytes(self._memory[:prot]) if prot > 0 else b""
+        eff_blocks = (
+            [b for b in blocks if (b + 1) * self.block_size > prot] if prot > 0 else list(blocks)
+        )
+        res = super().write_blocks(
+            connection, image, eff_blocks, confirmed=confirmed, on_progress=on_progress
+        )
+        if prot > 0:
+            self._memory[:prot] = saved_prefix
+        return res
+
     def write_blocks(
         self, connection, image, blocks, *, confirmed=False, on_progress=None
     ) -> FlashResult:
         self.write_blocks_direct_calls += 1
-        return super().write_blocks(
+        return self._write_protected_blocks(
             connection, image, blocks, confirmed=confirmed, on_progress=on_progress
         )
 
@@ -205,18 +217,68 @@ class _SupersessionSimProvider(SimulatedFlashProvider):
         *,
         confirmed: bool = False,
         on_progress=None,
-        allow_rom_id_mismatch: bool = False,
     ) -> FlashResult:
         self.write_rom_calls += 1
-        self.last_allow_rom_id_mismatch = bool(allow_rom_id_mismatch)
         self.last_written_image = bytes(image)
         total_blocks = max(1, (len(image) + self.block_size - 1) // self.block_size)
-        return super().write_blocks(
+        return self._write_protected_blocks(
             connection,
             image,
             range(total_blocks),
             confirmed=confirmed,
             on_progress=on_progress,
+        )
+
+    def recover_ecu(
+        self,
+        connection,
+        backup_image: bytes,
+        *,
+        confirmed: bool = False,
+        on_progress=None,
+    ) -> FlashResult:
+        prot = max(0, min(self._protected_prefix_bytes, len(self._memory)))
+        saved_prefix = bytes(self._memory[:prot]) if prot > 0 else b""
+        res = super().recover_ecu(
+            connection, backup_image, confirmed=confirmed, on_progress=on_progress
+        )
+        if prot > 0:
+            self._memory[:prot] = saved_prefix
+        return res
+
+    def verify_rom(
+        self,
+        connection,
+        image: bytes,
+        *,
+        on_progress=None,
+    ) -> FlashResult:
+        prot = max(0, min(self._protected_prefix_bytes, len(self._memory)))
+        if prot <= 0:
+            return super().verify_rom(connection, image, on_progress=on_progress)
+        self.last_ecu_identity = self.identify_ecu(connection)
+        if self.fail_verify:
+            return FlashResult(ok=False, detail="simulated verification failure")
+        total = len(self._memory)
+        if on_progress is not None:
+            for off in range(prot, total, self.chunk_size):
+                on_progress(min(total, off + self.chunk_size), total)
+        ecu_region = bytes(self._memory[prot:])
+        img_region = bytes(image[prot:])
+        ecu_sha = hashlib.sha256(ecu_region).hexdigest()
+        img_sha = hashlib.sha256(img_region).hexdigest()
+        if ecu_region == img_region:
+            return FlashResult(
+                ok=True,
+                bytes_transferred=len(img_region),
+                sha256=ecu_sha,
+                detail=f"Verified writable region SHA-256 {ecu_sha[:12]}.",
+            )
+        return FlashResult(
+            ok=False,
+            bytes_transferred=len(ecu_region),
+            sha256=ecu_sha,
+            detail=f"SHA-256 mismatch: ecu={ecu_sha[:12]} image={img_sha[:12]}",
         )
 
 

@@ -521,7 +521,10 @@ def _collect_confirm_warnings_and_blockers(
 ) -> tuple[list[str], list[str]]:
     warnings: list[str] = []
     blockers: list[str] = []
+    ident = dlg._last_identity  # noqa: SLF001
 
+    if operation == "write" and ident is not None and ident.in_bootloader:
+        blockers.append("ECU is in bootloader mode; use Recover ECU instead of normal write.")
     if not dlg._last_size_ok and dlg._last_size_blocker:  # noqa: SLF001
         blockers.append(dlg._last_size_blocker)  # noqa: SLF001
     if not dlg._last_checksum_valid:  # noqa: SLF001
@@ -610,6 +613,11 @@ def _build_write_mode_options(
         cf_note = (
             "ECU ROM ID differs from target image; calibration-only write is "
             "disallowed and full flash write is required."
+            if dlg._last_ecu_rom_id  # noqa: SLF001
+            else (
+                "ECU did not report a ROM ID; calibration-only write is "
+                "disallowed and full flash write is required."
+            )
         )
         return ([(full_label, "full")], cf_note)
     if ref is not None and caps is not None and caps.supports_block_write:
@@ -656,7 +664,11 @@ def build_confirm_dialog(
     if operation == "write" and dlg._last_rom_id_mismatch:  # noqa: SLF001
         ecu_tag = dlg._last_ecu_rom_id  # noqa: SLF001
         target_tag = dlg._last_target_rom_id  # noqa: SLF001
-        if dlg._detected_supersession is not None:  # noqa: SLF001
+        if not ecu_tag:
+            cross_flash_detail = (
+                f"unknown ECU -> {target_tag} (ECU did not report a ROM/ECU identifier)"
+            )
+        elif dlg._detected_supersession is not None:  # noqa: SLF001
             cross_flash_detail = f"{ecu_tag} -> {target_tag}\n{dlg._supersession_detail}"  # noqa: SLF001
             cross_flash_known = True
         else:

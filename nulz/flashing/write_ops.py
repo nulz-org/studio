@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING, Any, Protocol
 from nulz.flashing.helpers import (
     _as_flash_result,
     _call_verify_rom,
-    _call_write_rom,
     _compute_block_progress,
     _format_progress_size,
     _probe_live_vbat,
@@ -405,13 +404,9 @@ def _execute_live_write(
             "write_blocks",
         )
     else:
-        res = _call_write_rom(
-            provider,
-            connection,
-            target_img,
-            confirmed=True,
-            on_progress=_write_prog,
-            allow_rom_id_mismatch=bool(ctx.eff_policy.allow_rom_id_mismatch),
+        res = _as_flash_result(
+            provider.write_rom(connection, target_img, confirmed=True, on_progress=_write_prog),
+            "write_rom",
         )
 
     if not res.ok:
