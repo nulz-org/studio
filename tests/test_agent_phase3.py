@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import socketserver
 import sqlite3
 import sys
 import threading
@@ -367,7 +368,15 @@ def test_opencode_engine_acp_and_http_v2_context_compact(tmp_path):
             else:
                 self._send(404, {})
 
-    httpd = ThreadingHTTPServer(("127.0.0.1", 0), _MockOpenCodeHandler)
+    class _LoopbackMockServer(ThreadingHTTPServer):
+        def server_bind(self) -> None:
+            # Avoid HTTPServer.server_bind's blocking reverse DNS lookup on loopback.
+            socketserver.TCPServer.server_bind(self)
+            host, port = self.server_address[:2]
+            self.server_name = str(host)
+            self.server_port = int(port)
+
+    httpd = _LoopbackMockServer(("127.0.0.1", 0), _MockOpenCodeHandler)
     port = httpd.server_address[1]
     srv_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     srv_thread.start()
