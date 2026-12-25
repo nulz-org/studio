@@ -585,6 +585,7 @@ def _parse_supersession_dict(raw: object, *, key_source: str | None = None) -> R
         evidence=_parse_optional_str_field(
             raw.get("evidence"), f"supersession[{source_val}].evidence"
         ),
+        notes=_parse_optional_str_field(raw.get("notes"), f"supersession[{source_val}].notes"),
     )
 
 

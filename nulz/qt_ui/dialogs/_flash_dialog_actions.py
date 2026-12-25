@@ -34,7 +34,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from PySide6.QtWidgets import (
-        QCheckBox,
         QComboBox,
         QDialogButtonBox,
         QFrame,
@@ -81,7 +80,6 @@ class FlashDialogFields:
     check_checksum_badge: QLabel
     check_id_badge: QLabel
     fix_checksums_btn: QPushButton
-    allow_supersession_checkbox: QCheckBox
     supersession_detail_label: QLabel
     identify_btn: QPushButton
     read_btn: QPushButton
@@ -101,9 +99,10 @@ class FlashDialogFields:
     progress_bar: QProgressBar
     log_box: QPlainTextEdit
     _detected_supersession: RomSupersession | None
-    _active_supersession: RomSupersession | None
     _supersession_detail: str
     _last_rom_id_mismatch: bool
+    _last_ecu_rom_id: str
+    _last_target_rom_id: str
     _target_image: bytes
     _reference_image: bytes | None
     _rom_definition: RomDefinition | None
@@ -164,9 +163,10 @@ def init_flash_rom_state(  # noqa: PLR0913
     active_rom_mirror_mismatches: int,
 ) -> None:
     dlg._detected_supersession = None  # noqa: SLF001
-    dlg._active_supersession = None  # noqa: SLF001
     dlg._supersession_detail = ""  # noqa: SLF001
     dlg._last_rom_id_mismatch = False  # noqa: SLF001
+    dlg._last_ecu_rom_id = ""  # noqa: SLF001
+    dlg._last_target_rom_id = ""  # noqa: SLF001
     if active_rom_bytes is None and active_rom_session is not None:
         active_rom_bytes = bytes(active_rom_session.working)
     if active_rom_original_bytes is None and active_rom_session is not None:
@@ -367,8 +367,6 @@ def set_dialog_target_image(  # noqa: PLR0913
     dlg._target_label = label or f"ROM ({_format_size(len(dlg._target_image))})"  # noqa: SLF001
     dlg._target_dirty = bool(dirty)  # noqa: SLF001
     dlg._target_mirror_mismatches = int(mirror_mismatches)  # noqa: SLF001
-    with QSignalBlocker(dlg.allow_supersession_checkbox):
-        dlg.allow_supersession_checkbox.setChecked(False)
     dlg._refresh_target_display()  # noqa: SLF001
     dlg._run_local_image_audit()  # noqa: SLF001
     dlg._sync_controls()  # noqa: SLF001
@@ -396,6 +394,7 @@ def build_current_policy(
     *,
     dry_run: bool = False,
     operation: FlashOperation = "write",
+    allow_rom_id_mismatch: bool = False,
 ) -> FlashPolicy:
     prov = dlg.selected_provider()
     caps = provider_capabilities(prov) if prov is not None else None
@@ -404,7 +403,7 @@ def build_current_policy(
             read_only=False,
             dry_run=bool(dry_run),
             allow_unqualified_write=False,
-            allow_declared_supersession=False,
+            allow_rom_id_mismatch=False,
             require_checksum=True,
             require_rom_id_match=False,
             require_size_match=True,
@@ -414,25 +413,20 @@ def build_current_policy(
             min_battery_voltage=_VBAT_HARD_FLOOR_V,
             backup_dir=None,
         )
-    allow_sup = bool(dlg.allow_supersession_checkbox.isChecked())
-    require_id = bool(allow_sup or dlg._rom_definition is not None)  # noqa: SLF001
-    backup_dir: Path | None = None
-    if allow_sup:
-        rom_dir = dlg._get_dir("rom") if dlg._get_dir is not None else ""  # noqa: SLF001
-        backup_dir = Path(rom_dir) if rom_dir else Path.cwd()
+    require_id = dlg._rom_definition is not None  # noqa: SLF001
     return FlashPolicy(
         read_only=False,
         dry_run=bool(dry_run),
         allow_unqualified_write=False,
-        allow_declared_supersession=allow_sup,
+        allow_rom_id_mismatch=bool(allow_rom_id_mismatch),
         require_checksum=True,
         require_rom_id_match=require_id,
         require_size_match=True,
-        require_readback_backup=allow_sup,
+        require_readback_backup=False,
         verify_after_write=not bool(caps and caps.self_verifying_write),
-        require_confirmation_token=allow_sup,
+        require_confirmation_token=False,
         min_battery_voltage=_VBAT_HARD_FLOOR_V,
-        backup_dir=backup_dir,
+        backup_dir=None,
     )
 
 
@@ -582,15 +576,22 @@ def on_write_clicked(dlg: FlashDialog) -> None:
     confirm_dlg = dlg.build_confirm_dialog("write")
     if confirm_dlg.exec() != QDialog.DialogCode.Accepted:
         return
+    is_cross_flash = bool(dlg._last_rom_id_mismatch)  # noqa: SLF001
     choice = confirm_dlg.selected_write_choice()
-    if choice == "block_ref" and not dlg.allow_supersession_checkbox.isChecked():
+    if choice == "block_ref" and not is_cross_flash:
         dlg.start_write(
             confirmed=True,
             mode="block",
             reference_image=dlg._best_reference_for_target(),  # noqa: SLF001
+            allow_rom_id_mismatch=False,
         )
     else:
-        dlg.start_write(confirmed=True, mode="full", reference_image=None)
+        dlg.start_write(
+            confirmed=True,
+            mode="full",
+            reference_image=None,
+            allow_rom_id_mismatch=is_cross_flash,
+        )
 
 
 def on_recover_clicked(dlg: FlashDialog) -> None:

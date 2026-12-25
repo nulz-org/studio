@@ -69,6 +69,7 @@ from nulz.qt_ui.dialogs._flash_dialog_eeprom import (
     start_write_eeprom_op,
 )
 from nulz.qt_ui.dialogs._flash_dialog_ops import (
+    await_flash_outcome,
     begin_worker_op,
     finish_worker_common,
     handle_op_finished,
@@ -409,13 +410,19 @@ class FlashDialog(FlashDialogFields, QDialog):
         if sess is not None:
             RomDiffSummaryDialog(sess, on_changed=self._on_diff_session_changed, parent=self).exec()
 
-    def _on_supersession_toggled(self, _checked: bool) -> None:  # noqa: FBT001
-        self._run_local_image_audit()
-
     def current_policy(
-        self, *, dry_run: bool = False, operation: FlashOperation = "write"
+        self,
+        *,
+        dry_run: bool = False,
+        operation: FlashOperation = "write",
+        allow_rom_id_mismatch: bool = False,
     ) -> FlashPolicy:
-        return build_current_policy(self, dry_run=dry_run, operation=operation)
+        return build_current_policy(
+            self,
+            dry_run=dry_run,
+            operation=operation,
+            allow_rom_id_mismatch=allow_rom_id_mismatch,
+        )
 
     def _safe_resolve_definition(self, data: bytes) -> RomDefinition | None:
         if not data or self._rom_definition_resolver is None:
@@ -521,24 +528,7 @@ class FlashDialog(FlashDialogFields, QDialog):
         )
 
     def _await_outcome(self, operation: FlashOperation, started: bool) -> FlashSessionOutcome:  # noqa: FBT001
-        if not started:
-            return FlashSessionOutcome(
-                ok=False,
-                operation=operation,
-                state="error",
-                error=self._last_start_error or f"{operation} could not be started",
-            )
-        res = self.wait_for_operation()
-        return (
-            res
-            if isinstance(res, FlashSessionOutcome)
-            else FlashSessionOutcome(
-                ok=False,
-                operation=operation,
-                state="error",
-                error=f"{operation} operation timed out",
-            )
-        )
+        return await_flash_outcome(self, operation, started)
 
     def start_read(self, output_path: Path | str | None = None) -> bool:
         return start_read_op(self, output_path=output_path)
@@ -565,9 +555,15 @@ class FlashDialog(FlashDialogFields, QDialog):
         mode: FlashWriteMode = "block",
         reference_image: bytes | None = None,
         policy: FlashPolicy | None = None,
+        allow_rom_id_mismatch: bool = False,
     ) -> bool:
         return start_write_op(
-            self, confirmed=confirmed, mode=mode, reference_image=reference_image, policy=policy
+            self,
+            confirmed=confirmed,
+            mode=mode,
+            reference_image=reference_image,
+            policy=policy,
+            allow_rom_id_mismatch=allow_rom_id_mismatch,
         )
 
     def run_write(
@@ -577,11 +573,16 @@ class FlashDialog(FlashDialogFields, QDialog):
         mode: FlashWriteMode = "block",
         reference_image: bytes | None = None,
         policy: FlashPolicy | None = None,
+        allow_rom_id_mismatch: bool = False,
     ) -> FlashSessionOutcome:
         return self._await_outcome(
             "write",
             self.start_write(
-                confirmed=confirmed, mode=mode, reference_image=reference_image, policy=policy
+                confirmed=confirmed,
+                mode=mode,
+                reference_image=reference_image,
+                policy=policy,
+                allow_rom_id_mismatch=allow_rom_id_mismatch,
             ),
         )
 

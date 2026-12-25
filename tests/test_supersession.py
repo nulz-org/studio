@@ -437,6 +437,7 @@ class TableInheritanceAndSplitPackTests(unittest.TestCase):
         sup_null_doc["trim_scope"] = None
         sup_null_doc["tcm_pairing_note"] = None
         sup_null_doc["evidence"] = None
+        sup_null_doc["notes"] = None
         sup_null_doc["kind"] = None
         pack_null = parse_definition_pack_document(
             {"schema_version": 1, "supersessions": [sup_null_doc]}
@@ -447,6 +448,7 @@ class TableInheritanceAndSplitPackTests(unittest.TestCase):
         self.assertEqual(parsed.trim_scope, "")
         self.assertEqual(parsed.tcm_pairing_note, "")
         self.assertEqual(parsed.evidence, "")
+        self.assertEqual(parsed.notes, "")
 
         sup_bad_str = _sample_supersession_dict("ECU_V2", "ECU_V3")
         sup_bad_str["trim_scope"] = 12345

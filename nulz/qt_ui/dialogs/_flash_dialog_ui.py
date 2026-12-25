@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING, cast
 
 from PySide6.QtCore import QSignalBlocker
 from PySide6.QtWidgets import (
-    QCheckBox,
     QComboBox,
     QDialogButtonBox,
     QFrame,
@@ -139,19 +138,6 @@ def _build_rom_audit_and_supersession(
     dlg.fix_checksums_btn.clicked.connect(dlg._on_recalculate_checksums_clicked)  # noqa: SLF001
     audit_row.addWidget(dlg.fix_checksums_btn)
     rom_layout.addLayout(audit_row)
-
-    dlg.allow_supersession_checkbox = QCheckBox(
-        "Allow declared ROM supersession (full write + backup)", rom_box
-    )
-    dlg.allow_supersession_checkbox.setChecked(False)
-    dlg.allow_supersession_checkbox.setToolTip(
-        "Permit flashing a declared ROM supersession onto a different ECU ROM ID. "
-        "Requires full flash write, automatic readback backup, "
-        "and pre-erase bootloader SHA-256 verification."
-    )
-    dlg.allow_supersession_checkbox.setVisible(bool(dlg._supersessions))  # noqa: SLF001
-    dlg.allow_supersession_checkbox.toggled.connect(dlg._on_supersession_toggled)  # noqa: SLF001
-    rom_layout.addWidget(dlg.allow_supersession_checkbox)
 
     dlg.supersession_detail_label = QLabel("", rom_box)
     dlg.supersession_detail_label.setWordWrap(True)
@@ -455,7 +441,7 @@ def canonical_transport_options(options: Mapping[str, object]) -> str:
 
 
 def reset_ecu_session_state(dlg: FlashDialog) -> None:
-    """Clear ECU identity, VBAT, supersession opt-in, and ECU baselines on target/adapter change."""
+    """Clear ECU identity, VBAT, and ECU baselines on target/adapter change."""
     if dlg._reference_image is not None and (  # noqa: SLF001
         dlg._reference_image is dlg._ecu_baseline_bytes  # noqa: SLF001
         or dlg._reference_image is dlg._last_read_bytes  # noqa: SLF001
@@ -465,8 +451,6 @@ def reset_ecu_session_state(dlg: FlashDialog) -> None:
     dlg._last_read_bytes = None  # noqa: SLF001
     dlg._last_read_path = None  # noqa: SLF001
     dlg._last_voltage = None  # noqa: SLF001
-    with QSignalBlocker(dlg.allow_supersession_checkbox):
-        dlg.allow_supersession_checkbox.setChecked(False)
     dlg._refresh_ecu_status_badges(None, None)  # noqa: SLF001
 
 
@@ -566,7 +550,6 @@ def sync_flash_controls(dlg: FlashDialog) -> None:
         dlg.kline_baud_combo,
         dlg.browse_image_btn,
         dlg.fix_checksums_btn,
-        dlg.allow_supersession_checkbox,
     ):
         widget.setEnabled(not active)
 

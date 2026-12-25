@@ -98,7 +98,8 @@ class FlashConfirmDialog(QDialog):
         write_mode_note: str,
         warnings: list[str],
         blockers: list[str],
-        supersession_detail: str = "",
+        cross_flash_detail: str = "",
+        cross_flash_known: bool = False,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -108,7 +109,12 @@ class FlashConfirmDialog(QDialog):
         self._checksum_valid = bool(checksum_valid)
 
         is_recovery = operation == "recovery"
-        self.setWindowTitle("Confirm ECU Recovery" if is_recovery else "Confirm Write ROM")
+        if is_recovery:
+            self.setWindowTitle("Confirm ECU Recovery")
+        elif cross_flash_detail:
+            self.setWindowTitle("Confirm Cross-Flash Write")
+        else:
+            self.setWindowTitle("Confirm Write ROM")
         self.setModal(True)
         self.setMinimumWidth(620)
 
@@ -126,7 +132,8 @@ class FlashConfirmDialog(QDialog):
                 can_recalculate_checksums=can_recalculate_checksums,
                 write_mode_options=write_mode_options,
                 write_mode_note=write_mode_note,
-                supersession_detail=supersession_detail,
+                cross_flash_detail=cross_flash_detail,
+                cross_flash_known=cross_flash_known,
             )
         )
         self._build_notices_and_buttons(root, warnings=warnings, is_recovery=is_recovery)
@@ -146,7 +153,8 @@ class FlashConfirmDialog(QDialog):
         can_recalculate_checksums: bool,
         write_mode_options: list[tuple[str, str]] | None,
         write_mode_note: str,
-        supersession_detail: str,
+        cross_flash_detail: str,
+        cross_flash_known: bool,
     ) -> QFormLayout:
         form = QFormLayout()
         configure_form_layout(form)
@@ -185,12 +193,17 @@ class FlashConfirmDialog(QDialog):
             self.vbat_label.setStyleSheet(f"font-family: {MONO_CSS};")
             form.addRow("Battery:", self.vbat_label)
 
-        self.supersession_label: QLabel | None = None
-        if supersession_detail:
-            self.supersession_label = QLabel(supersession_detail, self)
-            self.supersession_label.setWordWrap(True)
-            self.supersession_label.setStyleSheet(f"font-family: {MONO_CSS};")
-            form.addRow("Supersession:", self.supersession_label)
+        self.cross_flash_label: QLabel | None = None
+        if cross_flash_detail:
+            self.cross_flash_label = QLabel(cross_flash_detail, self)
+            self.cross_flash_label.setWordWrap(True)
+            cf_style = (
+                f"font-family: {MONO_CSS};"
+                if cross_flash_known
+                else f"font-family: {MONO_CSS}; color: #FBBF24; font-weight: 600;"
+            )
+            self.cross_flash_label.setStyleSheet(cf_style)
+            form.addRow("Cross-Flash:", self.cross_flash_label)
 
         self.mode_combo: QComboBox | None = None
         if write_mode_options is not None and write_mode_options:
@@ -508,7 +521,6 @@ def _collect_confirm_warnings_and_blockers(
 ) -> tuple[list[str], list[str]]:
     warnings: list[str] = []
     blockers: list[str] = []
-    ident = dlg._last_identity  # noqa: SLF001
 
     if not dlg._last_size_ok and dlg._last_size_blocker:  # noqa: SLF001
         blockers.append(dlg._last_size_blocker)  # noqa: SLF001
@@ -516,8 +528,6 @@ def _collect_confirm_warnings_and_blockers(
         blockers.append(
             f"{dlg._last_checksum_text}. Recalculate checksums before flashing."  # noqa: SLF001
         )
-    if operation == "write":
-        _append_write_id_blockers(dlg, blockers, ident)
     if dlg._last_rom_id_warning and operation == "write":  # noqa: SLF001
         warnings.append(dlg._last_rom_id_warning)  # noqa: SLF001
     if dlg._last_voltage is not None and dlg._last_voltage < _VBAT_WARN_THRESHOLD_V:  # noqa: SLF001
@@ -532,35 +542,6 @@ def _collect_confirm_warnings_and_blockers(
             f"Target ROM has {dlg._target_mirror_mismatches} mirrored map mismatch(es)."  # noqa: SLF001
         )
     return warnings, blockers
-
-
-def _append_write_id_blockers(
-    dlg: FlashDialog,
-    blockers: list[str],
-    ident: object,
-) -> None:
-    if dlg.allow_supersession_checkbox.isChecked():
-        if ident is None:
-            blockers.append("Run 'Identify ECU' before approving a declared ROM supersession.")
-        elif getattr(ident, "in_bootloader", False):
-            blockers.append(
-                "ECU is in low-ROM bootloader mode; ROM supersession requires normal ECU identity."
-            )
-        elif dlg._active_supersession is None:  # noqa: SLF001
-            blockers.append(
-                "No declared ROM supersession matches the identified ECU and target image."
-            )
-    elif dlg._last_rom_id_mismatch:  # noqa: SLF001
-        detected = dlg._detected_supersession  # noqa: SLF001
-        if detected is not None:
-            blockers.append(
-                "ECU ROM ID does not match target image. Enable 'Allow declared ROM supersession' "
-                f"to authorize {detected.source} -> {detected.target}."
-            )
-        else:
-            blockers.append(
-                f"ECU ROM ID does not match target image ({dlg._last_rom_id_warning})."  # noqa: SLF001
-            )
 
 
 def _compute_diff_write_mode_options(
@@ -625,12 +606,12 @@ def _build_write_mode_options(
     cal_range = caps.cal_region_range if caps is not None else None
     full_label = f"Full flash (0x{prot_prefix:X}..end)" if prot_prefix > 0 else "Full flash"
     ref = dlg._best_reference_for_target()  # noqa: SLF001
-    if dlg.allow_supersession_checkbox.isChecked():
-        sup_note = (
-            "Declared ROM supersession requires full flash write, automatic "
-            "readback backup, and pre-erase bootloader SHA-256 verification."
+    if dlg._last_rom_id_mismatch:  # noqa: SLF001
+        cf_note = (
+            "ECU ROM ID differs from target image; calibration-only write is "
+            "disallowed and full flash write is required."
         )
-        return ([(full_label, "full")], sup_note)
+        return ([(full_label, "full")], cf_note)
     if ref is not None and caps is not None and caps.supports_block_write:
         return _compute_diff_write_mode_options(
             dlg,
@@ -670,6 +651,17 @@ def build_confirm_dialog(
     if operation == "write":
         write_mode_options, write_mode_note = _build_write_mode_options(dlg, payload)
 
+    cross_flash_detail = ""
+    cross_flash_known = False
+    if operation == "write" and dlg._last_rom_id_mismatch:  # noqa: SLF001
+        ecu_tag = dlg._last_ecu_rom_id  # noqa: SLF001
+        target_tag = dlg._last_target_rom_id  # noqa: SLF001
+        if dlg._detected_supersession is not None:  # noqa: SLF001
+            cross_flash_detail = f"{ecu_tag} -> {target_tag}\n{dlg._supersession_detail}"  # noqa: SLF001
+            cross_flash_known = True
+        else:
+            cross_flash_detail = f"{ecu_tag} -> {target_tag} (not listed in compatibility catalog)"
+
     return FlashConfirmDialog(
         operation=operation,
         ecu_summary=ecu_summary,
@@ -685,11 +677,8 @@ def build_confirm_dialog(
         write_mode_note=write_mode_note,
         warnings=warnings,
         blockers=blockers,
-        supersession_detail=(
-            dlg._supersession_detail  # noqa: SLF001
-            if operation == "write" and dlg.allow_supersession_checkbox.isChecked()
-            else ""
-        ),
+        cross_flash_detail=cross_flash_detail,
+        cross_flash_known=cross_flash_known,
         parent=dlg,
     )
 

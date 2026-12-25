@@ -139,6 +139,7 @@ class FlashPreflightReport:
     image_rom_id: str = ""
     expected_token: str = ""
     supersession: RomSupersession | None = None
+    rom_id_mismatch: bool = False
 
     @property
     def blocking_failures(self) -> tuple[FlashPreflightCheck, ...]:
@@ -174,14 +175,15 @@ class FlashPolicy:
     """Fail-closed flashing policy enforced by ``FlashStateMachine``.
 
     Defaults are strictly safe: read-only, dry-run simulation, mandatory checksum
-    verification, ROM size & ID match, battery voltage bounds, automatic atomic
+    verification, ROM size & ID match (cross-flashing blocked unless
+    ``allow_rom_id_mismatch=True``), battery voltage bounds, automatic atomic
     readback backup, and post-write verification.
     """
 
     read_only: bool = True
     dry_run: bool = True
     allow_unqualified_write: bool = False
-    allow_declared_supersession: bool = False
+    allow_rom_id_mismatch: bool = False
     require_checksum: bool = True
     require_rom_id_match: bool = True
     require_size_match: bool = True

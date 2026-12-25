@@ -7,6 +7,11 @@ from nulz.flashing.engine import (
     write_atomic_backup,
 )
 from nulz.flashing.simulator import SimulatedFlashProvider
+from nulz.flashing.supersession import (
+    format_advisory_supersession,
+    format_unknown_cross_flash_warning,
+    resolve_advisory_supersession,
+)
 from nulz.flashing.types import (
     FlashAbortedError,
     FlashCapabilities,
@@ -54,9 +59,12 @@ __all__ = [
     "crc16_ccitt_reflected",
     "default_readback_filename",
     "expected_confirmation_token",
+    "format_advisory_supersession",
+    "format_unknown_cross_flash_warning",
     "is_active_flash_state",
     "is_point_of_no_return_state",
     "provider_capabilities",
+    "resolve_advisory_supersession",
     "sanitize_filename_segment",
     "save_atomic_backup",
     "write_atomic_backup",

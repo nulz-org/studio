@@ -39,6 +39,9 @@ class FlashProvider(Protocol):
     - ``last_ecu_identity: FlashEcuIdentity | None`` (optional non-intrusive identity cached
       during read/verify)
     - ``read_battery_voltage(connection) -> float | None``
+    - ``write_rom(connection, image, *, confirmed=False, on_progress=None,
+      allow_rom_id_mismatch=False) -> FlashResult`` (optional ``allow_rom_id_mismatch``
+      forwarded when cross-flash is explicitly permitted)
     - ``write_blocks(connection, image, blocks, *, confirmed=False, on_progress=None)
       -> FlashResult``
     - ``recover_ecu(connection, backup_image, *, confirmed=False, on_progress=None)

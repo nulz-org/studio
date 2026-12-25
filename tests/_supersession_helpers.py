@@ -104,6 +104,7 @@ def _sample_supersession_dict(
         "trim_scope": "Sedan 5AT",
         "tcm_pairing_note": "Verify TCM software revision matches target calibration.",
         "evidence": "bench-verified",
+        "notes": "Direct calibration upgrade on identical hardware.",
     }
 
 
@@ -154,7 +155,7 @@ class _SupersessionSimProvider(SimulatedFlashProvider):
         self._protected_prefix_bytes = protected_prefix_bytes
         self.write_rom_calls = 0
         self.write_blocks_direct_calls = 0
-        self.last_reference_image: bytes | None = None
+        self.last_allow_rom_id_mismatch = False
         self.last_written_image: bytes | None = None
 
     def capabilities(self) -> FlashCapabilities:
@@ -204,10 +205,10 @@ class _SupersessionSimProvider(SimulatedFlashProvider):
         *,
         confirmed: bool = False,
         on_progress=None,
-        reference_image: bytes | None = None,
+        allow_rom_id_mismatch: bool = False,
     ) -> FlashResult:
         self.write_rom_calls += 1
-        self.last_reference_image = bytes(reference_image) if reference_image is not None else None
+        self.last_allow_rom_id_mismatch = bool(allow_rom_id_mismatch)
         self.last_written_image = bytes(image)
         total_blocks = max(1, (len(image) + self.block_size - 1) // self.block_size)
         return super().write_blocks(

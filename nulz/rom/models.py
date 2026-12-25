@@ -553,7 +553,7 @@ def _validate_sup_hash_bounds(
 
 @dataclass(frozen=True)
 class RomSupersession:
-    """Declared fail-closed ROM supersession rule (source -> target)."""
+    """Advisory ROM compatibility / supersession metadata entry (source -> target)."""
 
     source: str
     target: str
@@ -569,6 +569,7 @@ class RomSupersession:
     trim_scope: str = ""
     tcm_pairing_note: str = ""
     evidence: str = ""
+    notes: str = ""
 
     def __post_init__(self) -> None:
         norm_source, norm_target = _validate_sup_endpoints(self.source, self.target)
@@ -594,6 +595,7 @@ class RomSupersession:
             ("trim_scope", ""),
             ("tcm_pairing_note", ""),
             ("evidence", ""),
+            ("notes", ""),
         ):
             raw_str: object = getattr(self, str_attr)
             if raw_str is None:

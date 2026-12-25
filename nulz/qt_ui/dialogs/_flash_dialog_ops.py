@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import hashlib
 import threading
 import time
 from typing import TYPE_CHECKING
@@ -17,7 +16,6 @@ from nulz.flashing import (
     FlashProgress,
     FlashSessionOutcome,
     FlashWriteMode,
-    expected_confirmation_token,
 )
 from nulz.qt_ui.dialogs._flash_confirm_dialogs import _UNSET
 from nulz.rom.defs import RomDefinition
@@ -124,6 +122,31 @@ def finish_worker_common(dlg: FlashDialog, seq: int, result: object) -> None:
     if dlg._on_flashing_active_changed is not None:  # noqa: SLF001
         dlg._on_flashing_active_changed(dlg._machine.is_active)  # noqa: SLF001
     dlg._sync_controls()  # noqa: SLF001
+
+
+def await_flash_outcome(
+    dlg: FlashDialog,
+    operation: FlashOperation,
+    started: bool,  # noqa: FBT001
+) -> FlashSessionOutcome:
+    if not started:
+        return FlashSessionOutcome(
+            ok=False,
+            operation=operation,
+            state="error",
+            error=dlg._last_start_error or f"{operation} could not be started",  # noqa: SLF001
+        )
+    res = dlg.wait_for_operation()
+    return (
+        res
+        if isinstance(res, FlashSessionOutcome)
+        else FlashSessionOutcome(
+            ok=False,
+            operation=operation,
+            state="error",
+            error=f"{operation} operation timed out",
+        )
+    )
 
 
 def wait_for_operation_loop(dlg: FlashDialog, timeout_s: float = 30.0) -> object:
@@ -249,56 +272,14 @@ def start_compare_op(dlg: FlashDialog) -> bool:
     return True
 
 
-def _resolve_write_confirm_token(
-    dlg: FlashDialog,
-    eff_policy: FlashPolicy,
-    payload: bytes,
-) -> tuple[bool, str]:
-    if not (
-        eff_policy.allow_declared_supersession
-        and eff_policy.require_confirmation_token
-        and not eff_policy.dry_run
-    ):
-        return True, ""
-    ident = dlg._last_identity  # noqa: SLF001
-    if ident is None:
-        msg = "WRITE blocked: run 'Identify ECU' before starting a declared ROM supersession."
-        dlg._last_start_error = msg  # noqa: SLF001
-        dlg._append_log(msg)  # noqa: SLF001
-        return False, ""
-    if ident.in_bootloader:
-        msg = (
-            "WRITE blocked: ECU is in low-ROM bootloader mode; "
-            "ROM supersession requires normal ECU identity."
-        )
-        dlg._last_start_error = msg  # noqa: SLF001
-        dlg._append_log(msg)  # noqa: SLF001
-        return False, ""
-    active_sup = dlg._active_supersession  # noqa: SLF001
-    if active_sup is None:
-        msg = (
-            "WRITE blocked: no declared ROM supersession matches the identified ECU "
-            "and target image."
-        )
-        dlg._last_start_error = msg  # noqa: SLF001
-        dlg._append_log(msg)  # noqa: SLF001
-        return False, ""
-    token = expected_confirmation_token(
-        ident.display_id,
-        hashlib.sha256(payload).hexdigest(),
-        operation="write",
-        supersession_pair=(active_sup.source, active_sup.target),
-    )
-    return True, token
-
-
-def start_write_op(
+def start_write_op(  # noqa: PLR0913
     dlg: FlashDialog,
     *,
     confirmed: bool = True,
     mode: FlashWriteMode = "block",
     reference_image: bytes | None = None,
     policy: FlashPolicy | None = None,
+    allow_rom_id_mismatch: bool = False,
 ) -> bool:
     prov, err = dlg._preflight_guard_check("write")  # noqa: SLF001
     if prov is None or err:
@@ -310,19 +291,21 @@ def start_write_op(
         return False
     payload = dlg._target_image  # noqa: SLF001
     defn = dlg._rom_definition  # noqa: SLF001
-    eff_policy = policy if policy is not None else dlg.current_policy(operation="write")
-    ok_token, confirm_token = _resolve_write_confirm_token(dlg, eff_policy, payload)
-    if not ok_token:
-        return False
+    eff_policy = (
+        policy
+        if policy is not None
+        else dlg.current_policy(operation="write", allow_rom_id_mismatch=allow_rom_id_mismatch)
+    )
     dlg._active_write_image = None if eff_policy.dry_run else payload  # noqa: SLF001
     cs_verifier = dlg._checksum_verifier  # noqa: SLF001
     sup_map = dlg._supersessions or None  # noqa: SLF001
     tid, channel = dlg._snapshot_transport_selection()  # noqa: SLF001
     dashboard_log.logger().info(
-        "flasher write start (provider=%s, mode=%s, dry_run=%s, size=%d)",
+        "flasher write start (provider=%s, mode=%s, dry_run=%s, cross_flash=%s, size=%d)",
         prov.provider_id,
         mode,
         eff_policy.dry_run,
+        eff_policy.allow_rom_id_mismatch,
         len(payload),
     )
 
@@ -338,7 +321,7 @@ def start_write_op(
                 rom_definition=defn,
                 policy=eff_policy,
                 confirmed=True,
-                confirm_token=confirm_token,
+                confirm_token="",
                 mode=mode,
                 checksum_verifier=cs_verifier,
                 ecu_identity=None,
@@ -447,12 +430,28 @@ def _apply_preflight_outcome(dlg: FlashDialog, outcome: FlashSessionOutcome) -> 
         eff_v = live_vbat if live_vbat is not None else pf.battery_voltage
         if eff_v is None and (pf.ecu_identity is None or pf.ecu_identity.battery_voltage is None):
             dlg._last_voltage = None  # noqa: SLF001
-        dlg._refresh_ecu_status_badges(pf.ecu_identity, eff_v)  # noqa: SLF001
+        cross_flash_done = (
+            outcome.ok
+            and (not outcome.dry_run)
+            and outcome.operation == "write"
+            and pf.rom_id_mismatch
+        )
+        # Clear stale pre-flash ECU identity once a live cross-flash succeeds.
+        dlg._refresh_ecu_status_badges(None if cross_flash_done else pf.ecu_identity, eff_v)  # noqa: SLF001
         dlg._run_local_image_audit()  # noqa: SLF001
         for chk in pf.checks:
             if chk.code == "rom_supersession":
-                status_tag = "OK" if chk.passed else "BLOCKED"
-                dlg._append_log(f"Supersession [{status_tag}]: {chk.detail}")  # noqa: SLF001
+                if chk.passed:
+                    status_tag = "INFO"
+                elif not chk.blocking:
+                    status_tag = "WARNING"
+                else:
+                    status_tag = "BLOCKED"
+                dlg._append_log(f"Cross-Flash [{status_tag}]: {chk.detail}")  # noqa: SLF001
+        if cross_flash_done:
+            dlg._append_log(  # noqa: SLF001
+                "Cross-flash complete; run 'Identify ECU' to verify the new ECU ROM ID."
+            )
         return
     if outcome.ecu_identity is not None:
         eff_v = (
@@ -476,9 +475,6 @@ def _apply_write_outcome(dlg: FlashDialog, outcome: FlashSessionOutcome) -> None
     if outcome.rom_bytes is not None:
         dlg._reference_image = outcome.rom_bytes  # noqa: SLF001
         dlg._ecu_baseline_bytes = outcome.rom_bytes  # noqa: SLF001
-    elif outcome.preflight is not None and outcome.preflight.supersession is not None:
-        dlg._reference_image = None  # noqa: SLF001
-        dlg._ecu_baseline_bytes = None  # noqa: SLF001
     elif written_img is not None:
         dlg._reference_image = written_img  # noqa: SLF001
         dlg._ecu_baseline_bytes = written_img  # noqa: SLF001
