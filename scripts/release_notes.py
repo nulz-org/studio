@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from nulz import PRODUCT_NAME, PRODUCT_SLUG, __version__  # noqa: E402
+from nulz import PLUGIN_CATALOG_ASSET_NAME, PRODUCT_NAME, PRODUCT_SLUG, __version__  # noqa: E402
 
 HEADINGS = (
     "Features",
@@ -130,6 +130,15 @@ def write_release_notes(
             digest = hashlib.file_digest(source, "sha256").hexdigest()
         artifact_rows.append(f"| {label} | `{filename}` | `{digest}` |")
         checksums.append(f"{digest}  {filename}")
+
+    catalog_path = assets / PLUGIN_CATALOG_ASSET_NAME
+    if catalog_path.is_file():
+        with catalog_path.open("rb") as source:
+            catalog_digest = hashlib.file_digest(source, "sha256").hexdigest()
+        artifact_rows.append(
+            f"| Plugin Catalog | `{PLUGIN_CATALOG_ASSET_NAME}` | `{catalog_digest}` |"
+        )
+        checksums.append(f"{catalog_digest}  {PLUGIN_CATALOG_ASSET_NAME}")
 
     lines: list[str] = [
         f"# {PRODUCT_NAME} v{ver}",

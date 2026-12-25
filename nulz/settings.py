@@ -239,6 +239,29 @@ def effective_workspace(
     return dashboard_presets.default_workspace()
 
 
+def normalize_skipped_plugin_releases(raw: object) -> dict[str, str]:
+    """Normalize persisted per-plugin skipped release tokens (``{plugin_id: version@tag}``)."""
+    from collections.abc import Mapping as AbcMapping  # noqa: PLC0415
+
+    if not isinstance(raw, AbcMapping):
+        return {}
+    from nulz.plugins.api import validate_plugin_id  # noqa: PLC0415
+
+    out: dict[str, str] = {}
+    for raw_pid, raw_token in raw.items():
+        if len(out) >= 128 or not isinstance(raw_pid, str) or not isinstance(raw_token, str):
+            continue
+        try:
+            pid = validate_plugin_id(raw_pid)
+        except ValueError:
+            continue
+        token = raw_token.strip()
+        if not token or len(token) > 128 or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in token):
+            continue
+        out[pid] = token
+    return out
+
+
 def normalize(  # noqa: PLR0913
     document: object,
     *,
@@ -287,6 +310,9 @@ def normalize(  # noqa: PLR0913
         auto_check_updates=doc.get("auto_check_updates") is not False,
         update_channel=normalize_update_channel(doc.get("update_channel")),
         skipped_version=normalize_skipped_version(doc.get("skipped_version")),
+        skipped_plugin_releases=normalize_skipped_plugin_releases(
+            doc.get("skipped_plugin_releases")
+        ),
         disabled_plugins=normalize_disabled_plugins(doc.get("disabled_plugins")),
         enabled_plugins=normalize_enabled_plugins(doc.get("enabled_plugins")),
         plugin_dirs=normalize_plugin_dirs(doc.get("plugin_dirs")),
@@ -410,6 +436,9 @@ def to_document(settings: Settings) -> dict[str, Any]:
         "auto_check_updates": bool(settings.auto_check_updates),
         "update_channel": normalize_update_channel(settings.update_channel),
         "skipped_version": normalize_skipped_version(settings.skipped_version),
+        "skipped_plugin_releases": normalize_skipped_plugin_releases(
+            settings.skipped_plugin_releases
+        ),
         "disabled_plugins": list(normalize_disabled_plugins(settings.disabled_plugins)),
         "enabled_plugins": list(normalize_enabled_plugins(settings.enabled_plugins)),
         "plugin_dirs": list(normalize_plugin_dirs(settings.plugin_dirs)),
@@ -505,6 +534,7 @@ __all__ = [
     "normalize_plugin_dirs",
     "normalize_plugin_settings",
     "normalize_presets",
+    "normalize_skipped_plugin_releases",
     "normalize_skipped_version",
     "normalize_sound_overrides",
     "normalize_sound_scheme",

@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
-    from pathlib import Path
 
 from nulz.brand import PLUGIN_ENTRYPOINT_GROUP
 from nulz.formats.providers import builtin_log_format_providers
@@ -14,6 +14,7 @@ from nulz.plugins.api import (
     PLUGIN_API_VERSION,
     PluginManifest,
 )
+from nulz.plugins.catalog_recovery import recover_interrupted_plugin_swaps
 from nulz.plugins.dbc_can import DbcCanPlugin
 from nulz.plugins.flashers import UdsFlashPlugin
 from nulz.plugins.host import CORE_PLUGIN_ID, PluginContext, PluginHost
@@ -92,6 +93,8 @@ def create_plugin_host(  # noqa: PLR0913
         host.register_builtin(UdsFlashPlugin())
     if include_subaru:
         host.register_builtin(SubaruPlugin())
+    for raw_dir in plugin_dirs:
+        recover_interrupted_plugin_swaps(Path(raw_dir))
     host.load_core(
         include_entry_points=include_entry_points,
         plugin_dirs=plugin_dirs,

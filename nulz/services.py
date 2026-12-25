@@ -10,12 +10,16 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
-from nulz.plugins.catalog import load_bundled_catalog
+from nulz.brand import PLUGIN_CATALOG_REMOTE_URL
+from nulz.plugins.catalog import load_cached_catalog, refresh_remote_catalog_cache
 from nulz.updater import UpdateClient
 
 if TYPE_CHECKING:
+    import threading
     from collections.abc import Callable, Sequence
+    from pathlib import Path
 
+    from nulz._github_releases import ReleaseETagCache
     from nulz.plugins.catalog import CatalogEntry
 
 __all__ = [
@@ -38,15 +42,37 @@ class PluginCatalogService(Protocol):
 
 @dataclass(frozen=True)
 class DefaultPluginCatalogService:
-    """Default plugin catalog service using the bundled catalog and standard HTTPS opener."""
+    """Default plugin catalog service with local disk cache and non-blocking remote refresh."""
 
     catalog_entries: Sequence[CatalogEntry] | None = None
     urlopen_fn: Callable[..., Any] | None = None
+    remote_catalog_url: str = PLUGIN_CATALOG_REMOTE_URL
+    cache_path: Path | None = None
 
     def load_entries(self) -> Sequence[CatalogEntry]:
+        """Return local catalog entries immediately without network I/O."""
         if self.catalog_entries is not None:
             return self.catalog_entries
-        return load_bundled_catalog()
+        return load_cached_catalog(self.cache_path)
+
+    def refresh_remote_entries(
+        self,
+        *,
+        cancel_event: threading.Event | None = None,
+        etag_cache: ReleaseETagCache | None = None,
+    ) -> Sequence[CatalogEntry]:
+        """Fetch remote catalog over HTTPS, update local disk cache, or fall back cleanly."""
+        if self.catalog_entries is not None:
+            return self.catalog_entries
+        if not self.remote_catalog_url:
+            return load_cached_catalog(self.cache_path)
+        return refresh_remote_catalog_cache(
+            self.remote_catalog_url,
+            cache_path=self.cache_path,
+            urlopen_fn=self.urlopen_fn,
+            cancel_event=cancel_event,
+            etag_cache=etag_cache,
+        )
 
 
 @runtime_checkable

@@ -6,45 +6,62 @@ update checks work identically in headless CLI sessions and desktop builds.
 Security invariants:
 - HTTPS-only requests restricted to allowlisted GitHub API and release-asset hosts.
 - Mandatory SHA-256 verification against ``SHA256SUMS.txt`` (or ``SHA256SUMS``)
-  published on the same GitHub Release before unpacking or installing (fail-closed).
+  cross-checked with GitHub Release API ``asset.digest`` before unpacking (fail-closed).
 - Strict ZIP member validation (no symlinks, path traversal, absolute paths,
   NUL bytes, or archive bombs) with bounded read limits.
-- Atomic install/upgrade with backup and automatic rollback on failure.
+- Repository provenance pinning: installed ``meta.github_repo`` takes precedence
+  when a catalog entry disagrees.
+- Two-phase download + transactional hot-reload swap with explicit commit/rollback.
 """
 
 from __future__ import annotations
 
+import hmac
 import logging
-import shutil
-import stat
-import tempfile
 import urllib.error
-import zipfile
-from collections.abc import Callable, Mapping, Sequence
-from contextlib import suppress
-from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from nulz._updater_changelog import build_combined_changelog
+from nulz._updater_types import _published_sort_key
 from nulz.plugins.api import (
     PLUGIN_API_VERSION,
     PluginManifest,
     is_api_compatible,
     validate_plugin_id,
 )
+from nulz.plugins.catalog_apply import (
+    PluginApplyTransaction,
+    PluginPackageSourceKind,
+    VerifiedPluginPackage,
+    _enforce_safety_check,
+    apply_verified_plugin,
+    download_and_verify_plugin,
+    plugin_staging_path,
+    prepare_local_plugin_package,
+    recover_interrupted_plugin_swaps,
+)
 from nulz.plugins.catalog_models import (
     CatalogEntry,
     PluginInstallMeta,
     PluginInstallResult,
+    PluginReleaseIdentity,
     PluginReleaseInfo,
     PluginUpdateInfo,
     _extract_release_semver,
     _parse_catalog_payload,
     _safe_asset_name,
+    default_catalog_cache_path,
     fetch_remote_catalog,
+    is_plugin_release_skipped,
     load_bundled_catalog,
+    load_cached_catalog,
+    plugin_skip_key,
     read_install_meta,
+    refresh_remote_catalog_cache,
     resolve_latest_release,
+    resolve_plugin_releases,
+    save_catalog_cache,
     write_install_meta,
 )
 from nulz.plugins.catalog_net import (
@@ -61,7 +78,9 @@ from nulz.plugins.catalog_net import (
     MAX_CHECKSUM_BYTES,
     MAX_PLUGIN_ARCHIVE_BYTES,
     MAX_REDIRECTS,
+    PluginCatalogCancelledError,
     PluginCatalogError,
+    ReleaseETagCache,
     SemVer,
     UpdateStatus,
     _build_https_opener,
@@ -75,251 +94,16 @@ from nulz.plugins.catalog_net import (
     compute_file_sha256,
     parse_semver,
     parse_sha256sums,
+    resolve_expected_sha256,
     verify_file_sha256,
 )
-from nulz.plugins.host import (
-    _MAX_ZIP_TOTAL_BYTES,
-    _clear_zip_import_cache,
-    _validate_zip_members,
-)
-from nulz.plugins.sdk import inspect_plugin_package, verify_plugin_contract
+from nulz.plugins.sdk import inspect_plugin_package
+
+if TYPE_CHECKING:
+    import threading
+    from collections.abc import Callable, Mapping, Sequence
 
 _logger = logging.getLogger(__name__)
-
-
-def _remove_path_entry(path: Path) -> None:
-    if path.is_symlink():
-        path.unlink(missing_ok=True)
-    elif path.is_dir():
-        shutil.rmtree(path)
-    elif path.exists():
-        path.unlink(missing_ok=True)
-
-
-def _extract_plugin_zip(zip_path: Path, dest_dir: Path) -> None:
-    """Safely unpack a validated plugin ``.zip`` archive into ``dest_dir``."""
-    dest_resolved = dest_dir.resolve()
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(zip_path, "r") as archive:
-        _validate_zip_members(archive)
-        total_written = 0
-        for info in archive.infolist():
-            norm = info.filename.replace("\\", "/")
-            parts = [p for p in norm.split("/") if p and p != "."]
-            if not parts:
-                continue
-            target = (dest_resolved.joinpath(*parts)).resolve()
-            if not target.is_relative_to(dest_resolved):
-                raise PluginCatalogError(
-                    f"unsafe zip member escaping destination: {info.filename!r}"
-                )
-            mode = info.external_attr >> 16
-            if info.is_dir() or stat.S_ISDIR(mode):
-                target.mkdir(parents=True, exist_ok=True)
-                continue
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with archive.open(info, "r") as src_fh, target.open("wb") as dst_fh:
-                while True:
-                    chunk = src_fh.read(DOWNLOAD_CHUNK_BYTES)
-                    if not chunk:
-                        break
-                    total_written += len(chunk)
-                    if total_written > _MAX_ZIP_TOTAL_BYTES:
-                        raise PluginCatalogError(
-                            f"unpacked plugin archive exceeds maximum size "
-                            f"({_MAX_ZIP_TOTAL_BYTES} bytes)"
-                        )
-                    dst_fh.write(chunk)
-
-
-def _fetch_expected_sha256(
-    resolved_release: PluginReleaseInfo,
-    *,
-    timeout: float,
-    urlopen_fn: Callable[..., Any] | None,
-    progress_cb: Callable[[str, int, int], None] | None,
-) -> str:
-    if progress_cb is not None:
-        progress_cb("checksums", 0, 0)
-    try:
-        checksum_bytes = _fetch_bytes(
-            resolved_release.checksums_url,
-            max_bytes=MAX_CHECKSUM_BYTES,
-            timeout=timeout,
-            allowed_hosts=ALLOWED_DOWNLOAD_HOSTS,
-            urlopen_fn=urlopen_fn,
-            label=resolved_release.checksums_name,
-        )
-        checksums = parse_sha256sums(checksum_bytes.decode("utf-8"))
-    except PluginCatalogError:
-        raise
-    except Exception as exc:
-        raise PluginCatalogError(
-            f"failed to fetch or parse {resolved_release.checksums_name}: {exc}"
-        ) from exc
-
-    expected_sha256 = checksums.get(resolved_release.asset_name)
-    if expected_sha256 is None or not expected_sha256:
-        raise PluginCatalogError(
-            f"asset {resolved_release.asset_name!r} is missing from "
-            f"{resolved_release.checksums_name} (fail-closed)"
-        )
-    return expected_sha256
-
-
-def _download_and_verify_archive(  # noqa: PLR0913
-    resolved_release: PluginReleaseInfo,
-    dl_dir: Path,
-    expected_sha256: str,
-    *,
-    timeout: float,
-    urlopen_fn: Callable[..., Any] | None,
-    progress_cb: Callable[[str, int, int], None] | None,
-) -> tuple[Path, str]:
-    zip_path = dl_dir / resolved_release.asset_name
-    try:
-        _download_to_file(
-            resolved_release.asset_url,
-            zip_path,
-            max_bytes=MAX_PLUGIN_ARCHIVE_BYTES,
-            timeout=timeout,
-            allowed_hosts=ALLOWED_DOWNLOAD_HOSTS,
-            expected_size=resolved_release.asset_size,
-            urlopen_fn=urlopen_fn,
-            progress_cb=progress_cb,
-            stage="download",
-            label=resolved_release.asset_name,
-        )
-    except PluginCatalogError:
-        raise
-    except Exception as exc:
-        raise PluginCatalogError(
-            f"failed to download {resolved_release.asset_name}: {exc}"
-        ) from exc
-
-    if progress_cb is not None:
-        progress_cb("verify_sha256", 0, 1)
-    actual_sha256 = verify_file_sha256(zip_path, expected_sha256)
-    if progress_cb is not None:
-        progress_cb("verify_sha256", 1, 1)
-    return zip_path, actual_sha256
-
-
-def _validate_downloaded_package(
-    zip_path: Path,
-    entry: CatalogEntry,
-    *,
-    host_api_version: str,
-    verify_contract: bool,
-    progress_cb: Callable[[str, int, int], None] | None,
-) -> PluginManifest:
-    try:
-        manifest, _entrypoint = inspect_plugin_package(zip_path)
-    except Exception as exc:
-        raise PluginCatalogError(
-            f"downloaded plugin archive failed package inspection: {exc}"
-        ) from exc
-
-    if entry.plugin_id and manifest.plugin_id != entry.plugin_id:
-        raise PluginCatalogError(
-            f"downloaded plugin id {manifest.plugin_id!r} does not match "
-            f"catalog entry {entry.plugin_id!r}"
-        )
-    if not is_api_compatible(manifest.api_version, host_api_version):
-        raise PluginCatalogError(
-            f"plugin {manifest.plugin_id!r} requires API {manifest.api_version}, "
-            f"incompatible with host API {host_api_version}"
-        )
-
-    if verify_contract:
-        if progress_cb is not None:
-            progress_cb("verify_contract", 0, 1)
-        report = verify_plugin_contract(zip_path, api_version=host_api_version)
-        if not report.passed:
-            err_text = "; ".join(i.message for i in report.errors)
-            raise PluginCatalogError(
-                f"plugin {manifest.plugin_id!r} failed contract verification: {err_text}"
-            )
-        if progress_cb is not None:
-            progress_cb("verify_contract", 1, 1)
-    return manifest
-
-
-def _detect_previous_version(dest_dir: Path, alt_zip: Path) -> tuple[bool, str]:
-    if dest_dir.is_dir() and not dest_dir.is_symlink():
-        prev_meta = read_install_meta(dest_dir)
-        if prev_meta is not None:
-            return True, prev_meta.version
-        try:
-            prev_manifest, _ = inspect_plugin_package(dest_dir)
-        except Exception:  # noqa: BLE001
-            return True, ""
-        else:
-            return True, prev_manifest.version
-    if alt_zip.is_file() and not alt_zip.is_symlink():
-        try:
-            prev_manifest, _ = inspect_plugin_package(alt_zip)
-        except Exception:  # noqa: BLE001
-            return True, ""
-        else:
-            return True, prev_manifest.version
-    return False, ""
-
-
-def _atomic_swap_install(  # noqa: PLR0913
-    zip_path: Path,
-    dest_root: Path,
-    dest_dir: Path,
-    alt_zip: Path,
-    *,
-    manifest: PluginManifest,
-    meta: PluginInstallMeta,
-) -> None:
-    tmp_stage = Path(tempfile.mkdtemp(prefix=".plugin_catalog_", dir=dest_root))
-    staged_dir = tmp_stage / manifest.plugin_id
-    backup_dir: Path | None = None
-    alt_backup: Path | None = None
-    swapped = False
-    try:
-        _extract_plugin_zip(zip_path, staged_dir)
-        write_install_meta(staged_dir, meta)
-
-        if alt_zip.exists() or alt_zip.is_symlink():
-            alt_backup = dest_root / f".plugin_alt_backup_{manifest.plugin_id}_{tmp_stage.name}"
-            alt_zip.rename(alt_backup)
-        if dest_dir.exists() or dest_dir.is_symlink():
-            backup_dir = dest_root / f".plugin_backup_{manifest.plugin_id}_{tmp_stage.name}"
-            dest_dir.rename(backup_dir)
-
-        staged_dir.rename(dest_dir)
-        swapped = True
-
-        if backup_dir is not None and (backup_dir.exists() or backup_dir.is_symlink()):
-            _remove_path_entry(backup_dir)
-        if alt_backup is not None and (alt_backup.exists() or alt_backup.is_symlink()):
-            _remove_path_entry(alt_backup)
-            _clear_zip_import_cache(alt_zip)
-    except BaseException:
-        if swapped and (dest_dir.exists() or dest_dir.is_symlink()):
-            with suppress(OSError):
-                _remove_path_entry(dest_dir)
-        if (
-            backup_dir is not None
-            and (backup_dir.exists() or backup_dir.is_symlink())
-            and not (dest_dir.exists() or dest_dir.is_symlink())
-        ):
-            with suppress(OSError):
-                backup_dir.rename(dest_dir)
-        if (
-            alt_backup is not None
-            and (alt_backup.exists() or alt_backup.is_symlink())
-            and not (alt_zip.exists() or alt_zip.is_symlink())
-        ):
-            with suppress(OSError):
-                alt_backup.rename(alt_zip)
-        raise
-    finally:
-        shutil.rmtree(tmp_stage, ignore_errors=True)
 
 
 def install_from_catalog(  # noqa: PLR0913
@@ -327,110 +111,48 @@ def install_from_catalog(  # noqa: PLR0913
     target_root: Path | str,
     *,
     release: PluginReleaseInfo | None = None,
-    verify_contract: bool = True,
+    verify_contract: bool = False,
     urlopen_fn: Callable[..., Any] | None = None,
+    opener_factory: Callable[[Callable[[str], bool]], Any] | None = None,
     progress_cb: Callable[[str, int, int], None] | None = None,
     timeout: float = DEFAULT_DOWNLOAD_TIMEOUT,
     include_prereleases: bool = False,
     host_api_version: str = PLUGIN_API_VERSION,
+    cancel_event: threading.Event | None = None,
+    etag_cache: ReleaseETagCache | None = None,
+    staging_root: Path | None = None,
 ) -> PluginInstallResult:
-    """Download, SHA-256 verify, contract-check, and atomically install a catalog plugin."""
-    resolved_release = (
-        release
-        if release is not None
-        else resolve_latest_release(
-            entry,
-            urlopen_fn=urlopen_fn,
-            timeout=timeout,
-            include_prereleases=include_prereleases,
-            host_api_version=host_api_version,
+    """Download, verify SHA-256 + static package invariants, and atomically install a plugin.
+
+    ``verify_contract`` is retained as a backward-compatible no-op keyword parameter;
+    in-process contract execution is reserved for plugin-author SDK and CI verification.
+    """
+    if verify_contract:
+        _logger.debug(
+            "Ignoring deprecated verify_contract=True during catalog install of %s; "
+            "use nulz_studio_sdk.verify_plugin_contract() in plugin CI instead",
+            entry.plugin_id,
         )
+    verified = download_and_verify_plugin(
+        entry,
+        release=release,
+        staging_root=staging_root,
+        urlopen_fn=urlopen_fn,
+        opener_factory=opener_factory,
+        progress_cb=progress_cb,
+        timeout=timeout,
+        include_prereleases=include_prereleases,
+        host_api_version=host_api_version,
+        cancel_event=cancel_event,
+        etag_cache=etag_cache,
     )
-
-    _validate_https_url(
-        resolved_release.asset_url,
-        allowed_hosts=ALLOWED_DOWNLOAD_HOSTS,
-        label="plugin asset URL",
+    tx = apply_verified_plugin(
+        verified,
+        target_root,
+        overwrite=True,
+        progress_cb=progress_cb,
     )
-    _validate_https_url(
-        resolved_release.checksums_url,
-        allowed_hosts=ALLOWED_DOWNLOAD_HOSTS,
-        label="SHA256SUMS URL",
-    )
-
-    dest_root = Path(target_root).resolve()
-    dest_root.mkdir(parents=True, exist_ok=True)
-
-    with tempfile.TemporaryDirectory(prefix="nulz_plugin_dl_") as tmp_dl:
-        dl_dir = Path(tmp_dl)
-        expected_sha256 = _fetch_expected_sha256(
-            resolved_release,
-            timeout=timeout,
-            urlopen_fn=urlopen_fn,
-            progress_cb=progress_cb,
-        )
-        zip_path, actual_sha256 = _download_and_verify_archive(
-            resolved_release,
-            dl_dir,
-            expected_sha256,
-            timeout=timeout,
-            urlopen_fn=urlopen_fn,
-            progress_cb=progress_cb,
-        )
-        manifest = _validate_downloaded_package(
-            zip_path,
-            entry,
-            host_api_version=host_api_version,
-            verify_contract=verify_contract,
-            progress_cb=progress_cb,
-        )
-
-        dest_dir = dest_root / manifest.plugin_id
-        alt_zip = dest_root / f"{manifest.plugin_id}.zip"
-        if dest_dir.parent != dest_root or alt_zip.parent != dest_root:
-            raise PluginCatalogError(
-                f"unsafe install path derived from plugin_id {manifest.plugin_id!r}"
-            )
-
-        upgraded, previous_version = _detect_previous_version(dest_dir, alt_zip)
-        meta = PluginInstallMeta(
-            plugin_id=manifest.plugin_id,
-            version=manifest.version,
-            api_version=manifest.api_version,
-            github_repo=resolved_release.github_repo or entry.github_repo,
-            asset_prefix=entry.asset_prefix,
-            asset_suffix=entry.asset_suffix,
-            release_tag=resolved_release.tag_name,
-            asset_name=resolved_release.asset_name,
-            sha256=actual_sha256,
-            installed_at=datetime.now(UTC).isoformat(),
-            source="catalog",
-        )
-
-        if progress_cb is not None:
-            progress_cb("install", 0, 1)
-        _atomic_swap_install(zip_path, dest_root, dest_dir, alt_zip, manifest=manifest, meta=meta)
-        if progress_cb is not None:
-            progress_cb("install", 1, 1)
-
-        prev_label = previous_version or "unknown"
-        detail = (
-            f"Upgraded {manifest.plugin_id} from {prev_label} to {manifest.version}"
-            if upgraded
-            else f"Installed {manifest.plugin_id} {manifest.version}"
-        )
-        return PluginInstallResult(
-            ok=True,
-            plugin_id=manifest.plugin_id,
-            version=manifest.version,
-            install_path=dest_dir,
-            sha256=actual_sha256,
-            manifest=manifest,
-            meta=meta,
-            upgraded=upgraded,
-            previous_version=previous_version,
-            detail=detail,
-        )
+    return tx.commit()
 
 
 def _resolve_entry_for_installed(
@@ -439,31 +161,56 @@ def _resolve_entry_for_installed(
     meta: PluginInstallMeta | None,
     manifest: PluginManifest | None,
 ) -> CatalogEntry | None:
+    """Resolve update catalog entry while pinning installed ``meta.github_repo`` provenance."""
     entry = catalog_by_id.get(plugin_id)
-    if entry is not None and entry.github_repo:
-        return entry
     if meta is not None and meta.github_repo:
+        if entry is not None and entry.github_repo:
+            if entry.github_repo.lower() == meta.github_repo.lower():
+                return entry
+            _logger.warning(
+                "Catalog entry for %s points to %s but installed metadata pins %s; "
+                "keeping installed repository provenance",
+                plugin_id,
+                entry.github_repo,
+                meta.github_repo,
+            )
         return CatalogEntry(
             plugin_id=plugin_id,
-            name=manifest.name if manifest is not None else plugin_id,
+            name=(
+                manifest.name
+                if manifest is not None
+                else (entry.name if entry is not None else plugin_id)
+            ),
             github_repo=meta.github_repo,
             asset_prefix=meta.asset_prefix,
             asset_suffix=meta.asset_suffix,
             api_version=meta.api_version,
         )
+    if entry is not None and entry.github_repo:
+        return entry
     return None
 
 
-def _is_rolling_same_version_update(
+def _is_rolling_same_version_update(  # noqa: PLR0913
     release: PluginReleaseInfo,
     meta: PluginInstallMeta,
     *,
+    releases_not_modified: bool,
     timeout: float,
     urlopen_fn: Callable[..., Any] | None,
+    opener_factory: Callable[[Callable[[str], bool]], Any] | None,
+    cancel_event: threading.Event | None,
+    etag_cache: ReleaseETagCache | None,
 ) -> bool:
     if meta.release_tag and release.tag_name and meta.release_tag != release.tag_name:
         return True
-    if not meta.sha256 or not release.checksums_url:
+    if not meta.sha256:
+        return False
+    # Fast path: compare GitHub Release API asset.digest against meta.sha256 without HTTP fetch.
+    if release.api_sha256:
+        return not hmac.compare_digest(release.api_sha256, meta.sha256.lower())
+    # Skip fetching SHA256SUMS.txt when /releases returned 304 Not Modified.
+    if releases_not_modified or not release.checksums_url:
         return False
     try:
         cs_bytes = _fetch_bytes(
@@ -472,43 +219,166 @@ def _is_rolling_same_version_update(
             timeout=timeout,
             allowed_hosts=ALLOWED_DOWNLOAD_HOSTS,
             urlopen_fn=urlopen_fn,
+            opener_factory=opener_factory,
+            cancel_event=cancel_event,
+            etag_cache=etag_cache,
+            repo=release.github_repo,
             label=release.checksums_name,
         )
-        cs_map = parse_sha256sums(cs_bytes.decode("utf-8", errors="replace"))
+        cs_map = parse_sha256sums(cs_bytes.decode("utf-8-sig", errors="replace"))
         remote_sha = cs_map.get(release.asset_name, "").lower()
+    except PluginCatalogCancelledError:
+        raise
     except (PluginCatalogError, OSError, urllib.error.URLError, ValueError):
         return False
-    return bool(remote_sha and remote_sha != meta.sha256.lower())
+    return bool(remote_sha and not hmac.compare_digest(remote_sha, meta.sha256.lower()))
+
+
+def _plugin_release_in_range(  # noqa: PLR0913
+    rel: PluginReleaseInfo,
+    *,
+    local_sv: SemVer,
+    latest: PluginReleaseInfo,
+    latest_ts: float,
+    norm_tag: str,
+    cur_ts: float,
+) -> bool:
+    sv = rel.semver
+    rel_ts = _published_sort_key(rel.published_at)
+    if sv > latest.semver or sv < local_sv:
+        return False
+    if sv == latest.semver and latest_ts > 0.0 and rel_ts > latest_ts:
+        return False
+    if sv > local_sv:
+        return True
+    if norm_tag and rel.tag_name == norm_tag:
+        return False
+    if cur_ts > 0.0:
+        return rel_ts > cur_ts
+    return rel.tag_name == latest.tag_name
+
+
+def _collect_plugin_releases_between(
+    releases: Sequence[PluginReleaseInfo],
+    *,
+    local_sv: SemVer,
+    latest: PluginReleaseInfo,
+    installed_tag: str,
+) -> tuple[PluginReleaseInfo, ...]:
+    norm_tag = installed_tag.strip()
+    cur_ts = next(
+        (
+            _published_sort_key(rel.published_at)
+            for rel in releases
+            if norm_tag and rel.tag_name == norm_tag and rel.published_at
+        ),
+        0.0,
+    )
+    latest_ts = _published_sort_key(latest.published_at)
+    between: list[PluginReleaseInfo] = []
+    seen_tags: set[str] = set()
+    for rel in releases:
+        if not _plugin_release_in_range(
+            rel,
+            local_sv=local_sv,
+            latest=latest,
+            latest_ts=latest_ts,
+            norm_tag=norm_tag,
+            cur_ts=cur_ts,
+        ):
+            continue
+        key = rel.tag_name or rel.version
+        if key not in seen_tags:
+            seen_tags.add(key)
+            between.append(rel)
+    return tuple(between)
 
 
 def _check_single_plugin_update(  # noqa: PLR0913
     pid: str,
     installed_version: str,
+    display_name: str,
     entry: CatalogEntry,
     meta: PluginInstallMeta | None,
     *,
     urlopen_fn: Callable[..., Any] | None,
+    opener_factory: Callable[[Callable[[str], bool]], Any] | None,
     timeout: float,
     include_prereleases: bool,
     host_api_version: str,
+    cancel_event: threading.Event | None,
+    etag_cache: ReleaseETagCache | None,
+    skipped_releases: Mapping[str, str] | None,
 ) -> PluginUpdateInfo:
+    installed_tag = meta.release_tag if meta is not None else ""
+    installed_sha = meta.sha256 if meta is not None else ""
+    if not is_api_compatible(entry.api_version, host_api_version):
+        return PluginUpdateInfo(
+            plugin_id=pid,
+            installed_version=installed_version,
+            status="incompatible",
+            github_repo=entry.github_repo,
+            error=(
+                f"Requires newer application (Plugin API {entry.api_version}, "
+                f"host supports {host_api_version})"
+            ),
+            installed_tag=installed_tag,
+            installed_sha256=installed_sha,
+            display_name=display_name,
+        )
     try:
         local_sv = parse_semver(installed_version)
         effective_include_pre = bool(include_prereleases) or bool(local_sv.prerelease)
-        release = resolve_latest_release(
+        releases, not_modified = resolve_plugin_releases(
             entry,
             urlopen_fn=urlopen_fn,
+            opener_factory=opener_factory,
             timeout=timeout,
             include_prereleases=effective_include_pre,
             host_api_version=host_api_version,
+            cancel_event=cancel_event,
+            etag_cache=etag_cache,
+            current_version=installed_version,
+            current_tag=installed_tag,
         )
+        release = releases[0]
         remote_sv = parse_semver(release.version)
         is_update = remote_sv > local_sv
         if not is_update and remote_sv == local_sv and meta is not None:
             is_update = _is_rolling_same_version_update(
-                release, meta, timeout=timeout, urlopen_fn=urlopen_fn
+                release,
+                meta,
+                releases_not_modified=not_modified,
+                timeout=timeout,
+                urlopen_fn=urlopen_fn,
+                opener_factory=opener_factory,
+                cancel_event=cancel_event,
+                etag_cache=etag_cache,
             )
         status: UpdateStatus = "update_available" if is_update else "up_to_date"
+        between: tuple[PluginReleaseInfo, ...] = ()
+        changelog_md = ""
+        skipped = False
+        if is_update:
+            between = _collect_plugin_releases_between(
+                releases,
+                local_sv=local_sv,
+                latest=release,
+                installed_tag=installed_tag,
+            )
+            changelog_md = build_combined_changelog(
+                releases,
+                current_version=installed_version,
+                latest=release,
+                current_tag=installed_tag,
+                dedupe_by_tag=True,
+            )
+            skipped = is_plugin_release_skipped(
+                pid,
+                release.version,
+                release.tag_name,
+                skipped_releases,
+            )
         return PluginUpdateInfo(
             plugin_id=pid,
             installed_version=installed_version,
@@ -516,7 +386,15 @@ def _check_single_plugin_update(  # noqa: PLR0913
             status=status,
             release=release,
             github_repo=entry.github_repo,
+            installed_tag=installed_tag,
+            installed_sha256=installed_sha,
+            releases_between=between,
+            changelog_markdown=changelog_md,
+            skipped=skipped,
+            display_name=display_name,
         )
+    except PluginCatalogCancelledError:
+        raise
     except Exception as exc:  # noqa: BLE001
         return PluginUpdateInfo(
             plugin_id=pid,
@@ -524,6 +402,9 @@ def _check_single_plugin_update(  # noqa: PLR0913
             status="error",
             github_repo=entry.github_repo,
             error=str(exc),
+            installed_tag=installed_tag,
+            installed_sha256=installed_sha,
+            display_name=display_name,
         )
 
 
@@ -532,9 +413,13 @@ def check_plugin_updates(  # noqa: PLR0913
     catalog: Sequence[CatalogEntry],
     *,
     urlopen_fn: Callable[..., Any] | None = None,
+    opener_factory: Callable[[Callable[[str], bool]], Any] | None = None,
     timeout: float = DEFAULT_RELEASE_TIMEOUT,
     include_prereleases: bool = False,
     host_api_version: str = PLUGIN_API_VERSION,
+    cancel_event: threading.Event | None = None,
+    etag_cache: ReleaseETagCache | None = None,
+    skipped_releases: Mapping[str, str] | None = None,
 ) -> list[PluginUpdateInfo]:
     """Check installed external plugins under ``plugins_root`` for GitHub Release updates."""
     root = Path(plugins_root)
@@ -545,6 +430,8 @@ def check_plugin_updates(  # noqa: PLR0913
     seen_ids: set[str] = set()
 
     for item in sorted(root.iterdir(), key=lambda p: p.name.lower()):
+        if cancel_event is not None and cancel_event.is_set():
+            raise PluginCatalogCancelledError("Plugin update check cancelled")
         if item.name.startswith((".", "_")) or item.is_symlink():
             continue
         if not (item.is_dir() or (item.is_file() and item.suffix.lower() == ".zip")):
@@ -566,53 +453,29 @@ def check_plugin_updates(  # noqa: PLR0913
             _check_single_plugin_update(
                 pid,
                 manifest.version,
+                manifest.name or entry.name or pid,
                 entry,
                 meta,
                 urlopen_fn=urlopen_fn,
+                opener_factory=opener_factory,
                 timeout=timeout,
                 include_prereleases=include_prereleases,
                 host_api_version=host_api_version,
+                cancel_event=cancel_event,
+                etag_cache=etag_cache,
+                skipped_releases=skipped_releases,
             )
         )
     return results
 
 
-def _enforce_safety_check(
-    pid: str,
-    safety_check: Callable[[], Sequence[str] | str | bool | None] | None,
-) -> None:
-    if safety_check is None:
-        return
-    outcome = safety_check()
-    if outcome is False:
-        raise PluginCatalogError(
-            f"update for plugin {pid!r} blocked by active session safety check"
-        )
-    if isinstance(outcome, str) and outcome.strip():
-        raise PluginCatalogError(f"update for plugin {pid!r} blocked: {outcome.strip()}")
-    if isinstance(outcome, Sequence) and not isinstance(outcome, (str, bytes)):
-        reasons = [str(r).strip() for r in outcome if str(r).strip()]
-        if reasons:
-            raise PluginCatalogError(f"update for plugin {pid!r} blocked: {'; '.join(reasons)}")
-
-
-def update_installed_plugin(  # noqa: PLR0913
+def resolve_installed_plugin_entry(
     plugin_id: str,
     plugins_root: Path | str,
     catalog: Sequence[CatalogEntry],
-    *,
-    safety_check: Callable[[], Sequence[str] | str | bool | None] | None = None,
-    verify_contract: bool = True,
-    urlopen_fn: Callable[..., Any] | None = None,
-    progress_cb: Callable[[str, int, int], None] | None = None,
-    timeout: float = DEFAULT_DOWNLOAD_TIMEOUT,
-    include_prereleases: bool = False,
-    host_api_version: str = PLUGIN_API_VERSION,
-) -> PluginInstallResult:
-    """Safely upgrade an already-installed external plugin with backup and rollback."""
+) -> tuple[CatalogEntry, bool]:
+    """Resolve catalog entry (with repo provenance pinning) and local prerelease flag."""
     pid = validate_plugin_id(plugin_id)
-    _enforce_safety_check(pid, safety_check)
-
     root = Path(plugins_root).resolve()
     dir_path = root / pid
     zip_path = root / f"{pid}.zip"
@@ -641,16 +504,47 @@ def update_installed_plugin(  # noqa: PLR0913
             local_prerelease = bool(parse_semver(manifest.version).prerelease)
         except ValueError:
             local_prerelease = False
+    return entry, local_prerelease
+
+
+def update_installed_plugin(  # noqa: PLR0913
+    plugin_id: str,
+    plugins_root: Path | str,
+    catalog: Sequence[CatalogEntry],
+    *,
+    release: PluginReleaseInfo | None = None,
+    safety_check: Callable[[], Sequence[str] | str | bool | None] | None = None,
+    verify_contract: bool = False,
+    urlopen_fn: Callable[..., Any] | None = None,
+    opener_factory: Callable[[Callable[[str], bool]], Any] | None = None,
+    progress_cb: Callable[[str, int, int], None] | None = None,
+    timeout: float = DEFAULT_DOWNLOAD_TIMEOUT,
+    include_prereleases: bool = False,
+    host_api_version: str = PLUGIN_API_VERSION,
+    cancel_event: threading.Event | None = None,
+    etag_cache: ReleaseETagCache | None = None,
+    staging_root: Path | None = None,
+) -> PluginInstallResult:
+    """Safely upgrade an already-installed external plugin reusing resolved release metadata."""
+    pid = validate_plugin_id(plugin_id)
+    _enforce_safety_check(pid, safety_check)
+    root = Path(plugins_root).resolve()
+    entry, local_prerelease = resolve_installed_plugin_entry(pid, root, catalog)
 
     return install_from_catalog(
         entry,
         root,
+        release=release,
         verify_contract=verify_contract,
         urlopen_fn=urlopen_fn,
+        opener_factory=opener_factory,
         progress_cb=progress_cb,
         timeout=timeout,
         include_prereleases=bool(include_prereleases) or local_prerelease,
         host_api_version=host_api_version,
+        cancel_event=cancel_event,
+        etag_cache=etag_cache,
+        staging_root=staging_root,
     )
 
 
@@ -669,13 +563,19 @@ __all__ = [
     "MAX_PLUGIN_ARCHIVE_BYTES",
     "MAX_REDIRECTS",
     "CatalogEntry",
+    "PluginApplyTransaction",
+    "PluginCatalogCancelledError",
     "PluginCatalogError",
     "PluginInstallMeta",
     "PluginInstallResult",
+    "PluginPackageSourceKind",
+    "PluginReleaseIdentity",
     "PluginReleaseInfo",
     "PluginUpdateInfo",
+    "ReleaseETagCache",
     "SemVer",
     "UpdateStatus",
+    "VerifiedPluginPackage",
     "_SafeHttpsRedirectHandler",
     "_build_https_opener",
     "_create_ssl_context",
@@ -687,15 +587,29 @@ __all__ = [
     "_safe_asset_name",
     "_validate_github_repo",
     "_validate_https_url",
+    "apply_verified_plugin",
     "check_plugin_updates",
     "compute_file_sha256",
+    "default_catalog_cache_path",
+    "download_and_verify_plugin",
     "fetch_remote_catalog",
     "install_from_catalog",
+    "is_plugin_release_skipped",
     "load_bundled_catalog",
+    "load_cached_catalog",
     "parse_semver",
     "parse_sha256sums",
+    "plugin_skip_key",
+    "plugin_staging_path",
+    "prepare_local_plugin_package",
     "read_install_meta",
+    "recover_interrupted_plugin_swaps",
+    "refresh_remote_catalog_cache",
+    "resolve_expected_sha256",
+    "resolve_installed_plugin_entry",
     "resolve_latest_release",
+    "resolve_plugin_releases",
+    "save_catalog_cache",
     "update_installed_plugin",
     "verify_file_sha256",
     "write_install_meta",

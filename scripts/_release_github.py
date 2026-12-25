@@ -214,7 +214,9 @@ def validate_draft_release_assets(
             f"HEAD ({head_sha}) does not match draft release {draft.tag_name} target commit "
             f"({draft.target_commitish})"
         )
-    allowed = frozenset({windows_asset_name, macos_asset_name, "SHA256SUMS.txt"})
+    allowed = frozenset(
+        {windows_asset_name, macos_asset_name, "plugin-catalog.json", "SHA256SUMS.txt"}
+    )
     by_name = _index_unique_assets(draft, allowed_names=allowed)
     win_asset = by_name.get(windows_asset_name)
     if win_asset is None:
