@@ -172,7 +172,7 @@ class UpdateDialogWidgets:
         self.notes_browser.setReadOnly(True)
         self.notes_browser.setOpenExternalLinks(False)
         self.notes_browser.setOpenLinks(False)
-        self.notes_browser.setMinimumHeight(180)
+        self.notes_browser.setMinimumHeight(120)
         self.notes_browser.hide()
         root.addWidget(self.notes_browser, 1)
 
@@ -185,7 +185,7 @@ class UpdateDialogWidgets:
 
         self.plugin_section = self._build_plugins_section(parent)
         self.plugin_section.hide()
-        root.addWidget(self.plugin_section, 1)
+        root.addWidget(self.plugin_section, 0)
 
         self.progress_bar = QProgressBar(parent)
         self.progress_bar.setRange(0, 100)
@@ -248,8 +248,8 @@ class UpdateDialogWidgets:
         self.plugin_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.plugin_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.plugin_table.verticalHeader().setVisible(False)
-        self.plugin_table.setMinimumHeight(90)
-        self.plugin_table.setMaximumHeight(160)
+        self.plugin_table.setMinimumHeight(88)
+        self.plugin_table.setMaximumHeight(140)
         hdr = self.plugin_table.horizontalHeader()
         hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         for col in (1, 2, 3):
@@ -260,13 +260,13 @@ class UpdateDialogWidgets:
         self.plugin_notes_browser.setReadOnly(True)
         self.plugin_notes_browser.setOpenExternalLinks(False)
         self.plugin_notes_browser.setOpenLinks(False)
-        self.plugin_notes_browser.setMinimumHeight(110)
+        self.plugin_notes_browser.setMinimumHeight(140)
         self.plugin_notes_browser.hide()
         layout.addWidget(self.plugin_notes_browser, 1)
 
         p_btns = QHBoxLayout()
         p_btns.setSpacing(8)
-        self.plugin_release_page_btn = QPushButton("Release Page", section)
+        self.plugin_release_page_btn = QPushButton("Plugin Release Page", section)
         self.plugin_release_page_btn.hide()
         p_btns.addWidget(self.plugin_release_page_btn)
 
