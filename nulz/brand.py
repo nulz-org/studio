@@ -9,4 +9,8 @@ GITHUB_REPO = "nulz-org/studio"
 BUNDLE_IDENTIFIER = "org.nulz.app"
 PLUGIN_ENTRYPOINT_GROUP = "nulz.plugins"
 PLUGIN_DIR_NAME = "plugins"
+PLUGIN_CATALOG_ASSET_NAME = "plugin-catalog.json"
+PLUGIN_CATALOG_REMOTE_URL = (
+    f"https://github.com/{GITHUB_REPO}/releases/latest/download/{PLUGIN_CATALOG_ASSET_NAME}"
+)
 MCP_DASHBOARD_SERVER_NAME = "nulz"

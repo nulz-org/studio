@@ -265,9 +265,10 @@ jobs:
         with:
           name: nulz-macos-arm64
           path: tmp/release
-      - name: Generate release notes and SHA256SUMS.txt
+      - name: Stage plugin catalog and generate release notes and SHA256SUMS.txt
         if: ${{ env.LOCAL_DRAFT != 'true' }}
         run: |
+          cp nulz/plugins/plugin-catalog.json tmp/release/plugin-catalog.json
           uv run --no-project python scripts/release_notes.py \
             --commit "${SOURCE_SHA}" \
             --version "${VERSION}" \
@@ -373,13 +374,14 @@ jobs:
           fi
 
           macos_archive="tmp/release/${SLUG}-v${VERSION}-macos-arm64.zip"
+          plugin_catalog="tmp/release/plugin-catalog.json"
           checksums="tmp/release/SHA256SUMS.txt"
-          if [[ ! -f "${macos_archive}" || ! -f "${checksums}" ]]; then
-            echo "::error::Missing macOS archive or SHA256SUMS.txt for full release publication."
+          if [[ ! -f "${macos_archive}" || ! -f "${plugin_catalog}" || ! -f "${checksums}" ]]; then
+            echo "::error::Missing macOS archive, plugin-catalog.json, or SHA256SUMS.txt for full release publication."
             exit 1
           fi
 
-          assets=("${win_installer}" "${macos_archive}" "${checksums}")
+          assets=("${win_installer}" "${macos_archive}" "${plugin_catalog}" "${checksums}")
           if [[ "${draft}" != "true" ]]; then
             gh release create "${TAG}" --draft --target "${SOURCE_SHA}" \
               --title "${PRODUCT_NAME} ${TAG}" "${prerelease_flag[@]}" \

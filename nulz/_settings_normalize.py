@@ -242,6 +242,7 @@ class Settings:
     auto_check_updates: bool = True
     update_channel: str = DEFAULT_UPDATE_CHANNEL
     skipped_version: str = ""
+    skipped_plugin_releases: dict[str, str] = field(default_factory=dict)
     disabled_plugins: tuple[str, ...] = ()
     enabled_plugins: tuple[str, ...] = ()
     plugin_dirs: tuple[str, ...] = ()

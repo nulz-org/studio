@@ -1,4 +1,4 @@
-"""Plugin catalog data models, manifest loading, install metadata, and GitHub release resolution."""
+"""Plugin catalog data models, local/remote catalog cache, install metadata, and release lookup."""
 
 from __future__ import annotations
 
@@ -6,12 +6,13 @@ import json
 import os
 import re
 import tempfile
-import urllib.error
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from nulz._updater_types import _published_sort_key, versions_equal
 from nulz.plugins.api import (
     PLUGIN_API_VERSION,
     PluginManifest,
@@ -20,22 +21,29 @@ from nulz.plugins.api import (
     validate_plugin_id,
 )
 from nulz.plugins.catalog_net import (
-    ALLOWED_API_HOSTS,
     ALLOWED_DOWNLOAD_HOSTS,
+    ALLOWED_WEB_HOSTS,
     CATALOG_SCHEMA_VERSION,
+    CATALOG_TRANSPORT_ERRORS,
+    CATALOG_USER_AGENT,
     CHECKSUM_FILENAMES,
-    DEFAULT_CATALOG_TIMEOUT,
+    DEFAULT_PLUGIN_RELEASES_PER_PAGE,
     DEFAULT_RELEASE_TIMEOUT,
     INSTALL_META_FILENAME,
-    MAX_API_RESPONSE_BYTES,
+    MAX_PLUGIN_RELEASE_PAGES,
     PluginCatalogError,
+    ReleaseETagCache,
     SemVer,
     UpdateStatus,
-    _fetch_bytes,
     _validate_github_repo,
     _validate_https_url,
+    fetch_paginated_releases_json,
+    parse_api_digest,
     parse_semver,
 )
+
+if TYPE_CHECKING:
+    import threading
 
 _TRAILING_SEMVER_RE = re.compile(
     r"(?:^|[-_/])v?((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
@@ -84,6 +92,31 @@ class CatalogEntry:
             tuple(str(t).strip() for t in self.tags if str(t).strip()),
         )
 
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "plugin_id": self.plugin_id,
+            "name": self.name,
+            "description": self.description,
+            "author": self.author,
+            "github_repo": self.github_repo,
+            "asset_prefix": self.asset_prefix,
+            "asset_suffix": self.asset_suffix,
+            "api_version": self.api_version,
+            "capabilities": list(self.capabilities),
+            "homepage": self.homepage,
+            "tags": list(self.tags),
+        }
+
+
+@dataclass(frozen=True)
+class PluginReleaseIdentity:
+    """Composite identity distinguishing rolling builds sharing a SemVer."""
+
+    plugin_id: str
+    version: str
+    release_tag: str = ""
+    sha256: str = ""
+
 
 @dataclass(frozen=True)
 class PluginInstallMeta:
@@ -100,6 +133,14 @@ class PluginInstallMeta:
     sha256: str = ""
     installed_at: str = ""
     source: str = "catalog"
+
+    def release_identity(self) -> PluginReleaseIdentity:
+        return PluginReleaseIdentity(
+            plugin_id=self.plugin_id,
+            version=self.version,
+            release_tag=self.release_tag,
+            sha256=self.sha256,
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -144,6 +185,39 @@ class PluginInstallMeta:
         )
 
 
+def plugin_skip_key(version: str, release_tag: str = "") -> str:
+    """Build the canonical per-plugin skip identifier including rolling release tags."""
+    ver = str(version or "").strip()
+    tag = str(release_tag or "").strip()
+    if ver and tag:
+        return f"{ver}@{tag}"
+    return tag or ver
+
+
+def is_plugin_release_skipped(
+    plugin_id: str,
+    version: str,
+    release_tag: str = "",
+    skipped_releases: Mapping[str, str] | None = None,
+) -> bool:
+    """Return True when ``(plugin_id, version, release_tag)`` matches the user's skipped token."""
+    if skipped_releases is None or not skipped_releases:
+        return False
+    norm_pid = str(plugin_id or "").strip().lower()
+    raw_token = skipped_releases.get(norm_pid)
+    if not isinstance(raw_token, str):
+        return False
+    token = raw_token.strip()
+    if not token:
+        return False
+    composite = plugin_skip_key(version, release_tag)
+    if composite and token == composite:
+        return True
+    if release_tag and token == release_tag.strip():
+        return True
+    return bool(not release_tag and version and versions_equal(version, token))
+
+
 @dataclass(frozen=True)
 class PluginReleaseInfo:
     """Resolved compatible GitHub Release for a catalog plugin."""
@@ -162,6 +236,32 @@ class PluginReleaseInfo:
     html_url: str = ""
     notes: str = ""
     prerelease: bool = False
+    asset_api_digest: str = ""
+
+    @property
+    def api_sha256(self) -> str:
+        norm = parse_api_digest(self.asset_api_digest)
+        return norm.split(":", 1)[1].lower() if norm else ""
+
+    @property
+    def body(self) -> str:
+        return self.notes
+
+    @property
+    def semver(self) -> SemVer:
+        return parse_semver(self.version)
+
+    @property
+    def skip_key(self) -> str:
+        return plugin_skip_key(self.version, self.tag_name)
+
+    def release_identity(self, *, sha256: str = "") -> PluginReleaseIdentity:
+        return PluginReleaseIdentity(
+            plugin_id=self.plugin_id,
+            version=self.version,
+            release_tag=self.tag_name,
+            sha256=(sha256 or self.api_sha256).lower(),
+        )
 
 
 @dataclass(frozen=True)
@@ -175,6 +275,21 @@ class PluginUpdateInfo:
     release: PluginReleaseInfo | None = None
     github_repo: str = ""
     error: str = ""
+    installed_tag: str = ""
+    installed_sha256: str = ""
+    releases_between: tuple[PluginReleaseInfo, ...] = ()
+    changelog_markdown: str = ""
+    skipped: bool = False
+    display_name: str = ""
+
+    @property
+    def skip_key(self) -> str:
+        tag = self.release.tag_name if self.release is not None else ""
+        return plugin_skip_key(self.latest_version, tag)
+
+    @property
+    def should_notify(self) -> bool:
+        return self.status == "update_available" and not self.skipped and self.release is not None
 
 
 @dataclass(frozen=True)
@@ -236,52 +351,6 @@ def load_bundled_catalog() -> tuple[CatalogEntry, ...]:
     return _parse_catalog_payload(raw)
 
 
-def fetch_remote_catalog(
-    url: str,
-    *,
-    timeout: float = DEFAULT_CATALOG_TIMEOUT,
-    urlopen_fn: Callable[..., Any] | None = None,
-) -> tuple[CatalogEntry, ...]:
-    """Fetch a remote catalog JSON over HTTPS and merge cleanly with the bundled catalog.
-
-    Rejects non-HTTPS or untrusted host URLs with ``PluginCatalogError`` (fail-closed).
-    Falls back cleanly to the bundled catalog when offline or when remote parsing fails.
-    """
-    bundled = load_bundled_catalog()
-    validated = _validate_https_url(
-        url, allowed_hosts=ALLOWED_DOWNLOAD_HOSTS, label="remote catalog URL"
-    )
-    try:
-        payload = _fetch_bytes(
-            validated,
-            max_bytes=MAX_API_RESPONSE_BYTES,
-            timeout=timeout,
-            allowed_hosts=ALLOWED_DOWNLOAD_HOSTS,
-            headers={"Accept": "application/json"},
-            urlopen_fn=urlopen_fn,
-            label="remote catalog",
-        )
-        remote_entries = _parse_catalog_payload(json.loads(payload.decode("utf-8")))
-    except (
-        OSError,
-        urllib.error.URLError,
-        TimeoutError,
-        UnicodeDecodeError,
-        json.JSONDecodeError,
-        ValueError,
-        PluginCatalogError,
-    ):
-        return bundled
-
-    merged: dict[str, CatalogEntry] = {entry.plugin_id: entry for entry in bundled}
-    order = [entry.plugin_id for entry in bundled]
-    for entry in remote_entries:
-        if entry.plugin_id not in merged:
-            order.append(entry.plugin_id)
-        merged[entry.plugin_id] = entry
-    return tuple(merged[pid] for pid in order)
-
-
 def _safe_asset_name(name: str) -> str | None:
     cleaned = str(name or "").strip()
     if (
@@ -332,8 +401,8 @@ def _select_release_assets(
     *,
     prefix: str,
     suffix: str,
-) -> tuple[tuple[str, str, int] | None, tuple[str, str] | None]:
-    matched_plugin_asset: tuple[str, str, int] | None = None
+) -> tuple[tuple[str, str, int, str] | None, tuple[str, str] | None]:
+    matched_plugin_asset: tuple[str, str, int, str] | None = None
     checksum_asset: tuple[str, str] | None = None
     for asset in raw_assets:
         if not isinstance(asset, Mapping):
@@ -366,7 +435,8 @@ def _select_release_assets(
                 if isinstance(raw_size, int) and not isinstance(raw_size, bool) and raw_size >= 0
                 else 0
             )
-            matched_plugin_asset = (name, safe_url, size)
+            api_digest = parse_api_digest(asset.get("digest"))
+            matched_plugin_asset = (name, safe_url, size, api_digest)
     return matched_plugin_asset, checksum_asset
 
 
@@ -404,7 +474,7 @@ def _candidate_from_release(
         try:
             html_url = _validate_https_url(
                 html_url,
-                allowed_hosts=ALLOWED_DOWNLOAD_HOSTS,
+                allowed_hosts=ALLOWED_WEB_HOSTS,
                 label="release html_url",
             )
         except PluginCatalogError:
@@ -425,37 +495,52 @@ def _candidate_from_release(
         html_url=html_url,
         notes=str(rel.get("body") or "").strip(),
         prerelease=is_pre or bool(sv.prerelease),
+        asset_api_digest=matched_plugin_asset[3],
     )
     return sv, info
 
 
-def _is_newer_release(
-    candidate: tuple[SemVer, PluginReleaseInfo],
-    current: tuple[SemVer, PluginReleaseInfo] | None,
-) -> bool:
-    if current is None:
-        return True
-    sv, info = candidate
-    cur_sv, cur_info = current
-    if sv > cur_sv:
-        return True
-    return (
-        sv == cur_sv
-        and bool(info.published_at)
-        and bool(cur_info.published_at)
-        and info.published_at > cur_info.published_at
-    )
+def _parse_plugin_releases(
+    raw_items: Sequence[object],
+    entry: CatalogEntry,
+    repo: str,
+    *,
+    include_prereleases: bool,
+) -> list[PluginReleaseInfo]:
+    candidates: list[tuple[SemVer, float, PluginReleaseInfo]] = []
+    for rel in raw_items:
+        cand = _candidate_from_release(
+            rel,
+            entry,
+            repo,
+            include_prereleases=include_prereleases,
+        )
+        if cand is not None:
+            sv, info = cand
+            candidates.append((sv, _published_sort_key(info.published_at), info))
+    candidates.sort(key=lambda item: (item[0], item[1], item[2].tag_name), reverse=True)
+    return [item[2] for item in candidates]
 
 
-def resolve_latest_release(
+def resolve_plugin_releases(  # noqa: PLR0913
     entry: CatalogEntry,
     *,
     urlopen_fn: Callable[..., Any] | None = None,
+    opener_factory: Callable[[Callable[[str], bool]], Any] | None = None,
     timeout: float = DEFAULT_RELEASE_TIMEOUT,
     include_prereleases: bool = False,
     host_api_version: str = PLUGIN_API_VERSION,
-) -> PluginReleaseInfo:
-    """Query GitHub Releases API for ``entry`` and return the newest compatible release."""
+    cancel_event: threading.Event | None = None,
+    etag_cache: ReleaseETagCache | None = None,
+    current_version: str = "",
+    current_tag: str = "",
+    per_page: int = DEFAULT_PLUGIN_RELEASES_PER_PAGE,
+    max_pages: int = MAX_PLUGIN_RELEASE_PAGES,
+) -> tuple[list[PluginReleaseInfo], bool]:
+    """Query GitHub Releases for ``entry`` with Link pagination and ETag/304 caching.
+
+    Returns ``(compatible_releases_newest_first, all_pages_not_modified)``.
+    """
     if not entry.github_repo:
         raise PluginCatalogError(f"catalog entry {entry.plugin_id!r} does not define a github_repo")
     if not is_api_compatible(entry.api_version, host_api_version):
@@ -464,41 +549,78 @@ def resolve_latest_release(
             f"incompatible with host API {host_api_version}"
         )
     repo = _validate_github_repo(entry.github_repo)
-    api_url = f"https://api.github.com/repos/{repo}/releases?per_page=30"
-    try:
-        raw_bytes = _fetch_bytes(
-            api_url,
-            max_bytes=MAX_API_RESPONSE_BYTES,
-            timeout=timeout,
-            allowed_hosts=ALLOWED_API_HOSTS,
-            headers={
-                "Accept": "application/vnd.github+json",
-                "X-GitHub-Api-Version": "2022-11-28",
-            },
-            urlopen_fn=urlopen_fn,
-            label=f"GitHub Releases API ({repo})",
+    cur_sv: SemVer | None = None
+    if current_version:
+        with suppress(ValueError):
+            cur_sv = parse_semver(current_version)
+    norm_cur_tag = current_tag.strip()
+
+    def _should_stop(raw_items: list[object], page_next: str | None) -> bool:
+        parsed = _parse_plugin_releases(
+            raw_items, entry, repo, include_prereleases=include_prereleases
         )
-        releases_json = json.loads(raw_bytes.decode("utf-8"))
-    except PluginCatalogError:
-        raise
-    except Exception as exc:
-        raise PluginCatalogError(f"failed to query GitHub Releases for {repo}: {exc}") from exc
+        if not parsed:
+            return page_next is None
+        if cur_sv is None:
+            return True
+        if page_next is None:
+            return True
+        covered_tag = bool(norm_cur_tag) and any(r.tag_name == norm_cur_tag for r in parsed)
+        covered_ver = min(r.semver for r in parsed) < cur_sv or (
+            not norm_cur_tag and min(r.semver for r in parsed) <= cur_sv
+        )
+        return covered_tag or covered_ver
 
-    if not isinstance(releases_json, list):
-        raise PluginCatalogError(f"unexpected GitHub Releases payload for {repo}")
-
-    best: tuple[SemVer, PluginReleaseInfo] | None = None
-    for rel in releases_json:
-        cand = _candidate_from_release(rel, entry, repo, include_prereleases=include_prereleases)
-        if cand is not None and _is_newer_release(cand, best):
-            best = cand
-
-    if best is None:
+    raw_items, not_modified = fetch_paginated_releases_json(
+        repo,
+        per_page=per_page,
+        max_pages=max_pages,
+        user_agent=CATALOG_USER_AGENT,
+        timeout=timeout,
+        opener_factory=opener_factory,
+        urlopen_fn=urlopen_fn,
+        cancel_event=cancel_event,
+        etag_cache=etag_cache,
+        stop_predicate=_should_stop,
+        errors=CATALOG_TRANSPORT_ERRORS,
+    )
+    releases = _parse_plugin_releases(
+        raw_items,
+        entry,
+        repo,
+        include_prereleases=include_prereleases,
+    )
+    if not releases:
         pat = f"{entry.asset_prefix}*{entry.asset_suffix}"
         raise PluginCatalogError(
             f"no compatible release with matching asset ({pat}) and SHA256SUMS.txt found in {repo}"
         )
-    return best[1]
+    return releases, not_modified
+
+
+def resolve_latest_release(  # noqa: PLR0913
+    entry: CatalogEntry,
+    *,
+    urlopen_fn: Callable[..., Any] | None = None,
+    opener_factory: Callable[[Callable[[str], bool]], Any] | None = None,
+    timeout: float = DEFAULT_RELEASE_TIMEOUT,
+    include_prereleases: bool = False,
+    host_api_version: str = PLUGIN_API_VERSION,
+    cancel_event: threading.Event | None = None,
+    etag_cache: ReleaseETagCache | None = None,
+) -> PluginReleaseInfo:
+    """Query GitHub Releases API for ``entry`` and return the newest compatible release."""
+    releases, _not_modified = resolve_plugin_releases(
+        entry,
+        urlopen_fn=urlopen_fn,
+        opener_factory=opener_factory,
+        timeout=timeout,
+        include_prereleases=include_prereleases,
+        host_api_version=host_api_version,
+        cancel_event=cancel_event,
+        etag_cache=etag_cache,
+    )
+    return releases[0]
 
 
 def read_install_meta(plugin_dir: Path | str) -> PluginInstallMeta | None:
@@ -530,15 +652,31 @@ def write_install_meta(plugin_dir: Path | str, meta: PluginInstallMeta) -> None:
         raise
 
 
+from nulz.plugins.catalog_remote import (  # noqa: E402
+    default_catalog_cache_path,
+    fetch_remote_catalog,
+    load_cached_catalog,
+    refresh_remote_catalog_cache,
+    save_catalog_cache,
+)
+
 __all__ = [
     "CatalogEntry",
     "PluginInstallMeta",
     "PluginInstallResult",
+    "PluginReleaseIdentity",
     "PluginReleaseInfo",
     "PluginUpdateInfo",
+    "default_catalog_cache_path",
     "fetch_remote_catalog",
+    "is_plugin_release_skipped",
     "load_bundled_catalog",
+    "load_cached_catalog",
+    "plugin_skip_key",
     "read_install_meta",
+    "refresh_remote_catalog_cache",
     "resolve_latest_release",
+    "resolve_plugin_releases",
+    "save_catalog_cache",
     "write_install_meta",
 ]

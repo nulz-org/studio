@@ -36,7 +36,12 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from nulz import GITHUB_REPO, PRODUCT_NAME, PRODUCT_SLUG  # noqa: E402
+from nulz import (  # noqa: E402
+    GITHUB_REPO,
+    PLUGIN_CATALOG_ASSET_NAME,
+    PRODUCT_NAME,
+    PRODUCT_SLUG,
+)
 from nulz import version as nulz_version  # noqa: E402
 from scripts import release_notes, release_version  # noqa: E402
 from scripts._release_github import (  # noqa: E402
@@ -157,6 +162,7 @@ class StagedReleaseFiles:
     checksums_path: Path
     notes_path: Path
     checksums: Mapping[str, str]
+    catalog_path: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -533,7 +539,15 @@ def parse_and_verify_checksums(
 def stage_release_notes_and_checksums(
     ctx: ValidatedReleaseContext, *, assets_dir: Path, notes_path: Path
 ) -> StagedReleaseFiles:
-    """Generate unified release notes and ``SHA256SUMS.txt`` across Windows and macOS artifacts."""
+    """Generate unified release notes and ``SHA256SUMS.txt`` across release artifacts."""
+    bundled_catalog = ctx.repo_root / "nulz" / "plugins" / PLUGIN_CATALOG_ASSET_NAME
+    staged_catalog: Path | None = None
+    expected_files: list[str] = [ctx.windows_asset.name, ctx.macos_asset_name]
+    if bundled_catalog.is_file() and not bundled_catalog.is_symlink():
+        staged_catalog = assets_dir / PLUGIN_CATALOG_ASSET_NAME
+        shutil.copyfile(bundled_catalog, staged_catalog)
+        expected_files.append(PLUGIN_CATALOG_ASSET_NAME)
+
     checksums_path = release_notes.write_release_notes(
         assets_dir, notes_path, revision=ctx.head_sha, version=ctx.version, root=ctx.repo_root
     )
@@ -542,13 +556,14 @@ def stage_release_notes_and_checksums(
     checksums = parse_and_verify_checksums(
         checksums_path,
         assets_dir=assets_dir,
-        expected_files=(ctx.windows_asset.name, ctx.macos_asset_name),
+        expected_files=tuple(expected_files),
     )
     return StagedReleaseFiles(
         macos_path=assets_dir / ctx.macos_asset_name,
         checksums_path=checksums_path,
         notes_path=notes_path,
         checksums=checksums,
+        catalog_path=staged_catalog,
     )
 
 
@@ -603,20 +618,23 @@ def upload_and_publish_release(
         ctx, staged, runner=runner, gh_bin=gh_bin
     )
 
+    upload_paths = [str(staged.macos_path)]
+    if staged.catalog_path is not None:
+        upload_paths.append(str(staged.catalog_path))
+    upload_paths.append(str(staged.checksums_path))
     upload_cmd = [
         gh_bin,
         "release",
         "upload",
         ctx.tag,
-        str(staged.macos_path),
-        str(staged.checksums_path),
+        *upload_paths,
         "--clobber",
         "--repo",
         ctx.repo,
     ]
     run_checked(runner, upload_cmd, cwd=ctx.repo_root)
 
-    expected_assets = {
+    expected_assets: dict[str, tuple[int, str]] = {
         ctx.windows_asset.name: (win_size, win_sha),
         ctx.macos_asset_name: (
             staged.macos_path.stat().st_size,
@@ -627,6 +645,11 @@ def upload_and_publish_release(
             file_sha256(staged.checksums_path),
         ),
     }
+    if staged.catalog_path is not None:
+        expected_assets[PLUGIN_CATALOG_ASSET_NAME] = (
+            staged.catalog_path.stat().st_size,
+            staged.checksums[PLUGIN_CATALOG_ASSET_NAME],
+        )
     post_draft = fetch_draft_release(
         ctx.tag, repo=ctx.repo, repo_root=ctx.repo_root, runner=runner, gh_bin=gh_bin
     )
