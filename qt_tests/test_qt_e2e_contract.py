@@ -5,12 +5,14 @@ from __future__ import annotations
 import os
 import re
 from pathlib import Path
+from typing import TYPE_CHECKING, Any, cast
 from unittest import mock
 
 from PySide6.QtCore import QObject
 from PySide6.QtGui import QColor
-from PySide6.QtWidgets import QColorDialog, QFileDialog, QWidget
+from PySide6.QtWidgets import QColorDialog, QFileDialog, QFrame, QWidget
 
+from nulz.plugins.dbc_can.plugin import DbcCanPlugin
 from nulz.qt_ui.agent.plugin import install_agent_plugin
 from nulz.qt_ui.dialogs.colors_dialog import ColorsDialog
 from nulz.qt_ui.dialogs.dtc_manager_dialog import DtcManagerDialog
@@ -38,6 +40,9 @@ from nulz.qt_ui.shell import DashboardMainWindow
 from nulz.qt_ui.theme import MONO_FONT_FAMILIES
 from nulz.qt_ui.widgets.road_dyno import _mono_font
 from qt_tests._qt_workbench_helpers import ensure_qt_app, make_plan
+
+if TYPE_CHECKING:
+    from nulz.plugins.host_context import UiPluginContext
 
 _DIRECT_DIALOG_RE = re.compile(
     r"\b(?:QFileDialog|QColorDialog)\."
@@ -161,15 +166,74 @@ def test_non_native_dialog_wrappers_respect_env_flag(tmp_path: Path) -> None:
 
 
 def test_no_direct_native_file_or_color_dialog_calls_outside_e2e_module() -> None:
-    qt_ui_root = Path(__file__).resolve().parent.parent / "nulz" / "qt_ui"
+    nulz_root = Path(__file__).resolve().parent.parent / "nulz"
     offenders: list[str] = []
-    for py_file in sorted(qt_ui_root.rglob("*.py")):
-        if py_file.name == "e2e.py":
+    for py_file in sorted(nulz_root.rglob("*.py")):
+        rel_path = py_file.relative_to(nulz_root).as_posix()
+        if rel_path == "qt_ui/e2e.py":
             continue
         text = py_file.read_text(encoding="utf-8")
         if _DIRECT_DIALOG_RE.search(text):
-            offenders.append(str(py_file.relative_to(qt_ui_root)))
+            offenders.append(rel_path)
     assert offenders == []
+
+
+def test_dbc_can_plugin_open_file_uses_e2e_dialog_wrapper(tmp_path: Path) -> None:
+    ensure_qt_app()
+
+    class _FakeWindow(QWidget):
+        def dialog_dir(self, _kind: str) -> str:
+            return str(tmp_path)
+
+    window = _FakeWindow()
+    menus: list[Any] = []
+
+    class _FakeUiContext:
+        def __init__(self, win: QWidget) -> None:
+            self.window = win
+            self.cleanups: list[Any] = []
+
+        def add_cleanup(self, fn: Any) -> None:
+            self.cleanups.append(fn)
+
+        def register_menu(self, contribution: Any) -> None:
+            menus.append(contribution)
+
+    plugin = DbcCanPlugin()
+    plugin.register_ui(cast("UiPluginContext", _FakeUiContext(window)))
+    items = [item for contrib in menus for item in contrib.items if item.item_id == "dbc.load_file"]
+    assert len(items) == 1
+
+    try:
+        with (
+            mock.patch.dict(os.environ, {NON_NATIVE_DIALOGS_ENV: "1"}, clear=False),
+            mock.patch(
+                "nulz.qt_ui.e2e.get_open_file_name",
+                wraps=get_open_file_name,
+            ) as m_wrapper,
+            mock.patch.object(
+                QFileDialog,
+                "getOpenFileName",
+                return_value=("", ""),
+            ) as m_open,
+        ):
+            items[0].handler()
+            assert m_wrapper.call_args == mock.call(
+                window,
+                "Load CAN DBC File",
+                str(tmp_path),
+                "CAN DBC Files (*.dbc);;All files (*)",
+            )
+            assert m_open.call_args == mock.call(
+                window,
+                "Load CAN DBC File",
+                str(tmp_path),
+                "CAN DBC Files (*.dbc);;All files (*)",
+                options=QFileDialog.Option.DontUseNativeDialog,
+            )
+    finally:
+        window.close()
+        window.deleteLater()
 
 
 def test_road_dyno_mono_font_uses_platform_mono_family() -> None:
@@ -180,6 +244,15 @@ def test_road_dyno_mono_font_uses_platform_mono_family() -> None:
 
 
 def test_main_window_and_core_dialogs_expose_e2e_ids(tmp_path: Path) -> None:
+    """Verify shell/dialog ``e2e_id`` coverage and scoped role-ID conventions.
+
+    Multi-instance UI elements intentionally use role-based ``e2e_id`` values
+    that callers scope with container ``within`` locators:
+    - ROM cards expose ``rom2d.*``, ``rom3d.*``, and ``romparams.*`` controls
+      inside a ``card.<spec.id>`` container.
+    - Toasts expose ``toast.item``, ``toast.action``, and ``toast.close`` with
+      the ``toast_key`` dynamic property identifying keyed notifications.
+    """
     app = ensure_qt_app()
     settings_path = tmp_path / "settings.json"
     win = DashboardMainWindow(make_plan(settings_path, demo=True))
@@ -242,21 +315,38 @@ def test_main_window_and_core_dialogs_expose_e2e_ids(tmp_path: Path) -> None:
         missing = sorted(required_shell_ids - ids)
         assert missing == []
 
-        # Default demo workspace contains at least one widget card with header and resize handles.
-        assert any(eid.startswith("card.") and eid.endswith(".header") for eid in ids), (
-            "Expected at least one card.<id>.header e2e_id"
+        # Default demo cards expose card.<spec.id> containers, headers, and resize handles.
+        card_ids = {
+            eid.removesuffix(".header")
+            for eid in ids
+            if eid.startswith("card.") and eid.endswith(".header")
+        }
+        assert card_ids, "Expected at least one card.<spec.id>.header e2e_id"
+        assert card_ids <= ids, (
+            f"Expected card.<spec.id> container e2e_id for {sorted(card_ids - ids)}"
         )
-        assert any(eid.startswith("card.") and eid.endswith(".resize.br") for eid in ids), (
-            "Expected at least one card.<id>.resize.br e2e_id"
+        assert any(f"{cid}.resize.br" in ids for cid in card_ids), (
+            "Expected at least one card.<spec.id>.resize.br e2e_id"
         )
 
-        # Toast item e2e_id is attached dynamically when shown.
-        win.toasts.push("E2E contract check", action_label="Retry", on_action=lambda: None)
+        # Keyed toast frames expose role-based e2e_id values alongside the toast_key property.
+        win.toasts.push(
+            "E2E contract check",
+            action_label="Retry",
+            on_action=lambda: None,
+            toast_key="e2e.sample",
+        )
         app.processEvents()
         toast_ids = _collect_e2e_ids(win.toasts)
         assert "toast.item" in toast_ids
         assert "toast.action" in toast_ids
         assert "toast.close" in toast_ids
+        toast_frames = [
+            frame
+            for frame in win.toasts.findChildren(QFrame)
+            if frame.property(E2E_ID_PROPERTY) == "toast.item"
+        ]
+        assert any(frame.property("toast_key") == "e2e.sample" for frame in toast_frames)
 
         # Spot-check core dialogs construct cleanly with expected root + control e2e_ids.
         catalog = win.controller.catalog

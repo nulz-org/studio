@@ -87,10 +87,12 @@ class DbcCanPlugin:
         self._attach_live_tap(window)
 
         def _open_dbc_file() -> None:
-            from PySide6.QtWidgets import QFileDialog, QMessageBox  # noqa: PLC0415
+            from PySide6.QtWidgets import QMessageBox  # noqa: PLC0415
+
+            from nulz.qt_ui.e2e import get_open_file_name  # noqa: PLC0415
 
             start_dir = window.dialog_dir("defs") if hasattr(window, "dialog_dir") else ""
-            chosen, _ = QFileDialog.getOpenFileName(
+            chosen, _ = get_open_file_name(
                 window,
                 "Load CAN DBC File",
                 start_dir,
