@@ -1,17 +1,22 @@
-"""Remote plugin catalog fetch, local disk cache, and bundled catalog merging."""
+"""Remote plugin catalog fetch, version-gated disk cache, and bundled catalog merging."""
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
 import tempfile
 import urllib.error
 from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from nulz import GITHUB_REPO, PLUGIN_CATALOG_ASSET_NAME, __version__
 from nulz._github_downloads import ensure_private_dir
 from nulz._updater_checksums import default_staging_root
+from nulz._updater_types import DEFAULT_RELEASES_PER_PAGE, _published_sort_key
 from nulz.plugins.catalog_models import (
     CatalogEntry,
     _parse_catalog_payload,
@@ -20,13 +25,20 @@ from nulz.plugins.catalog_models import (
 from nulz.plugins.catalog_net import (
     ALLOWED_DOWNLOAD_HOSTS,
     CATALOG_SCHEMA_VERSION,
+    CATALOG_TRANSPORT_ERRORS,
+    CATALOG_USER_AGENT,
     DEFAULT_CATALOG_TIMEOUT,
     MAX_API_RESPONSE_BYTES,
     PluginCatalogCancelledError,
     PluginCatalogError,
     ReleaseETagCache,
+    SemVer,
     _fetch_bytes,
+    _validate_github_repo,
     _validate_https_url,
+    fetch_paginated_releases_json,
+    parse_api_digest,
+    parse_semver,
 )
 
 if TYPE_CHECKING:
@@ -34,6 +46,24 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
 _CATALOG_CACHE_FILENAME = "plugin-catalog-cache.json"
+_CATALOG_RELEASE_MAX_PAGES = 2
+
+
+@dataclass(frozen=True)
+class _CachedCatalogDocument:
+    entries: tuple[CatalogEntry, ...]
+    source_version: str = ""
+    source_tag: str = ""
+    source_sha256: str = ""
+
+
+@dataclass(frozen=True)
+class _CatalogReleaseCandidate:
+    semver: SemVer
+    tag_name: str
+    download_url: str
+    api_sha256: str
+    published_key: float
 
 
 def _merge_catalog_entries(
@@ -49,43 +79,133 @@ def _merge_catalog_entries(
     return tuple(merged[pid] for pid in order)
 
 
+def _resolve_app_semver(current_app_version: str | None) -> SemVer | None:
+    raw = __version__ if current_app_version is None else current_app_version
+    try:
+        sv = parse_semver(raw)
+    except ValueError:
+        return None
+    if (sv.major, sv.minor, sv.patch) == (0, 0, 0):
+        return None
+    return sv
+
+
+def _is_source_version_fresh(
+    source_version: str,
+    *,
+    current_app_version: str | None = None,
+) -> bool:
+    """Return True when ``source_version`` is allowed to overlay the bundled catalog."""
+    app_sv = _resolve_app_semver(current_app_version)
+    if app_sv is None:
+        return True
+    cleaned = source_version.strip()
+    if not cleaned:
+        return False
+    try:
+        src_sv = parse_semver(cleaned)
+    except ValueError:
+        return False
+    return src_sv >= app_sv
+
+
+def _parse_and_validate_catalog_bytes(
+    payload: bytes,
+    *,
+    expected_sha256: str = "",
+) -> tuple[CatalogEntry, ...]:
+    if expected_sha256:
+        actual = hashlib.sha256(payload).hexdigest().lower()
+        if not hmac.compare_digest(actual, expected_sha256.lower()):
+            raise PluginCatalogError("remote plugin catalog SHA-256 disagrees with release digest")
+    try:
+        raw_obj: object = json.loads(payload.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise PluginCatalogError("remote plugin catalog is not valid UTF-8 JSON") from exc
+    return _parse_catalog_payload(raw_obj)
+
+
+def _read_cached_catalog_document(cache_path: Path | None) -> _CachedCatalogDocument | None:
+    target = default_catalog_cache_path() if cache_path is None else Path(cache_path)
+    if target.is_symlink() or not target.is_file():
+        return None
+    try:
+        if target.stat().st_size > MAX_API_RESPONSE_BYTES:
+            return None
+        raw = json.loads(target.read_text(encoding="utf-8"))
+        cached_entries = _parse_catalog_payload(raw)
+    except (OSError, UnicodeDecodeError, ValueError, PluginCatalogError):
+        return None
+    source_version = (
+        raw.get("source_version", "").strip()
+        if isinstance(raw, dict) and isinstance(raw.get("source_version"), str)
+        else ""
+    )
+    source_tag = (
+        raw.get("source_tag", "").strip()
+        if isinstance(raw, dict) and isinstance(raw.get("source_tag"), str)
+        else ""
+    )
+    source_sha256 = (
+        raw.get("source_sha256", "").strip().lower()
+        if isinstance(raw, dict) and isinstance(raw.get("source_sha256"), str)
+        else ""
+    )
+    return _CachedCatalogDocument(
+        entries=cached_entries,
+        source_version=source_version,
+        source_tag=source_tag,
+        source_sha256=source_sha256,
+    )
+
+
 def default_catalog_cache_path() -> Path:
     """Return the per-user local disk cache path for the remote plugin catalog."""
     return default_staging_root() / _CATALOG_CACHE_FILENAME
 
 
-def load_cached_catalog(cache_path: Path | None = None) -> tuple[CatalogEntry, ...]:
-    """Load bundled catalog merged with any valid local disk cache (strictly local, non-blocking).
+def load_cached_catalog(
+    cache_path: Path | None = None,
+    *,
+    current_app_version: str | None = None,
+) -> tuple[CatalogEntry, ...]:
+    """Load bundled catalog merged with any fresh local disk cache (strictly local, non-blocking).
 
-    Falls back fail-closed to the bundled catalog if the cache is absent, symlinked, or corrupt.
+    Falls back fail-closed to the bundled catalog if the cache is absent, symlinked, corrupt,
+    or older than ``current_app_version`` (preventing stale cache rollback on app upgrades).
     """
     bundled = load_bundled_catalog()
-    target = default_catalog_cache_path() if cache_path is None else Path(cache_path)
-    if target.is_symlink() or not target.is_file():
+    doc = _read_cached_catalog_document(cache_path)
+    if doc is None:
         return bundled
-    try:
-        if target.stat().st_size > MAX_API_RESPONSE_BYTES:
-            return bundled
-        raw = json.loads(target.read_text(encoding="utf-8"))
-        cached_entries = _parse_catalog_payload(raw)
-    except (OSError, UnicodeDecodeError, ValueError, PluginCatalogError):
+    if not _is_source_version_fresh(doc.source_version, current_app_version=current_app_version):
         return bundled
-    return _merge_catalog_entries(bundled, cached_entries)
+    return _merge_catalog_entries(bundled, doc.entries)
 
 
 def save_catalog_cache(
     entries: Sequence[CatalogEntry],
     cache_path: Path | None = None,
+    *,
+    source_version: str = "",
+    source_tag: str = "",
+    source_sha256: str = "",
 ) -> Path:
-    """Atomically persist validated catalog entries to the local disk cache."""
+    """Atomically persist validated catalog entries and source release version to disk."""
     target = default_catalog_cache_path() if cache_path is None else Path(cache_path)
     ensure_private_dir(target.parent, error_cls=PluginCatalogError)
     if target.is_symlink():
         target.unlink(missing_ok=True)
-    document = {
+    document: dict[str, Any] = {
         "schema_version": CATALOG_SCHEMA_VERSION,
         "plugins": [entry.to_dict() for entry in entries],
     }
+    if source_version.strip():
+        document["source_version"] = source_version.strip()
+    if source_tag.strip():
+        document["source_tag"] = source_tag.strip()
+    if source_sha256.strip():
+        document["source_sha256"] = source_sha256.strip().lower()
     payload = json.dumps(document, indent=2) + "\n"
     fd, tmp_name = tempfile.mkstemp(prefix=".catalog_cache_", suffix=".tmp", dir=target.parent)
     tmp_path = Path(tmp_name)
@@ -97,6 +217,83 @@ def save_catalog_cache(
         tmp_path.unlink(missing_ok=True)
         raise
     return target
+
+
+def _find_catalog_asset(assets: object, asset_name: str) -> tuple[str, str] | None:
+    if not isinstance(assets, list):
+        return None
+    for asset in assets:
+        if not isinstance(asset, dict):
+            continue
+        if str(asset.get("name") or "").strip() != asset_name:
+            continue
+        raw_url = asset.get("browser_download_url")
+        if not isinstance(raw_url, str) or not raw_url.strip():
+            continue
+        try:
+            dl_url = _validate_https_url(
+                raw_url,
+                allowed_hosts=ALLOWED_DOWNLOAD_HOSTS,
+                label="remote catalog asset URL",
+            )
+        except PluginCatalogError:
+            continue
+        api_digest = parse_api_digest(asset.get("digest"))
+        api_sha256 = api_digest.split(":", 1)[1].lower() if api_digest else ""
+        return dl_url, api_sha256
+    return None
+
+
+def _extract_catalog_release_candidate(
+    item: object,
+    *,
+    asset_name: str,
+    include_prereleases: bool,
+) -> _CatalogReleaseCandidate | None:
+    if not isinstance(item, dict) or bool(item.get("draft")):
+        return None
+    raw_tag = item.get("tag_name")
+    if not isinstance(raw_tag, str) or not raw_tag.strip():
+        return None
+    tag_name = raw_tag.strip()
+    try:
+        sv = parse_semver(tag_name)
+    except ValueError:
+        return None
+    if not include_prereleases and (bool(item.get("prerelease")) or sv.is_prerelease):
+        return None
+    asset_match = _find_catalog_asset(item.get("assets"), asset_name)
+    if asset_match is None:
+        return None
+    dl_url, api_sha256 = asset_match
+    published_raw = str(item.get("published_at") or item.get("created_at") or "")
+    return _CatalogReleaseCandidate(
+        semver=sv,
+        tag_name=tag_name,
+        download_url=dl_url,
+        api_sha256=api_sha256,
+        published_key=_published_sort_key(published_raw),
+    )
+
+
+def _select_catalog_release(
+    raw_items: Sequence[object],
+    *,
+    asset_name: str,
+    include_prereleases: bool,
+) -> _CatalogReleaseCandidate | None:
+    best: _CatalogReleaseCandidate | None = None
+    for item in raw_items:
+        cand = _extract_catalog_release_candidate(
+            item,
+            asset_name=asset_name,
+            include_prereleases=include_prereleases,
+        )
+        if cand is None:
+            continue
+        if best is None or (cand.semver, cand.published_key) > (best.semver, best.published_key):
+            best = cand
+    return best
 
 
 def fetch_remote_catalog(  # noqa: PLR0913
@@ -128,9 +325,10 @@ def fetch_remote_catalog(  # noqa: PLR0913
             opener_factory=opener_factory,
             cancel_event=cancel_event,
             etag_cache=etag_cache,
+            validate_fn=_parse_and_validate_catalog_bytes,
             label="remote catalog",
         )
-        remote_entries = _parse_catalog_payload(json.loads(payload.decode("utf-8")))
+        remote_entries = _parse_and_validate_catalog_bytes(payload)
     except PluginCatalogCancelledError:
         raise
     except (
@@ -156,12 +354,19 @@ def refresh_remote_catalog_cache(  # noqa: PLR0913
     opener_factory: Callable[[Callable[[str], bool]], Any] | None = None,
     cancel_event: threading.Event | None = None,
     etag_cache: ReleaseETagCache | None = None,
+    current_app_version: str | None = None,
+    source_version: str = "",
 ) -> tuple[CatalogEntry, ...]:
-    """Refresh remote catalog over HTTPS, persist to local disk cache, or fall back locally."""
+    """Refresh catalog from an explicit HTTPS URL, persist version-gated cache, or fall back."""
     bundled = load_bundled_catalog()
     validated = _validate_https_url(
         url, allowed_hosts=ALLOWED_DOWNLOAD_HOSTS, label="remote catalog URL"
     )
+    if source_version.strip() and not _is_source_version_fresh(
+        source_version,
+        current_app_version=current_app_version,
+    ):
+        return load_cached_catalog(cache_path, current_app_version=current_app_version)
     try:
         payload = _fetch_bytes(
             validated,
@@ -173,9 +378,10 @@ def refresh_remote_catalog_cache(  # noqa: PLR0913
             opener_factory=opener_factory,
             cancel_event=cancel_event,
             etag_cache=etag_cache,
+            validate_fn=_parse_and_validate_catalog_bytes,
             label="remote catalog",
         )
-        remote_entries = _parse_catalog_payload(json.loads(payload.decode("utf-8")))
+        remote_entries = _parse_and_validate_catalog_bytes(payload)
     except PluginCatalogCancelledError:
         raise
     except (
@@ -187,11 +393,142 @@ def refresh_remote_catalog_cache(  # noqa: PLR0913
         ValueError,
         PluginCatalogError,
     ):
-        return load_cached_catalog(cache_path)
+        return load_cached_catalog(cache_path, current_app_version=current_app_version)
 
+    app_sv = _resolve_app_semver(current_app_version)
+    stamped_version = source_version.strip() or (app_sv.canonical if app_sv is not None else "")
     merged = _merge_catalog_entries(bundled, remote_entries)
     with suppress(OSError, PluginCatalogError):
-        save_catalog_cache(remote_entries, cache_path=cache_path)
+        save_catalog_cache(
+            remote_entries,
+            cache_path=cache_path,
+            source_version=stamped_version,
+            source_sha256=hashlib.sha256(payload).hexdigest().lower(),
+        )
+    return merged
+
+
+def refresh_catalog_from_github_releases(  # noqa: PLR0913
+    repo: str = GITHUB_REPO,
+    *,
+    asset_name: str = PLUGIN_CATALOG_ASSET_NAME,
+    include_prereleases: bool = False,
+    cache_path: Path | None = None,
+    timeout: float = DEFAULT_CATALOG_TIMEOUT,
+    urlopen_fn: Callable[..., Any] | None = None,
+    opener_factory: Callable[[Callable[[str], bool]], Any] | None = None,
+    cancel_event: threading.Event | None = None,
+    etag_cache: ReleaseETagCache | None = None,
+    current_app_version: str | None = None,
+) -> tuple[CatalogEntry, ...]:
+    """Resolve and refresh ``plugin-catalog.json`` via channel-aware GitHub Releases API.
+
+    Uses ``api.github.com`` with ``If-None-Match`` / HTTP ``304`` (avoiding cross-host
+    redirect ETag stripping) and applies the remote catalog only when the release tag
+    version is ``>= current_app_version``.
+    """
+    validated_repo = _validate_github_repo(repo)
+    bundled = load_bundled_catalog()
+    app_sv = _resolve_app_semver(current_app_version)
+    effective_pre = bool(include_prereleases) or (app_sv is not None and app_sv.is_prerelease)
+
+    try:
+        raw_items, not_modified = fetch_paginated_releases_json(
+            validated_repo,
+            per_page=DEFAULT_RELEASES_PER_PAGE,
+            max_pages=_CATALOG_RELEASE_MAX_PAGES,
+            user_agent=CATALOG_USER_AGENT,
+            timeout=timeout,
+            opener_factory=opener_factory,
+            urlopen_fn=urlopen_fn,
+            cancel_event=cancel_event,
+            etag_cache=etag_cache,
+            stop_predicate=lambda items, _next: (
+                _select_catalog_release(
+                    items,
+                    asset_name=asset_name,
+                    include_prereleases=effective_pre,
+                )
+                is not None
+            ),
+            errors=CATALOG_TRANSPORT_ERRORS,
+        )
+    except PluginCatalogCancelledError:
+        raise
+    except (OSError, urllib.error.URLError, TimeoutError, ValueError, PluginCatalogError):
+        return load_cached_catalog(cache_path, current_app_version=current_app_version)
+
+    candidate = _select_catalog_release(
+        raw_items,
+        asset_name=asset_name,
+        include_prereleases=effective_pre,
+    )
+    if candidate is None or not _is_source_version_fresh(
+        candidate.semver.canonical,
+        current_app_version=current_app_version,
+    ):
+        return load_cached_catalog(cache_path, current_app_version=current_app_version)
+
+    doc = _read_cached_catalog_document(cache_path)
+    digest_matches = (
+        bool(candidate.api_sha256)
+        and doc is not None
+        and (doc.source_sha256 == candidate.api_sha256)
+    )
+    not_modified_hit = not_modified and (not candidate.api_sha256 or digest_matches)
+    if (
+        doc is not None
+        and _is_source_version_fresh(doc.source_version, current_app_version=current_app_version)
+        and doc.source_tag == candidate.tag_name
+        and (not_modified_hit or digest_matches)
+    ):
+        return _merge_catalog_entries(bundled, doc.entries)
+
+    try:
+        payload = _fetch_bytes(
+            candidate.download_url,
+            max_bytes=MAX_API_RESPONSE_BYTES,
+            timeout=timeout,
+            allowed_hosts=ALLOWED_DOWNLOAD_HOSTS,
+            headers={"Accept": "application/json"},
+            urlopen_fn=urlopen_fn,
+            opener_factory=opener_factory,
+            cancel_event=cancel_event,
+            etag_cache=etag_cache,
+            validate_fn=lambda data: _parse_and_validate_catalog_bytes(
+                data,
+                expected_sha256=candidate.api_sha256,
+            ),
+            repo=validated_repo,
+            label=asset_name,
+        )
+        remote_entries = _parse_and_validate_catalog_bytes(
+            payload,
+            expected_sha256=candidate.api_sha256,
+        )
+    except PluginCatalogCancelledError:
+        raise
+    except (
+        OSError,
+        urllib.error.URLError,
+        TimeoutError,
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        ValueError,
+        PluginCatalogError,
+    ):
+        return load_cached_catalog(cache_path, current_app_version=current_app_version)
+
+    actual_sha = hashlib.sha256(payload).hexdigest().lower()
+    merged = _merge_catalog_entries(bundled, remote_entries)
+    with suppress(OSError, PluginCatalogError):
+        save_catalog_cache(
+            remote_entries,
+            cache_path=cache_path,
+            source_version=candidate.semver.canonical,
+            source_tag=candidate.tag_name,
+            source_sha256=actual_sha,
+        )
     return merged
 
 
@@ -199,6 +536,7 @@ __all__ = [
     "default_catalog_cache_path",
     "fetch_remote_catalog",
     "load_cached_catalog",
+    "refresh_catalog_from_github_releases",
     "refresh_remote_catalog_cache",
     "save_catalog_cache",
 ]

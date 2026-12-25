@@ -16,14 +16,15 @@ import pytest
 if TYPE_CHECKING:
     from pathlib import Path
 
-from nulz import PLUGIN_CATALOG_REMOTE_URL, updater
+from nulz import GITHUB_REPO, PLUGIN_CATALOG_ASSET_NAME, PLUGIN_CATALOG_REMOTE_URL, updater
 from nulz import _github_downloads as gh_dl
 from nulz import _github_releases as gh_rel
 from nulz import settings as dash_settings
 from nulz.plugins import catalog as plugin_catalog
 from nulz.plugins import catalog_apply, catalog_models, catalog_net, catalog_remote
-from nulz.plugins.host import PluginHost
+from nulz.plugins.builtins import create_plugin_host
 from nulz.plugins.catalog import recover_interrupted_plugin_swaps
+from nulz.plugins.host import PluginHost
 from nulz.services import DefaultPluginCatalogService
 
 
@@ -881,3 +882,347 @@ def test_update_installed_plugin_rechecks_safety_before_swap(tmp_path: Path) -> 
     assert calls["n"] >= 2
     meta = catalog_models.read_install_meta(plugins_dir / "acme.safe")
     assert meta is not None and meta.version == "1.0.0"
+
+
+def test_create_plugin_host_recovers_orphaned_swaps_on_startup(tmp_path: Path) -> None:
+    plugins_dir = tmp_path / "plugins"
+    src_zip = tmp_path / "acme.boot-1.0.0.zip"
+    src_zip.write_bytes(
+        _make_plugin_zip(plugin_id="acme.boot", name="Acme Boot", version="1.0.0", marker="v1")
+    )
+    pkg = catalog_apply.prepare_local_plugin_package(src_zip)
+    tx = catalog_apply.apply_verified_plugin(pkg, plugins_dir, overwrite=True)
+    tx.commit()
+    orphan = plugins_dir / ".plugin_backup_acme.boot_crash.zip"
+    (plugins_dir / "acme.boot.zip").rename(orphan)
+
+    host = create_plugin_host(include_entry_points=False, plugin_dirs=(plugins_dir,))
+    rec = host.status("acme.boot")
+    assert rec is not None
+    assert rec.state == "loaded"
+    assert (plugins_dir / "acme.boot.zip").is_file()
+    assert not orphan.exists()
+
+
+def test_catalog_cache_version_gating_and_github_releases_refresh(tmp_path: Path) -> None:
+    cache_path = tmp_path / "plugin-catalog-cache.json"
+    bundled = catalog_models.load_bundled_catalog()
+    stale_entry = catalog_models.CatalogEntry(
+        plugin_id="acme.stale",
+        name="Acme Stale",
+        github_repo="acme-org/acme-stale",
+        asset_prefix="acme-stale-",
+    )
+    fresh_entry = catalog_models.CatalogEntry(
+        plugin_id="acme.fresh",
+        name="Acme Fresh",
+        github_repo="acme-org/acme-fresh",
+        asset_prefix="acme-fresh-",
+    )
+
+    # 1. Unversioned legacy disk cache is ignored on a real app version, accepted on dev 0.0.0.
+    catalog_remote.save_catalog_cache((stale_entry,), cache_path=cache_path)
+    assert catalog_remote.load_cached_catalog(cache_path, current_app_version="1.2.0") == bundled
+    assert any(
+        e.plugin_id == "acme.stale"
+        for e in catalog_remote.load_cached_catalog(cache_path, current_app_version="0.0.0")
+    )
+
+    # 2. Older source_version cache does not roll back bundled catalog after app upgrade.
+    catalog_remote.save_catalog_cache(
+        (stale_entry,),
+        cache_path=cache_path,
+        source_version="1.1.0",
+        source_tag="v1.1.0",
+    )
+    assert catalog_remote.load_cached_catalog(cache_path, current_app_version="1.2.0") == bundled
+    assert any(
+        e.plugin_id == "acme.stale"
+        for e in catalog_remote.load_cached_catalog(cache_path, current_app_version="1.1.0")
+    )
+
+    # 3. GitHub Releases API refresh respects channel (stable vs prerelease), verifies digest,
+    #    rejects older remote releases, and uses real api.github.com ETag/304 with 0 downloads.
+    api_url = f"https://api.github.com/repos/{GITHUB_REPO}/releases?per_page=50"
+    pre_dl = f"https://github.com/{GITHUB_REPO}/releases/download/v2.0.0-rc.2/{PLUGIN_CATALOG_ASSET_NAME}"
+    stable_dl = (
+        f"https://github.com/{GITHUB_REPO}/releases/download/v1.5.0/{PLUGIN_CATALOG_ASSET_NAME}"
+    )
+    pre_payload = json.dumps({"schema_version": "1.0", "plugins": [fresh_entry.to_dict()]}).encode(
+        "utf-8"
+    )
+    pre_sha = hashlib.sha256(pre_payload).hexdigest()
+    stable_payload = json.dumps(
+        {"schema_version": "1.0", "plugins": [stale_entry.to_dict()]}
+    ).encode("utf-8")
+    stable_sha = hashlib.sha256(stable_payload).hexdigest()
+
+    releases_body = json.dumps(
+        [
+            {
+                "tag_name": "sdk-v1.0.0",
+                "draft": False,
+                "prerelease": False,
+                "assets": [],
+            },
+            {
+                "tag_name": "v2.0.0-rc.2",
+                "draft": False,
+                "prerelease": True,
+                "published_at": "2026-12-05T00:00:00Z",
+                "assets": [
+                    {
+                        "name": PLUGIN_CATALOG_ASSET_NAME,
+                        "browser_download_url": pre_dl,
+                        "digest": f"sha256:{pre_sha}",
+                    }
+                ],
+            },
+            {
+                "tag_name": "v1.5.0",
+                "draft": False,
+                "prerelease": False,
+                "published_at": "2026-12-01T00:00:00Z",
+                "assets": [
+                    {
+                        "name": PLUGIN_CATALOG_ASSET_NAME,
+                        "browser_download_url": stable_dl,
+                        "digest": f"sha256:{stable_sha}",
+                    }
+                ],
+            },
+        ]
+    ).encode("utf-8")
+
+    requests_seen: list[tuple[str, str | None]] = []
+
+    def _router(req: Any, timeout: float = 0.0) -> Any:
+        del timeout
+        url = str(req.full_url)
+        inm = req.get_header("If-none-match")
+        requests_seen.append((url, inm))
+        if url == api_url:
+            if inm == '"studio-rel-1"':
+                raise urllib.error.HTTPError(url, 304, "Not Modified", Message(), None)
+            return _StubResponse(releases_body, headers={"ETag": '"studio-rel-1"'}, url=url)
+        if url == pre_dl:
+            return _StubResponse(pre_payload, url=url)
+        if url == stable_dl:
+            return _StubResponse(stable_payload, url=url)
+        raise AssertionError(f"unexpected url: {url}")
+
+    etag_cache = gh_rel.ReleaseETagCache()
+    # App on v2.0.0-rc.1 refreshes against prerelease v2.0.0-rc.2 (not older v1.5.0 stable).
+    entries1 = catalog_remote.refresh_catalog_from_github_releases(
+        GITHUB_REPO,
+        include_prereleases=True,
+        cache_path=cache_path,
+        urlopen_fn=_router,
+        etag_cache=etag_cache,
+        current_app_version="2.0.0-rc.1",
+    )
+    assert any(e.plugin_id == "acme.fresh" for e in entries1)
+    assert not any(e.plugin_id == "acme.stale" for e in entries1)
+
+    # Second refresh hits HTTP 304 on api.github.com and performs ZERO asset downloads.
+    requests_seen.clear()
+    entries2 = catalog_remote.refresh_catalog_from_github_releases(
+        GITHUB_REPO,
+        include_prereleases=True,
+        cache_path=cache_path,
+        urlopen_fn=_router,
+        etag_cache=etag_cache,
+        current_app_version="2.0.0-rc.1",
+    )
+    assert any(e.plugin_id == "acme.fresh" for e in entries2)
+    assert requests_seen == [(api_url, '"studio-rel-1"')]
+
+    # App on v3.0.0 ignores older v1.5.0/v2.0.0-rc.2 releases without downloading any asset.
+    requests_seen.clear()
+    entries3 = catalog_remote.refresh_catalog_from_github_releases(
+        GITHUB_REPO,
+        include_prereleases=False,
+        cache_path=cache_path,
+        urlopen_fn=_router,
+        etag_cache=etag_cache,
+        current_app_version="3.0.0",
+    )
+    assert entries3 == bundled
+    assert all(url == api_url for url, _ in requests_seen)
+
+
+def test_rolling_304_cache_miss_recovery_and_checksum_invalidation(tmp_path: Path) -> None:
+    plugins_dir = tmp_path / "plugins"
+    staging_root = tmp_path / "staging"
+    entry = catalog_models.CatalogEntry(
+        plugin_id="acme.miss",
+        name="Acme Miss",
+        github_repo="acme-org/acme-miss",
+        asset_prefix="acme-miss-",
+    )
+    api_url = "https://api.github.com/repos/acme-org/acme-miss/releases?per_page=30"
+
+    z1 = _make_plugin_zip(plugin_id="acme.miss", name="Acme Miss", version="1.0.0", marker="b1")
+    rel1, u1 = _make_release(
+        repo=entry.github_repo,
+        tag="v1.0.0",
+        asset_name="acme-miss-1.0.0.zip",
+        asset_bytes=z1,
+        include_api_digest=False,
+    )
+    u1[api_url] = json.dumps([rel1]).encode()
+    plugin_catalog.install_from_catalog(
+        entry,
+        plugins_dir,
+        urlopen_fn=lambda req, timeout=0.0: _StubResponse(u1[str(req.full_url)]),
+        staging_root=staging_root,
+    )
+
+    z2 = _make_plugin_zip(plugin_id="acme.miss", name="Acme Miss", version="1.0.0", marker="b2")
+    sha2 = hashlib.sha256(z2).hexdigest()
+    rel2, u2 = _make_release(
+        repo=entry.github_repo,
+        tag="v1.0.0",
+        asset_name="acme-miss-1.0.0.zip",
+        asset_bytes=z2,
+        include_api_digest=False,
+    )
+    sums_url = f"https://github.com/{entry.github_repo}/releases/download/v1.0.0/SHA256SUMS.txt"
+    state: dict[str, Any] = {
+        "etag": '"m-b2"',
+        "rel_body": json.dumps([rel2]).encode(),
+        "sums_body": u2[sums_url],
+        "fail_sums": False,
+        "sums_hits": 0,
+    }
+
+    def _router(req: Any, timeout: float = 0.0) -> Any:
+        del timeout
+        url = str(req.full_url)
+        if url == api_url:
+            if req.get_header("If-none-match") == state["etag"]:
+                raise urllib.error.HTTPError(url, 304, "Not Modified", Message(), None)
+            return _StubResponse(state["rel_body"], headers={"ETag": state["etag"]}, url=url)
+        if url == sums_url:
+            state["sums_hits"] += 1
+            if state["fail_sums"]:
+                raise urllib.error.URLError("transient checksum outage")
+            return _StubResponse(state["sums_body"], url=url)
+        raise AssertionError(f"unexpected url {url}")
+
+    cache = gh_rel.ReleaseETagCache()
+    # Warm /releases ETag via resolve_latest_release() WITHOUT populating _checksum_manifests.
+    catalog_models.resolve_latest_release(entry, urlopen_fn=_router, etag_cache=cache)
+    assert cache.get_checksum_manifest(sums_url) is None
+
+    # check_plugin_updates gets HTTP 304 on /releases -> cache miss fetches SHA256SUMS once.
+    infos1 = plugin_catalog.check_plugin_updates(
+        plugins_dir, (entry,), urlopen_fn=_router, etag_cache=cache
+    )
+    assert infos1[0].status == "update_available"
+    assert infos1[0].effective_remote_sha256 == sha2
+    assert state["sums_hits"] == 1
+
+    # Publish rolling build #3 on same tag, but fail SHA256SUMS transiently on HTTP 200.
+    z3 = _make_plugin_zip(plugin_id="acme.miss", name="Acme Miss", version="1.0.0", marker="b3")
+    sha3 = hashlib.sha256(z3).hexdigest()
+    rel3, u3 = _make_release(
+        repo=entry.github_repo,
+        tag="v1.0.0",
+        asset_name="acme-miss-1.0.0.zip",
+        asset_bytes=z3,
+        include_api_digest=False,
+    )
+    state["etag"] = '"m-b3"'
+    state["rel_body"] = json.dumps([rel3]).encode()
+    state["sums_body"] = u3[sums_url]
+    state["fail_sums"] = True
+
+    infos2 = plugin_catalog.check_plugin_updates(
+        plugins_dir, (entry,), urlopen_fn=_router, etag_cache=cache
+    )
+    # Old build #2 checksum manifest must have been invalidated (never stuck on stale sha2).
+    assert cache.get_checksum_manifest(sums_url) is None
+    assert infos2[0].status == "up_to_date"
+
+    # Next check gets HTTP 304 on /releases and retries SHA256SUMS successfully -> detects sha3!
+    state["fail_sums"] = False
+    infos3 = plugin_catalog.check_plugin_updates(
+        plugins_dir, (entry,), urlopen_fn=_router, etag_cache=cache
+    )
+    assert infos3[0].status == "update_available"
+    assert infos3[0].effective_remote_sha256 == sha3
+
+
+def test_fetch_bytes_conditional_rejects_truncated_and_invalid_200_from_etag_cache() -> None:
+    cache = gh_rel.ReleaseETagCache()
+    api_url = "https://api.github.com/repos/acme-org/demo/releases?per_page=30"
+
+    # 1. Truncated HTTP 200 (Content-Length mismatch) raises and is NOT cached under ETag.
+    def _truncated_urlopen(req: Any, timeout: float = 0.0) -> _StubResponse:
+        del req, timeout
+        return _StubResponse(
+            b'[{"tag_name": "v1.0.0"',
+            headers={"ETag": '"trunc-1"', "Content-Length": "512"},
+            url=api_url,
+        )
+
+    with pytest.raises(gh_rel.ReleaseNetworkError, match="Incomplete response"):
+        gh_rel.fetch_bytes_conditional(
+            api_url,
+            max_bytes=4096,
+            timeout=5.0,
+            host_allowed=gh_rel.is_allowed_api_host,
+            headers={"User-Agent": "test"},
+            urlopen_fn=_truncated_urlopen,
+            etag_cache=cache,
+            label="releases",
+        )
+    assert cache.get(api_url) is None
+
+    # 2. Invalid JSON HTTP 200 fails validation before caching under ETag.
+    def _corrupt_json_urlopen(req: Any, timeout: float = 0.0) -> _StubResponse:
+        del req, timeout
+        body = b"{not-a-json-array"
+        return _StubResponse(
+            body,
+            headers={"ETag": '"bad-json"', "Content-Length": str(len(body))},
+            url=api_url,
+        )
+
+    with pytest.raises(gh_rel.ReleaseTransportError, match="parse"):
+        gh_rel.fetch_paginated_releases_json(
+            "acme-org/demo",
+            per_page=30,
+            max_pages=1,
+            user_agent="test",
+            timeout=5.0,
+            urlopen_fn=_corrupt_json_urlopen,
+            etag_cache=cache,
+        )
+    assert cache.get(api_url) is None
+
+    # 3. Invalid SHA256SUMS manifest under valid ETag is not cached in etag_cache.
+    sums_url = "https://github.com/acme-org/demo/releases/download/v1.0.0/SHA256SUMS.txt"
+
+    def _bad_sums_urlopen(req: Any, timeout: float = 0.0) -> _StubResponse:
+        del req, timeout
+        body = b"not a valid checksum line\n"
+        return _StubResponse(
+            body,
+            headers={"ETag": '"bad-sums"', "Content-Length": str(len(body))},
+            url=sums_url,
+        )
+
+    with pytest.raises(catalog_net.PluginCatalogError, match="malformed"):
+        catalog_net._fetch_bytes(
+            sums_url,
+            max_bytes=4096,
+            timeout=5.0,
+            allowed_hosts=catalog_net.ALLOWED_DOWNLOAD_HOSTS,
+            urlopen_fn=_bad_sums_urlopen,
+            etag_cache=cache,
+            validate_fn=lambda data: catalog_net.parse_sha256sums(data.decode("utf-8-sig")),
+            label="SHA256SUMS.txt",
+        )
+    assert cache.get(sums_url) is None

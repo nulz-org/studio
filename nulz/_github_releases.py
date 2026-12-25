@@ -8,7 +8,6 @@ import inspect
 import json
 import re
 import ssl
-import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -17,9 +16,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from nulz import logfile as dashboard_log
+from nulz._github_cache import CachedHttpEntry, ReleaseETagCache
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
+    import threading
+    from collections.abc import Callable, Mapping
     from http.client import HTTPMessage
 
 LOG = dashboard_log.logger()
@@ -76,86 +77,6 @@ class TransportErrors:
 
 
 DEFAULT_TRANSPORT_ERRORS = TransportErrors()
-
-
-@dataclass(frozen=True)
-class CachedHttpEntry:
-    """One cached HTTP response payload paired with its ETag and optional next Link URL."""
-
-    etag: str
-    body: bytes
-    next_link: str | None = None
-
-
-class ReleaseETagCache:
-    """Thread-safe explicit ETag/If-None-Match cache with page-chain invalidation.
-
-    Owned explicitly by a window or caller (never a module-level global) and
-    cleared whenever service overrides change.
-    """
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._entries: dict[str, CachedHttpEntry] = {}
-        self._page_chains: dict[str, tuple[str, ...]] = {}
-        self._checksum_manifests: dict[str, dict[str, str]] = {}
-
-    def get(self, url: str) -> CachedHttpEntry | None:
-        with self._lock:
-            return self._entries.get(url)
-
-    def put(
-        self,
-        url: str,
-        *,
-        etag: str,
-        body: bytes,
-        next_link: str | None = None,
-    ) -> None:
-        cleaned = etag.strip()
-        with self._lock:
-            if cleaned:
-                self._entries[url] = CachedHttpEntry(
-                    etag=cleaned,
-                    body=body,
-                    next_link=next_link,
-                )
-            else:
-                self._entries.pop(url, None)
-
-    def get_checksum_manifest(self, url: str) -> dict[str, str] | None:
-        with self._lock:
-            cached = self._checksum_manifests.get(url)
-            return dict(cached) if cached is not None else None
-
-    def put_checksum_manifest(self, url: str, mapping: Mapping[str, str]) -> None:
-        cleaned = {str(k): str(v) for k, v in mapping.items()}
-        with self._lock:
-            self._checksum_manifests[url] = cleaned
-
-    def record_page_chain(self, first_url: str, following_urls: Sequence[str]) -> None:
-        chain = tuple(dict.fromkeys(u for u in following_urls if u and u != first_url))
-        with self._lock:
-            if chain:
-                self._page_chains[first_url] = chain
-            else:
-                self._page_chains.pop(first_url, None)
-
-    def invalidate_following_pages(self, first_url: str) -> None:
-        with self._lock:
-            prev_chain = self._page_chains.pop(first_url, ())
-            for page_url in prev_chain:
-                self._entries.pop(page_url, None)
-
-    def clear(self) -> None:
-        with self._lock:
-            self._entries.clear()
-            self._page_chains.clear()
-            self._checksum_manifests.clear()
-
-    def __len__(self) -> int:
-        with self._lock:
-            return len(self._entries)
 
 
 def is_allowed_api_host(host: str) -> bool:
@@ -566,6 +487,41 @@ def read_bounded(
     return b"".join(chunks)
 
 
+def _expected_response_length(headers: object) -> int | None:
+    encoding = _header_get(headers, "Content-Encoding").lower()
+    if encoding and encoding != "identity":
+        return None
+    raw = _header_get(headers, "Content-Length")
+    if raw and raw.isdigit():
+        return int(raw)
+    return None
+
+
+def _validate_fetched_bytes(  # noqa: PLR0913
+    raw_bytes: bytes,
+    *,
+    validated_url: str,
+    expected_len: int | None,
+    validate_fn: Callable[[bytes], object] | None,
+    etag_cache: ReleaseETagCache | None,
+    label: str,
+    errors: TransportErrors,
+) -> None:
+    if expected_len is not None and len(raw_bytes) != expected_len:
+        if etag_cache is not None:
+            etag_cache.invalidate(validated_url)
+        raise errors.network(
+            f"Incomplete response for {label}: received {len(raw_bytes)} of {expected_len} bytes"
+        )
+    if validate_fn is not None:
+        try:
+            validate_fn(raw_bytes)
+        except Exception:
+            if etag_cache is not None:
+                etag_cache.invalidate(validated_url)
+            raise
+
+
 def fetch_bytes_conditional(  # noqa: PLR0913
     url: str,
     *,
@@ -577,6 +533,7 @@ def fetch_bytes_conditional(  # noqa: PLR0913
     urlopen_fn: Callable[..., Any] | None = None,
     cancel_event: threading.Event | None = None,
     etag_cache: ReleaseETagCache | None = None,
+    validate_fn: Callable[[bytes], object] | None = None,
     repo: str = "",
     label: str = "URL",
     errors: TransportErrors = DEFAULT_TRANSPORT_ERRORS,
@@ -623,6 +580,8 @@ def fetch_bytes_conditional(  # noqa: PLR0913
     if response is None:
         raise errors.network(f"Empty response received for {label}")
     try:
+        resp_headers = getattr(response, "headers", None)
+        expected_len = _expected_response_length(resp_headers)
         raw_bytes = read_bounded(
             response,
             max_bytes=max_bytes,
@@ -630,10 +589,19 @@ def fetch_bytes_conditional(  # noqa: PLR0913
             errors=errors,
             label=label,
         )
-        next_link = extract_next_link(getattr(response, "headers", None), base_url=validated)
+        next_link = extract_next_link(resp_headers, base_url=validated)
     finally:
         _close_quietly(response)
 
+    _validate_fetched_bytes(
+        raw_bytes,
+        validated_url=validated,
+        expected_len=expected_len,
+        validate_fn=validate_fn,
+        etag_cache=etag_cache,
+        label=label,
+        errors=errors,
+    )
     if etag_cache is not None:
         etag_cache.put(validated, etag=resp_etag, body=raw_bytes, next_link=next_link)
     return raw_bytes, next_link, False
@@ -697,6 +665,7 @@ def fetch_paginated_releases_json(  # noqa: PLR0913
             urlopen_fn=urlopen_fn,
             cancel_event=cancel_event,
             etag_cache=etag_cache,
+            validate_fn=lambda data: _decode_releases_page(data, error_cls=errors.base),
             repo=validated_repo,
             label=f"GitHub Releases API ({validated_repo})",
             errors=errors,

@@ -59,6 +59,7 @@ from nulz.plugins.catalog_models import (
     load_cached_catalog,
     plugin_skip_key,
     read_install_meta,
+    refresh_catalog_from_github_releases,
     refresh_remote_catalog_cache,
     resolve_latest_release,
     resolve_plugin_releases,
@@ -209,10 +210,12 @@ def _resolve_rolling_remote_sha256(  # noqa: PLR0913
     if not release.checksums_url:
         return ""
     if releases_not_modified:
-        if etag_cache is None:
-            return ""
-        cached_map = etag_cache.get_checksum_manifest(release.checksums_url)
-        return cached_map.get(release.asset_name, "").lower() if cached_map is not None else ""
+        if etag_cache is not None:
+            cached_map = etag_cache.get_checksum_manifest(release.checksums_url)
+            if cached_map is not None:
+                return cached_map.get(release.asset_name, "").lower()
+    elif etag_cache is not None:
+        etag_cache.invalidate_checksum_manifest(release.checksums_url)
     try:
         cs_bytes = _fetch_bytes(
             release.checksums_url,
@@ -223,13 +226,14 @@ def _resolve_rolling_remote_sha256(  # noqa: PLR0913
             opener_factory=opener_factory,
             cancel_event=cancel_event,
             etag_cache=etag_cache,
+            validate_fn=lambda data: parse_sha256sums(data.decode("utf-8-sig")),
             repo=release.github_repo,
             label=release.checksums_name,
         )
-        cs_map = parse_sha256sums(cs_bytes.decode("utf-8-sig", errors="replace"))
+        cs_map = parse_sha256sums(cs_bytes.decode("utf-8-sig"))
     except PluginCatalogCancelledError:
         raise
-    except (PluginCatalogError, OSError, urllib.error.URLError, ValueError):
+    except (PluginCatalogError, OSError, urllib.error.URLError, UnicodeDecodeError, ValueError):
         return ""
     if etag_cache is not None:
         etag_cache.put_checksum_manifest(release.checksums_url, cs_map)
@@ -665,6 +669,7 @@ __all__ = [
     "prepare_local_plugin_package",
     "read_install_meta",
     "recover_interrupted_plugin_swaps",
+    "refresh_catalog_from_github_releases",
     "refresh_remote_catalog_cache",
     "resolve_expected_sha256",
     "resolve_installed_plugin_entry",

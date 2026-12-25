@@ -152,6 +152,7 @@ def _fetch_bytes(  # noqa: PLR0913
     opener_factory: Callable[[Callable[[str], bool]], Any] | None = None,
     cancel_event: threading.Event | None = None,
     etag_cache: ReleaseETagCache | None = None,
+    validate_fn: Callable[[bytes], object] | None = None,
     repo: str = "",
     label: str = "URL",
 ) -> bytes:
@@ -168,6 +169,7 @@ def _fetch_bytes(  # noqa: PLR0913
         urlopen_fn=urlopen_fn,
         cancel_event=cancel_event,
         etag_cache=etag_cache,
+        validate_fn=validate_fn,
         repo=repo,
         label=label,
         errors=CATALOG_TRANSPORT_ERRORS,
