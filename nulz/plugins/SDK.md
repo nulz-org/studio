@@ -3,8 +3,9 @@
 This document defines the frozen **Plugin API v1.0** (`PLUGIN_API_VERSION = "1.0"`)
 for extending the `nulz` universal ECU workbench without modifying core modules.
 
-Plugin authors should import all public contracts, specs, and verification helpers
-from the top-level toolkit-free facade **`nulz.sdk`**.
+Plugin authors should install **`nulz-studio-sdk`** (`uv add --dev nulz-studio-sdk`)
+and import all public contracts, specs, and verification helpers from the
+standalone toolkit-free package **`nulz_studio_sdk`**.
 
 ## 1. Compatibility & Versioning
 
@@ -63,7 +64,7 @@ Package safety rules enforced by `PluginHost`, `inspect_plugin_package()`, and `
 Every plugin implements `WorkbenchPlugin`:
 
 ```python
-from nulz.sdk import (
+from nulz_studio_sdk import (
     PLUGIN_API_VERSION,
     PluginContext,
     PluginManifest,
@@ -171,7 +172,7 @@ directory, `.zip`, or Python instance (including opt-in `default_enabled=False`
 plugins) against Plugin API v1.0 with:
 
 ```python
-from nulz.sdk import verify_plugin_contract
+from nulz_studio_sdk import verify_plugin_contract
 
 report = verify_plugin_contract("nulz/plugins/starter_template")
 assert report.passed, report.issues

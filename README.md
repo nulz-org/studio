@@ -106,7 +106,7 @@ See [docs/plugins.md](docs/plugins.md) for the complete user and developer guide
 
 - [Architecture](docs/architecture.md) – Core/UI separation, concurrency model, PluginHost rollback, and fail-closed safety invariants.
 - [Features](docs/features.md) – Reference for telemetry, replay, widgets, virtuals, timers, road dyno, ROM editor, flashing, diagnostics, MCP, and embedded AI agent.
-- [Plugins](docs/plugins.md) – Plugin API v1.0, `nulz.sdk`, manifest schema, extension registries, catalog auto-updates, and publishing external ECU plugins.
+- [Plugins](docs/plugins.md) – Plugin API v1.0, `nulz-studio-sdk` (`nulz_studio_sdk`), manifest schema, extension registries, catalog auto-updates, and publishing external ECU plugins.
 - [Integrations](docs/integrations.md) – Hardware adapters and drivers, diagnostic protocols, external MCP clients, AI CLI discovery, packaging, and SemVer policy.
 
 ## Versioning policy

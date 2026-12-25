@@ -16,7 +16,7 @@ Manage installed, built-in, and catalog plugins via **Tools -> Plugins...** or C
 
 ---
 
-## 2. Plugin API v1.0 Compatibility & `nulz.sdk`
+## 2. Plugin API v1.0 Compatibility & `nulz-studio-sdk`
 
 ### API Compatibility Rules
 
@@ -27,9 +27,15 @@ Manage installed, built-in, and catalog plugins via **Tools -> Plugins...** or C
 - Plugins carry their own independent SemVer `version` unrelated to the `nulz` core version.
 - Incompatible or faulty plugins are isolated by `PluginHost` into `state = "incompatible"` or `state = "failed"` and never crash workbench startup.
 
-### Public SDK Facade (`nulz.sdk`)
+### Standalone SDK Package (`nulz-studio-sdk` / `nulz_studio_sdk`)
 
-External plugins should import public contracts from `nulz.sdk` (re-exported from `nulz.plugins.api`, `nulz.plugins.host`, `nulz.plugins.sdk`, and `nulz.extensions`) rather than reaching into private internal modules.
+External plugins install the standalone MIT-licensed SDK package as a dev/test dependency:
+
+```bash
+uv add --dev nulz-studio-sdk
+```
+
+Import all public contracts, registries, specs, ISO-TP / UDS base classes, MCP tool contracts, workspace specs, ROM protocols, and contract verification helpers from `nulz_studio_sdk` (and declarative telemetry codecs from `nulz_telemetry`). External plugins must never import `nulz` core internals directly; `verify_plugin_contract()` rejects any `nulz.*` core import as a contract error.
 
 Key guarantees of `PluginHost`:
 - **Toolkit-free core registration**: `register_core(ctx)` runs in both headless CLI/test and desktop GUI sessions; plugins must never import `PySide6` at module top level or inside `register_core()`.
@@ -158,11 +164,11 @@ When an ECU or aftermarket controller broadcasts custom binary telemetry over CA
 
 ## 6. Validating a Plugin (`verify_plugin_contract`)
 
-Every plugin can be validated programmatically or in CI against Plugin API v1.0 using `verify_plugin_contract()` from `nulz.sdk` (or `nulz.plugins.sdk`):
+Every plugin can be validated programmatically or in CI against Plugin API v1.0 without installing `nulz studio` using `verify_plugin_contract()` from `nulz_studio_sdk`:
 
 ```python
 from pathlib import Path
-from nulz.plugins.sdk import verify_plugin_contract
+from nulz_studio_sdk import verify_plugin_contract
 
 report = verify_plugin_contract(Path("dist/acme-my-ecu-1.0.0.zip"))
 assert report.passed, [issue.message for issue in report.errors]
@@ -170,10 +176,11 @@ assert report.passed, [issue.message for issue in report.errors]
 
 `verify_plugin_contract()` verifies:
 1. Package security rules (`plugin.toml`, no symlinks, no path traversal, bounded size).
-2. Manifest validity and API compatibility against `PLUGIN_API_VERSION`.
-3. Clean isolated `register_core()` load in a sandboxed `PluginHost`.
-4. Declared capabilities match actual registered providers.
-5. Clean atomic unload and rollback leaving zero leaked registry entries or `sys.modules` leftovers.
+2. Import boundaries: zero forbidden `nulz.*` core imports across all `.py` files, and zero top-level or core-load Qt (`PySide6`, `PySide6QtAds`, `shiboken6`, `nulz.qt_ui`) imports.
+3. Manifest validity and API compatibility against `PLUGIN_API_VERSION`.
+4. Clean isolated `register_core()` load in a sandboxed `PluginHost`.
+5. Declared capabilities match actual registered providers.
+6. Clean atomic unload and rollback leaving zero leaked registry entries or `sys.modules` leftovers.
 
 A minimal working starter plugin is included in `nulz/plugins/starter_template/`.
 

@@ -1,0 +1,137 @@
+name: Release SDK
+
+on:
+  push:
+    tags:
+      - "sdk-v*"
+  workflow_dispatch:
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: release-sdk-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Validate and build nulz-studio-sdk
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.3.2
+        with:
+          version: "0.12.19"
+          python-version: "3.11"
+          enable-cache: true
+      - name: Validate SDK version, tag parity, and master ancestry
+        id: meta
+        run: |
+          pkg_ver=$(uv run --no-project python -c 'import tomllib, pathlib; print(tomllib.loads(pathlib.Path("packages/nulz-studio-sdk/pyproject.toml").read_text(encoding="utf-8"))["project"]["version"])')
+          echo "version=${pkg_ver}" >> "${GITHUB_OUTPUT}"
+          if [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
+            tag_ver="${GITHUB_REF_NAME#sdk-v}"
+            if [[ "${tag_ver}" != "${pkg_ver}" ]]; then
+              echo "::error::Tag ${GITHUB_REF_NAME} does not match packages/nulz-studio-sdk/pyproject.toml version ${pkg_ver}"
+              exit 1
+            fi
+            if ! git merge-base --is-ancestor "${GITHUB_SHA}" origin/master; then
+              echo "::error::Tag ${GITHUB_REF_NAME} (${GITHUB_SHA}) is not an ancestor of origin/master"
+              exit 1
+            fi
+          fi
+      - name: Sync locked workspace and run repository checks
+        run: |
+          uv sync --frozen
+          make check
+      - name: Build nulz-studio-sdk wheel and sdist
+        run: |
+          rm -rf dist-sdk
+          uv build --package nulz-studio-sdk --out-dir dist-sdk
+          (cd dist-sdk && sha256sum ./*.whl ./*.tar.gz > SHA256SUMS.txt)
+          (cd dist-sdk && sha256sum -c SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v7
+        with:
+          name: nulz-studio-sdk-dist
+          path: dist-sdk
+          if-no-files-found: error
+          overwrite: true
+
+  test-wheel:
+    name: Test isolated wheel (Python ${{ matrix.python-version }})
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.3.2
+        with:
+          version: "0.12.19"
+          python-version: ${{ matrix.python-version }}
+          enable-cache: true
+      - uses: actions/download-artifact@v8
+        with:
+          name: nulz-studio-sdk-dist
+          path: dist-sdk
+      - name: Verify checksums and test standalone SDK wheel and sdist
+        env:
+          EXPECTED_VERSION: ${{ needs.build.outputs.version }}
+          PY_VER: ${{ matrix.python-version }}
+        run: |
+          (cd dist-sdk && sha256sum -c SHA256SUMS.txt)
+          whl=(dist-sdk/*.whl)
+          sdist=(dist-sdk/*.tar.gz)
+          tmp_tests=$(mktemp -d)
+          trap 'rm -rf "${tmp_tests}"' EXIT
+          cp -R packages/nulz-studio-sdk/tests "${tmp_tests}/tests"
+          smoke_code="import sys, nulz_studio_sdk as sdk; assert 'nulz' not in sys.modules; assert sdk.__version__ == '${EXPECTED_VERSION}', f'{sdk.__version__} != ${EXPECTED_VERSION}'; assert sdk.PLUGIN_API_VERSION == '1.0'"
+          (cd "${tmp_tests}" && uv run --isolated --no-project --python "${PY_VER}" --with "${GITHUB_WORKSPACE}/${whl[0]}" python -c "${smoke_code}")
+          (cd "${tmp_tests}" && uv run --isolated --no-project --python "${PY_VER}" --with "${GITHUB_WORKSPACE}/${whl[0]}" --with "pytest>=8.3,<9" pytest -q tests)
+          if [[ "${PY_VER}" == "3.11" ]]; then
+            (cd "${tmp_tests}" && uv run --isolated --no-project --python "${PY_VER}" --with "${GITHUB_WORKSPACE}/${sdist[0]}" python -c "${smoke_code}")
+          fi
+
+  publish-pypi:
+    name: Publish nulz-studio-sdk to PyPI
+    needs: [build, test-wheel]
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/sdk-v') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment:
+      name: pypi
+      url: https://pypi.org/p/nulz-studio-sdk
+    permissions:
+      id-token: write
+    steps:
+      - uses: astral-sh/setup-uv@v10.3.2
+        with:
+          version: "0.12.19"
+          python-version: "3.11"
+          enable-cache: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: nulz-studio-sdk-dist
+          path: dist-sdk
+      - name: Verify checksums and publish via OIDC Trusted Publishing
+        run: |
+          (cd dist-sdk && sha256sum -c SHA256SUMS.txt)
+          uv publish --trusted-publishing always --check-url https://pypi.org/simple/ dist-sdk/*.whl dist-sdk/*.tar.gz
