@@ -11,13 +11,22 @@ from PySide6.QtWidgets import QToolBar, QToolButton, QWidget
 from nulz import logfile as dashboard_log
 from nulz import settings as dashboard_settings
 from nulz.extensions import MenuContribution
+from nulz.plugins.catalog import (
+    PluginInstallResult,
+    VerifiedPluginPackage,
+    apply_verified_plugin,
+)
 from nulz.qt_ui.theme import scaled_px
 from nulz.qt_ui.ui_ids import set_ui_id
+from nulz.updater import check_plugin_install_safety
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from PySide6.QtGui import QAction
 
     from nulz.controller import ViewSnapshot
+    from nulz.plugins.catalog import CatalogEntry
     from nulz.qt_ui.shell import DashboardMainWindow
     from nulz.qt_ui.theme import ThemeTokens
 
@@ -447,15 +456,126 @@ class _ShellPluginsMixin:
         self.controller.store_settings(**changes)
 
     def _plugin_update_safety_check(self: DashboardMainWindow) -> list[str]:
-        safety = self.install_safety_state()
-        reasons: list[str] = []
-        if safety.flashing:
-            reasons.append("ECU flashing is in progress")
-        if safety.recording:
-            reasons.append("telemetry recording is active")
-        if safety.live_connected:
-            reasons.append("live CAN/diagnostic connection is active")
-        return reasons
+        return list(check_plugin_install_safety(self.install_safety_state()))
+
+    def _compute_apply_toggle_plan(
+        self: DashboardMainWindow,
+        pid: str,
+        *,
+        enable_on_fresh: bool,
+        allow_existing_disabled: bool,
+    ) -> tuple[bool, bool, tuple[str, ...], tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+        prev_rec = self.plugin_host.status(pid)
+        was_installed = prev_rec is not None
+        was_loaded = self.plugin_host.get_plugin(pid) is not None
+        prev_disabled = tuple(self.controller.settings.disabled_plugins)
+        prev_enabled = tuple(str(x) for x in self.controller.settings.enabled_plugins)
+        cli_disabled = {
+            str(x).strip().lower()
+            for x in getattr(self.plan, "disabled_plugins", ())
+            if str(x).strip()
+        }
+        if pid in cli_disabled:
+            should_be_active = False
+        elif was_installed and not enable_on_fresh and allow_existing_disabled:
+            should_be_active = was_loaded or (
+                prev_rec is not None
+                and prev_rec.state != "disabled"
+                and pid not in {x.strip().lower() for x in prev_disabled}
+            )
+        else:
+            should_be_active = True
+
+        if should_be_active and enable_on_fresh:
+            next_disabled = tuple(x for x in prev_disabled if x.strip().lower() != pid)
+            next_enabled = tuple(dict.fromkeys((*prev_enabled, pid)))
+        else:
+            next_disabled = prev_disabled
+            next_enabled = prev_enabled
+        return (
+            was_loaded,
+            should_be_active,
+            prev_disabled,
+            prev_enabled,
+            next_disabled,
+            next_enabled,
+        )
+
+    def _execute_live_plugin_swap(
+        self: DashboardMainWindow,
+        verified: VerifiedPluginPackage,
+        pid: str,
+        *,
+        overwrite: bool,
+        plan: tuple[bool, bool, tuple[str, ...], tuple[str, ...], tuple[str, ...], tuple[str, ...]],
+    ) -> tuple[bool, PluginInstallResult | None, str]:
+        was_loaded, should_be_active, prev_disabled, prev_enabled, next_disabled, next_enabled = (
+            plan
+        )
+        if was_loaded:
+            self.plugin_host.unload_plugin(pid)
+        try:
+            tx = apply_verified_plugin(verified, self._plugins_dir, overwrite=overwrite)
+        except Exception as exc:  # noqa: BLE001
+            if was_loaded:
+                self._reload_plugins_live(prev_disabled, prev_enabled)
+            return False, None, str(exc)
+
+        if not should_be_active:
+            result = tx.commit()
+            self._reload_plugins_live(prev_disabled, prev_enabled)
+            self._mark_plugin_updated_in_cache(result)
+            return True, result, ""
+
+        self._reload_plugins_live(next_disabled, next_enabled)
+        rec = self.plugin_host.status(pid)
+        if rec is not None and rec.state == "loaded" and not rec.ui_error:
+            result = tx.commit()
+            if next_disabled != prev_disabled or next_enabled != prev_enabled:
+                self._store_plugin_toggle_state(next_disabled, next_enabled)
+            self._mark_plugin_updated_in_cache(result)
+            return True, result, ""
+
+        err_detail = (
+            (rec.ui_error or rec.error or f"state={rec.state}")
+            if rec is not None
+            else "plugin failed to load after installation"
+        )
+        self.plugin_host.unload_plugin(pid)
+        self.plugin_host.forget_plugin(pid)
+        tx.rollback()
+        self._reload_plugins_live(prev_disabled, prev_enabled)
+        return False, None, err_detail
+
+    def apply_verified_plugin_live(
+        self: DashboardMainWindow,
+        verified: VerifiedPluginPackage,
+        *,
+        overwrite: bool = True,
+        enable_on_fresh: bool = True,
+        allow_existing_disabled: bool = True,
+    ) -> tuple[bool, PluginInstallResult | None, str]:
+        """Phase B (GUI thread): gate safety, swap verified package, reload, commit or rollback."""
+        if self._plugin_apply_in_flight:
+            return False, None, "Another plugin apply operation is already in progress."
+        blockers = self._plugin_update_safety_check()
+        if blockers:
+            return False, None, "; ".join(blockers)
+
+        pid = verified.plugin_id.strip().lower()
+        if pid == "core.workbench" or self.plugin_host.is_builtin_plugin(pid):
+            return False, None, f"plugin ID {pid!r} is reserved by a built-in plugin"
+
+        plan = self._compute_apply_toggle_plan(
+            pid,
+            enable_on_fresh=enable_on_fresh,
+            allow_existing_disabled=allow_existing_disabled,
+        )
+        self._plugin_apply_in_flight = True
+        try:
+            return self._execute_live_plugin_swap(verified, pid, overwrite=overwrite, plan=plan)
+        finally:
+            self._plugin_apply_in_flight = False
 
     def _reload_plugins_live(
         self: DashboardMainWindow,
@@ -509,3 +629,63 @@ class _ShellPluginsMixin:
         if callable(on_reloaded):
             on_reloaded()
         self._sync_workspace_ui()
+
+    def open_plugins_dialog(
+        self: DashboardMainWindow,
+        *,
+        catalog_entries: Sequence[CatalogEntry] | None = None,
+        urlopen_fn: Callable[..., Any] | None = None,
+    ) -> None:
+        if self._flashing_active:
+            return
+        from nulz.qt_ui.dialogs.plugins_dialog import PluginManagerDialog  # noqa: PLC0415
+
+        if catalog_entries is None:
+            try:
+                eff_catalog: Sequence[CatalogEntry] = self.services.plugin_catalog.load_entries()
+            except Exception:  # noqa: BLE001
+                eff_catalog = ()
+        else:
+            eff_catalog = catalog_entries
+        eff_urlopen = self.services.plugin_catalog.urlopen_fn if urlopen_fn is None else urlopen_fn
+        can_refresh_remote = catalog_entries is None and callable(
+            getattr(self.services.plugin_catalog, "refresh_remote_entries", None)
+        )
+
+        dlg = PluginManagerDialog(
+            self.plugin_host,
+            plugins_dir=self._plugins_dir,
+            plugin_dirs=self._plugin_dirs,
+            disabled_plugins=self.controller.settings.disabled_plugins,
+            enabled_plugins=getattr(
+                self.controller.settings, "enabled_plugins", self._enabled_plugins_cache
+            ),
+            cli_disabled_plugins=getattr(self.plan, "disabled_plugins", ()),
+            on_disabled_changed=self._store_plugin_toggle_state,
+            on_toggle_state_changed=self._store_plugin_toggle_state,
+            on_reload_plugins=self._reload_plugins_live,
+            on_apply_verified_plugin=self.apply_verified_plugin_live,
+            on_open_software_updates=lambda: self.open_update_dialog(auto_check=None),
+            on_update_info_changed=self._sync_plugin_updates_from_dialog,
+            on_refresh_catalog=(
+                self._refresh_catalog_entries_worker if can_refresh_remote else None
+            ),
+            initial_update_info=self._available_plugin_updates,
+            etag_cache=self._release_etag_cache,
+            safety_check=self._plugin_update_safety_check,
+            catalog_entries=eff_catalog,
+            urlopen_fn=eff_urlopen,
+            include_prereleases=(
+                getattr(self.controller.settings, "update_channel", "stable") == "prerelease"
+            ),
+            get_dir=self.dialog_dir,
+            remember_dir=self.remember_dialog_dir,
+            dialogs=self.services.dialogs,
+            parent=self,
+        )
+        self._active_plugins_dialog = dlg
+        try:
+            dlg.exec()
+        finally:
+            self._active_plugins_dialog = None
+            dlg.deleteLater()

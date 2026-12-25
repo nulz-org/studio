@@ -39,6 +39,26 @@ def _available_update_version(window: DashboardMainWindow) -> str:
     return ""
 
 
+def _available_plugin_update_count(window: DashboardMainWindow) -> int:
+    updates = getattr(window, "available_plugin_updates", None)
+    if not isinstance(updates, dict):
+        return 0
+    return sum(1 for info in updates.values() if getattr(info, "should_notify", False))
+
+
+def _updates_menu_label(avail_ver: str, plugin_update_count: int) -> str:
+    if avail_ver and plugin_update_count > 0:
+        noun = "plugin" if plugin_update_count == 1 else "plugins"
+        return f"Updates Available (v{avail_ver} + {plugin_update_count} {noun})..."
+    if avail_ver:
+        return f"Update Available (v{avail_ver})..."
+    if plugin_update_count == 1:
+        return "Plugin Update Available..."
+    if plugin_update_count > 1:
+        return f"Plugin Updates Available ({plugin_update_count})..."
+    return "Check for Updates..."
+
+
 def _set_action_enabled(actions: dict[str, QAction], key: str, *, val: bool) -> None:
     act = actions.get(key)
     if act is not None and act.isEnabled() != val:
@@ -86,6 +106,7 @@ def _apply_menu_action_states(  # noqa: PLR0913
     has_last: bool,
     ch_vis: bool,
     avail_ver: str,
+    plugin_update_count: int,
     flashing: bool,
 ) -> None:
     actions = window.menu_actions
@@ -178,7 +199,7 @@ def _apply_menu_action_states(  # noqa: PLR0913
     _set_action_text(
         actions,
         "app.check_updates",
-        f"Update Available (v{avail_ver})..." if avail_ver else "Check for Updates...",
+        _updates_menu_label(avail_ver, plugin_update_count),
     )
 
     for listener in window.menu_state_listeners:
@@ -206,6 +227,7 @@ def sync_menu_states(window: DashboardMainWindow, *, force: bool = False) -> Non
         window.dock_host.is_dock_visible("rom_tree"),
     )
     avail_ver = _available_update_version(window)
+    plugin_update_count = _available_plugin_update_count(window)
     flashing = window.flashing_active
     demo_sources = (
         window.controller.available_demo_sources()
@@ -235,6 +257,7 @@ def sync_menu_states(window: DashboardMainWindow, *, force: bool = False) -> Non
         bool(window.controller.settings.dock_hover_open),
         rom_sig,
         avail_ver,
+        plugin_update_count,
         flashing,
     )
     if not force and window.last_menu_sync_sig == sig:
@@ -250,6 +273,7 @@ def sync_menu_states(window: DashboardMainWindow, *, force: bool = False) -> Non
         has_last=has_last,
         ch_vis=ch_vis,
         avail_ver=avail_ver,
+        plugin_update_count=plugin_update_count,
         flashing=flashing,
     )
 

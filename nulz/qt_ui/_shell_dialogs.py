@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import uuid
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from nulz import PRODUCT_NAME, PRODUCT_SLUG
 from nulz import logfile as dashboard_log
@@ -30,11 +30,10 @@ from nulz.qt_ui.dialogs._settings_dialog_apply import (
 from nulz.workspace import SessionPreset, TabSpec, WidgetSpec, Workspace, find_free_rect
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Mapping
 
     from PySide6.QtWidgets import QWidget
 
-    from nulz.plugins.catalog import CatalogEntry
     from nulz.qt_ui.dialogs._settings_dialog_apply import (
         ConnectionSettingsValues,
         GeneralSettingsValues,
@@ -480,53 +479,6 @@ class _ShellDialogsMixin:
             parent=self,
         )
         dlg.exec()
-
-    def open_plugins_dialog(
-        self: DashboardMainWindow,
-        *,
-        catalog_entries: Sequence[CatalogEntry] | None = None,
-        urlopen_fn: Callable[..., Any] | None = None,
-    ) -> None:
-        if self._flashing_active:
-            return
-        from nulz.qt_ui.dialogs.plugins_dialog import PluginManagerDialog  # noqa: PLC0415
-
-        if catalog_entries is None:
-            try:
-                eff_catalog: Sequence[CatalogEntry] = self.services.plugin_catalog.load_entries()
-            except Exception:  # noqa: BLE001
-                eff_catalog = ()
-        else:
-            eff_catalog = catalog_entries
-        eff_urlopen = self.services.plugin_catalog.urlopen_fn if urlopen_fn is None else urlopen_fn
-
-        dlg = PluginManagerDialog(
-            self.plugin_host,
-            plugins_dir=self._plugins_dir,
-            plugin_dirs=self._plugin_dirs,
-            disabled_plugins=self.controller.settings.disabled_plugins,
-            enabled_plugins=getattr(
-                self.controller.settings, "enabled_plugins", self._enabled_plugins_cache
-            ),
-            cli_disabled_plugins=getattr(self.plan, "disabled_plugins", ()),
-            on_disabled_changed=self._store_plugin_toggle_state,
-            on_toggle_state_changed=self._store_plugin_toggle_state,
-            on_reload_plugins=self._reload_plugins_live,
-            safety_check=self._plugin_update_safety_check,
-            catalog_entries=eff_catalog,
-            urlopen_fn=eff_urlopen,
-            include_prereleases=(
-                getattr(self.controller.settings, "update_channel", "stable") == "prerelease"
-            ),
-            get_dir=self.dialog_dir,
-            remember_dir=self.remember_dialog_dir,
-            dialogs=self.services.dialogs,
-            parent=self,
-        )
-        try:
-            dlg.exec()
-        finally:
-            dlg.deleteLater()
 
     def open_events_dialog(self: DashboardMainWindow) -> None:
         dlg = EventsDialog(
