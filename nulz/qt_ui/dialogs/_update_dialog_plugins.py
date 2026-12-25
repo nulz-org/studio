@@ -1,4 +1,4 @@
-"""Installed plugin updates table, changelogs, skip handling, and apply for UpdateDialog."""
+"""Unified updates table, selection details, skip handling, and plugin queue for UpdateDialog."""
 
 from __future__ import annotations
 
@@ -6,10 +6,11 @@ import dataclasses
 import threading
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import Qt, QUrl
+from PySide6.QtCore import QSignalBlocker, Qt, QUrl
 from PySide6.QtGui import QDesktopServices
-from PySide6.QtWidgets import QTableWidgetItem, QVBoxLayout
+from PySide6.QtWidgets import QTableWidgetItem
 
+from nulz import PRODUCT_NAME
 from nulz.plugins.catalog import (
     PluginCatalogCancelledError,
     PluginInstallResult,
@@ -21,7 +22,9 @@ from nulz.plugins.catalog import (
 )
 from nulz.qt_ui.dialogs._update_dialog_ui import _format_bytes, _safe_emit
 from nulz.updater import (
+    ReleaseInfo,
     UpdateError,
+    check_install_safety,
     check_plugin_install_safety,
     extract_changelog_markdown,
     is_allowed_web_host,
@@ -32,6 +35,13 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from nulz.qt_ui.dialogs.update_dialog import UpdateDialog
+
+APP_ROW_KEY: tuple[str, str] = ("app", "__app__")
+
+_STATIC_STATUS_LABELS: dict[str, str] = {
+    "up_to_date": "Up to date",
+    "incompatible": "Incompatible API",
+}
 
 
 def format_plugin_available_label(info: PluginUpdateInfo) -> str:
@@ -48,12 +58,6 @@ def format_plugin_available_label(info: PluginUpdateInfo) -> str:
     return "--"
 
 
-_STATIC_STATUS_LABELS: dict[str, str] = {
-    "up_to_date": "Up to date",
-    "incompatible": "Incompatible API",
-}
-
-
 def format_plugin_status_label(info: PluginUpdateInfo, *, has_verified: bool) -> str:
     if info.status != "update_available":
         return _STATIC_STATUS_LABELS.get(info.status, "Error")
@@ -66,47 +70,103 @@ def format_plugin_status_label(info: PluginUpdateInfo, *, has_verified: bool) ->
     return "Update available"
 
 
-def selected_plugin_info(dlg: UpdateDialog) -> PluginUpdateInfo | None:
-    row = dlg.plugin_table.currentRow()
-    if 0 <= row < len(dlg._plugin_rows):  # noqa: SLF001
-        return dlg._plugin_rows[row]  # noqa: SLF001
-    return None
+def _format_app_row(dlg: UpdateDialog) -> tuple[str, str, str, str, str]:
+    installed = f"v{dlg._client.current_version}"  # noqa: SLF001
+    res = dlg._result  # noqa: SLF001
+    latest = res.latest if res is not None else None
+    avail = f"v{latest.version}" if latest is not None else "--"
+    if dlg._verified_download is not None:  # noqa: SLF001
+        status = "Ready to install"
+    elif res is None:
+        status = "Checking..." if dlg._checking else "Not checked"  # noqa: SLF001
+    elif not res.update_available or latest is None:
+        status = "Up to date"
+    elif res.skipped:
+        status = "Skipped"
+    elif len(res.releases_between) > 1:
+        status = f"Update ({len(res.releases_between)} releases)"
+    else:
+        status = "Update available"
+    return (PRODUCT_NAME, "App", installed, avail, status)
 
 
-def refresh_plugin_updates_ui(dlg: UpdateDialog, *, select_pid: str | None = None) -> None:
-    prev_sel = select_pid
-    if prev_sel is None:
-        cur = selected_plugin_info(dlg)
-        prev_sel = cur.plugin_id if cur is not None else None
-
-    ordered = sorted(
+def ordered_plugin_updates(dlg: UpdateDialog) -> list[PluginUpdateInfo]:
+    return sorted(
         dlg._plugin_updates.values(),  # noqa: SLF001
         key=lambda item: (
             0 if item.status == "update_available" else (1 if item.status == "error" else 2),
             (item.display_name or item.plugin_id).lower(),
         ),
     )
+
+
+def selected_item_key(dlg: UpdateDialog) -> tuple[str, str]:
+    """Return ``('app', '__app__')`` or ``('plugin', plugin_id)`` for the selected row."""
+    if dlg.updates_section.isHidden() or not dlg._table_rows:  # noqa: SLF001
+        return APP_ROW_KEY
+    row = dlg.updates_table.currentRow()
+    if 0 <= row < len(dlg._table_rows):  # noqa: SLF001
+        return dlg._table_rows[row]  # noqa: SLF001
+    return dlg._table_rows[0]  # noqa: SLF001
+
+
+def selected_plugin_info(dlg: UpdateDialog) -> PluginUpdateInfo | None:
+    kind, item_id = selected_item_key(dlg)
+    if kind != "plugin":
+        return None
+    return dlg._plugin_updates.get(item_id)  # noqa: SLF001
+
+
+def select_table_item(dlg: UpdateDialog, target_key: tuple[str, str]) -> bool:
+    """Select the table row matching ``target_key`` if present."""
+    for idx, row_key in enumerate(dlg._table_rows):  # noqa: SLF001
+        if row_key == target_key:
+            dlg.updates_table.selectRow(idx)
+            return True
+    return False
+
+
+def _default_selection_key(
+    dlg: UpdateDialog,
+    ordered_plugins: Sequence[PluginUpdateInfo],
+) -> tuple[str, str]:
+    res = dlg._result  # noqa: SLF001
+    if res is not None and res.update_available and not res.skipped:
+        return APP_ROW_KEY
+    for info in ordered_plugins:
+        if info.status == "update_available" and not info.skipped:
+            return ("plugin", info.plugin_id.strip().lower())
+    for info in ordered_plugins:
+        if info.status == "update_available":
+            return ("plugin", info.plugin_id.strip().lower())
+    return APP_ROW_KEY
+
+
+def refresh_updates_table(
+    dlg: UpdateDialog,
+    *,
+    select_key: tuple[str, str] | None = None,
+) -> None:
+    """Rebuild the unified App + Plugins table while preserving user selection."""
+    ordered = ordered_plugin_updates(dlg)
     dlg._plugin_rows = ordered  # noqa: SLF001
     if not ordered:
-        dlg.plugin_table.setRowCount(0)
-        dlg.plugin_notes_browser.clear()
-        dlg.plugin_notes_browser.hide()
-        dlg.plugin_section.hide()
+        dlg._table_rows = []  # noqa: SLF001
+        with QSignalBlocker(dlg.updates_table):
+            dlg.updates_table.setRowCount(0)
+        dlg.updates_section.hide()
         return
 
-    avail_n = sum(1 for u in ordered if u.status == "update_available")
-    if avail_n > 0:
-        dlg.plugin_header_label.setText(
-            f"Installed Plugins ({avail_n} update{'s' if avail_n != 1 else ''} available)"
-        )
-    else:
-        dlg.plugin_header_label.setText(
-            f"Installed Plugins ({len(ordered)} checked \u00b7 all up to date)"
-        )
+    prev_key = select_key
+    if prev_key is None and dlg._table_rows:  # noqa: SLF001
+        cur = selected_item_key(dlg)
+        prev_key = cur
 
-    dlg.plugin_table.setRowCount(len(ordered))
-    sel_row = -1
-    for row, info in enumerate(ordered):
+    rows_meta: list[tuple[tuple[str, str], tuple[str, str, str, str, str]]] = [
+        (APP_ROW_KEY, _format_app_row(dlg))
+    ]
+    for info in ordered:
+        pid = info.plugin_id.strip().lower()
         name = info.display_name or info.plugin_id
         installed_lbl = f"v{info.installed_version}" if info.installed_version else "--"
         if info.installed_tag and info.installed_version == info.latest_version:
@@ -114,105 +174,177 @@ def refresh_plugin_updates_ui(dlg: UpdateDialog, *, select_pid: str | None = Non
         avail_lbl = format_plugin_available_label(info)
         status_lbl = format_plugin_status_label(
             info,
-            has_verified=(info.plugin_id.lower() in dlg._verified_plugin_packages),  # noqa: SLF001
+            has_verified=(pid in dlg._verified_plugin_packages),  # noqa: SLF001
         )
-        for col, text in enumerate((name, installed_lbl, avail_lbl, status_lbl)):
-            item = QTableWidgetItem(text)
-            item.setData(Qt.ItemDataRole.UserRole, info.plugin_id)
-            dlg.plugin_table.setItem(row, col, item)
-        if prev_sel is not None and info.plugin_id.lower() == prev_sel.lower():
-            sel_row = row
+        rows_meta.append((("plugin", pid), (name, "Plugin", installed_lbl, avail_lbl, status_lbl)))
 
-    if sel_row >= 0:
-        dlg.plugin_table.selectRow(sel_row)
-    else:
-        dlg.plugin_table.selectRow(0)
-    dlg.plugin_section.show()
-    sync_plugin_selection_ui(dlg)
+    dlg._table_rows = [k for k, _ in rows_meta]  # noqa: SLF001
+    target_key = prev_key if (prev_key in dlg._table_rows) else _default_selection_key(dlg, ordered)  # noqa: SLF001
+    target_row = 0
+    with QSignalBlocker(dlg.updates_table):
+        dlg.updates_table.setRowCount(len(rows_meta))
+        for row_idx, (row_key, cols) in enumerate(rows_meta):
+            for col_idx, text in enumerate(cols):
+                item = QTableWidgetItem(text)
+                item.setData(Qt.ItemDataRole.UserRole, row_key)
+                dlg.updates_table.setItem(row_idx, col_idx, item)
+            if row_key == target_key:
+                target_row = row_idx
+        dlg.updates_table.selectRow(target_row)
+    dlg.updates_section.show()
 
 
-def sync_plugin_selection_ui(dlg: UpdateDialog) -> None:
-    info = selected_plugin_info(dlg)
-    busy = (
-        dlg._checking  # noqa: SLF001
-        or dlg._downloading  # noqa: SLF001
-        or dlg._installing  # noqa: SLF001
-        or dlg._plugin_downloading  # noqa: SLF001
-        or dlg._plugin_applying  # noqa: SLF001
-    )
-    plugin_blockers = check_plugin_install_safety(dlg._safety_provider())  # noqa: SLF001
-
-    updatable = [u for u in dlg._plugin_rows if u.status == "update_available"]  # noqa: SLF001
-    dlg.plugin_update_all_btn.setText(
-        f"Update All Plugins ({len(updatable)})" if updatable else "Update All Plugins"
-    )
-    dlg.plugin_update_all_btn.setEnabled((not busy) and bool(updatable))
-
-    if info is None:
-        dlg.plugin_notes_browser.clear()
-        dlg.plugin_notes_browser.hide()
-        root_layout = dlg.layout()
-        if isinstance(root_layout, QVBoxLayout):
-            root_layout.setStretchFactor(dlg.plugin_section, 0)
-        dlg.plugin_release_page_btn.hide()
-        dlg.plugin_skip_btn.hide()
-        dlg.plugin_update_btn.setEnabled(False)
+def _set_notes_content(dlg: UpdateDialog, text: str, *, markdown: bool = True) -> None:
+    if not text:
+        dlg.notes_browser.clear()
+        dlg.notes_browser.hide()
         return
+    if markdown:
+        try:
+            dlg.notes_browser.setMarkdown(text)
+        except Exception:  # noqa: BLE001
+            dlg.notes_browser.setPlainText(text)
+    else:
+        dlg.notes_browser.setPlainText(text)
+    dlg.notes_browser.show()
 
-    pid_norm = info.plugin_id.lower()
-    has_verified = pid_norm in dlg._verified_plugin_packages  # noqa: SLF001
+
+def _render_app_asset_label(dlg: UpdateDialog, release: ReleaseInfo | None) -> None:
+    if release is None:
+        dlg.asset_label.setText("")
+        dlg.asset_label.hide()
+        return
+    if release.platform_asset is None:
+        dlg.asset_label.setText(
+            f"No packaged installer available for {dlg._client.platform_target.label}. "  # noqa: SLF001
+            "Use Release Page to view available downloads."
+        )
+        dlg.asset_label.show()
+        return
+    if release.checksums_asset is None:
+        dlg.asset_label.setText(
+            "Release checksum manifest is missing; automatic install is unavailable."
+        )
+        dlg.asset_label.show()
+        return
+    dlg.asset_label.setText("")
+    dlg.asset_label.hide()
+
+
+def _render_app_details(dlg: UpdateDialog, *, table_visible: bool, busy: bool) -> None:
+    res = dlg._result  # noqa: SLF001
+    rel = res.latest if res is not None else None
+    has_update = bool(res is not None and res.update_available and rel is not None)
+    already_skipped = bool(res is not None and res.skipped)
+    applying_any = dlg._installing or dlg._plugin_applying  # noqa: SLF001
+
+    if res is not None and rel is not None and res.update_available:
+        pre = " [pre-release]" if rel.prerelease else ""
+        dlg.details_header_label.setText(f"Release Notes \u00b7 {PRODUCT_NAME} v{rel.version}{pre}")
+        changelog = res.changelog_markdown or extract_changelog_markdown(rel.body)
+        _set_notes_content(dlg, changelog)
+        _render_app_asset_label(dlg, rel)
+    else:
+        _render_app_asset_label(dlg, None)
+        if table_visible:
+            if res is None:
+                dlg.details_header_label.setText(f"{PRODUCT_NAME} v{dlg._client.current_version}")  # noqa: SLF001
+                _set_notes_content(
+                    dlg,
+                    "Click Check Again to check for application updates.",
+                    markdown=False,
+                )
+            else:
+                dlg.details_header_label.setText(f"{PRODUCT_NAME} v{res.current_version}")
+                _set_notes_content(
+                    dlg,
+                    f"{PRODUCT_NAME} v{res.current_version} is up to date.",
+                    markdown=False,
+                )
+        else:
+            dlg.details_header_label.setText("")
+            _set_notes_content(dlg, "")
+
+    show_page = bool(not dlg._checking and has_update and rel is not None and rel.html_url)  # noqa: SLF001
+    show_skip = bool(has_update and not already_skipped and not busy)
+    dlg.open_page_btn.setVisible(show_page)
+    dlg.open_page_btn.setEnabled(not applying_any)
+    dlg.skip_btn.setText("Skip Version")
+    dlg.skip_btn.setVisible(show_skip)
+    dlg.skip_btn.setEnabled(not busy)
+    dlg.details_bar.setVisible(
+        table_visible or show_page or show_skip or not dlg.notes_browser.isHidden()
+    )
+
+
+def _render_plugin_details(
+    dlg: UpdateDialog,
+    info: PluginUpdateInfo,
+    *,
+    busy: bool,
+) -> None:
+    name = info.display_name or info.plugin_id
     is_updatable = info.status == "update_available"
+    applying_any = dlg._installing or dlg._plugin_applying  # noqa: SLF001
+    _render_app_asset_label(dlg, None)
 
-    changelog = ""
     if is_updatable:
+        avail_lbl = format_plugin_available_label(info)
+        dlg.details_header_label.setText(f"Release Notes \u00b7 {name} {avail_lbl}")
         changelog = info.changelog_markdown or (
             extract_changelog_markdown(info.release.notes) if info.release is not None else ""
         )
-    elif info.status in {"error", "incompatible"} and info.error:
-        changelog = info.error
-
-    if changelog:
-        try:
-            dlg.plugin_notes_browser.setMarkdown(changelog)
-        except Exception:  # noqa: BLE001
-            dlg.plugin_notes_browser.setPlainText(changelog)
-        dlg.plugin_notes_browser.show()
+        if changelog:
+            _set_notes_content(dlg, changelog)
+        else:
+            _set_notes_content(dlg, f"{name} {avail_lbl} is ready to update.", markdown=False)
+    elif info.status in {"error", "incompatible"}:
+        dlg.details_header_label.setText(f"Details \u00b7 {name}")
+        _set_notes_content(dlg, info.error or f"{name}: {info.status}", markdown=False)
     else:
-        dlg.plugin_notes_browser.clear()
-        dlg.plugin_notes_browser.hide()
-
-    root_layout = dlg.layout()
-    if isinstance(root_layout, QVBoxLayout):
-        root_layout.setStretchFactor(
-            dlg.plugin_section,
-            2 if not dlg.plugin_notes_browser.isHidden() else 0,
+        dlg.details_header_label.setText(f"{name} v{info.installed_version}")
+        _set_notes_content(
+            dlg,
+            f"{name} v{info.installed_version} is up to date.",
+            markdown=False,
         )
 
-    has_url = bool(is_updatable and info.release is not None and info.release.html_url)
-    dlg.plugin_release_page_btn.setVisible(has_url)
-    dlg.plugin_release_page_btn.setEnabled(not busy)
+    show_page = bool(is_updatable and info.release is not None and info.release.html_url)
+    show_skip = bool(is_updatable and not info.skipped and not busy)
+    dlg.open_page_btn.setVisible(show_page)
+    dlg.open_page_btn.setEnabled(not applying_any)
+    dlg.skip_btn.setText("Skip")
+    dlg.skip_btn.setVisible(show_skip)
+    dlg.skip_btn.setEnabled(not busy)
+    dlg.details_bar.show()
 
-    dlg.plugin_skip_btn.setVisible(is_updatable and not info.skipped and not busy)
-    dlg.plugin_skip_btn.setEnabled(not busy)
 
-    if has_verified and is_updatable:
-        dlg.plugin_update_btn.setText("Apply Plugin Update")
-        dlg.plugin_update_btn.setEnabled((not busy) and (not plugin_blockers))
+def sync_selected_details_ui(dlg: UpdateDialog, *, busy: bool) -> None:
+    """Populate the single Release Notes pane and contextual Release Page / Skip controls."""
+    table_visible = not dlg.updates_section.isHidden()
+    kind, item_id = selected_item_key(dlg)
+    if kind == "plugin":
+        info = dlg._plugin_updates.get(item_id)  # noqa: SLF001
+        if info is not None:
+            _render_plugin_details(dlg, info, busy=busy)
+            return
+    _render_app_details(dlg, table_visible=table_visible, busy=busy)
+
+
+def open_selected_release_page(dlg: UpdateDialog) -> None:
+    kind, _item_id = selected_item_key(dlg)
+    if kind == "plugin":
+        info = selected_plugin_info(dlg)
+        raw_url = info.release.html_url if (info is not None and info.release is not None) else ""
+        label = "plugin release page URL"
     else:
-        dlg.plugin_update_btn.setText("Update Plugin")
-        dlg.plugin_update_btn.setEnabled((not busy) and is_updatable)
-
-
-def open_selected_plugin_release_page(dlg: UpdateDialog) -> None:
-    info = selected_plugin_info(dlg)
-    if info is None or info.release is None or not info.release.html_url:
+        rel = dlg._result.latest if dlg._result is not None else None  # noqa: SLF001
+        raw_url = rel.html_url if rel is not None else ""
+        label = "release page URL"
+    if not raw_url:
         return
     try:
-        safe = validate_https_url(
-            info.release.html_url,
-            host_allowed=is_allowed_web_host,
-            label="plugin release page URL",
-        )
+        safe = validate_https_url(raw_url, host_allowed=is_allowed_web_host, label=label)
     except UpdateError:
         return
     parsed = QUrl(safe, QUrl.ParsingMode.StrictMode)
@@ -221,13 +353,7 @@ def open_selected_plugin_release_page(dlg: UpdateDialog) -> None:
 
 
 def skip_selected_plugin_update(dlg: UpdateDialog) -> None:
-    if (
-        dlg._checking  # noqa: SLF001
-        or dlg._downloading  # noqa: SLF001
-        or dlg._installing  # noqa: SLF001
-        or dlg._plugin_downloading  # noqa: SLF001
-        or dlg._plugin_applying  # noqa: SLF001
-    ):
+    if dlg._checking or dlg._is_busy_mutating():  # noqa: SLF001
         return
     info = selected_plugin_info(dlg)
     if info is None or info.status != "update_available" or info.release is None:
@@ -239,7 +365,7 @@ def skip_selected_plugin_update(dlg: UpdateDialog) -> None:
         dlg._on_save_skipped_plugin_releases(dict(dlg._skipped_plugin_releases))  # noqa: SLF001
     if dlg._on_plugin_updates_changed is not None:  # noqa: SLF001
         dlg._on_plugin_updates_changed(dict(dlg._plugin_updates))  # noqa: SLF001
-    refresh_plugin_updates_ui(dlg, select_pid=pid)
+    refresh_updates_table(dlg, select_key=("plugin", pid))
     dlg._sync_ui_state()  # noqa: SLF001
 
 
@@ -261,15 +387,13 @@ def _apply_one_verified_plugin(
         return False, None, str(exc)
 
 
-def start_plugin_updates_flow(dlg: UpdateDialog, plugin_ids: Sequence[str]) -> bool:
-    if (
-        dlg._checking  # noqa: SLF001
-        or dlg._downloading  # noqa: SLF001
-        or dlg._installing  # noqa: SLF001
-        or dlg._plugin_downloading  # noqa: SLF001
-        or dlg._plugin_applying  # noqa: SLF001
-        or dlg._plugins_dir is None  # noqa: SLF001
-    ):
+def start_plugin_updates_flow(
+    dlg: UpdateDialog,
+    plugin_ids: Sequence[str],
+    *,
+    continue_with_app: bool = False,
+) -> bool:
+    if dlg._checking or dlg._is_busy_mutating() or dlg._plugins_dir is None:  # noqa: SLF001
         return False
     ids = [
         pid
@@ -284,6 +408,7 @@ def start_plugin_updates_flow(dlg: UpdateDialog, plugin_ids: Sequence[str]) -> b
     dlg._op_seq += 1  # noqa: SLF001
     dlg._cancel_event = threading.Event()  # noqa: SLF001
     dlg._plugin_update_queue = list(ids)  # noqa: SLF001
+    dlg._update_all_include_app = bool(continue_with_app)  # noqa: SLF001
     dlg._plugin_batch_total = len(ids)  # noqa: SLF001
     dlg._plugin_batch_done = 0  # noqa: SLF001
     dlg._plugin_batch_applied = []  # noqa: SLF001
@@ -302,6 +427,8 @@ def start_plugin_updates_flow(dlg: UpdateDialog, plugin_ids: Sequence[str]) -> b
 
 
 def _finish_plugin_update_batch(dlg: UpdateDialog, *, cancelled: bool = False) -> None:
+    continue_app = bool(dlg._update_all_include_app)  # noqa: SLF001
+    dlg._update_all_include_app = False  # noqa: SLF001
     dlg._plugin_downloading = False  # noqa: SLF001
     dlg._plugin_applying = False  # noqa: SLF001
     dlg._plugin_update_queue = []  # noqa: SLF001
@@ -324,9 +451,17 @@ def _finish_plugin_update_batch(dlg: UpdateDialog, *, cancelled: bool = False) -
     dlg.progress_detail.show()
     if dlg._on_plugin_updates_changed is not None:  # noqa: SLF001
         dlg._on_plugin_updates_changed(dict(dlg._plugin_updates))  # noqa: SLF001
-    refresh_plugin_updates_ui(dlg)
+    refresh_updates_table(dlg)
     dlg._sync_ui_state()  # noqa: SLF001
     dlg._sync_dialog_size()  # noqa: SLF001
+
+    if continue_app and not cancelled and not errors and not dlg._closed:  # noqa: SLF001
+        select_table_item(dlg, APP_ROW_KEY)
+        if dlg._verified_download is not None:  # noqa: SLF001
+            if not check_install_safety(dlg._safety_provider()):  # noqa: SLF001
+                dlg._launch_verified_download()  # noqa: SLF001
+        else:
+            dlg.start_download(auto_install=True)
 
 
 def _handle_verified_plugin_on_gui(
@@ -388,7 +523,7 @@ def advance_plugin_update_queue(dlg: UpdateDialog) -> None:
             except Exception as exc:  # noqa: BLE001
                 dlg._plugin_applying = False  # noqa: SLF001
                 dlg._plugin_batch_errors.append(f"{pid}: {exc}")  # noqa: SLF001
-            refresh_plugin_updates_ui(dlg, select_pid=pid)
+            refresh_updates_table(dlg, select_key=("plugin", pid))
             if dlg._cancel_event.is_set():  # noqa: SLF001
                 _finish_plugin_update_batch(dlg, cancelled=True)
                 return
@@ -511,7 +646,7 @@ def on_plugin_download_finished(
             dlg._plugin_batch_errors.append(f"{pid}: {exc}")  # noqa: SLF001
     else:
         dlg._plugin_batch_errors.append(f"{pid}: unexpected verification result")  # noqa: SLF001
-    refresh_plugin_updates_ui(dlg, select_pid=pid)
+    refresh_updates_table(dlg, select_key=("plugin", pid))
     advance_plugin_update_queue(dlg)
 
 

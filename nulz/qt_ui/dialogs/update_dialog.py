@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -31,21 +32,23 @@ from nulz.qt_ui.dialogs._update_dialog_app import (
     on_app_download_failed,
     on_app_download_finished,
     on_app_download_progress,
+    pending_update_all_targets,
     render_app_update_result,
     start_app_download_flow,
     sync_update_dialog_ui_state,
 )
 from nulz.qt_ui.dialogs._update_dialog_plugins import (
+    APP_ROW_KEY,
     on_plugin_download_cancelled,
     on_plugin_download_failed,
     on_plugin_download_finished,
     on_plugin_download_progress,
-    open_selected_plugin_release_page,
-    refresh_plugin_updates_ui,
+    open_selected_release_page,
+    refresh_updates_table,
+    selected_item_key,
     selected_plugin_info,
     skip_selected_plugin_update,
     start_plugin_updates_flow,
-    sync_plugin_selection_ui,
 )
 from nulz.qt_ui.dialogs._update_dialog_ui import (
     UpdateDialogWidgets,
@@ -100,7 +103,7 @@ def _normalize_initial_plugin_updates(
 
 
 class UpdateDialog(QDialog):
-    """Interactive update check, release notes, verified download, and safe install dialog."""
+    """Unified master-detail update dialog for application and external plugin updates."""
 
     def __init__(  # noqa: PLR0913
         self,
@@ -179,17 +182,12 @@ class UpdateDialog(QDialog):
         self._safety_timer.start()
 
         if self._plugin_updates:
-            refresh_plugin_updates_ui(self)
+            refresh_updates_table(self)
         if initial_result is not None:
             self._render_result(initial_result)
         elif auto_start_check:
             self.start_check()
         else:
-            if any(u.status == "update_available" for u in self._plugin_updates.values()):
-                self.status_label.setText(
-                    "Plugin updates are available below. "
-                    "Click Check Again to check for application updates."
-                )
             self._sync_ui_state()
             self._sync_dialog_size()
 
@@ -226,9 +224,11 @@ class UpdateDialog(QDialog):
             initial_plugin_updates
         )
         self._plugin_rows: list[PluginUpdateInfo] = []
+        self._table_rows: list[tuple[str, str]] = []
         self._verified_plugin_packages: dict[str, VerifiedPluginPackage] = {}
         self._plugin_downloading = False
         self._plugin_applying = False
+        self._update_all_include_app = False
         self._plugin_update_queue: list[str] = []
         self._plugin_batch_total = 0
         self._plugin_batch_done = 0
@@ -248,6 +248,7 @@ class UpdateDialog(QDialog):
         self._channel = normalize_update_channel(update_channel)
         self._skipped_version = normalize_skipped_version(skipped_version)
         self._result: UpdateCheckResult | None = initial_result
+        self._app_check_error = ""
         self._verified_download: VerifiedDownload | None = None
         self._checking = False
         self._downloading = False
@@ -298,16 +299,12 @@ class UpdateDialog(QDialog):
         self.auto_check_box = ui.auto_check_box
         self.status_label = ui.status_label
         self.safety_banner = ui.safety_banner
+        self.updates_section = ui.updates_section
+        self.updates_table = ui.updates_table
+        self.details_bar = ui.details_bar
+        self.details_header_label = ui.details_header_label
         self.notes_browser = ui.notes_browser
         self.asset_label = ui.asset_label
-        self.plugin_section = ui.plugin_section
-        self.plugin_header_label = ui.plugin_header_label
-        self.plugin_table = ui.plugin_table
-        self.plugin_notes_browser = ui.plugin_notes_browser
-        self.plugin_release_page_btn = ui.plugin_release_page_btn
-        self.plugin_skip_btn = ui.plugin_skip_btn
-        self.plugin_update_btn = ui.plugin_update_btn
-        self.plugin_update_all_btn = ui.plugin_update_all_btn
         self.progress_bar = ui.progress_bar
         self.progress_detail = ui.progress_detail
         self.check_btn = ui.check_btn
@@ -316,24 +313,19 @@ class UpdateDialog(QDialog):
         self.later_btn = ui.later_btn
         self.cancel_dl_btn = ui.cancel_dl_btn
         self.action_btn = ui.action_btn
+        self.update_all_btn = ui.update_all_btn
 
         self.channel_combo.currentIndexChanged.connect(self._on_channel_changed)
         self.auto_check_box.toggled.connect(self._on_auto_check_toggled)
+        self.updates_table.itemSelectionChanged.connect(self._sync_ui_state)
         self.notes_browser.anchorClicked.connect(self._on_anchor_clicked)
-        self.plugin_notes_browser.anchorClicked.connect(self._on_anchor_clicked)
-        self.plugin_table.itemSelectionChanged.connect(lambda: sync_plugin_selection_ui(self))
-        self.plugin_release_page_btn.clicked.connect(
-            lambda: open_selected_plugin_release_page(self)
-        )
-        self.plugin_skip_btn.clicked.connect(lambda: skip_selected_plugin_update(self))
-        self.plugin_update_btn.clicked.connect(self._on_update_selected_plugin)
-        self.plugin_update_all_btn.clicked.connect(self._on_update_all_plugins)
         self.check_btn.clicked.connect(self.start_check)
         self.open_page_btn.clicked.connect(self._open_release_page)
-        self.skip_btn.clicked.connect(self._on_skip_version)
+        self.skip_btn.clicked.connect(self._on_skip_selected)
         self.later_btn.clicked.connect(self.reject)
         self.cancel_dl_btn.clicked.connect(self.cancel_active_operation)
         self.action_btn.clicked.connect(self._on_primary_action)
+        self.update_all_btn.clicked.connect(self._on_update_all)
         attach_update_ui_ids(self)
 
     def _is_busy_mutating(self) -> bool:
@@ -368,11 +360,14 @@ class UpdateDialog(QDialog):
             return
         self._channel = new_ch
         self._result = None
+        self._app_check_error = ""
         self._verified_download = None
         self._verified_plugin_packages.clear()
+        self._update_all_include_app = False
         self._auto_install_on_finish = False
         self.notes_browser.clear()
         self.notes_browser.hide()
+        self.details_bar.hide()
         self.asset_label.hide()
         self._persist_preferences()
         self.start_check()
@@ -388,24 +383,12 @@ class UpdateDialog(QDialog):
             QDesktopServices.openUrl(parsed)
 
     def _open_release_page(self) -> None:
-        rel = self._result.latest if self._result is not None else None
-        if rel is None or not rel.html_url:
-            return
-        try:
-            safe = validate_https_url(
-                rel.html_url,
-                host_allowed=is_allowed_web_host,
-                label="release page URL",
-            )
-        except UpdateError:
-            return
-        parsed = QUrl(safe, QUrl.ParsingMode.StrictMode)
-        if parsed.isValid():
-            QDesktopServices.openUrl(parsed)
+        open_selected_release_page(self)
 
     def cancel_active_operation(self) -> None:
         self._cancel_event.set()
         self._auto_install_on_finish = False
+        self._update_all_include_app = False
         self._plugin_update_queue = []
         if self._downloading or self._plugin_downloading:
             self.progress_detail.setText("Cancelling download...")
@@ -461,11 +444,14 @@ class UpdateDialog(QDialog):
         self._cancel_event = cancel_ev
         self._checking = True
         self._result = None
+        self._app_check_error = ""
         self._verified_download = None
         self._verified_plugin_packages.clear()
+        self._update_all_include_app = False
         self._auto_install_on_finish = False
         self.notes_browser.clear()
         self.notes_browser.hide()
+        self.details_bar.hide()
         self.asset_label.hide()
         self.status_label.setText("Checking for updates...")
         self.progress_detail.hide()
@@ -526,7 +512,7 @@ class UpdateDialog(QDialog):
         self._plugin_updates = {info.plugin_id.strip().lower(): info for info in infos}
         if self._on_plugin_updates_changed is not None:
             self._on_plugin_updates_changed(dict(self._plugin_updates))
-        refresh_plugin_updates_ui(self)
+        refresh_updates_table(self)
         self._sync_ui_state()
         self._sync_dialog_size()
 
@@ -539,6 +525,7 @@ class UpdateDialog(QDialog):
         if isinstance(result, UpdateCheckResult):
             self._render_result(result)
         else:
+            refresh_updates_table(self)
             self._sync_ui_state()
             self._sync_dialog_size()
 
@@ -546,12 +533,10 @@ class UpdateDialog(QDialog):
         if self._closed or seq != self._op_seq:
             return
         self._checking = False
+        self._app_check_error = error_text
         self.progress_bar.hide()
         self.progress_bar.setRange(0, 100)
-        self.notes_browser.clear()
-        self.notes_browser.hide()
-        self.asset_label.hide()
-        self.status_label.setText(f"Update check failed: {error_text}")
+        refresh_updates_table(self)
         self._sync_ui_state()
         self._sync_dialog_size()
 
@@ -559,16 +544,17 @@ class UpdateDialog(QDialog):
         layout = self.layout()
         if layout is not None:
             layout.activate()
-        if self.notes_browser.isHidden() and self.plugin_section.isHidden():
+        if self.notes_browser.isHidden() and self.updates_section.isHidden():
             self.adjustSize()
         else:
             hint = self.sizeHint()
+            min_h = 460 if not self.updates_section.isHidden() else 340
             if self.isVisible():
                 target_w = max(self.width(), hint.width())
-                target_h = max(self.height(), hint.height(), 360)
+                target_h = max(self.height(), hint.height(), min_h)
             else:
                 target_w = max(self.minimumWidth(), hint.width())
-                target_h = max(hint.height(), 360)
+                target_h = max(hint.height(), min_h)
             self.resize(target_w, target_h)
 
     def _render_result(self, result: UpdateCheckResult) -> None:
@@ -581,29 +567,62 @@ class UpdateDialog(QDialog):
         if rel is None:
             return
         self._skipped_version = normalize_skipped_version(rel.version)
+        if self._result is not None:
+            self._result = dataclasses.replace(self._result, skipped=True)
         self._persist_preferences()
+        has_other_updates = any(
+            u.status == "update_available" and not u.skipped for u in self._plugin_updates.values()
+        )
+        if has_other_updates:
+            refresh_updates_table(self, select_key=APP_ROW_KEY)
+            self._sync_ui_state()
+            return
         self.reject()
 
+    def _on_skip_selected(self) -> None:
+        kind, _item_id = selected_item_key(self)
+        if kind == "plugin":
+            skip_selected_plugin_update(self)
+        else:
+            self._on_skip_version()
+
     def _on_primary_action(self) -> None:
+        kind, _item_id = selected_item_key(self)
+        if kind == "plugin":
+            info = selected_plugin_info(self)
+            if info is not None and info.status == "update_available":
+                self.start_plugin_updates([info.plugin_id])
+            return
         if self._verified_download is not None:
             self._launch_verified_download()
         else:
             self.start_download(auto_install=True)
 
-    def _on_update_selected_plugin(self) -> None:
-        info = selected_plugin_info(self)
-        if info is None or info.status != "update_available":
+    def _on_update_all(self) -> None:
+        if self._checking or self._is_busy_mutating():
             return
-        self.start_plugin_updates([info.plugin_id])
+        plugin_ids, include_app = pending_update_all_targets(self)
+        if plugin_ids:
+            self.start_plugin_updates(plugin_ids, continue_with_app=include_app)
+            return
+        if include_app:
+            if self._verified_download is not None:
+                self._launch_verified_download()
+            else:
+                self.start_download(auto_install=True)
 
-    def _on_update_all_plugins(self) -> None:
-        pids = [u.plugin_id for u in self._plugin_rows if u.status == "update_available"]
-        if pids:
-            self.start_plugin_updates(pids)
-
-    def start_plugin_updates(self, plugin_ids: Sequence[str]) -> bool:
+    def start_plugin_updates(
+        self,
+        plugin_ids: Sequence[str],
+        *,
+        continue_with_app: bool = False,
+    ) -> bool:
         """Download, verify, and apply one or more installed plugin updates sequentially."""
-        return start_plugin_updates_flow(self, plugin_ids)
+        return start_plugin_updates_flow(
+            self,
+            plugin_ids,
+            continue_with_app=continue_with_app,
+        )
 
     def _on_plugin_download_progress(
         self, seq: int, pid: str, stage: str, done: object, total: object
