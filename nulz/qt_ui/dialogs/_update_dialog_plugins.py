@@ -334,8 +334,13 @@ def _handle_verified_plugin_on_gui(
     dlg.progress_bar.setRange(0, 0)
     dlg.progress_detail.setText(f"Applying {pid} v{verified.version}...")
     dlg._sync_ui_state()  # noqa: SLF001
+    ok = False
+    result: PluginInstallResult | None = None
+    err = ""
     try:
         ok, result, err = _apply_one_verified_plugin(dlg, verified)
+    except Exception as exc:  # noqa: BLE001
+        ok, result, err = False, None, str(exc)
     finally:
         dlg._plugin_applying = False  # noqa: SLF001
 
@@ -368,7 +373,11 @@ def advance_plugin_update_queue(dlg: UpdateDialog) -> None:
         dlg._plugin_batch_done += 1  # noqa: SLF001
         cached = dlg._verified_plugin_packages.get(pid)  # noqa: SLF001
         if cached is not None:
-            _handle_verified_plugin_on_gui(dlg, pid, cached)
+            try:
+                _handle_verified_plugin_on_gui(dlg, pid, cached)
+            except Exception as exc:  # noqa: BLE001
+                dlg._plugin_applying = False  # noqa: SLF001
+                dlg._plugin_batch_errors.append(f"{pid}: {exc}")  # noqa: SLF001
             refresh_plugin_updates_ui(dlg, select_pid=pid)
             if dlg._cancel_event.is_set():  # noqa: SLF001
                 _finish_plugin_update_batch(dlg, cancelled=True)
@@ -485,7 +494,11 @@ def on_plugin_download_finished(
     if dlg._closed or seq != dlg._op_seq or not dlg._plugin_downloading:  # noqa: SLF001
         return
     if isinstance(verified_obj, VerifiedPluginPackage):
-        _handle_verified_plugin_on_gui(dlg, pid, verified_obj)
+        try:
+            _handle_verified_plugin_on_gui(dlg, pid, verified_obj)
+        except Exception as exc:  # noqa: BLE001
+            dlg._plugin_applying = False  # noqa: SLF001
+            dlg._plugin_batch_errors.append(f"{pid}: {exc}")  # noqa: SLF001
     else:
         dlg._plugin_batch_errors.append(f"{pid}: unexpected verification result")  # noqa: SLF001
     refresh_plugin_updates_ui(dlg, select_pid=pid)

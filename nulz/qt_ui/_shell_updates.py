@@ -22,6 +22,7 @@ from nulz.plugins.catalog import (
     PluginUpdateInfo,
     VerifiedPluginPackage,
     check_plugin_updates,
+    has_installed_external_plugins,
     is_plugin_release_skipped,
 )
 from nulz.qt_ui.dialogs import SettingsDialog, UpdateDialog
@@ -65,7 +66,7 @@ def _run_background_plugin_check(  # noqa: PLR0913
     if cancel_ev.is_set():
         return None
     try:
-        if not _has_installed_external_plugins(plugins_dir):
+        if not has_installed_external_plugins(plugins_dir):
             return []
         refresher = getattr(catalog_svc, "refresh_remote_entries", None)
         if callable(refresher):
@@ -114,20 +115,6 @@ def _has_open_plugin_settings_dialog(win: DashboardMainWindow) -> bool:
             with contextlib.suppress(RuntimeError):
                 if widget.isVisible() and bool(getattr(widget, "plugin_section_widgets", None)):
                     return True
-    return False
-
-
-def _has_installed_external_plugins(plugins_dir: Path | None) -> bool:
-    if plugins_dir is None or not plugins_dir.is_dir():
-        return False
-    try:
-        for child in plugins_dir.iterdir():
-            if child.name.startswith(".") or not child.is_dir():
-                continue
-            if (child / "plugin.toml").is_file() or (child / ".install-meta.json").is_file():
-                return True
-    except OSError:
-        return False
     return False
 
 
@@ -186,6 +173,7 @@ def _reconcile_plugin_info_skipped(
         info.release.version,
         info.release.tag_name,
         skipped_map,
+        sha256=info.effective_remote_sha256,
     )
     if now_skipped == info.skipped:
         return info
@@ -376,6 +364,11 @@ class _ShellUpdatesMixin:
         return True
 
     def _notifiable_plugin_updates(self: DashboardMainWindow) -> list[PluginUpdateInfo]:
+        if (
+            self._plugin_updates_channel
+            and self._plugin_updates_channel != self.controller.settings.update_channel
+        ):
+            return []
         skipped_map = self.controller.settings.skipped_plugin_releases
         notifiable: list[PluginUpdateInfo] = []
         for pid, info in sorted(self._available_plugin_updates.items()):
@@ -405,10 +398,25 @@ class _ShellUpdatesMixin:
         if not app_ver and not plugin_updates:
             return "", [], None
         plugin_key = tuple(
-            (u.plugin_id, u.latest_version, u.release.tag_name if u.release is not None else "")
+            (
+                u.plugin_id,
+                u.latest_version,
+                u.release.tag_name if u.release is not None else "",
+                u.effective_remote_sha256,
+            )
             for u in plugin_updates
         )
         return app_ver, plugin_updates, (s.update_channel, app_ver, plugin_key)
+
+    def _push_update_toast(self: DashboardMainWindow, toast_text: str) -> None:
+        self.toasts.push(
+            toast_text,
+            persistent=True,
+            toast_key=UPDATE_TOAST_KEY,
+            action_label="Update",
+            on_action=self._on_update_notification_clicked,
+            dismiss_on_action=False,
+        )
 
     def _maybe_push_unified_update_notification(self: DashboardMainWindow) -> None:
         s = self.controller.settings
@@ -426,14 +434,7 @@ class _ShellUpdatesMixin:
         toast_text, desktop_title, desktop_body = _format_unified_update_notice(
             app_ver, plugin_updates
         )
-        self.toasts.push(
-            toast_text,
-            persistent=True,
-            toast_key=UPDATE_TOAST_KEY,
-            action_label="Update",
-            on_action=self._on_update_notification_clicked,
-            dismiss_on_action=False,
-        )
+        self._push_update_toast(toast_text)
         self.notifier.notify(
             desktop_title,
             desktop_body,
@@ -481,6 +482,7 @@ class _ShellUpdatesMixin:
                     for info in plugin_res
                     if isinstance(info, PluginUpdateInfo)
                 }
+                self._plugin_updates_channel = checked_channel
         else:
             return
         self._reconcile_available_update()
@@ -497,14 +499,25 @@ class _ShellUpdatesMixin:
                 or (s.skipped_version and versions_equal(latest.version, s.skipped_version))
             ):
                 self._available_update = None
+        if self._plugin_updates_channel and self._plugin_updates_channel != s.update_channel:
+            self._available_plugin_updates.clear()
+            self._plugin_updates_channel = ""
         for pid, info in list(self._available_plugin_updates.items()):
             self._available_plugin_updates[pid] = _reconcile_plugin_info_skipped(
                 info, s.skipped_plugin_releases
             )
-        _app_ver, _plugins, notify_key = self._current_notify_key()
+        app_ver, plugin_updates, notify_key = self._current_notify_key()
         if notify_key is None:
             self.toasts.dismiss(UPDATE_TOAST_KEY)
             self._notified_update_key = None
+        elif self._notified_update_key != notify_key and self.toasts.has_toast(UPDATE_TOAST_KEY):
+            if not s.auto_check_updates or check_install_safety(self.install_safety_state()):
+                self.toasts.dismiss(UPDATE_TOAST_KEY)
+                self._notified_update_key = None
+            else:
+                self._notified_update_key = notify_key
+                toast_text, _title, _body = _format_unified_update_notice(app_ver, plugin_updates)
+                self._push_update_toast(toast_text)
 
     def _on_update_notification_clicked(self: DashboardMainWindow) -> None:
         if self.closed:
@@ -570,6 +583,7 @@ class _ShellUpdatesMixin:
             pid.strip().lower(): _reconcile_plugin_info_skipped(info, skipped_map)
             for pid, info in updates.items()
         }
+        self._plugin_updates_channel = self.controller.settings.update_channel
         self._reconcile_available_update()
         self._sync_menu_states(force=True)
 
@@ -590,6 +604,8 @@ class _ShellUpdatesMixin:
             installed_sha256=result.sha256,
             display_name=display_name,
         )
+        if not self._plugin_updates_channel:
+            self._plugin_updates_channel = self.controller.settings.update_channel
         self._reconcile_available_update()
         self._sync_menu_states(force=True)
 
@@ -713,7 +729,13 @@ class _ShellUpdatesMixin:
             and auto_check is not True
         ):
             initial = self._available_update
-        has_cached_plugins = bool(self._available_plugin_updates) and auto_check is not True
+        plugin_channel_matches = (
+            not self._plugin_updates_channel or self._plugin_updates_channel == channel
+        )
+        cached_plugin_updates = self._available_plugin_updates if plugin_channel_matches else {}
+        has_cached_plugins = (
+            any(u.should_notify for u in cached_plugin_updates.values()) and auto_check is not True
+        )
         should_start_check = (
             (initial is None and not has_cached_plugins) if auto_check is None else bool(auto_check)
         )
@@ -741,7 +763,7 @@ class _ShellUpdatesMixin:
             ),
             plugin_urlopen_fn=self.services.plugin_catalog.urlopen_fn,
             host_api_version=self.plugin_host.api_version,
-            initial_plugin_updates=self._available_plugin_updates,
+            initial_plugin_updates=cached_plugin_updates,
             skipped_plugin_releases=s.skipped_plugin_releases,
             on_save_skipped_plugin_releases=self._save_skipped_plugin_releases,
             on_apply_verified_plugin=self._apply_plugin_update_from_dialog,

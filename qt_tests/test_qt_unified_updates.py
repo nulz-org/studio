@@ -26,6 +26,7 @@ from nulz.plugins.catalog import (
     PluginInstallMeta,
     PluginReleaseInfo,
     PluginUpdateInfo,
+    UpdateStatus,
     VerifiedPluginPackage,
     write_install_meta,
 )
@@ -449,7 +450,7 @@ class QtUnifiedUpdatesTest(unittest.TestCase):
                 self.assertIn("Updates Available", win._menu_actions["app.check_updates"].text())
                 self.assertEqual(
                     win._notified_update_key,
-                    ("stable", "15.0.0", (("acme.roll", "1.0.0", "build-2"),)),
+                    ("stable", "15.0.0", (("acme.roll", "1.0.0", "build-2", v2_sha),)),
                 )
 
                 # Safety state: live_tuning_armed and plugin_settings_dialog_open gate plugin apply
@@ -515,12 +516,12 @@ class QtUnifiedUpdatesTest(unittest.TestCase):
                     self.assertTrue(dlg.plugin_update_btn.isEnabled())
                     self.assertTrue(dlg.plugin_skip_btn.isEnabled())
 
-                    # Skip persists composite key including release_tag ("1.0.0@build-2").
+                    # Skip persists composite key including release_tag and sha256 digest prefix.
                     dlg.plugin_skip_btn.click()
                     self.app.processEvents()
                     self.assertEqual(
                         win.controller.settings.skipped_plugin_releases.get("acme.roll"),
-                        "1.0.0@build-2",
+                        f"1.0.0@build-2#{v2_sha[:12]}",
                     )
 
                     # Update Plugin still works on demand and live-reloads to build-2!
@@ -624,6 +625,235 @@ class QtUnifiedUpdatesTest(unittest.TestCase):
                     self.assertEqual(handoff_called, [True])
                 finally:
                     dlg.deleteLater()
+            finally:
+                win.shutdown()
+                win.deleteLater()
+                self.app.processEvents()
+
+    def test_plugin_cache_channel_reset_auto_check_toast_update_and_deferred_clear(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings_path = root / "settings.json"
+            win = DashboardMainWindow(make_plan(settings_path))
+            try:
+                self.app.processEvents()
+
+                def _make_info(
+                    pid: str, *, status: UpdateStatus = "update_available", tag: str = "v2.0.0"
+                ) -> PluginUpdateInfo:
+                    rel = (
+                        PluginReleaseInfo(
+                            plugin_id=pid,
+                            github_repo=f"acme-org/{pid}",
+                            tag_name=tag,
+                            version="2.0.0",
+                            asset_name=f"{pid}-2.0.0.zip",
+                            asset_url=(
+                                f"https://github.com/acme-org/{pid}/"
+                                f"releases/download/{tag}/{pid}-2.0.0.zip"
+                            ),
+                            asset_size=64,
+                            checksums_name="SHA256SUMS.txt",
+                            checksums_url=(
+                                f"https://github.com/acme-org/{pid}/"
+                                f"releases/download/{tag}/SHA256SUMS.txt"
+                            ),
+                        )
+                        if status == "update_available"
+                        else None
+                    )
+                    return PluginUpdateInfo(
+                        plugin_id=pid,
+                        installed_version="1.0.0",
+                        latest_version="2.0.0" if rel else "1.0.0",
+                        status=status,
+                        release=rel,
+                        github_repo=f"acme-org/{pid}",
+                        display_name=pid,
+                    )
+
+                # Up-to-date cached plugins MUST NOT suppress auto_start_check on Check for Updates.
+                win._available_plugin_updates = {
+                    "acme.ok": _make_info("acme.ok", status="up_to_date")
+                }
+                win._plugin_updates_channel = "stable"
+                captured_auto: list[bool] = []
+
+                def _capture_dlg(*_a: Any, **kw: Any) -> Any:
+                    captured_auto.append(bool(kw.get("auto_start_check")))
+                    fake = mock.MagicMock()
+                    fake.preferences_modified = False
+                    fake.quit_requested = False
+                    fake.current_result = None
+                    fake.plugin_updates = {}
+                    return fake
+
+                with mock.patch("nulz.qt_ui._shell_updates.UpdateDialog", side_effect=_capture_dlg):
+                    win.open_update_dialog(auto_check=None)
+                self.assertEqual(captured_auto, [True])
+
+                # Switching update channel clears cached plugin updates and channel tag.
+                win._available_plugin_updates = {
+                    "acme.pre": _make_info("acme.pre", tag="v2.0.0-rc.1")
+                }
+                win._plugin_updates_channel = "prerelease"
+                win._save_update_preferences(True, "stable", "")
+                self.assertEqual(win._available_plugin_updates, {})
+                self.assertEqual(win._plugin_updates_channel, "")
+
+                # Persistent toast text updates on partial plugin skip without re-notifying desktop.
+                win._available_plugin_updates = {
+                    "acme.a": _make_info("acme.a"),
+                    "acme.b": _make_info("acme.b"),
+                }
+                win._plugin_updates_channel = "stable"
+                with mock.patch.object(win.notifier, "notify") as mock_notify:
+                    win._maybe_push_unified_update_notification()
+                    self.assertTrue(win.toasts.has_toast("app.update"))
+                    self.assertEqual(mock_notify.call_count, 1)
+                    self.assertIn("2 plugin updates", win.toasts._entries[-1][1].text())
+
+                    win._save_skipped_plugin_releases({"acme.a": "2.0.0@v2.0.0"})
+                    self.assertTrue(win.toasts.has_toast("app.update"))
+                    self.assertEqual(mock_notify.call_count, 1)
+                    self.assertIn("acme.b", win.toasts._entries[-1][1].text())
+
+                # override_services() clears plugin update cache alongside ETag cache.
+                undo = win.override_services(updates=DefaultUpdateService())
+                try:
+                    self.assertEqual(win._available_plugin_updates, {})
+                    self.assertEqual(win._plugin_updates_channel, "")
+                finally:
+                    undo()
+
+                # UpdateDialog neutral status (not "Application is up to date") + start_check clears
+                # deferred verified plugin packages.
+                dummy_zip = root / "dummy.zip"
+                pkg = _make_verified_pkg(dummy_zip, plugin_id="acme.a", version="2.0.0")
+                dlg = UpdateDialog(
+                    auto_check_updates=True,
+                    update_channel="stable",
+                    initial_result=None,
+                    auto_start_check=False,
+                    initial_plugin_updates={"acme.a": _make_info("acme.a")},
+                    parent=win,
+                )
+                try:
+                    self.assertNotIn("Application is up to date", dlg.status_label.text())
+                    self.assertIn("Plugin updates are available", dlg.status_label.text())
+                    dlg._verified_plugin_packages["acme.a"] = pkg
+                    with mock.patch("nulz.qt_ui.dialogs.update_dialog.threading.Thread"):
+                        dlg.start_check()
+                    self.assertEqual(dlg._verified_plugin_packages, {})
+                finally:
+                    dlg._checking = False
+                    dlg.reject()
+                    dlg.deleteLater()
+            finally:
+                win.shutdown()
+                win.deleteLater()
+                self.app.processEvents()
+
+    def test_overwrite_false_preserves_loaded_plugin_and_reload_exception_rolls_back(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings_path = root / "settings.json"
+            win = DashboardMainWindow(make_plan(settings_path))
+            try:
+                self.app.processEvents()
+                v1_pkg = _make_verified_pkg(
+                    root / "v1.zip", plugin_id="acme.guard", version="1.0.0", pill_text="g-v1"
+                )
+                ok1, _res1, err1 = win.apply_verified_plugin_live(v1_pkg, overwrite=True)
+                self.assertTrue(ok1, err1)
+                loaded_before = win.plugin_host.get_plugin("acme.guard")
+                self.assertIsNotNone(loaded_before)
+
+                # overwrite=False rejects BEFORE unloading or reloading the active plugin.
+                v2_pkg = _make_verified_pkg(
+                    root / "v2.zip", plugin_id="acme.guard", version="2.0.0", pill_text="g-v2"
+                )
+                with mock.patch.object(
+                    win.plugin_host, "unload_plugin", wraps=win.plugin_host.unload_plugin
+                ) as spy_unload:
+                    ok_no, _res_no, err_no = win.apply_verified_plugin_live(v2_pkg, overwrite=False)
+                self.assertFalse(ok_no)
+                self.assertIn("already installed", err_no)
+                self.assertEqual(spy_unload.call_count, 0)
+                self.assertIs(win.plugin_host.get_plugin("acme.guard"), loaded_before)
+
+                # Exception raised inside _reload_plugins_live rolls back files and restores v1!
+                orig_reload = win._reload_plugins_live
+                calls = {"n": 0}
+
+                def _flaky_reload(*args: Any, **kwargs: Any) -> None:
+                    calls["n"] += 1
+                    if calls["n"] == 1:
+                        raise RuntimeError("boom in UI mount hook")
+                    orig_reload(*args, **kwargs)
+
+                with mock.patch.object(win, "_reload_plugins_live", side_effect=_flaky_reload):
+                    ok_rb, _res_rb, err_rb = win.apply_verified_plugin_live(v2_pkg, overwrite=True)
+                self.assertFalse(ok_rb)
+                self.assertIn("boom in UI mount hook", err_rb)
+                rec_after = win.plugin_host.status("acme.guard")
+                self.assertIsNotNone(rec_after)
+                assert rec_after is not None and rec_after.manifest is not None
+                self.assertEqual(rec_after.manifest.version, "1.0.0")
+
+                # UpdateDialog handles an unexpected apply exception without sticking in busy state.
+                dlg = UpdateDialog(
+                    auto_check_updates=True,
+                    update_channel="stable",
+                    initial_result=None,
+                    auto_start_check=False,
+                    on_apply_verified_plugin=mock.MagicMock(
+                        side_effect=RuntimeError("apply exploded")
+                    ),
+                    parent=win,
+                )
+                try:
+                    dlg._op_seq = 1
+                    dlg._plugin_downloading = True
+                    dlg._on_plugin_download_finished(1, "acme.guard", v2_pkg)
+                    self.assertFalse(dlg._plugin_downloading)
+                    self.assertFalse(dlg._plugin_applying)
+                    self.assertIn("apply exploded", dlg.progress_detail.text())
+                    dlg.reject()
+                    self.assertTrue(dlg._closed)
+                finally:
+                    dlg.deleteLater()
+
+                # PluginManagerDialog also resets _busy if apply raises unexpectedly.
+                pm_dlg = PluginManagerDialog(
+                    win.plugin_host,
+                    plugins_dir=win._plugins_dir,
+                    plugin_dirs=win._plugin_dirs,
+                    on_apply_verified_plugin=mock.MagicMock(
+                        side_effect=RuntimeError("catalog apply exploded")
+                    ),
+                    catalog_entries=(),
+                    parent=win,
+                )
+                try:
+                    pm_dlg._op_seq = 1
+                    pm_dlg._set_busy(busy=True)
+                    with mock.patch("nulz.qt_ui.dialogs.plugins_dialog.QMessageBox.warning"):
+                        pm_dlg._on_catalog_download_finished(1, v2_pkg, "")
+                    self.assertFalse(pm_dlg._busy)
+                    self.assertIn("catalog apply exploded", pm_dlg.status_label.text())
+
+                    pm_dlg._op_seq = 2
+                    pm_dlg._set_busy(busy=True)
+                    pm_dlg._update_queue = []
+                    pm_dlg._update_results = []
+                    pm_dlg._update_errors = []
+                    with mock.patch("nulz.qt_ui.dialogs.plugins_dialog.QMessageBox.warning"):
+                        pm_dlg._on_plugin_update_downloaded(2, "acme.guard", v2_pkg, "")
+                    self.assertFalse(pm_dlg._busy)
+                    self.assertIn("catalog apply exploded", pm_dlg.status_label.text())
+                finally:
+                    pm_dlg.deleteLater()
             finally:
                 win.shutdown()
                 win.deleteLater()

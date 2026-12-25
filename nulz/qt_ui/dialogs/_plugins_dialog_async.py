@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import threading
 from typing import TYPE_CHECKING
 
+from nulz import logfile as dashboard_log
 from nulz.plugins.catalog import (
     CatalogEntry,
     PluginApplyTransaction,
@@ -13,6 +15,8 @@ from nulz.plugins.catalog import (
     PluginInstallResult,
     PluginUpdateInfo,
     VerifiedPluginPackage,
+    apply_verified_plugin,
+    validate_apply_preconditions,
 )
 from nulz.qt_ui.dialogs._plugins_dialog_ui import (
     _CORE_PROTECTED_PLUGIN_ID,
@@ -25,6 +29,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
     from nulz.qt_ui.dialogs.plugins_dialog import PluginManagerDialog
+
+LOG = dashboard_log.logger()
 
 
 def start_background_catalog_refresh(dlg: PluginManagerDialog) -> None:
@@ -70,6 +76,46 @@ def _compute_dialog_apply_active_flag(
     return was_loaded, True
 
 
+def _safe_reload_dialog_host(dlg: PluginManagerDialog, *, context: str) -> None:
+    try:
+        dlg._reload_host()  # noqa: SLF001
+    except Exception:
+        LOG.warning("%s", context, exc_info=True)
+
+
+def _rollback_dialog_swap(
+    dlg: PluginManagerDialog,
+    pid: str,
+    tx: PluginApplyTransaction,
+    prev_disabled: set[str],
+    prev_enabled: set[str],
+) -> None:
+    dlg._disabled = prev_disabled  # noqa: SLF001
+    dlg._enabled = prev_enabled  # noqa: SLF001
+    with contextlib.suppress(Exception):
+        dlg._host.unload_plugin(pid)  # noqa: SLF001
+    with contextlib.suppress(Exception):
+        dlg._host.forget_plugin(pid)  # noqa: SLF001
+    tx.rollback()
+    _safe_reload_dialog_host(dlg, context=f"failed to reload plugins after rollback of {pid}")
+
+
+def _validate_direct_apply(
+    dlg: PluginManagerDialog,
+    verified: VerifiedPluginPackage,
+    *,
+    overwrite: bool,
+    apply_fn: Callable[..., PluginApplyTransaction],
+) -> str:
+    if apply_fn is not apply_verified_plugin:
+        return ""
+    try:
+        validate_apply_preconditions(verified, dlg._plugins_dir, overwrite=overwrite)  # noqa: SLF001
+    except Exception as exc:  # noqa: BLE001
+        return str(exc)
+    return ""
+
+
 def _apply_package_directly(
     dlg: PluginManagerDialog,
     verified: VerifiedPluginPackage,
@@ -85,24 +131,38 @@ def _apply_package_directly(
     prev_disabled = set(dlg._disabled)  # noqa: SLF001
     prev_enabled = set(dlg._enabled)  # noqa: SLF001
 
+    pre_err = _validate_direct_apply(dlg, verified, overwrite=overwrite, apply_fn=apply_fn)
+    if pre_err:
+        return False, None, pre_err
+
     if was_loaded:
         dlg._host.unload_plugin(pid)  # noqa: SLF001
     try:
         tx = apply_fn(verified, dlg._plugins_dir, overwrite=overwrite)  # noqa: SLF001
     except Exception as exc:  # noqa: BLE001
         if was_loaded:
-            dlg._reload_host()  # noqa: SLF001
+            _safe_reload_dialog_host(
+                dlg, context=f"failed to restore plugin {pid} after swap error"
+            )
         return False, None, str(exc)
 
     if not should_be_active:
         result = tx.commit()
-        dlg._reload_host()  # noqa: SLF001
+        _safe_reload_dialog_host(
+            dlg, context=f"post-commit reload failed for inactive plugin {pid}"
+        )
         return True, result, ""
 
     if enable_on_fresh:
         dlg._disabled.discard(pid)  # noqa: SLF001
         dlg._enabled.add(pid)  # noqa: SLF001
-    dlg._reload_host()  # noqa: SLF001
+    try:
+        dlg._reload_host()  # noqa: SLF001
+    except Exception as exc:
+        LOG.warning("plugin reload failed for %s; rolling back", pid, exc_info=True)
+        _rollback_dialog_swap(dlg, pid, tx, prev_disabled, prev_enabled)
+        return False, None, str(exc)
+
     rec = dlg._host.status(pid)  # noqa: SLF001
     if rec is not None and rec.state == "loaded" and not rec.ui_error:
         result = tx.commit()
@@ -114,12 +174,7 @@ def _apply_package_directly(
         if rec is not None
         else "plugin failed to load"
     )
-    dlg._disabled = prev_disabled  # noqa: SLF001
-    dlg._enabled = prev_enabled  # noqa: SLF001
-    dlg._host.unload_plugin(pid)  # noqa: SLF001
-    dlg._host.forget_plugin(pid)  # noqa: SLF001
-    tx.rollback()
-    dlg._reload_host()  # noqa: SLF001
+    _rollback_dialog_swap(dlg, pid, tx, prev_disabled, prev_enabled)
     return False, None, err_detail
 
 
@@ -275,11 +330,14 @@ def on_catalog_download_finished(
 
     dlg.cancel_btn.hide()
     dlg.status_label.setText(f"Applying {verified_obj.manifest.name} v{verified_obj.version}...")
-    ok, result_obj, apply_err = dlg._apply_verified_package_transactional(  # noqa: SLF001
-        verified_obj,
-        overwrite=True,
-        enable_on_fresh=True,
-    )
+    try:
+        ok, result_obj, apply_err = dlg._apply_verified_package_transactional(  # noqa: SLF001
+            verified_obj,
+            overwrite=True,
+            enable_on_fresh=True,
+        )
+    except Exception as exc:  # noqa: BLE001
+        ok, result_obj, apply_err = False, None, str(exc)
     dlg._set_busy(busy=False)  # noqa: SLF001
     if not ok or result_obj is None:
         msg = f"Catalog install failed: {apply_err or 'apply failed'}"
@@ -511,11 +569,14 @@ def on_plugin_update_downloaded(
         return
 
     dlg.status_label.setText(f"Applying {pid} v{verified_obj.version}...")
-    ok, res, apply_err = dlg._apply_verified_package_transactional(  # noqa: SLF001
-        verified_obj,
-        overwrite=True,
-        enable_on_fresh=False,
-    )
+    try:
+        ok, res, apply_err = dlg._apply_verified_package_transactional(  # noqa: SLF001
+            verified_obj,
+            overwrite=True,
+            enable_on_fresh=False,
+        )
+    except Exception as exc:  # noqa: BLE001
+        ok, res, apply_err = False, None, str(exc)
     if ok and res is not None:
         dlg._update_results.append(res)  # noqa: SLF001
         dlg._update_info_by_id[res.plugin_id] = PluginUpdateInfo(  # noqa: SLF001
