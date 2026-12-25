@@ -16,7 +16,8 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from nulz_studio_sdk._verify_ast import (
     audit_core_imports,
-    find_new_qt_modules,
+    module_belongs_to_roots,
+    path_is_under_roots,
     scan_plugin_path_imports,
 )
 from nulz_studio_sdk.api import (
@@ -399,22 +400,18 @@ def _registry_counts(host: PluginHost) -> dict[str, int]:
 
 
 def _cleanup_verify_import_caches(stage_root: Path, pre_modules: set[str]) -> None:
-    root_str = str(stage_root)
-    resolved_str = str(stage_root.resolve())
+    resolved_root = stage_root.resolve()
+    roots = (stage_root, resolved_root) if resolved_root != stage_root else (stage_root,)
     for key in list(sys.modules.keys()):
         if key in pre_modules:
             continue
-        if key.startswith("_nulz_plugin_"):
-            sys.modules.pop(key, None)
-            continue
         mod = sys.modules.get(key)
-        mod_file = getattr(mod, "__file__", "") or ""
-        if isinstance(mod_file, str) and mod_file.startswith((root_str, resolved_str)):
+        if mod is not None and module_belongs_to_roots(mod, roots):
             sys.modules.pop(key, None)
     cache = getattr(zipimport, "_zip_directory_cache", None)
     if isinstance(cache, dict):
         for key in list(cache.keys()):
-            if root_str in key or resolved_str in key:
+            if path_is_under_roots(key, roots):
                 cache.pop(key, None)
 
 
@@ -459,11 +456,21 @@ def _stage_plugin_path_for_verify(
             return (), (), None, None, report
 
     src = raw_src.resolve()
-    ast_findings = scan_plugin_path_imports(
-        src,
-        entrypoint=inspected_entrypoint,
-        allow_internal_ui_imports=allow_internal_ui_imports,
-    )
+    try:
+        ast_findings = scan_plugin_path_imports(
+            src,
+            entrypoint=inspected_entrypoint,
+            allow_internal_ui_imports=allow_internal_ui_imports,
+        )
+    except (ValueError, zipfile.BadZipFile, OSError) as exc:
+        report = ContractReport(
+            plugin_id=inspected_manifest.plugin_id if inspected_manifest else raw_src.stem,
+            manifest=inspected_manifest,
+            passed=False,
+            issues=(ContractIssue("error", "invalid_package", str(exc)),),
+            owned_capabilities={},
+        )
+        return (), (), None, None, report
     if ast_findings:
         ast_issues = tuple(ContractIssue("error", code, msg) for code, msg in ast_findings)
         report = ContractReport(
@@ -645,13 +652,12 @@ def _load_plugin_instance_for_verify(
 
 
 def _append_runtime_import_issues(
-    pre_modules: set[str],
     qt_imports: set[str],
     nulz_imports: set[str],
     issues: list[ContractIssue],
 ) -> None:
-    qt_hits = sorted(set(find_new_qt_modules(pre_modules)) | qt_imports)
-    if qt_hits:
+    if qt_imports:
+        qt_hits = sorted(qt_imports)
         issues.append(
             ContractIssue(
                 "error",
@@ -701,9 +707,7 @@ def verify_plugin_contract(
             else:
                 records, verify_enabled_ids = _load_plugin_instance_for_verify(plugin_or_path, host)
 
-        _append_runtime_import_issues(
-            pre_modules, import_audit.qt_imports, import_audit.nulz_imports, issues
-        )
+        _append_runtime_import_issues(import_audit.qt_imports, import_audit.nulz_imports, issues)
 
         if not records:
             return ContractReport(

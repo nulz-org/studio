@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import builtins
 import importlib
+import io
 import sys
 import tempfile
 import unittest
@@ -371,6 +373,144 @@ class VerifyPluginContractBoundariesTest(unittest.TestCase):
                 any(i.code == "forbidden_nulz_import" for i in report.errors),
                 msg=str(report.issues),
             )
+
+    def test_audit_core_imports_in_flight_wrapper_survives_teardown(self) -> None:
+        from nulz_studio_sdk._verify_ast import audit_core_imports
+
+        with audit_core_imports(check_nulz=True):
+            saved_builtin_import = builtins.__import__
+            saved_import_module = importlib.import_module
+        mod_a = saved_builtin_import("json")
+        mod_b = saved_import_module("json")
+        self.assertEqual(mod_a.__name__, "json")
+        self.assertIs(mod_a, mod_b)
+
+    def test_verify_ignores_other_thread_qt_and_preserves_unrelated_plugin_modules(self) -> None:
+        fake_qt_name = "PySide6._fake_lazy_gui_test"
+        other_plugin_name = "_nulz_plugin_unrelated_active_deadbeef"
+        code = (
+            "import sys, threading\n"
+            "from types import ModuleType\n"
+            "from nulz_studio_sdk import PluginManifest\n"
+            "class _P:\n"
+            "    manifest = PluginManifest(\n"
+            "        plugin_id='acme.concurrent', name='C', version='1.0.0'\n"
+            "    )\n"
+            "    def register_core(self, ctx):\n"
+            "        del ctx\n"
+            "        def _other_thread():\n"
+            f"            sys.modules[{fake_qt_name!r}] = ModuleType({fake_qt_name!r})\n"
+            f"            other = ModuleType({other_plugin_name!r})\n"
+            "            other.__file__ = '/unrelated/plugins/other/plugin.py'\n"
+            f"            sys.modules[{other_plugin_name!r}] = other\n"
+            "        t = threading.Thread(target=_other_thread)\n"
+            "        t.start()\n"
+            "        t.join()\n"
+            "def create_plugin(): return _P()\n"
+        )
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                pdir = _write_plugin_dir(
+                    Path(td) / "concurrent",
+                    plugin_id="acme.concurrent",
+                    code=code,
+                    capabilities="[]",
+                )
+                pre_plugin_mods = {k for k in sys.modules if k.startswith("_nulz_plugin_")}
+                report = verify_plugin_contract(pdir)
+                self.assertTrue(report.passed, msg=str(report.issues))
+                self.assertIn(other_plugin_name, sys.modules)
+                leaked = {
+                    k
+                    for k in sys.modules
+                    if k.startswith("_nulz_plugin_")
+                    and k not in pre_plugin_mods
+                    and k != other_plugin_name
+                }
+                self.assertEqual(leaked, set())
+
+                # Also verify zip plugin cleans up its staged namespace root and leaf modules
+                # without touching unrelated _nulz_plugin_* entries.
+                zip_path = Path(td) / "concurrent.zip"
+                with zipfile.ZipFile(zip_path, "w") as zf:
+                    zf.write(pdir / "plugin.toml", "plugin.toml")
+                    zf.write(pdir / "plugin.py", "plugin.py")
+                zip_report = verify_plugin_contract(zip_path)
+                self.assertTrue(zip_report.passed, msg=str(zip_report.issues))
+                self.assertIn(other_plugin_name, sys.modules)
+                leaked_zip = {
+                    k
+                    for k in sys.modules
+                    if k.startswith("_nulz_plugin_")
+                    and k not in pre_plugin_mods
+                    and k != other_plugin_name
+                }
+                self.assertEqual(leaked_zip, set())
+        finally:
+            sys.modules.pop(fake_qt_name, None)
+            sys.modules.pop(other_plugin_name, None)
+
+    def test_zip_ast_scan_fails_closed_when_python_sources_exceed_limit(self) -> None:
+        from nulz_studio_sdk import _verify_ast
+
+        plugin_code = (
+            "from nulz_studio_sdk import PluginManifest\n"
+            "class _P:\n"
+            "    manifest = PluginManifest(plugin_id='acme.bigzip', name='Big', version='1.0.0')\n"
+            "    def register_core(self, ctx): pass\n"
+            "def create_plugin(): return _P()\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            pdir = _write_plugin_dir(
+                Path(td) / "bigzip",
+                plugin_id="acme.bigzip",
+                code=plugin_code,
+                capabilities="[]",
+                extra_files={
+                    "a_pad.py": "# " + ("x" * 180) + "\n",
+                    "z_evil.py": "import nulz.core\n",
+                },
+            )
+            zip_path = Path(td) / "bigzip.zip"
+            with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for name in ("plugin.toml", "plugin.py", "a_pad.py", "z_evil.py"):
+                    zf.write(pdir / name, name)
+
+            with mock.patch.object(_verify_ast, "_MAX_ZIP_TOTAL_BYTES", 100):
+                with self.assertRaises(ValueError):
+                    _verify_ast.scan_plugin_path_imports(zip_path)
+                report = verify_plugin_contract(zip_path)
+                self.assertFalse(report.passed)
+                self.assertTrue(
+                    any(i.code == "invalid_package" for i in report.errors),
+                    msg=str(report.issues),
+                )
+
+            # Even if ZIP header file_size is spoofed smaller than the actual stream,
+            # chunked reading must fail closed as soon as actual bytes exceed the budget
+            # without draining the rest of the stream.
+            class _CountingBytesIO(io.BytesIO):
+                def __init__(self, data: bytes) -> None:
+                    super().__init__(data)
+                    self.read_total = 0
+
+                def read(self, size: int | None = -1) -> bytes:
+                    chunk = super().read(size)
+                    self.read_total += len(chunk)
+                    return chunk
+
+            spoofed_info = zipfile.ZipInfo("a_pad.py")
+            spoofed_info.file_size = 10
+            stream = _CountingBytesIO(b"x" * 10000)
+            fake_archive = mock.MagicMock(spec=zipfile.ZipFile)
+            fake_archive.open.return_value = stream
+
+            with (
+                mock.patch.object(_verify_ast, "_MAX_ZIP_TOTAL_BYTES", 100),
+                self.assertRaises(ValueError),
+            ):
+                _verify_ast._read_zip_member_bounded(fake_archive, spoofed_info, 100)
+            self.assertEqual(stream.read_total, 101)
 
 
 if __name__ == "__main__":
