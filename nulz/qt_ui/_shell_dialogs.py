@@ -491,11 +491,13 @@ class _ShellDialogsMixin:
             return
         from nulz.qt_ui.dialogs.plugins_dialog import PluginManagerDialog  # noqa: PLC0415
 
-        eff_catalog = (
-            self.services.plugin_catalog.load_entries()
-            if catalog_entries is None
-            else catalog_entries
-        )
+        if catalog_entries is None:
+            try:
+                eff_catalog: Sequence[CatalogEntry] = self.services.plugin_catalog.load_entries()
+            except Exception:  # noqa: BLE001
+                eff_catalog = ()
+        else:
+            eff_catalog = catalog_entries
         eff_urlopen = self.services.plugin_catalog.urlopen_fn if urlopen_fn is None else urlopen_fn
 
         dlg = PluginManagerDialog(

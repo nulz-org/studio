@@ -40,6 +40,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
     from nulz.agent.chat_agent import ChatAgent
+    from nulz.qt_ui.services import DialogService
     from nulz.qt_ui.shell import DashboardMainWindow
 
 
@@ -642,9 +643,15 @@ def prompt_rename_session(parent: QWidget, agent: ChatAgent) -> bool:
     return False
 
 
-def prompt_export_session(parent: QWidget, window: DashboardMainWindow, agent: ChatAgent) -> None:
-    dialogs = getattr(parent, "_dialogs", None) or window.services.dialogs
-    chosen, _ = dialogs.save_file(
+def prompt_export_session(
+    parent: QWidget,
+    window: DashboardMainWindow,
+    agent: ChatAgent,
+    *,
+    dialogs: DialogService | None = None,
+) -> None:
+    active_dialogs = dialogs if dialogs is not None else window.services.dialogs
+    chosen, _ = active_dialogs.save_file(
         parent,
         "Export Chat Session",
         f"{agent.active_session_id}.tar.gz",
@@ -655,9 +662,15 @@ def prompt_export_session(parent: QWidget, window: DashboardMainWindow, agent: C
         window.toasts.push(f"Exported chat session · {out.name}")
 
 
-def prompt_import_session(parent: QWidget, window: DashboardMainWindow, agent: ChatAgent) -> bool:
-    dialogs = getattr(parent, "_dialogs", None) or window.services.dialogs
-    chosen, _ = dialogs.open_file(parent, "Import Chat Session", "", "Archives (*.tar.gz)")
+def prompt_import_session(
+    parent: QWidget,
+    window: DashboardMainWindow,
+    agent: ChatAgent,
+    *,
+    dialogs: DialogService | None = None,
+) -> bool:
+    active_dialogs = dialogs if dialogs is not None else window.services.dialogs
+    chosen, _ = active_dialogs.open_file(parent, "Import Chat Session", "", "Archives (*.tar.gz)")
     if not chosen:
         return False
     try:

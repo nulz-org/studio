@@ -8,6 +8,7 @@ import unittest
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, cast
 from unittest import mock
 
 from nulz import (
@@ -648,12 +649,17 @@ class PluginHostTests(unittest.TestCase):
 
         class _MockWindow:
             def __init__(self) -> None:
+                self.closed = False
                 self.toolbars: dict[str, str] = {}
                 self.status_bar_contributors: list[object] = []
                 self.protocol_info_contributors: list[object] = []
                 self.chrome_listeners: list[object] = []
                 self.theme_listeners: list[object] = []
                 self.menu_state_listeners: list[object] = []
+                self.shutdown_listeners: list[object] = []
+                self.service_overrides: list[dict[str, object]] = []
+                self.service_undo_calls: int = 0
+                self.raise_on_undo = False
 
             def ensure_plugin_toolbar(self, tid: str, title: str):
                 self.toolbars[tid] = title
@@ -697,8 +703,39 @@ class PluginHostTests(unittest.TestCase):
                 if fn in self.menu_state_listeners:
                     self.menu_state_listeners.remove(fn)
 
+            def register_shutdown_listener(self, fn) -> None:
+                self.shutdown_listeners.append(fn)
+
+            def unregister_shutdown_listener(self, fn) -> None:
+                if fn in self.shutdown_listeners:
+                    self.shutdown_listeners.remove(fn)
+
+            def override_services(
+                self,
+                *,
+                dialogs: object = None,
+                plugin_catalog: object = None,
+                updates: object = None,
+            ):
+                entry = {
+                    "dialogs": dialogs,
+                    "plugin_catalog": plugin_catalog,
+                    "updates": updates,
+                }
+                self.service_overrides.append(entry)
+
+                def _undo() -> None:
+                    self.service_undo_calls += 1
+                    if self.raise_on_undo:
+                        raise RuntimeError("window already deleted")
+                    if entry in self.service_overrides:
+                        self.service_overrides.remove(entry)
+
+                return _undo
+
         toolbar_factory_calls: list[object] = []
         cleanup_calls: list[str] = []
+        fake_dialogs_svc = object()
 
         class _FullHooksPlugin:
             manifest = PluginManifest(
@@ -724,6 +761,8 @@ class PluginHostTests(unittest.TestCase):
                 ctx.register_chrome_sync_listener(lambda: None)
                 ctx.register_theme_listener(lambda _theme: None)
                 ctx.register_menu_state_listener(lambda: None)
+                ctx.register_shutdown_listener(lambda: None)
+                ctx.override_services(dialogs=fake_dialogs_svc)
                 ctx.add_cleanup(lambda: cleanup_calls.append("cleaned"))
 
         host = PluginHost()
@@ -748,6 +787,11 @@ class PluginHostTests(unittest.TestCase):
         self.assertEqual(len(win.chrome_listeners), 1)
         self.assertEqual(len(win.theme_listeners), 1)
         self.assertEqual(len(win.menu_state_listeners), 1)
+        self.assertEqual(len(win.shutdown_listeners), 1)
+        self.assertEqual(
+            win.service_overrides,
+            [{"dialogs": fake_dialogs_svc, "plugin_catalog": None, "updates": None}],
+        )
 
         # Unload cleans up every core registry and every promoted UI hook.
         self.assertTrue(host.unload_plugin("acme.hooks"))
@@ -760,7 +804,42 @@ class PluginHostTests(unittest.TestCase):
         self.assertEqual(win.chrome_listeners, [])
         self.assertEqual(win.theme_listeners, [])
         self.assertEqual(win.menu_state_listeners, [])
+        self.assertEqual(win.shutdown_listeners, [])
+        self.assertEqual(win.service_overrides, [])
+        self.assertEqual(win.service_undo_calls, 1)
         self.assertEqual(cleanup_calls, ["cleaned"])
+
+        # override_services skips undo when window.closed is True, is idempotent,
+        # suppresses RuntimeError on destroyed windows, and degrades safely without hook.
+        from nulz.plugins.host_context import _ScopedOwnership
+
+        closed_win = _MockWindow()
+        own_closed = _ScopedOwnership()
+        ctx_closed = UiPluginContext(host, "acme.closed", closed_win, own_closed)
+        undo_closed = ctx_closed.override_services(dialogs=fake_dialogs_svc)
+        closed_win.closed = True
+        undo_closed()
+        undo_closed()
+        own_closed.rollback()
+        self.assertEqual(closed_win.service_undo_calls, 0)
+        self.assertEqual(len(closed_win.service_overrides), 1)
+
+        err_win = _MockWindow()
+        err_win.raise_on_undo = True
+        own_err = _ScopedOwnership()
+        ctx_err = UiPluginContext(host, "acme.err", err_win, own_err)
+        undo_err = ctx_err.override_services(dialogs=fake_dialogs_svc)
+        undo_err()
+        undo_err()
+        self.assertEqual(err_win.service_undo_calls, 1)
+        own_err.rollback()
+
+        with self.assertRaises(TypeError):
+            ctx_err.register_shutdown_listener(cast("Any", "not-callable"))
+
+        plain_ctx = UiPluginContext(host, "acme.plain", object(), _ScopedOwnership())
+        plain_undo = plain_ctx.override_services(dialogs=fake_dialogs_svc)
+        plain_undo()
 
     def test_round1_review_invariants_atomicity_idempotency_and_zip_packages(self) -> None:
         from nulz.extensions import MenuRegistry

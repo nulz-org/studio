@@ -655,7 +655,7 @@ class QtWorkbenchPluginManagerTest(unittest.TestCase):
 
                     # Configured WorkbenchServices.plugin_catalog is used by default and via menu.
                     win.configure_services(
-                        win.services.with_overrides(
+                        win.base_services.with_overrides(
                             plugin_catalog=DefaultPluginCatalogService(
                                 catalog_entries=(default_entry,),
                                 urlopen_fn=_default_urlopen,

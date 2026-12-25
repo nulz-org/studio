@@ -47,6 +47,7 @@ from nulz.updater import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from typing import Any
 
     from PySide6.QtGui import QCloseEvent
 
@@ -77,6 +78,7 @@ class UpdateDialog(QDialog):
         on_install_verified: (
             Callable[[VerifiedDownload, InstallSafetyState], LaunchInstallResult] | None
         ) = None,
+        install_popen_fn: Callable[..., Any] | None = None,
         on_request_quit: Callable[[], None] | None = None,
         parent: QWidget | None = None,
     ) -> None:
@@ -91,6 +93,7 @@ class UpdateDialog(QDialog):
         self._on_save_preferences = on_save_preferences
         self._on_confirm_quit = on_confirm_quit
         self._on_install_verified = on_install_verified
+        self._install_popen_fn = install_popen_fn
         self._on_request_quit = on_request_quit
 
         self._auto_check_updates = bool(auto_check_updates)
@@ -581,7 +584,11 @@ class UpdateDialog(QDialog):
                 )
                 return None
             # Re-check safety immediately before spawning after any confirmation dialog.
-            outcome = execute_prepared_update(prepared, safety=self._safety_provider())
+            outcome = execute_prepared_update(
+                prepared,
+                safety=self._safety_provider(),
+                popen_fn=self._install_popen_fn,
+            )
             executed = True
         finally:
             if not executed:

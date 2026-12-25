@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -550,6 +551,50 @@ class UiPluginContext:
             unreg_attr="unregister_menu_state_listener",
             fn=fn,
         )
+
+    def register_shutdown_listener(self, fn: Callable[[], None]) -> None:
+        if not callable(fn):
+            raise TypeError("shutdown listener must be callable")
+        self._register_window_callback(
+            kind="_shutdown_listener",
+            key=id(fn),
+            reg_attr="register_shutdown_listener",
+            unreg_attr="unregister_shutdown_listener",
+            fn=fn,
+        )
+
+    def override_services(
+        self,
+        *,
+        dialogs: Any = None,  # noqa: ANN401
+        plugin_catalog: Any = None,  # noqa: ANN401
+        updates: Any = None,  # noqa: ANN401
+    ) -> Callable[[], None]:
+        """Push a scoped WorkbenchServices override rolled back automatically on unload."""
+        window = self.window
+        override_fn = getattr(window, "override_services", None)
+        if not callable(override_fn):
+            return lambda: None
+        undo = override_fn(
+            dialogs=dialogs,
+            plugin_catalog=plugin_catalog,
+            updates=updates,
+        )
+        undone = False
+
+        def _safe_undo() -> None:
+            nonlocal undone
+            if undone:
+                return
+            undone = True
+            if getattr(window, "closed", False):
+                return
+            if callable(undo):
+                with contextlib.suppress(RuntimeError):
+                    undo()
+
+        self._own.track("_service_override", id(_safe_undo), _safe_undo)
+        return _safe_undo
 
     def get_plugin_settings(self) -> dict[str, Any]:
         return self._host.get_plugin_settings(self.plugin_id)

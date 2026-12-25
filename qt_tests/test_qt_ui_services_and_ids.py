@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -19,6 +21,7 @@ from nulz.plugins.dbc_can.plugin import DBC_CAN_PLUGIN_ID, DbcCanPlugin
 from nulz.plugins.host_context import UiPluginContext, _ScopedOwnership
 from nulz.qt_ui._docks_catalog import _format_catalog_value
 from nulz.qt_ui.agent.plugin import install_agent_plugin
+from nulz.qt_ui.agent.settings_dialog import AgentSettingsDialog
 from nulz.qt_ui.dialogs.colors_dialog import ColorPickerDialog, ColorsDialog
 from nulz.qt_ui.dialogs.dtc_manager_dialog import DtcManagerDialog
 from nulz.qt_ui.dialogs.ecu_tools_dialog import EcuToolsDialog
@@ -27,6 +30,7 @@ from nulz.qt_ui.dialogs.export_loop_dialog import ExportLoopDialog
 from nulz.qt_ui.dialogs.presets_dialog import PresetsDialog
 from nulz.qt_ui.dialogs.protocol_info_dialog import ProtocolInfoDialog
 from nulz.qt_ui.dialogs.settings_dialog import SettingsDialog
+from nulz.qt_ui.dialogs.update_dialog import UpdateDialog
 from nulz.qt_ui.dialogs.virtuals_dialog import VirtualsDialog
 from nulz.qt_ui.rom.plugin import install_rom_plugin
 from nulz.qt_ui.rom.table_canvas import _RomTableCanvas
@@ -44,7 +48,15 @@ from nulz.qt_ui.ui_ids import UI_ID_PROPERTY, set_ui_id, set_ui_ids
 from nulz.qt_ui.widgets.note import NoteWidgetCard
 from nulz.qt_ui.widgets.road_dyno import _mono_font
 from nulz.rom.tracker import RomLiveTracker
-from nulz.updater import LaunchInstallResult
+from nulz.updater import (
+    InstallSafetyState,
+    PlatformTarget,
+    ReleaseAsset,
+    ReleaseInfo,
+    SemVer,
+    UpdateCheckResult,
+    VerifiedDownload,
+)
 from nulz.workspace import WidgetSpec
 from qt_tests._qt_workbench_helpers import ensure_qt_app, make_plan
 
@@ -264,15 +276,15 @@ def test_workbench_services_di_for_dialogs_plugins_and_updates(tmp_path: Path) -
     )
     fake_client = object()
 
-    def _fake_install_verified(_download: Any, _safety: Any) -> LaunchInstallResult:
-        return LaunchInstallResult(should_quit=False, message="stubbed")
+    def _fake_popen(*_args: Any, **_kwargs: Any) -> Any:
+        return None
 
     services = WorkbenchServices(
         dialogs=fake_dialogs,
         plugin_catalog=DefaultPluginCatalogService(),
         updates=DefaultUpdateService(
             client_factory=lambda: cast("Any", fake_client),
-            install_verified=_fake_install_verified,
+            popen_fn=_fake_popen,
         ),
     )
 
@@ -319,7 +331,7 @@ def test_workbench_services_di_for_dialogs_plugins_and_updates(tmp_path: Path) -
             color_dlg.close()
             color_dlg.deleteLater()
 
-        # open_update_dialog forwards both client and install_verified from UpdateService.
+        # open_update_dialog forwards both client and install_popen_fn from UpdateService.
         captured_update_kwargs: list[dict[str, Any]] = []
 
         class _FakeUpdateDialog:
@@ -339,11 +351,12 @@ def test_workbench_services_di_for_dialogs_plugins_and_updates(tmp_path: Path) -
             win.open_update_dialog(auto_check=False)
         assert len(captured_update_kwargs) == 1
         assert captured_update_kwargs[0]["client"] is fake_client
-        assert captured_update_kwargs[0]["on_install_verified"] is _fake_install_verified
+        assert captured_update_kwargs[0]["install_popen_fn"] is _fake_popen
+        assert "on_install_verified" not in captured_update_kwargs[0]
 
-        # configure_services swaps services cleanly at runtime.
+        # configure_services swaps base services cleanly at runtime.
         alt_dialogs = _RecordingDialogService()
-        win.configure_services(win.services.with_overrides(dialogs=alt_dialogs))
+        win.configure_services(win.base_services.with_overrides(dialogs=alt_dialogs))
         assert resolve_dialog_service(win) is alt_dialogs
     finally:
         win.shutdown()
@@ -406,7 +419,7 @@ def test_override_services_layered_out_of_order_stacked_and_base_update(tmp_path
         undo_a2()
         assert win.services.dialogs is base_dialogs
 
-        # 3) configure_services replaces base while keeping active override layers.
+        # 3) services and base_services are read-only properties.
         dlg_new_base = _RecordingDialogService()
         cat_new_base = DefaultPluginCatalogService(catalog_entries=cast("Any", ()))
         upd_new_base = DefaultUpdateService()
@@ -415,15 +428,33 @@ def test_override_services_layered_out_of_order_stacked_and_base_update(tmp_path
             plugin_catalog=cat_new_base,
             updates=upd_new_base,
         )
+        with pytest.raises(AttributeError):
+            cast("Any", win).services = new_base
+        with pytest.raises(AttributeError):
+            cast("Any", win).base_services = new_base
+
+        # 4) configure_services replaces base while keeping active override layers unbaked.
         undo_layer = win.override_services(dialogs=dlg_a)
         assert win.services.dialogs is dlg_a
+        assert win.base_services.dialogs is base_dialogs
 
+        win.configure_services(win.base_services.with_overrides(plugin_catalog=cat_b))
+        assert win.services.dialogs is dlg_a
+        assert win.services.plugin_catalog is cat_b
+        assert win.base_services.dialogs is base_dialogs
+        assert win.base_services.plugin_catalog is cat_b
+
+        undo_layer()
+        assert win.services.dialogs is base_dialogs
+        assert win.services.plugin_catalog is cat_b
+
+        undo_layer2 = win.override_services(dialogs=dlg_a)
         win.configure_services(new_base)
         assert win.services.dialogs is dlg_a
         assert win.services.plugin_catalog is cat_new_base
         assert win.services.updates is upd_new_base
 
-        undo_layer()
+        undo_layer2()
         assert win.services.dialogs is dlg_new_base
         assert win.services.plugin_catalog is cat_new_base
         assert win.services.updates is upd_new_base
@@ -815,6 +846,303 @@ def test_showing_channels_dock_refreshes_values_immediately(tmp_path: Path) -> N
         assert win._last_dock_refresh_mono >= first_mono
     finally:
         win.shutdown()
+        win.close()
+        win.deleteLater()
+        app.processEvents()
+
+
+def test_update_dialog_install_popen_fn_enforces_checksum_and_safety(tmp_path: Path) -> None:
+    app = ensure_qt_app()
+    if sys.platform == "darwin":
+        suffix = ".dmg"
+    elif sys.platform == "win32":
+        suffix = ".exe"
+    else:
+        suffix = ".AppImage"
+    payload = b"verified-update-payload"
+    asset_path = tmp_path / f"nulz-v2.0.0-test{suffix}"
+    asset_path.write_bytes(payload)
+    digest = hashlib.sha256(payload).hexdigest()
+
+    asset = ReleaseAsset(
+        name=asset_path.name,
+        download_url=f"https://github.com/nulz-org/studio/releases/download/v2.0.0/{asset_path.name}",
+        size=len(payload),
+    )
+    checksums = ReleaseAsset(
+        name="SHA256SUMS.txt",
+        download_url="https://github.com/nulz-org/studio/releases/download/v2.0.0/SHA256SUMS.txt",
+        size=80,
+    )
+    release = ReleaseInfo(
+        tag_name="v2.0.0",
+        name="v2.0.0",
+        version="2.0.0",
+        semver=SemVer(2, 0, 0),
+        prerelease=False,
+        published_at="2026-01-01T00:00:00Z",
+        html_url="https://github.com/nulz-org/studio/releases/tag/v2.0.0",
+        body="",
+        platform_asset=asset,
+        checksums_asset=checksums,
+        all_assets=(asset, checksums),
+    )
+    download = VerifiedDownload(
+        release=release,
+        asset=asset,
+        path=asset_path,
+        sha256=digest,
+        size=len(payload),
+    )
+    target = PlatformTarget(os_name="test", arch="x64", supported=True, label="Test x64")
+    initial_result = UpdateCheckResult(
+        current_version="1.0.0",
+        channel="stable",
+        repo="nulz-org/studio",
+        platform_target=target,
+        is_packaged=False,
+        latest=release,
+        update_available=True,
+        skipped=False,
+    )
+    stub_client = SimpleNamespace(
+        current_version="1.0.0",
+        platform_target=target,
+        is_packaged=False,
+    )
+    safety_box = [InstallSafetyState(recording=True)]
+    popen_calls: list[tuple[list[str], dict[str, Any]]] = []
+
+    def _recorded_popen(cmd: list[str], **kwargs: Any) -> Any:
+        popen_calls.append((cmd, kwargs))
+        return None
+
+    dlg = UpdateDialog(
+        initial_result=initial_result,
+        auto_start_check=False,
+        client=cast("Any", stub_client),
+        safety_provider=lambda: safety_box[0],
+        install_popen_fn=_recorded_popen,
+    )
+    try:
+        # Safety blocker prevents launch without invoking popen_fn.
+        dlg._on_download_finished(dlg._op_seq, download)
+        assert dlg.verified_download is download
+        assert not dlg.action_btn.isEnabled()
+        dlg._launch_verified_download()
+        assert popen_calls == []
+
+        # Valid file and clear safety gates execute popen_fn.
+        safety_box[0] = InstallSafetyState()
+        dlg._sync_ui_state()
+        assert dlg.action_btn.isEnabled()
+        dlg._launch_verified_download()
+        assert len(popen_calls) == 1
+        assert popen_calls[0][0]
+        assert str(asset_path.resolve().parent) in " ".join(popen_calls[0][0]) or str(
+            asset_path
+        ) in " ".join(popen_calls[0][0])
+
+        # Tampering after verification triggers ChecksumError handling and skips popen_fn.
+        asset_path.write_bytes(b"tampered-payload")
+        dlg._launch_verified_download()
+        assert len(popen_calls) == 1
+        assert dlg.verified_download is None
+        assert "Update failed:" in dlg.progress_detail.text()
+    finally:
+        dlg.close()
+        dlg.deleteLater()
+        app.processEvents()
+
+
+def test_open_plugins_dialog_handles_failing_catalog_gracefully(tmp_path: Path) -> None:
+    app = ensure_qt_app()
+
+    def _stub_urlopen(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("should not be called")
+
+    class _FailingCatalogService:
+        urlopen_fn = staticmethod(_stub_urlopen)
+
+        def load_entries(self) -> tuple[Any, ...]:
+            raise RuntimeError("catalog offline")
+
+    win = DashboardMainWindow(
+        make_plan(tmp_path / "settings.json", demo=True),
+        services=WorkbenchServices(plugin_catalog=_FailingCatalogService()),
+    )
+    try:
+        captured: list[dict[str, Any]] = []
+
+        class _FakePluginDialog:
+            def __init__(self, *_args: Any, **kwargs: Any) -> None:
+                captured.append(kwargs)
+
+            def exec(self) -> int:
+                return 0
+
+            def deleteLater(self) -> None:
+                pass
+
+        with mock.patch(
+            "nulz.qt_ui.dialogs.plugins_dialog.PluginManagerDialog",
+            side_effect=_FakePluginDialog,
+        ):
+            win.open_plugins_dialog()
+
+        assert len(captured) == 1
+        assert captured[0]["catalog_entries"] == ()
+        assert captured[0]["urlopen_fn"] is _stub_urlopen
+        assert captured[0]["dialogs"] is win.services.dialogs
+    finally:
+        win.shutdown()
+        win.close()
+        win.deleteLater()
+        app.processEvents()
+
+
+def test_agent_chat_dock_and_settings_dialog_follow_service_overrides(tmp_path: Path) -> None:
+    app = ensure_qt_app()
+    base_dialogs = _RecordingDialogService(open_file_result=("", ""), save_file_result=("", ""))
+    override_dialogs = _RecordingDialogService(
+        open_file_result=("", ""),
+        save_file_result=("", ""),
+    )
+    settings_dialogs = _RecordingDialogService(
+        open_file_result=("", ""),
+        directory_result=str(tmp_path / "repo"),
+    )
+    win = DashboardMainWindow(
+        make_plan(tmp_path / "settings.json", demo=True),
+        services=WorkbenchServices(dialogs=base_dialogs),
+    )
+    try:
+        plugin = install_agent_plugin(
+            win,
+            config_dir=tmp_path / "agent",
+            auto_start=False,
+            write_runtime_file=False,
+        )
+        dock = plugin.chat_dock
+
+        dock.prompt_attach_file()
+        dock._export_session()
+        dock._import_session()
+        assert [c[0] for c in base_dialogs.calls] == ["open_file", "save_file", "open_file"]
+        assert override_dialogs.calls == []
+
+        undo = win.override_services(dialogs=override_dialogs)
+        try:
+            dock.prompt_attach_file()
+            dock._export_session()
+            dock._import_session()
+            assert [c[0] for c in base_dialogs.calls] == ["open_file", "save_file", "open_file"]
+            assert [c[0] for c in override_dialogs.calls] == [
+                "open_file",
+                "save_file",
+                "open_file",
+            ]
+        finally:
+            undo()
+
+        dock.prompt_attach_file()
+        dock._export_session()
+        dock._import_session()
+        assert [c[0] for c in base_dialogs.calls] == [
+            "open_file",
+            "save_file",
+            "open_file",
+            "open_file",
+            "save_file",
+            "open_file",
+        ]
+
+        dlg = AgentSettingsDialog(
+            win.controller.settings.agent,
+            dialogs=settings_dialogs,
+            parent=win,
+        )
+        try:
+            dlg._browse_repo_root()
+            assert dlg.repo_root_edit.text() == str(tmp_path / "repo")
+            dlg._browse_binary()
+            assert [c[0] for c in settings_dialogs.calls] == ["select_directory", "open_file"]
+        finally:
+            dlg.close()
+            dlg.deleteLater()
+
+        captured_agent_kwargs: list[dict[str, Any]] = []
+
+        class _FakeAgentSettingsDialog:
+            class DialogCode:
+                Accepted = 1
+
+            def __init__(self, *_args: Any, **kwargs: Any) -> None:
+                captured_agent_kwargs.append(kwargs)
+
+            def exec(self) -> int:
+                return 0
+
+        with mock.patch(
+            "nulz.qt_ui.agent.plugin.AgentSettingsDialog",
+            side_effect=_FakeAgentSettingsDialog,
+        ):
+            plugin.open_agent_settings_dialog()
+        assert len(captured_agent_kwargs) == 1
+        assert captured_agent_kwargs[0]["dialogs"] is win.services.dialogs
+    finally:
+        win.shutdown()
+        win.close()
+        win.deleteLater()
+        app.processEvents()
+
+
+def test_shutdown_listener_unregister_and_plugin_context_rollback(tmp_path: Path) -> None:
+    app = ensure_qt_app()
+    base_dialogs = _RecordingDialogService()
+    plugin_dialogs = _RecordingDialogService()
+    win = DashboardMainWindow(
+        make_plan(tmp_path / "settings.json", demo=True),
+        services=WorkbenchServices(dialogs=base_dialogs),
+    )
+    calls: list[str] = []
+
+    def _cb_removed() -> None:
+        calls.append("removed")
+
+    def _cb_kept() -> None:
+        calls.append("kept")
+
+    def _cb_plugin() -> None:
+        calls.append("plugin")
+
+    try:
+        win.register_shutdown_listener(_cb_removed)
+        win.register_shutdown_listener(_cb_kept)
+        win.unregister_shutdown_listener(_cb_removed)
+        win.unregister_shutdown_listener(_cb_removed)
+
+        host = create_plugin_host(
+            include_dbc=False,
+            include_flashers=False,
+            include_subaru=False,
+            include_entry_points=False,
+        )
+        ownership = _ScopedOwnership()
+        ctx = UiPluginContext(host, "acme.rollback_test", win, ownership)
+        ctx.register_shutdown_listener(_cb_plugin)
+        undo_override = ctx.override_services(dialogs=plugin_dialogs)
+        assert callable(undo_override)
+        assert win.services.dialogs is plugin_dialogs
+
+        ownership.rollback()
+        assert win.services.dialogs is base_dialogs
+
+        win.shutdown()
+        assert calls == ["kept"]
+    finally:
+        if not win.closed:
+            win.shutdown()
         win.close()
         win.deleteLater()
         app.processEvents()

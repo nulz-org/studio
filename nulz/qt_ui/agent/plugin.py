@@ -123,7 +123,12 @@ class AgentWorkbenchPlugin:
 
     def _setup_ui_components(self, window: DashboardMainWindow) -> None:
         window.dock_registry.register(AGENT_DOCK_SPEC, replace=True)
-        self.chat_dock = AgentChatDock(window, self.chat_agent, parent=window)
+        self.chat_dock = AgentChatDock(
+            window,
+            self.chat_agent,
+            dialogs_provider=lambda: window.services.dialogs,
+            parent=window,
+        )
         self.chat_dock.close_requested.connect(self._hide_chat_dock)
         self.chat_dock.settings_requested.connect(self.open_agent_settings_dialog)
         self.chat_dock.external_mcp_requested.connect(self.open_external_agent_dialog)
@@ -336,6 +341,7 @@ class AgentWorkbenchPlugin:
         dlg = AgentSettingsDialog(
             prev,
             on_load_models=self._load_models_for_dialog,
+            dialogs=self.window.services.dialogs,
             parent=self.window,
         )
         if dlg.exec() == dlg.DialogCode.Accepted:
