@@ -151,6 +151,42 @@ class CliParseAndDispatchTest(unittest.TestCase):
         services.configure_log.assert_not_called()
         launch.assert_not_called()
 
+    def test_driver_check_converts_driver_errors_into_system_exit(self):
+        class FakeCanError(Exception):
+            pass
+
+        cases = (
+            (
+                OSError("PCANBasic.dll not found"),
+                "PCAN-Basic driver check failed: PCANBasic.dll not found",
+            ),
+            (OSError(), "PCAN-Basic driver check failed: OSError"),
+            (
+                ModuleNotFoundError("No module named 'can'"),
+                "PCAN-Basic driver check failed: No module named 'can'",
+            ),
+            (
+                RuntimeError("driver unavailable"),
+                "PCAN-Basic driver check failed: driver unavailable",
+            ),
+            (
+                FakeCanError("library init failed"),
+                "PCAN-Basic driver check failed: library init failed",
+            ),
+        )
+        for error, expected in cases:
+            with self.subTest(error=error):
+                services = mock.Mock()
+                services.check_pcan_driver.side_effect = error
+                launch = mock.Mock(side_effect=AssertionError("GUI must not launch"))
+                plan = cli.parse_cli(["--pcan-driver-check"], platform="linux")
+                with self.assertRaises(SystemExit) as exc_info:
+                    cli.run_plan(plan, launch=launch, services=services)
+                self.assertEqual(exc_info.exception.code, expected)
+                services.check_pcan_driver.assert_called_once_with()
+                services.configure_log.assert_not_called()
+                launch.assert_not_called()
+
     def test_run_plan_configures_persisted_log_level_before_launch(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -321,6 +357,29 @@ class HeadlessNoTkSubprocessTest(unittest.TestCase):
         )
         self.assertEqual(driver_run.returncode, 0, driver_run.stderr)
         self.assertIn("pcan-loaded", driver_run.stdout)
+
+        missing_driver_run = _run_without_tk(
+            "import runpy, sys, types\n"
+            "class MissingPCANBasic:\n"
+            "    def __init__(self):\n"
+            "        raise OSError('PCANBasic.dll not found')\n"
+            "pkg = types.ModuleType('can')\n"
+            "ifaces = types.ModuleType('can.interfaces')\n"
+            "pcan = types.ModuleType('can.interfaces.pcan')\n"
+            "basic = types.ModuleType('can.interfaces.pcan.basic')\n"
+            "basic.PCANBasic = MissingPCANBasic\n"
+            "sys.modules.update({'can': pkg, 'can.interfaces': ifaces, "
+            "'can.interfaces.pcan': pcan, 'can.interfaces.pcan.basic': basic})\n"
+            "sys.argv = ['nulz', '--pcan-driver-check']\n"
+            "runpy.run_module('nulz.app', run_name='__main__')\n"
+        )
+        self.assertNotEqual(missing_driver_run.returncode, 0)
+        self.assertIn(
+            "PCAN-Basic driver check failed: PCANBasic.dll not found",
+            missing_driver_run.stderr,
+        )
+        self.assertNotIn("Traceback", missing_driver_run.stderr)
+        self.assertNotIn("blocked in headless test", missing_driver_run.stderr)
 
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "retained.tmp"
