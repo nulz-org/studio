@@ -4,8 +4,8 @@
 
 # nulz studio
 
-**Fair-source universal ECU tuning software for ROM calibration, live telemetry, flashing, and log analysis.**
-Edit multi-ROM calibrations side by side, stream and replay vehicle bus data, analyze pulls, and flash ECUs from one desktop workspace.
+**Fair-source universal ECU workbench for ROM calibration, live tuning, telemetry, diagnostics, and flashing.**
+Edit multi-ROM calibrations side by side, tune live in ECU RAM, stream and replay vehicle bus data, diagnose vehicle modules, and flash ECUs from one desktop workspace.
 
 <br>
 
@@ -20,40 +20,47 @@ Edit multi-ROM calibrations side by side, stream and replay vehicle bus data, an
 > to drive. Keep verified stock backups and validate changes on a bench before
 > road use.
 
-**Contents:** [At a glance](#at-a-glance) · [Features](#features) · [Architecture & safety](#architecture--safety) · [Quick start](#quick-start) · [Plugin ecosystem](#plugin-ecosystem) · [Documentation](#documentation) · [Versioning policy](#versioning-policy) · [License](#license)
-
-## At a glance
-
-```text
-Problem  ECU tuning usually splits across separate loggers, ROM editors, flashers,
-         and vendor-locked tools that do not share definitions, sessions, or workflows.
-
-nulz     Brings multi-ROM calibration, live telemetry, log replay, performance analysis,
-         and ECU flashing into one vendor-neutral desktop app with a plugin ecosystem
-         for platform-specific ECUs and a local MCP server.
-
-Setup    Download the installer for Windows or macOS from GitHub Releases and launch
-         the built-in demo mode to explore the workspace without hardware.
-```
+**Contents:** [Features](#features) · [Hardware, protocols & formats](#hardware-protocols--formats) · [Architecture & safety](#architecture--safety) · [Quick start](#quick-start) · [Plugin ecosystem](#plugin-ecosystem) · [Documentation](#documentation) · [Versioning policy](#versioning-policy) · [License](#license)
 
 ## Features
 
-| | |
-| --- | --- |
-| **Universal multi-ROM editor** | Open and edit multiple ROM binaries side by side using RomRaider XML or native `nulz` JSON definitions with mirror-group parity, cross-ROM diff & cell copy, undo/redo, plugin checksum recalculation, and live telemetry cell tracker overlay |
-| **Live telemetry & replay** | Multi-adapter CAN / ISO-TP / J2534 / K-Line / external sensor acquisition plus frame-accurate replay of `.mlg` (MLVLG v2), `.trc` (PEAK TRC v1.1/v2.0), SocketCAN `candump`, and `.csv` logs with gap-aware scrubbing, A/B loops, and excerpt export |
-| **Customizable workbench UI** | Responsive drag-and-drop grid canvas with 8 telemetry widgets (`Number`, `Scale`, `Time Plot`, `Channel Table`, `Combined Bars`, `Accel Timers`, `Road Dyno`, `Note`), 3 ROM widgets (`2D`, `3D`, `Params`), multi-tab layouts, and Dark/Day themes |
-| **Analytics & virtuals** | Virtual channels (`fx:*` expressions with stateful filters, derivatives, integrals, and moving windows), deterministic event detection, manual markers, GPS/speed acceleration timers (`0-100`, `100-200`, `1/4 mi`), and SAE J1349 / DIN 70020 road dyno |
-| **Fail-closed flashing & diagnostics** | Guided ECU flashing with mandatory preflight checks (battery voltage, ROM size, checksums, typed confirmation token, pre-write backup, post-write verification), generic UDS (ISO 14229) flasher, DTC Manager, and ECU Tools / LTV reader |
-| **Plugin ecosystem & catalog** | Versioned Plugin API v1.0, opt-in built-in platform plugins, and a 1-click **Plugin Catalog & Auto-Update** manager for external GitHub-hosted ECU packs such as [`nulz-org/vq`](https://github.com/nulz-org/vq) |
-| **Local MCP server & embedded AI** | Local MCP server exposing 40+ read/write/correlate/CAN tools with CAN TX confirmation gates, plus an embedded chat dock supporting 6 local CLI coding agents with a visual UI Element Picker |
+Core workbench capabilities for multi-ECU calibration, telemetry, diagnostics, and flashing. Status: ✅ Implemented · ⏳ Planned. Plans may change; see [Hardware, protocols & formats](#hardware-protocols--formats) and the [feature reference](docs/features.md) for full details.
+
+| Feature | Status | What you can do |
+| --- | :---: | --- |
+| [**Multi-ROM Calibration Editor**](docs/features.md#6-universal-multi-rom-calibration-editor) | ✅ | Open and edit multiple ROM binaries side by side using `nulz` JSON (single-file or `sharded-v1` packs) or RomRaider XML definitions with 2D curves, interactive 3D surfaces and heatmaps, parameters and multi-segment switches, compare views (`Current` / `Compare` / `Delta` / `% Diff`), diff summaries and selective cell copy, mirror-group parity, undo/redo, and checksum recalculation. |
+| [**Live Tuning (Real-Time RAM Editing)**](docs/features.md#7-live-tuning-real-time-ram-editing) | ✅ | Edit calibration maps and parameters directly in ECU RAM while the engine is running through platform plugins (`LiveTuningProvider`), with live RAM sync badges, readback verification, revert-to-flash, reconnect sync, and direct handoff to flash. |
+| [**Live Telemetry & Memory Watches**](docs/features.md#live-acquisition--custom-memory-watches) | ✅ | Stream real-time engine and bus data across CAN, ISO-TP, J2534, K-Line, Vector `.dbc` decoders, external wideband O2 / GPS / UDP sensors, and custom memory watches (`TelemetryDef v1` / `DynamicWatchProvider`), with passive listen-only mode and a built-in hardware-free demo mode. |
+| [**Live Telemetry Cell Tracker**](docs/features.md#live-telemetry-cell-tracker) | ✅ | Overlay live or replayed operating points onto 2D and 3D ROM tables with crosshairs, snake trails, cell hit counts, and per-cell log averages. |
+| [**Recording, Replay & Recovery**](docs/features.md#recording--crash-recovery) | ✅ | Record live sessions to MLVLG v2 (`.mlg`), CSV, and paired raw CAN `.trc`; replay `.mlg`, `.trc`, `candump`, and `.csv` logs with variable speed, gap-aware scrubbing, A/B loops, excerpt export, and CLI crash recovery (`--recover-recording`). |
+| [**Customizable Workbench & Widgets**](docs/features.md#2-telemetry--calibration-widgets) | ✅ | Build multi-tab layouts on a responsive drag-and-drop grid with 8 telemetry widgets (`Number`, `Scale`, `Combined Bars`, `Time Plot`, `Channel Table`, `Accel Timers`, `Road Dyno`, `Note`), 3 ROM cards (`2D`, `3D`, `Params`), pinnable auto-hide side docks, saved and exportable sessions, Dark/Daylight themes, Metric/Imperial units, range alerts (`ANY`/`ALL`), and audio cues. |
+| [**Virtuals, Events, Timers & Road Dyno**](docs/features.md#3-ast-virtual-channels-fx) | ✅ | Define sandboxed `fx:*` virtual channels (stateful filters, derivatives, integrals, moving windows), navigate detected events and manual markers, time acceleration splits (`0-100`, `100-200`, `1/4 mi`), and plot SAE J1349 / DIN 70020 road dyno curves with baseline overlays. |
+| [**Fail-Closed ECU Flashing & EEPROM**](docs/features.md#ecu-flasher) | ✅ | Read, verify, compare, block-diff or full write, recover, and reboot ECUs plus read/write Serial EEPROM via generic UDS or platform flashers, with live VBAT readout, instant ROM audit, advisory cross-flash confirmation, pre-write backup, readback verification, and a built-in Flash Simulator. |
+| [**Multi-Module Diagnostics & ECU Tools**](docs/features.md#multi-module-diagnostics--ecu-tools) | ✅ | Scan single or all compatible vehicle modules in the autonomous DTC Manager (stored, pending, and permanent DTCs, Freeze Frame viewer, confirmed clear) and inspect ECU identification (VIN, Cal ID/CVN), Learning Table Values (LTV), and ECU Reset in ECU Tools. |
+| [**Local MCP Server & Embedded AI**](docs/features.md#9-local-mcp-server) | ✅ | Connect external AI assistants over local HTTP or `--mcp-stdio` to 41 workbench tools (telemetry, replay, ROM editing, correlation, diagnostics, and operator-confirmed CAN TX), or use the built-in AI chat dock backed by 6 local CLI agents (Codex, Claude Code, Antigravity, Cursor, OpenCode, Kimi) with a visual UI Element Picker. |
+| [**Plugin Ecosystem & Unified Updates**](docs/features.md#11-unified-software-updates--plugin-manager) | ✅ | Extend the workbench via frozen Plugin API v1.0 and the standalone `nulz-studio-sdk` on PyPI, toggle built-in opt-in packs (`subaru`), install GitHub-hosted ECU suites such as [`nulz-org/vq`](https://github.com/nulz-org/vq), and update the app and plugins together with SHA-256 verification and atomic rollback. |
+| [**Service Functions (Active Tests, Work Support & Routine Control)**](https://github.com/nulz-org/studio/issues/72) | ⏳ | Run interactive diagnostic service procedures with live precondition checks and automatic safe teardown on cancel or disconnect, plus per-module DTC descriptions and extensible plugin data-pack assets (Plugin API v1.1). |
+| [**Custom ROM Builder**](https://github.com/nulz-org/studio/issues/53) | ⏳ | Connect to a vehicle or choose a base ROM, select platform plugin features and patches, and build or update custom ROMs directly inside `nulz studio` without a separate CLI toolchain. |
+| [**Calibration Project Version Control**](https://github.com/nulz-org/studio/issues/14) | ⏳ | Manage calibration work as versioned projects with commits, history, deterministic rollback, parallel branches (such as fuel or track tunes), and revision-to-revision table/byte diffs in the editor and flash dialog. |
+
+## Hardware, protocols & formats
+
+| Category | Built-in support | Via plugins |
+| --- | --- | --- |
+| **Adapters & Transports** | Native Scanmatik 2 / 2 Pro (`nulz-sm2`), native `gs_usb` / candleLight (`nulz-gsusb` with hardware ISO-TP & frame batching), PEAK PCAN-USB, Windows J2534 PassThru (64-bit native + bundled 32-bit bridge for OpenPort 2.0, SM2 Pro, Mongoose), SocketCAN, SLCAN, Serial K-Line (FTDI / VAG-KKL), External Sensors (Innovate MTS, AEM UEGO Serial, AEM X-Series CAN, NMEA-0183 GPS, UDP) | Custom `TransportProvider` implementations |
+| **Diagnostic & Bus Protocols** | OBD-II (SAE J1979), UDS (ISO 14229-1), Vector `.dbc` CAN decoding (`dbc_can`), RomRaider `logger.xml`, declarative `TelemetryDef v1` | Built-in opt-in `subaru` (SSM2 over CAN/K-Line) and external ECU packs such as [`nulz-org/vq`](https://github.com/nulz-org/vq) |
+| **Log Formats** | MLVLG v2 (`.mlg` read/write/recovery), PEAK TRC (`.trc` v1.1/v2.0), SocketCAN `candump` (`.log`), CSV/TSV (`.csv`, `.tsv`) | Custom `LogFormatProvider` and `CanFrameDecoderProvider` implementations |
+| **ROM Definitions & Flashing** | Native `nulz` JSON (single-file and `sharded-v1` / `.zip` packs), RomRaider ECU XML, generic ISO 14229-1 UDS flasher (`uds_flash`), built-in Flash Simulator | Custom `RomFormatProvider`, `ChecksumProvider`, `FlashProvider`, and `LiveTuningProvider` implementations |
+
+See [docs/integrations.md](docs/integrations.md) for adapter driver setup, protocol details, and external MCP client configuration.
 
 ## Architecture & safety
 
-- **Zero vendor lock-in in core**: Core modules implement open automotive standards (OBD-II, UDS, DBC, ISO-TP, RomRaider XML/logger XML, MLVLG v2, PEAK TRC, Candump, CSV). Platform-specific ECU protocols, checksums, flashers, presets, and DTC catalogs live in plugins.
+- **Zero vendor lock-in in core**: Core modules implement open automotive standards (OBD-II, UDS, DBC, ISO-TP, RomRaider XML/logger XML, MLVLG v2, PEAK TRC, Candump, CSV) in a strictly toolkit-free engine rendered with pure `QPainter` (zero GPU/OpenGL or WebEngine overhead). Platform-specific ECU protocols, checksums, flashers, presets, live tuning, and DTC catalogs live in plugins.
 - **Fail-closed safety boundaries**:
   - Any MCP-initiated CAN transmit requires explicit operator confirmation in the desktop UI.
-  - ECU flashing enforces preflight validation, automatic pre-write backup, and readback verification before declaring completion.
+  - ECU flashing enforces preflight validation (VBAT, size, checksums, advisory cross-flash confirmation), automatic pre-write backup, and readback verification before declaring completion.
+  - Application and plugin updates enforce allowlisted HTTPS hosts, mandatory `SHA256SUMS.txt` + TOCTOU re-verification, active-session guards, and atomic plugin rollback.
 
 See [docs/architecture.md](docs/architecture.md) for the full design specification.
 
@@ -97,18 +104,18 @@ make locks-check  # Verify all nulz/requirements-*.lock files
 
 `nulz studio` separates universal tooling from vehicle- or ECU-specific knowledge:
 
-1. **Core Workbench (`core.workbench`)**: Built-in transports (`python-can`, J2534, Serial K-Line, External Sensors), open protocols (OBD-II, UDS, DBC), log formats (MLVLG v2, PEAK TRC, Candump, CSV), ROM formats (RomRaider XML, `nulz` JSON), and generic UDS flashing.
+1. **Core Workbench (`core.workbench`)**: Built-in transports (native `sm2`, native `gs_usb`, `python-can`, J2534, Serial K-Line, External Sensors), open protocols (OBD-II, UDS, DBC), log formats (MLVLG v2, PEAK TRC, Candump, CSV), ROM formats (`nulz` JSON / `sharded-v1`, RomRaider XML), and generic UDS flashing.
 2. **Built-in Opt-in Plugins**: Shipped alongside core with `default_enabled = false` so the default workspace remains uncluttered (for example, the `subaru` plugin providing SSM2, 16-bit/32-bit Denso checksums, DTC catalog, and road dyno preset). Enable or disable at any time in **Tools -> Plugins...**.
-3. **External Plugin Catalog & Auto-Update**: Official and community ECU platform plugins hosted in independent GitHub repositories are listed in the built-in plugin catalog and can be installed, enabled, and updated in one click from the Plugins dialog, or loaded manually from a `.zip` archive, local directory, or Python entry point (`nulz.plugins`).
+3. **External Plugin Catalog & Unified Updates**: Official and community ECU platform plugins hosted in independent GitHub repositories are listed in the built-in plugin catalog and can be installed, enabled, and updated alongside the app through **Software Updates** and **Tools -> Plugins...**, or loaded manually from a `.zip` archive, local directory, or Python entry point (`nulz.plugins`). Plugin authors can build and validate plugins standalone against `nulz-studio-sdk` from PyPI.
 
 See [docs/plugins.md](docs/plugins.md) for the complete user and developer guide.
 
 ## Documentation
 
+- [Features](docs/features.md) – Reference for telemetry, memory watches, replay, widgets, virtuals, timers, road dyno, ROM editor, live tuning, flashing, diagnostics, MCP, embedded AI agent, and unified updates.
+- [Integrations](docs/integrations.md) – Hardware adapters and drivers (Scanmatik 2, `gs_usb`, PCAN, J2534, K-Line, external sensors), diagnostic protocols, external MCP clients, AI CLI discovery, packaging, and SemVer policy.
 - [Architecture](docs/architecture.md) – Core/UI separation, concurrency model, PluginHost rollback, and fail-closed safety invariants.
-- [Features](docs/features.md) – Reference for telemetry, replay, widgets, virtuals, timers, road dyno, ROM editor, flashing, diagnostics, MCP, and embedded AI agent.
 - [Plugins](docs/plugins.md) – Plugin API v1.0, `nulz-studio-sdk` (`nulz_studio_sdk`), manifest schema, extension registries, catalog auto-updates, and publishing external ECU plugins.
-- [Integrations](docs/integrations.md) – Hardware adapters and drivers, diagnostic protocols, external MCP clients, AI CLI discovery, packaging, and SemVer policy.
 
 ## Versioning policy
 
