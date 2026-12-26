@@ -176,7 +176,7 @@ class ChannelCatalogDock(QFrame):
         actions = QVBoxLayout()
         actions.setSpacing(4)
         self.virtuals_btn = QPushButton("fx Virtual Parameters...")
-        self.virtuals_btn.setToolTip("Create and edit virtual (fx) parameters (Alt+V)")
+        self.virtuals_btn.setToolTip("Create and edit virtual (fx) parameters (Alt+Shift+V)")
         self.virtuals_btn.clicked.connect(self.virtuals_requested.emit)
         actions.addWidget(self.virtuals_btn)
         inner.addLayout(actions)
