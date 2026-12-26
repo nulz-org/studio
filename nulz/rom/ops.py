@@ -9,6 +9,14 @@ import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
+from nulz.rom.ops_compare import (
+    ParamCompareInfo,
+    compare_table_availability,
+    compute_compare_counts,
+    format_delta_value,
+    read_compare_axis_values,
+    read_param_compare_info,
+)
 from nulz.rom.ops_view import (
     TableDiffSummary,
     TableViewMode,
@@ -457,6 +465,8 @@ def copy_selection_tsv(
     session: RomSession,
     table_id: str,
     cells: Iterable[tuple[int, int]],
+    *,
+    mode: TableViewMode = "current",
 ) -> str:
     """Format the bounding rectangle of ``cells`` as tab-separated engineering values."""
     cell_set = set(cells)
@@ -467,12 +477,25 @@ def copy_selection_tsv(
     cols = sorted({c for _r, c in cell_set})
     r0, r1 = rows[0], rows[-1]
     c0, c1 = cols[0], cols[-1]
-    lines = [
-        "\t".join(
-            scaling.format_value(session.read_cell(table_id, r, c)) for c in range(c0, c1 + 1)
-        )
-        for r in range(r0, r1 + 1)
-    ]
+    if mode == "current":
+        lines = [
+            "\t".join(
+                scaling.format_value(session.read_cell(table_id, r, c)) for c in range(c0, c1 + 1)
+            )
+            for r in range(r0, r1 + 1)
+        ]
+        return "\n".join(lines)
+    mat = compute_view_matrix(session, table_id, mode)
+    lines = []
+    for r in range(r0, r1 + 1):
+        row_tokens: list[str] = []
+        for c in range(c0, c1 + 1):
+            val = mat[r][c] if (r < len(mat) and c < len(mat[r])) else None
+            if mode in ("delta", "pct_diff"):
+                row_tokens.append(format_delta_value(val, scaling, mode=mode))
+            else:
+                row_tokens.append(scaling.format_value(val))
+        lines.append("\t".join(row_tokens))
     return "\n".join(lines)
 
 
@@ -553,6 +576,7 @@ def export_table_csv(session: RomSession, table_id: str) -> str:
 
 
 __all__ = [
+    "ParamCompareInfo",
     "PclinkExpr",
     "Scope",
     "TableDiffSummary",
@@ -562,6 +586,8 @@ __all__ = [
     "_numeric_coords",
     "_parse_numeric_token",
     "apply_pclink_math",
+    "compare_table_availability",
+    "compute_compare_counts",
     "compute_diff_summary",
     "compute_view_matrix",
     "copy_selection_tsv",
@@ -569,6 +595,7 @@ __all__ = [
     "extrapolate_horizontal",
     "extrapolate_vertical",
     "fill_selection",
+    "format_delta_value",
     "interpolate_2d",
     "interpolate_axis",
     "interpolate_horizontal",
@@ -577,5 +604,7 @@ __all__ = [
     "parse_pclink_expr",
     "paste_selection_tsv",
     "preview_pclink_math",
+    "read_compare_axis_values",
+    "read_param_compare_info",
     "smooth_selection",
 ]

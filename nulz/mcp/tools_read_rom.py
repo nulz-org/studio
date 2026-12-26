@@ -508,6 +508,7 @@ def _produce_get_rom_diff(bridge: WorkbenchBridge, filters: dict[str, Any]) -> d
                     "type": d.type,
                     "changed_cells": d.changed_cells,
                     "total_cells": d.total_cells,
+                    "changed_axes": list(d.changed_axes),
                     "min_delta": (
                         round(d.min_delta, 6)
                         if (d.min_delta is not None and math.isfinite(d.min_delta))
