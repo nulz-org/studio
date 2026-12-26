@@ -150,13 +150,16 @@ class StdioJsonRpcClient:
         idle_timeout_s: float = 300.0,
         is_waiting_for_user: Callable[[], bool] = lambda: False,
         cancel_event: threading.Event | None = None,
+        is_cancelled: Callable[[], bool] | None = None,
     ) -> Any:  # noqa: ANN401
         """Wait for ``future`` while enforcing an idle watchdog that pauses during user prompts."""
         self.touch_activity()
         while True:
             if future.done():
                 return future.result()
-            if cancel_event is not None and cancel_event.is_set():
+            if (cancel_event is not None and cancel_event.is_set()) or (
+                is_cancelled is not None and is_cancelled()
+            ):
                 raise EngineError("Cancelled by operator")
             if is_waiting_for_user():
                 self.touch_activity()

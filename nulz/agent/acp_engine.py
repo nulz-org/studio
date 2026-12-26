@@ -7,7 +7,10 @@ import threading
 import time
 from contextlib import suppress
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 from nulz import PRODUCT_SLUG, __version__
 from nulz.agent.acp_protocol import (
@@ -257,6 +260,11 @@ class AcpEngine:
                     timeout_s=10.0,
                 )
 
+    def _is_cancelled(self, request: EngineTurnRequest) -> bool:
+        return self._cancel_event.is_set() or (
+            request.is_cancelled is not None and request.is_cancelled()
+        )
+
     def _prepare_acp_session(
         self,
         rpc: StdioJsonRpcClient,
@@ -295,8 +303,11 @@ class AcpEngine:
         else:
             session_id, _opts = self._new_acp_session(rpc, config, request.mcp_servers)
 
-        self._active_session_id = session_id
-        self._active_mcp_sig = mcp_sig
+        with self._lock:
+            self._active_session_id = session_id
+            self._active_mcp_sig = mcp_sig
+        if self._is_cancelled(request):
+            return rpc, binary, session_id
         self._apply_config_options(rpc, session_id, config)
         return rpc, binary, session_id
 
@@ -348,6 +359,34 @@ class AcpEngine:
             cb.on_context_usage(usage)
         return usage
 
+    def _await_prompt_response(
+        self,
+        rpc: StdioJsonRpcClient,
+        request: EngineTurnRequest,
+        fut: Any,  # noqa: ANN401
+    ) -> tuple[Any, bool]:
+        if self._is_cancelled(request):
+            self.cancel()
+            return {}, True
+        try:
+            resp = rpc.wait_with_idle_watchdog(
+                fut,
+                idle_timeout_s=request.idle_timeout_s,
+                is_waiting_for_user=request.is_waiting_for_user,
+                cancel_event=self._cancel_event,
+                is_cancelled=request.is_cancelled,
+            )
+        except EngineError as error:
+            if self._is_cancelled(request):
+                self.cancel()
+                return {}, True
+            has_thread = request.thread_id is not None and bool(request.thread_id)
+            raise EngineError(
+                str(error),
+                recoverable_thread=has_thread and looks_like_missing_thread(str(error)),
+            ) from error
+        return resp, False
+
     def run_turn(
         self,
         config: EngineConfig,
@@ -356,7 +395,11 @@ class AcpEngine:
     ) -> EngineTurnResult:
         cb = callbacks or EngineTurnCallbacks()
         self._cancel_event.clear()
+        if self._is_cancelled(request):
+            return EngineTurnResult(text="", thread_id=request.thread_id, stopped=True)
         rpc, binary, _source = self._ensure_client(config)
+        if self._is_cancelled(request):
+            return EngineTurnResult(text="", thread_id=request.thread_id, stopped=True)
         buf = AcpTurnBuffer(
             engine_name=self.engine_name,
             callbacks=cb,
@@ -369,6 +412,9 @@ class AcpEngine:
             on_server_request=lambda m, p: handle_acp_server_request(m, p, config, request),
         )
         rpc, binary, session_id = self._prepare_acp_session(rpc, binary, config, request, buf)
+        if self._is_cancelled(request):
+            self._last_used = time.monotonic()
+            return EngineTurnResult(text="", thread_id=session_id, stopped=True)
         prompt_blocks = self._build_prompt_blocks(request)
 
         buf.prompt_active = True
@@ -376,24 +422,7 @@ class AcpEngine:
             "session/prompt",
             {"sessionId": session_id, "prompt": prompt_blocks},
         )
-        stopped = False
-        try:
-            resp = rpc.wait_with_idle_watchdog(
-                fut,
-                idle_timeout_s=request.idle_timeout_s,
-                is_waiting_for_user=request.is_waiting_for_user,
-                cancel_event=self._cancel_event,
-            )
-        except EngineError as error:
-            if self._cancel_event.is_set():
-                stopped = True
-                resp = {}
-            else:
-                has_thread = request.thread_id is not None and bool(request.thread_id)
-                raise EngineError(
-                    str(error),
-                    recoverable_thread=has_thread and looks_like_missing_thread(str(error)),
-                ) from error
+        resp, stopped = self._await_prompt_response(rpc, request, fut)
 
         if isinstance(resp, dict):
             if resp.get("stopReason") in {"cancelled", "interrupted"}:
@@ -404,7 +433,7 @@ class AcpEngine:
                 cb.on_text_delta(resp_text)
 
         usage = buf.usage_box[-1] if buf.usage_box else None
-        if usage is None:
+        if usage is None and not stopped:
             usage = self._fallback_context_usage(session_id, binary, config, cb)
 
         self._last_used = time.monotonic()
@@ -416,13 +445,15 @@ class AcpEngine:
             stopped=stopped,
         )
 
-    def _compact_cursor(
+    def _compact_cursor(  # noqa: PLR0913
         self,
         config: EngineConfig,
         thread_id: str,
         mcp_servers: tuple[McpServerEndpoint, ...],
         system_prompt: str,
         current_usage: ContextUsage | None,
+        *,
+        is_cancelled: Callable[[], bool] | None = None,
     ) -> CompactionResult:
         summary_turn = self.run_turn(
             config,
@@ -436,11 +467,20 @@ class AcpEngine:
                 mcp_servers=mcp_servers,
                 read_only=True,
                 idle_timeout_s=120.0,
+                is_cancelled=is_cancelled,
             ),
         )
+        if summary_turn.stopped or (is_cancelled is not None and is_cancelled()):
+            return CompactionResult(
+                ok=False,
+                thread_id=thread_id,
+                before_usage=current_usage,
+                detail="Cursor session compaction cancelled.",
+            )
         rpc, _binary, _source = self._ensure_client(config)
         new_sid, _opts = self._new_acp_session(rpc, config, mcp_servers)
-        self._active_session_id = new_sid
+        with self._lock:
+            self._active_session_id = new_sid
         seed_prompt = (
             f"{system_prompt}\n\n[Compacted Session Summary]\n{summary_turn.text}"
             if system_prompt
@@ -454,18 +494,23 @@ class AcpEngine:
                 mcp_servers=mcp_servers,
                 read_only=True,
                 idle_timeout_s=60.0,
+                is_cancelled=is_cancelled,
             ),
         )
         return CompactionResult(
-            ok=True,
+            ok=not seed_turn.stopped,
             thread_id=new_sid,
             summary=summary_turn.text,
             before_usage=current_usage,
             after_usage=seed_turn.context_usage,
-            detail="Cursor session compacted into a fresh session with handoff summary.",
+            detail=(
+                "Cursor session compaction cancelled."
+                if seed_turn.stopped
+                else "Cursor session compacted into a fresh session with handoff summary."
+            ),
         )
 
-    def compact(
+    def compact(  # noqa: PLR0913
         self,
         config: EngineConfig,
         *,
@@ -473,15 +518,28 @@ class AcpEngine:
         mcp_servers: tuple[McpServerEndpoint, ...] = (),
         system_prompt: str = "",
         current_usage: ContextUsage | None = None,
+        is_cancelled: Callable[[], bool] | None = None,
     ) -> CompactionResult:
         if thread_id is None or not thread_id:
             return CompactionResult(
                 ok=False, detail=f"No active {self.engine_name} session to compact."
             )
+        if is_cancelled is not None and is_cancelled():
+            return CompactionResult(
+                ok=False,
+                thread_id=thread_id,
+                before_usage=current_usage,
+                detail=f"{self.engine_name} session compaction cancelled.",
+            )
 
         if self.engine_name == "cursor":
             return self._compact_cursor(
-                config, thread_id, mcp_servers, system_prompt, current_usage
+                config,
+                thread_id,
+                mcp_servers,
+                system_prompt,
+                current_usage,
+                is_cancelled=is_cancelled,
             )
 
         if self.engine_name == "opencode" and self._opencode_http is not None:
@@ -509,10 +567,16 @@ class AcpEngine:
                 mcp_servers=mcp_servers,
                 read_only=True,
                 idle_timeout_s=120.0,
+                is_cancelled=is_cancelled,
             ),
         )
         after_usage = res.context_usage
-        if self.engine_name == "kimi" and after_usage is None:
+        if (
+            self.engine_name == "kimi"
+            and after_usage is None
+            and not res.stopped
+            and not (is_cancelled is not None and is_cancelled())
+        ):
             usage_res = self.run_turn(
                 config,
                 EngineTurnRequest(
@@ -521,6 +585,7 @@ class AcpEngine:
                     mcp_servers=mcp_servers,
                     read_only=True,
                     idle_timeout_s=30.0,
+                    is_cancelled=is_cancelled,
                 ),
             )
             after_usage = usage_res.context_usage
@@ -530,7 +595,11 @@ class AcpEngine:
             summary=res.text,
             before_usage=current_usage,
             after_usage=after_usage,
-            detail=f"{self.engine_name} session compacted via /compact.",
+            detail=(
+                f"{self.engine_name} session compaction cancelled."
+                if res.stopped
+                else f"{self.engine_name} session compacted via /compact."
+            ),
         )
 
     def cancel(self) -> None:

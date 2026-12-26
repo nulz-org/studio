@@ -141,6 +141,7 @@ class EngineTurnRequest:
     idle_timeout_s: float = 300.0
     is_waiting_for_user: Callable[[], bool] = lambda: False
     on_permission_request: Callable[[ToolPermissionRequest], ToolPermissionDecision] | None = None
+    is_cancelled: Callable[[], bool] | None = None
 
 
 @dataclass(frozen=True)
@@ -389,7 +390,7 @@ class AgentEngine(Protocol):
         """Execute one assistant turn (reusing keep-alive CLI process when possible)."""
         ...
 
-    def compact(
+    def compact(  # noqa: PLR0913
         self,
         config: EngineConfig,
         *,
@@ -397,6 +398,7 @@ class AgentEngine(Protocol):
         mcp_servers: tuple[McpServerEndpoint, ...] = (),
         system_prompt: str = "",
         current_usage: ContextUsage | None = None,
+        is_cancelled: Callable[[], bool] | None = None,
     ) -> CompactionResult:
         """Compact conversation context for the active thread/session."""
         ...

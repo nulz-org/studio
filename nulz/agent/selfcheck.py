@@ -158,6 +158,82 @@ def _check_plugin_mcp_servers(
         grant.revoke()
 
 
+def _is_cancelled(is_cancelled: Callable[[], bool] | None) -> bool:
+    return is_cancelled is not None and is_cancelled()
+
+
+def _abort_if_cancelled(
+    steps: list[SelfCheckStep],
+    step_name: str,
+    is_cancelled: Callable[[], bool] | None,
+) -> bool:
+    if _is_cancelled(is_cancelled):
+        steps.append(SelfCheckStep(name=step_name, ok=False, detail="Cancelled by operator."))
+        return True
+    return False
+
+
+def _run_selfcheck_turn_and_compact(  # noqa: PLR0913
+    steps: list[SelfCheckStep],
+    server: DashboardMcpServer,
+    engine: AgentEngine,
+    engine_config: EngineConfig,
+    endpoints: tuple[McpServerEndpoint, ...],
+    *,
+    full: bool,
+    is_cancelled: Callable[[], bool] | None,
+) -> None:
+    isolated_thread: list[str | None] = [None]
+
+    def _check_turn() -> tuple[bool, str]:
+        res = engine.run_turn(
+            engine_config,
+            EngineTurnRequest(
+                prompt=(
+                    "Self-check: call get_dashboard_state(section='summary') and "
+                    "reply with a concise one-line status."
+                ),
+                system_prompt=(
+                    "You are running a quick read-only dashboard self-check. "
+                    "Call get_dashboard_state via MCP and reply with a single short "
+                    "status line."
+                ),
+                thread_id=None,
+                mcp_servers=endpoints,
+                known_mcp_tools=server.all_tool_names(),
+                read_only=True,
+                idle_timeout_s=60.0,
+                is_cancelled=is_cancelled,
+            ),
+        )
+        isolated_thread[0] = res.thread_id
+        if res.stopped or not res.text.strip():
+            detail = (
+                f"Agent returned empty or stopped reply "
+                f"(stopped={res.stopped}, text_len={len(res.text)})."
+            )
+            return False, detail
+        return True, f"Read-only turn succeeded ({len(res.text)} chars)."
+
+    turn_ok = _record_step(steps, "cli_readonly_turn", _check_turn)
+    thr = isolated_thread[0]
+    if not (full and turn_ok and thr is not None and thr):
+        return
+    if _abort_if_cancelled(steps, "cli_compact", is_cancelled):
+        return
+
+    def _check_compact() -> tuple[bool, str]:
+        comp = engine.compact(
+            engine_config,
+            thread_id=thr,
+            mcp_servers=endpoints,
+            is_cancelled=is_cancelled,
+        )
+        return comp.ok, comp.detail or "Compaction finished."
+
+    _record_step(steps, "cli_compact", _check_compact)
+
+
 def _check_cli_engine(  # noqa: PLR0913
     steps: list[SelfCheckStep],
     server: DashboardMcpServer,
@@ -167,7 +243,11 @@ def _check_cli_engine(  # noqa: PLR0913
     *,
     full: bool,
     mcp_endpoints_factory: Callable[[str], tuple[McpServerEndpoint, ...]] | None,
+    is_cancelled: Callable[[], bool] | None = None,
 ) -> None:
+    if _abort_if_cancelled(steps, "cli_models", is_cancelled):
+        return
+
     def _check_models() -> tuple[bool, str]:
         cat = engine.list_models(engine_config)
         if cat.error is not None and cat.error:
@@ -179,8 +259,9 @@ def _check_cli_engine(  # noqa: PLR0913
 
     if not _record_step(steps, "cli_models", _check_models):
         return
+    if _abort_if_cancelled(steps, "cli_readonly_turn", is_cancelled):
+        return
 
-    isolated_thread: list[str | None] = [None]
     grant = server.grants.issue_connection("selfcheck-agent")
     deactivate = grant.activate(read_only=True)
     try:
@@ -196,57 +277,28 @@ def _check_cli_engine(  # noqa: PLR0913
                 ),
             )
         )
-
-        def _check_turn() -> tuple[bool, str]:
-            res = engine.run_turn(
-                engine_config,
-                EngineTurnRequest(
-                    prompt=(
-                        "Self-check: call get_dashboard_state(section='summary') and "
-                        "reply with a concise one-line status."
-                    ),
-                    system_prompt=(
-                        "You are running a quick read-only dashboard self-check. "
-                        "Call get_dashboard_state via MCP and reply with a single short "
-                        "status line."
-                    ),
-                    thread_id=None,
-                    mcp_servers=endpoints,
-                    known_mcp_tools=server.all_tool_names(),
-                    read_only=True,
-                    idle_timeout_s=60.0,
-                ),
-            )
-            isolated_thread[0] = res.thread_id
-            if res.stopped or not res.text.strip():
-                detail = (
-                    f"Agent returned empty or stopped reply "
-                    f"(stopped={res.stopped}, text_len={len(res.text)})."
-                )
-                return False, detail
-            return True, f"Read-only turn succeeded ({len(res.text)} chars)."
-
-        turn_ok = _record_step(steps, "cli_readonly_turn", _check_turn)
-        thr = isolated_thread[0]
-        if full and turn_ok and thr is not None and thr:
-
-            def _check_compact() -> tuple[bool, str]:
-                comp = engine.compact(engine_config, thread_id=thr, mcp_servers=endpoints)
-                return comp.ok, comp.detail or "Compaction finished."
-
-            _record_step(steps, "cli_compact", _check_compact)
+        _run_selfcheck_turn_and_compact(
+            steps,
+            server,
+            engine,
+            engine_config,
+            endpoints,
+            full=full,
+            is_cancelled=is_cancelled,
+        )
     finally:
         deactivate()
         grant.revoke()
 
 
-def run_selfcheck(
+def run_selfcheck(  # noqa: PLR0913
     server: DashboardMcpServer,
     *,
     engine: AgentEngine | None = None,
     engine_config: EngineConfig | None = None,
     full: bool = False,
     mcp_endpoints_factory: Callable[[str], tuple[McpServerEndpoint, ...]] | None = None,
+    is_cancelled: Callable[[], bool] | None = None,
 ) -> SelfCheckReport:
     """Execute live verification of MCP server, optional plugin MCP servers, and CLI engine."""
     steps: list[SelfCheckStep] = []
@@ -276,6 +328,7 @@ def run_selfcheck(
             engine_config,
             full=full,
             mcp_endpoints_factory=mcp_endpoints_factory,
+            is_cancelled=is_cancelled,
         )
     else:
         steps.append(

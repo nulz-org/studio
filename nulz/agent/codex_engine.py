@@ -12,7 +12,10 @@ import tomllib
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 from nulz import PRODUCT_SLUG, __version__
 from nulz.agent.cli_discovery import (
@@ -332,6 +335,7 @@ class CodexEngine:
         self._last_used: float = 0.0
         self._active_thread_id: str | None = None
         self._active_turn_id: str | None = None
+        self._interrupted_turn_id: str | None = None
         self._cancel_event = threading.Event()
 
     def _ensure_client(
@@ -490,6 +494,36 @@ class CodexEngine:
             ) from error
         return thread_id
 
+    def _is_cancelled_fn(self, is_cancelled: Callable[[], bool] | None) -> bool:
+        return self._cancel_event.is_set() or (is_cancelled is not None and is_cancelled())
+
+    def _is_cancelled(self, request: EngineTurnRequest) -> bool:
+        return self._is_cancelled_fn(request.is_cancelled)
+
+    def _needs_interrupt(self) -> bool:
+        with self._lock:
+            turn_id = self._active_turn_id
+            interrupted_id = self._interrupted_turn_id
+        return not self._cancel_event.is_set() or (
+            turn_id is not None and turn_id != interrupted_id
+        )
+
+    def _wait_for_compact_done(
+        self,
+        done: threading.Event,
+        timeout_s: float,
+        is_cancelled: Callable[[], bool] | None,
+    ) -> bool:
+        deadline = time.monotonic() + timeout_s
+        while not done.is_set():
+            if self._is_cancelled_fn(is_cancelled):
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            done.wait(timeout=min(0.1, remaining))
+        return self._is_cancelled_fn(is_cancelled)
+
     def _wait_for_codex_turn(
         self,
         rpc: StdioJsonRpcClient,
@@ -498,7 +532,9 @@ class CodexEngine:
     ) -> None:
         rpc.touch_activity()
         while not state.turn_done.is_set():
-            if self._cancel_event.is_set():
+            if self._is_cancelled(request):
+                if self._needs_interrupt():
+                    self.cancel()
                 state.stopped = True
                 break
             if not rpc.alive:
@@ -512,6 +548,35 @@ class CodexEngine:
                 )
             state.turn_done.wait(timeout=0.1)
 
+    def _record_turn_start(
+        self,
+        start_resp: Any,  # noqa: ANN401
+        state: _CodexTurnState,
+    ) -> None:
+        if not isinstance(start_resp, dict):
+            return
+        raw_turn = start_resp.get("turn")
+        turn_obj: dict[str, Any] = raw_turn if isinstance(raw_turn, dict) else start_resp
+        with self._lock:
+            self._active_turn_id = str(turn_obj.get("id") or turn_obj.get("turnId") or "") or None
+        if turn_obj.get("status") in {"completed", "failed", "interrupted"}:
+            if turn_obj.get("text") and not state.text_parts:
+                state.text_parts.append(str(turn_obj["text"]))
+            state.turn_done.set()
+
+    def _finish_codex_turn(
+        self,
+        rpc: StdioJsonRpcClient,
+        request: EngineTurnRequest,
+        state: _CodexTurnState,
+    ) -> None:
+        if self._is_cancelled(request):
+            if not state.turn_done.is_set() and self._needs_interrupt():
+                self.cancel()
+            state.stopped = True
+            return
+        self._wait_for_codex_turn(rpc, request, state)
+
     def run_turn(
         self,
         config: EngineConfig,
@@ -520,7 +585,11 @@ class CodexEngine:
     ) -> EngineTurnResult:
         cb = callbacks or EngineTurnCallbacks()
         self._cancel_event.clear()
+        if self._is_cancelled(request):
+            return EngineTurnResult(text="", thread_id=request.thread_id, stopped=True)
         rpc, _binary, _source = self._ensure_client(config, request.mcp_servers)
+        if self._is_cancelled(request):
+            return EngineTurnResult(text="", thread_id=request.thread_id, stopped=True)
         state = _CodexTurnState(callbacks=cb)
         rpc.set_handlers(
             on_notification=state.handle_notification,
@@ -528,31 +597,33 @@ class CodexEngine:
         )
 
         thread_id = self._ensure_codex_thread(rpc, config, request)
-        self._active_thread_id = thread_id
+        with self._lock:
+            self._active_thread_id = thread_id
 
-        input_items: list[dict[str, Any]] = [{"type": "text", "text": request.prompt}]
-        input_items.extend({"type": "localImage", "path": str(img.path)} for img in request.images)
-        turn_params: dict[str, Any] = {"threadId": thread_id, "input": input_items}
-        if config.model:
-            turn_params["model"] = config.model
-        if config.effort:
-            turn_params["effort"] = config.effort
-        if config.fast:
-            turn_params["serviceTier"] = "fast"
+        try:
+            if self._is_cancelled(request):
+                return EngineTurnResult(text="", thread_id=thread_id, stopped=True)
+            input_items: list[dict[str, Any]] = [{"type": "text", "text": request.prompt}]
+            input_items.extend(
+                {"type": "localImage", "path": str(img.path)} for img in request.images
+            )
+            turn_params: dict[str, Any] = {"threadId": thread_id, "input": input_items}
+            if config.model:
+                turn_params["model"] = config.model
+            if config.effort:
+                turn_params["effort"] = config.effort
+            if config.fast:
+                turn_params["serviceTier"] = "fast"
 
-        start_resp = rpc.request("turn/start", turn_params, timeout_s=30.0)
-        if isinstance(start_resp, dict):
-            raw_turn = start_resp.get("turn")
-            turn_obj: dict[str, Any] = raw_turn if isinstance(raw_turn, dict) else start_resp
-            self._active_turn_id = str(turn_obj.get("id") or turn_obj.get("turnId") or "") or None
-            if turn_obj.get("status") in {"completed", "failed", "interrupted"}:
-                if turn_obj.get("text") and not state.text_parts:
-                    state.text_parts.append(str(turn_obj["text"]))
-                state.turn_done.set()
-
-        self._wait_for_codex_turn(rpc, request, state)
-        self._active_turn_id = None
-        self._last_used = time.monotonic()
+            start_resp = rpc.request("turn/start", turn_params, timeout_s=30.0)
+            self._record_turn_start(start_resp, state)
+            self._finish_codex_turn(rpc, request, state)
+        finally:
+            with self._lock:
+                self._active_turn_id = None
+                self._active_thread_id = None
+                self._interrupted_turn_id = None
+            self._last_used = time.monotonic()
 
         if state.turn_error:
             msg = "; ".join(state.turn_error)
@@ -566,7 +637,7 @@ class CodexEngine:
             stopped=state.stopped,
         )
 
-    def compact(
+    def compact(  # noqa: PLR0913
         self,
         config: EngineConfig,
         *,
@@ -574,11 +645,25 @@ class CodexEngine:
         mcp_servers: tuple[McpServerEndpoint, ...] = (),
         system_prompt: str = "",
         current_usage: ContextUsage | None = None,
+        is_cancelled: Callable[[], bool] | None = None,
     ) -> CompactionResult:
         del system_prompt
+        self._cancel_event.clear()
         if thread_id is None or not thread_id:
             return CompactionResult(ok=False, detail="No active Codex thread to compact.")
+        if self._is_cancelled_fn(is_cancelled):
+            return CompactionResult(
+                ok=False,
+                thread_id=thread_id,
+                detail="Codex compaction cancelled.",
+            )
         rpc, _binary, _source = self._ensure_client(config, mcp_servers)
+        if self._is_cancelled_fn(is_cancelled):
+            return CompactionResult(
+                ok=False,
+                thread_id=thread_id,
+                detail="Codex compaction cancelled.",
+            )
         usage_after: list[ContextUsage] = []
         done = threading.Event()
 
@@ -592,16 +677,18 @@ class CodexEngine:
 
         rpc.set_handlers(on_notification=_on_notif)
         resp = rpc.request("thread/compact/start", {"threadId": thread_id}, timeout_s=60.0)
-        if isinstance(resp, dict) and resp.get("status") in {"completed", "ok", None}:
-            done.wait(timeout=0.5)
-        else:
-            done.wait(timeout=30.0)
+        wait_s = (
+            0.5
+            if isinstance(resp, dict) and resp.get("status") in {"completed", "ok", None}
+            else 30.0
+        )
+        cancelled = self._wait_for_compact_done(done, wait_s, is_cancelled)
         return CompactionResult(
-            ok=True,
+            ok=not cancelled,
             thread_id=thread_id,
             before_usage=current_usage,
             after_usage=usage_after[-1] if usage_after else None,
-            detail="Codex thread compacted.",
+            detail="Codex compaction cancelled." if cancelled else "Codex thread compacted.",
         )
 
     def cancel(self) -> None:
@@ -610,6 +697,8 @@ class CodexEngine:
             rpc = self._rpc
             tid = self._active_thread_id
             turn_id = self._active_turn_id
+            if rpc is not None and rpc.alive and turn_id is not None and turn_id:
+                self._interrupted_turn_id = turn_id
         if rpc is not None and rpc.alive and tid is not None and tid:
             try:
                 params: dict[str, Any] = {"threadId": tid}

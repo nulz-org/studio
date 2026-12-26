@@ -74,6 +74,13 @@ if TYPE_CHECKING:
 _logger = logging.getLogger(__name__)
 
 
+def _safe_call(label: str, fn: Callable[[], object]) -> None:
+    try:
+        fn()
+    except Exception:
+        _logger.debug("Ignoring %s error", label, exc_info=True)
+
+
 class ChatAgent:
     """Toolkit-free coordinator for the embedded dashboard chat agent."""
 
@@ -187,8 +194,29 @@ class ChatAgent:
     def queue_snapshot(self) -> tuple[list[QueuedMessage], bool]:
         return self._queue.snapshot()
 
+    @property
+    def is_cancel_requested(self) -> bool:
+        return self._cancel_requested.is_set()
+
     def clear_cancel_flag(self) -> None:
         self._cancel_requested.clear()
+
+    def set_status_if_not_cancelled(self, status: AgentTurnStatus, detail: str = "") -> bool:
+        with self._lock:
+            if self._cancel_requested.is_set():
+                return False
+            self._status = status
+        self._emit("status", {"status": status, "detail": detail})
+        return True
+
+    def try_begin_turn(self, status: AgentTurnStatus = "running", detail: str = "") -> bool:
+        with self._lock:
+            if self._status not in {"idle", "error"}:
+                return False
+            self.clear_cancel_flag()
+            self._status = status
+        self._emit("status", {"status": status, "detail": detail})
+        return True
 
     def set_active_qa_recorder(self, recorder: Callable[[dict[str, Any]], None] | None) -> None:
         with self._lock:
@@ -248,10 +276,7 @@ class ChatAgent:
                 self._grant = None
         self._permissions.revoke_session_grants(session_id)
         if revoked_grant is not None:
-            try:
-                revoked_grant.revoke()
-            except Exception:
-                _logger.debug("Ignoring grant revoke error", exc_info=True)
+            _safe_call("grant revoke", revoked_grant.revoke)
         deleted = self.store.delete_session(session_id)
         if session_id == self._active_session_id:
             remaining = self.store.list_sessions()
@@ -274,10 +299,7 @@ class ChatAgent:
             qa_recorder = self._active_turn_qa_recorder
         qa_part = build_question_resolved_part(req, resp)
         if qa_recorder is not None:
-            try:
-                qa_recorder(qa_part)
-            except Exception:
-                _logger.debug("Ignoring QA recorder callback error", exc_info=True)
+            _safe_call("QA recorder callback", lambda: qa_recorder(qa_part))
         payload = resp.to_dict()
         payload["qa"] = qa_part
         self._emit("question_resolved", payload)
@@ -481,10 +503,7 @@ class ChatAgent:
             if self._engine is not None and self._engine_name == engine_name:
                 return self._engine
             if self._engine is not None:
-                try:
-                    self._engine.close()
-                except Exception:
-                    _logger.debug("Ignoring previous engine close error", exc_info=True)
+                _safe_call("previous engine close", self._engine.close)
             self._engine = self._engine_factory(engine_name)
             self._engine_name = engine_name
             return self._engine
@@ -510,10 +529,7 @@ class ChatAgent:
         try:
             catalog = temp_eng.list_models(cfg)
         finally:
-            try:
-                temp_eng.close()
-            except Exception:
-                _logger.debug("Ignoring model probe engine close error", exc_info=True)
+            _safe_call("model probe engine close", temp_eng.close)
         with self._lock:
             self._model_catalog_cache[cache_key] = catalog
         return catalog
@@ -573,7 +589,7 @@ class ChatAgent:
             text=cleaned,
             attachments=tuple(attachments),
         )
-        if self.is_busy:
+        if not self.try_begin_turn("running", "Starting agent turn"):
             added = self._queue.enqueue(item)
             if self.status != "stopping":
                 self._queue.set_paused(False)
@@ -585,10 +601,9 @@ class ChatAgent:
             return {"accepted": added, "queued": True, "client_message_id": msg_id}
 
         if not self._queue.mark_seen(msg_id):
+            self._set_status("idle")
             return {"accepted": False, "duplicate": True, "client_message_id": msg_id}
 
-        if not blocking:
-            self._set_status("running", "Starting agent turn")
         return self._launch_background(
             lambda: self._run_turn_and_drain(item, allow_auto_title=not blocking),
             blocking=blocking,
@@ -597,14 +612,13 @@ class ChatAgent:
     def resume_queue(self, *, blocking: bool = False) -> bool:
         self._queue.set_paused(False)
         self._emit_queue()
-        if self.is_busy:
+        if not self.try_begin_turn("running", "Starting agent turn"):
             return False
         nxt = self._queue.pop_next()
         if nxt is None:
+            self._set_status("idle")
             return False
         self._emit_queue()
-        if not blocking:
-            self._set_status("running", "Starting agent turn")
         self._launch_background(
             lambda: self._run_turn_and_drain(nxt, allow_auto_title=not blocking),
             blocking=blocking,
@@ -661,6 +675,9 @@ class ChatAgent:
     def _drain_queue_from_worker(self, *, allow_auto_title: bool = True) -> None:
         """Drain remaining queued messages sequentially on the active worker thread."""
         while True:
+            if self.is_cancel_requested:
+                self.pause_queue_if_non_empty()
+                return
             nxt = self._queue.pop_next()
             if nxt is None:
                 return
@@ -693,12 +710,10 @@ class ChatAgent:
             allow_auto_title=allow_auto_title,
             emit_idle_on_finish=False,
         )
-        if not ok:
+        if ok:
+            self._drain_queue_from_worker(allow_auto_title=allow_auto_title)
+        else:
             self.pause_queue_if_non_empty()
-            if self.status != "error":
-                self._set_status("idle")
-            return
-        self._drain_queue_from_worker(allow_auto_title=allow_auto_title)
         if self.status != "error":
             self._set_status("idle")
 
@@ -738,20 +753,20 @@ class ChatAgent:
         return run_selfcheck_turn(self, full=full, emit_idle_after=emit_idle_after)
 
     def stop(self) -> None:
-        was_busy = self.is_busy
-        self._cancel_requested.set()
+        with self._lock:
+            was_busy = self._status not in {"idle", "error"}
+            self._cancel_requested.set()
+            if was_busy:
+                self._status = "stopping"
         if was_busy:
-            self._set_status("stopping", "Stopping active turn")
+            self._emit("status", {"status": "stopping", "detail": "Stopping active turn"})
         self.broker.cancel_all_questions()
         self.cancel_all_permissions()
         self.pause_queue_if_non_empty()
         with self._lock:
             engine = self._engine
         if engine is not None:
-            try:
-                engine.cancel()
-            except Exception:
-                _logger.debug("Ignoring engine cancel error", exc_info=True)
+            _safe_call("engine cancel", engine.cancel)
 
     def close(self) -> None:
         self.stop()
@@ -762,15 +777,9 @@ class ChatAgent:
             self._grants_by_session.clear()
             self._grant = None
         if engine is not None:
-            try:
-                engine.close()
-            except Exception:
-                _logger.debug("Ignoring engine close error", exc_info=True)
+            _safe_call("engine close", engine.close)
         for grant in grants:
-            try:
-                grant.revoke()
-            except Exception:
-                _logger.debug("Ignoring grant revoke error on close", exc_info=True)
+            _safe_call("grant revoke on close", grant.revoke)
 
 
 __all__ = [
