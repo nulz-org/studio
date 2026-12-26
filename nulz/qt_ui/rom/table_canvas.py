@@ -8,6 +8,10 @@ from typing import TYPE_CHECKING
 from PySide6.QtCore import QPoint, Qt
 from PySide6.QtWidgets import QMenu, QWidget
 
+from nulz.qt_ui.rom.compare_ui import (
+    populate_compare_view_menu,
+    session_allows_compare_view,
+)
 from nulz.qt_ui.rom.table_canvas_core import (
     LIVE_SYNC_INDICATOR_COLORS,
     classify_nudge_key,
@@ -35,6 +39,7 @@ if TYPE_CHECKING:
     from nulz.rom.defs import TableDef
     from nulz.rom.engine import RomSession
     from nulz.rom.live_tuning import LiveSyncState
+    from nulz.rom.ops import TableViewMode
 
 
 class _RomTableCanvas(_RomTableCanvasPaintBase):
@@ -96,7 +101,8 @@ class _RomTableCanvas(_RomTableCanvasPaintBase):
         if event.button() == Qt.MouseButton.LeftButton:
             cell = self._cell_at(event.position().toPoint())
             if cell is not None:
-                self.math_requested.emit("")
+                if self._ensure_editable_view():
+                    self.math_requested.emit("")
                 event.accept()
                 return
         super().mouseDoubleClickEvent(event)
@@ -130,14 +136,11 @@ class _RomTableCanvas(_RomTableCanvasPaintBase):
         if key == Qt.Key.Key_V:
             self._paste_tsv()
             return True
-        if key == Qt.Key.Key_Z:
-            changed = session.redo() is not None if shift else session.undo() is not None
-            if changed:
-                self._after_edit()
-            return True
-        if key == Qt.Key.Key_Y:
-            if session.redo() is not None:
-                self._after_edit()
+        if key in (Qt.Key.Key_Z, Qt.Key.Key_Y):
+            if self._ensure_editable_view():
+                do_redo = key == Qt.Key.Key_Y or shift
+                if (session.redo() if do_redo else session.undo()) is not None:
+                    self._after_edit()
             return True
         return False
 
@@ -165,7 +168,7 @@ class _RomTableCanvas(_RomTableCanvasPaintBase):
         if key == Qt.Key.Key_O:
             if len(self._selected) > 1:
                 self._run_op(smooth_selection)
-            elif session.undo_short_term(tbl.id):
+            elif self._ensure_editable_view() and session.undo_short_term(tbl.id):
                 self._after_edit()
             return True
         return self._handle_revert_or_axis_shortcut(key, session, tbl, shift=shift)
@@ -174,9 +177,10 @@ class _RomTableCanvas(_RomTableCanvasPaintBase):
         self, key: int, session: RomSession, tbl: TableDef, *, shift: bool
     ) -> bool:
         if key == Qt.Key.Key_U or (key == Qt.Key.Key_X and shift):
-            with contextlib.suppress(KeyError, ValueError, IndexError):
-                if session.revert_selection(tbl.id, self._clamp_selection(tbl)):
-                    self._after_edit()
+            if self._ensure_editable_view():
+                with contextlib.suppress(KeyError, ValueError, IndexError):
+                    if session.revert_selection(tbl.id, self._clamp_selection(tbl)):
+                        self._after_edit()
             return True
         if key == Qt.Key.Key_X:
             self.axis_setup_requested.emit()
@@ -195,21 +199,24 @@ class _RomTableCanvas(_RomTableCanvasPaintBase):
         if ctrl and self._handle_ctrl_shortcut(key, session, tbl, shift=shift):
             return True
         if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_F2):
-            self.math_requested.emit("")
+            if self._ensure_editable_view():
+                self.math_requested.emit("")
             return True
         nudge = classify_nudge_key(event)
         if nudge is not None:
-            steps, coarse = nudge
-            self._run_op(
-                lambda s, tid, cells, st=steps, co=coarse: nudge_selection(
-                    s, tid, cells, steps=st, coarse=co
+            if self._ensure_editable_view():
+                steps, coarse = nudge
+                self._run_op(
+                    lambda s, tid, cells, st=steps, co=coarse: nudge_selection(
+                        s, tid, cells, steps=st, coarse=co
+                    )
                 )
-            )
             return True
         if not ctrl and not alt:
             typed = event.text()
             if typed and len(typed) == 1 and (typed.isdigit() or typed in (".", "*", "/", "%")):
-                self.math_requested.emit(typed)
+                if self._ensure_editable_view():
+                    self.math_requested.emit(typed)
                 return True
         return not ctrl and self._handle_table_letter_shortcut(key, session, tbl, shift=shift)
 
@@ -225,23 +232,27 @@ class _RomTableCanvas(_RomTableCanvasPaintBase):
         super().keyPressEvent(event)
 
     def _add_edit_menu_actions(self, menu: QMenu, session: RomSession, tbl: TableDef) -> None:
-        multi = len(self._selected) > 1
-        menu.addAction("Edit Value...\tEnter", lambda: self.math_requested.emit(""))
+        editable = self._view_mode == "current"
+        multi = editable and len(self._selected) > 1
+        edit_act = menu.addAction("Edit Value...\tEnter", lambda: self.math_requested.emit(""))
+        edit_act.setEnabled(editable)
         undo_st = menu.addAction(
             "Undo Short Term Changes",
             lambda: self._run_session_bool(lambda: session.undo_short_term(tbl.id)),
         )
-        undo_st.setEnabled(session.has_short_term_baseline(tbl.id))
-        menu.addAction(
+        undo_st.setEnabled(editable and session.has_short_term_baseline(tbl.id))
+        rev_sel = menu.addAction(
             "Revert Selected to Stock\tU",
             lambda: self._run_session_bool(
                 lambda: session.revert_selection(tbl.id, self._selected)
             ),
         )
-        menu.addAction(
+        rev_sel.setEnabled(editable)
+        rev_all = menu.addAction(
             "Revert Entire Table to Stock",
             lambda: self._run_session_bool(lambda: session.revert_table(tbl.id)),
         )
+        rev_all.setEnabled(editable)
 
         menu.addSeparator()
         for label, fn in (
@@ -258,9 +269,16 @@ class _RomTableCanvas(_RomTableCanvasPaintBase):
                 act = menu.addAction(label, lambda f=fn: self._run_op(f))
                 act.setEnabled(multi)
         ext_menu = menu.addMenu("Extrapolate")
-        ext_menu.addAction("Extrapolate Horizontal", lambda: self._run_op(extrapolate_horizontal))
+        ext_menu.setEnabled(editable)
+        ext_h = ext_menu.addAction(
+            "Extrapolate Horizontal", lambda: self._run_op(extrapolate_horizontal)
+        )
+        ext_h.setEnabled(editable)
         if tbl.is_3d:
-            ext_menu.addAction("Extrapolate Vertical", lambda: self._run_op(extrapolate_vertical))
+            ext_v = ext_menu.addAction(
+                "Extrapolate Vertical", lambda: self._run_op(extrapolate_vertical)
+            )
+            ext_v.setEnabled(editable)
 
     def _add_tracking_menu_actions(
         self, menu: QMenu, tracker: RomLiveTracker, tbl: TableDef
@@ -312,6 +330,9 @@ class _RomTableCanvas(_RomTableCanvasPaintBase):
             lambda: (tracker.reset(tbl.id, scope="hits"), self.update()),
         )
 
+    def _emit_view_mode(self, mode: TableViewMode) -> None:
+        self.view_mode_requested.emit(mode)
+
     def _open_context_menu(self, pos: QPoint) -> None:
         session = self._get_session()
         tbl = self._table_def()
@@ -338,10 +359,18 @@ class _RomTableCanvas(_RomTableCanvasPaintBase):
                     )
                 )
         menu.addAction("Switch to Graphic View\tK", self.view_toggle_requested.emit)
+        cmp_menu = menu.addMenu("Compare View")
+        populate_compare_view_menu(
+            cmp_menu,
+            self._view_mode,
+            self._emit_view_mode,
+            allow_compare_modes=session_allows_compare_view(session),
+        )
 
         menu.addSeparator()
         menu.addAction("Copy TSV\tCtrl+C", self._copy_tsv)
-        menu.addAction("Paste TSV\tCtrl+V", self._paste_tsv)
+        paste_act = menu.addAction("Paste TSV\tCtrl+V", self._paste_tsv)
+        paste_act.setEnabled(self._view_mode == "current")
         menu.addAction("Export Table CSV...", self._export_csv)
 
         if has_agent_plugin(self):

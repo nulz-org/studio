@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
 
 from nulz.qt_ui.rom.card_2d_canvas import _Rom2DCurveCanvas
 from nulz.qt_ui.rom.card_common import _LiveBadgeState, _RomTableCardBase
+from nulz.qt_ui.rom.compare_ui import populate_compare_view_menu
 from nulz.qt_ui.rom.heatmap import set_tb_active
 from nulz.qt_ui.rom.table_canvas import _RomTableCanvas
 from nulz.qt_ui.theme import MONO_CSS, ThemeTokens, current_ui_scale, scaled_px
@@ -53,6 +54,7 @@ class Rom2DWidgetCard(_RomTableCardBase):
         get_tracker: Callable[[], RomLiveTracker],
         get_catalog: Callable[[], ChannelCatalog | None],
         on_rom_edited: Callable[[], None],
+        on_view_mode_changed: Callable[[TableViewMode], None] | None = None,
         get_live_tuning: Callable[[], LiveTuningManagerProtocol | None] | None = None,
         get_dialogs: Callable[[], DialogService] | None = None,
         parent: QWidget | None = None,
@@ -63,6 +65,7 @@ class Rom2DWidgetCard(_RomTableCardBase):
             get_tracker=get_tracker,
             get_catalog=get_catalog,
             on_rom_edited=on_rom_edited,
+            on_view_mode_changed=on_view_mode_changed,
             get_live_tuning=get_live_tuning,
             parent=parent,
         )
@@ -78,6 +81,7 @@ class Rom2DWidgetCard(_RomTableCardBase):
             (
                 (self.view_toggle_btn, "rom2d.view_toggle_btn"),
                 (self.live_btn, "rom2d.live_btn"),
+                (self.view_mode_btn, "rom2d.view_mode_btn"),
                 (self.fit_btn, "rom2d.fit_btn"),
                 (self.curve_canvas, "rom2d.curve_canvas"),
                 (self.table_canvas, "rom2d.table_canvas"),
@@ -111,6 +115,11 @@ class Rom2DWidgetCard(_RomTableCardBase):
         self.live_btn.toggled.connect(lambda c: self._on_live_toggled(checked=c))
         bar.addWidget(self.live_btn)
 
+        self.view_mode_btn = QPushButton("Cur", self._toolbar_wrap)
+        self.view_mode_btn.setObjectName("RomTbBtn")
+        self.view_mode_btn.clicked.connect(self._open_view_mode_menu)
+        bar.addWidget(self.view_mode_btn)
+
         self.fit_btn = QPushButton("Fit", self._toolbar_wrap)
         self.fit_btn.setObjectName("RomTbBtn")
         self.fit_btn.setCheckable(True)
@@ -121,7 +130,10 @@ class Rom2DWidgetCard(_RomTableCardBase):
         bar.addWidget(self.fit_btn)
 
         bar.addStretch(1)
+        self._build_toolbar_badges(bar)
+        return self._toolbar_wrap
 
+    def _build_toolbar_badges(self, bar: QHBoxLayout) -> None:
         self.live_sync_badge = QLabel("", self._toolbar_wrap)
         self.live_sync_badge.setObjectName("RomLiveSyncBadge")
         self.live_sync_badge.hide()
@@ -135,6 +147,10 @@ class Rom2DWidgetCard(_RomTableCardBase):
         self.mirror_badge.hide()
         bar.addWidget(self.mirror_badge)
 
+        self.cmp_pill = QLabel("", self._toolbar_wrap)
+        self.cmp_pill.hide()
+        bar.addWidget(self.cmp_pill)
+
         self.unit_label = QPushButton("", self._toolbar_wrap)
         self.unit_label.setObjectName("RomUnitBtn")
         self.unit_label.setFlat(True)
@@ -146,7 +162,6 @@ class Rom2DWidgetCard(_RomTableCardBase):
 
         self.live_readout = QLabel("", self._toolbar_wrap)
         bar.addWidget(self.live_readout)
-        return self._toolbar_wrap
 
     def _build_canvas_stack(
         self,
@@ -193,6 +208,7 @@ class Rom2DWidgetCard(_RomTableCardBase):
         self.table_canvas.view_toggle_requested.connect(
             lambda: self.view_toggle_btn.setChecked(not self.view_toggle_btn.isChecked())
         )
+        self.table_canvas.view_mode_requested.connect(self._on_view_mode_signal)
         self.table_canvas.overlay_changed.connect(self._sync_live_from_canvas)
         self.stack.addWidget(self.curve_canvas)
         self.stack.addWidget(self._table_scroll)
@@ -205,6 +221,8 @@ class Rom2DWidgetCard(_RomTableCardBase):
     def set_view_mode(self, mode: TableViewMode) -> None:
         self.table_canvas.set_view_mode(mode)
         self.curve_canvas.set_view_mode(mode)
+        self._last_meta_sig = None
+        self._update_meta()
 
     def _open_unit_menu(self) -> None:
         menu = QMenu(self)
@@ -212,7 +230,9 @@ class Rom2DWidgetCard(_RomTableCardBase):
         menu.exec(self.unit_label.mapToGlobal(self.unit_label.rect().bottomLeft()))
 
     def extra_menu_actions(self, menu: QMenu) -> None:
-        menu.addAction("Edit Value...\tEnter", self.open_math_dialog)
+        is_current = self.table_canvas.view_mode == "current"
+        edit_act = menu.addAction("Edit Value...\tEnter", self.open_math_dialog)
+        edit_act.setEnabled(is_current)
         menu.addAction("Axis Setup...\tX", self.open_axis_dialog)
         menu.addAction("Table Properties & Raw Hex...", self.open_properties_dialog)
         units_menu = menu.addMenu("Display Units")
@@ -233,21 +253,16 @@ class Rom2DWidgetCard(_RomTableCardBase):
         fit_act.setChecked(self._fit_to_card)
         fit_act.triggered.connect(lambda c=False: self.fit_btn.setChecked(bool(c)))
         menu.addSeparator()
-        cur_vm = self.table_canvas.view_mode
-        view_modes: tuple[tuple[str, TableViewMode], ...] = (
-            ("View: Current", "current"),
-            ("View: Compare ROM", "compare"),
-            ("View: Delta", "delta"),
-            ("View: % Diff", "pct_diff"),
+        populate_compare_view_menu(
+            menu,
+            self.table_canvas.view_mode,
+            self._request_view_mode,
+            allow_compare_modes=self._allow_compare_modes(),
         )
-        for label, mode in view_modes:
-            act = menu.addAction(label)
-            act.setCheckable(True)
-            act.setChecked(cur_vm == mode)
-            act.triggered.connect(lambda _c=False, m=mode: self.set_view_mode(m))
         menu.addSeparator()
         menu.addAction("Reset Live Trail & Hits", self._reset_tracking)
-        menu.addAction("Revert Entire Table to Stock", self._revert_table)
+        rev_act = menu.addAction("Revert Entire Table to Stock", self._revert_table)
+        rev_act.setEnabled(is_current)
 
     def _sync_tb_styles(self) -> None:
         set_tb_active(self.view_toggle_btn, active=self.view_toggle_btn.isChecked())
@@ -303,6 +318,7 @@ class Rom2DWidgetCard(_RomTableCardBase):
         self._last_meta_sig = None
         self.unit_label.setText("")
         self.unit_label.hide()
+        self._sync_compare_controls(None, None)
         self.mirror_badge.hide()
         self.live_sync_badge.setText("")
         self.live_sync_badge.hide()
@@ -352,6 +368,7 @@ class Rom2DWidgetCard(_RomTableCardBase):
         self._title_help_btn.show()
 
         self._apply_mirror_badge(session, tbl, t)
+        self._sync_compare_controls(session, tbl)
         self._sync_table_canvas_geometry()
 
     def _compute_live_readout_text(
@@ -400,11 +417,17 @@ class Rom2DWidgetCard(_RomTableCardBase):
         mod_n = len(session.modified_cells(tbl.id))
         lt_mgr = self._active_live_manager()
         lt_armed = bool(rom_has_lt and lt_mgr is not None and lt_mgr.armed)
+        cmp_sess = session.compare_session
         sig: tuple[object, ...] = (
             id(session),
             session.revision,
+            id(cmp_sess) if cmp_sess is not None else 0,
+            cmp_sess.revision if cmp_sess is not None else -1,
             self._theme.name,
             round(current_ui_scale(), 2),
+            self.table_canvas.view_mode,
+            session.has_compare,
+            session.compare_label,
             mod_n,
             rom_has_lt,
             lt_state,
@@ -439,6 +462,7 @@ class Rom2DWidgetCard(_RomTableCardBase):
             f"QPushButton#RomUnitBtn:hover {{ background-color: {theme.raised}; "
             f"border-color: {theme.line}; }}"
         )
+        self._apply_cmp_pill_style(theme)
         self.live_readout.setStyleSheet(
             f"color: {theme.cyan}; font-family: {MONO_CSS}; font-size: {fs10}px; font-weight: 600;"
         )

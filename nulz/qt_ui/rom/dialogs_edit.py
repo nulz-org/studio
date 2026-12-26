@@ -191,13 +191,15 @@ class PclinkMathDialog(QDialog):
 class AxisSetupDialog(QDialog):
     """Configure live telemetry channel bindings and optionally edit ROM axis breakpoints."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         session: RomSession,
         tracker: RomLiveTracker,
         table_id: str,
         catalog: ChannelCatalog | None,
         parent: QWidget | None = None,
+        *,
+        allow_rom_edits: bool = True,
     ) -> None:
         super().__init__(parent)
         self._session = session
@@ -205,6 +207,7 @@ class AxisSetupDialog(QDialog):
         self._table_id = table_id
         self._tbl = session.table(table_id)
         self._catalog = catalog
+        self._allow_rom_edits = allow_rom_edits
         self._interp_buttons: list[QPushButton] = []
         self._editable_tables: list[tuple[AxisKey, QTableWidget]] = []
         self._initial_axis_texts: dict[tuple[AxisKey, int], str] = {}
@@ -330,9 +333,22 @@ class AxisSetupDialog(QDialog):
         )
         self.unlock_edit_check.setChecked(False)
         self.unlock_edit_check.toggled.connect(
-            lambda checked: self._set_breakpoints_unlocked(unlocked=checked)
+            lambda checked: self._set_breakpoints_unlocked(
+                unlocked=bool(checked and self._allow_rom_edits)
+            )
         )
         bp_v.addWidget(self.unlock_edit_check)
+        if not self._allow_rom_edits:
+            self.unlock_edit_check.setEnabled(False)
+            self.unlock_edit_check.setToolTip("Switch to Current view to edit ROM axis breakpoints")
+            ro_note = QLabel(
+                "Switch to Current view to edit ROM axis breakpoints. "
+                "Telemetry channel bindings on the Tracking tab remain editable.",
+                bp_tab,
+            )
+            ro_note.setWordWrap(True)
+            ro_note.setProperty("role", "muted")
+            bp_v.addWidget(ro_note)
 
         axes_row = QHBoxLayout()
         self.x_table = self._build_axis_editor("x", axes_row)
@@ -560,7 +576,7 @@ class AxisSetupDialog(QDialog):
     def _save_and_accept(self) -> None:
         # 1. Validate ALL modified editable ROM axis rows before committing anything.
         pending_axis_writes: list[tuple[AxisKey, dict[int, float]]] = []
-        if self.unlock_edit_check.isChecked():
+        if self._allow_rom_edits and self.unlock_edit_check.isChecked():
             axis_tables: tuple[tuple[AxisKey, QTableWidget | None], ...] = (
                 ("x", self.x_table),
                 ("y", self.y_table),

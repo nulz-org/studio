@@ -19,6 +19,7 @@ def tag_rom3d_card(card: Rom3DWidgetCard) -> None:
             (card.cross_btn, "rom3d.cross_btn"),
             (card.trail_btn, "rom3d.trail_btn"),
             (card.hits_btn, "rom3d.hits_btn"),
+            (card.view_mode_btn, "rom3d.view_mode_btn"),
             (card.fit_btn, "rom3d.fit_btn"),
             (card.table_canvas, "rom3d.table_canvas"),
             (card.surface_canvas, "rom3d.surface_canvas"),

@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 from PySide6.QtCore import QSize, Qt
 from PySide6.QtWidgets import QPushButton, QToolButton, QWidget
 
+from nulz.qt_ui.rom.compare_ui import session_allows_compare_view, stock_diff_badge_count
 from nulz.qt_ui.rom.plugin_live_popover import (
     _LiveTuningPopover,
     _LiveTuningSignalBridge,
@@ -36,6 +37,7 @@ from nulz.rom.def_manager import (
     resolve_definition_source_display_info,
 )
 from nulz.rom.manager import RomSessionManager
+from nulz.rom.ops import compute_compare_counts
 from nulz.rom.tracker import RomLiveTracker
 
 if TYPE_CHECKING:
@@ -121,6 +123,7 @@ class _RomPluginCore:
         self.tree_dock.table_revert_requested.connect(self._revert_single_table)
         self.tree_dock.table_properties_requested.connect(self.open_table_properties)
         self.tree_dock.table_copy_from_requested.connect(self._on_copy_table_from_open_rom)
+        self.tree_dock.table_copy_from_compare_requested.connect(self._on_copy_table_from_compare)
         self.tree_dock.session_selected.connect(self.switch_active_rom)
         self.tree_dock.session_close_requested.connect(self._on_close_rom_requested)
         self.tree_dock.load_defs_requested.connect(self.open_definition_manager)
@@ -300,6 +303,7 @@ class _RomPluginCore:
         has_other_roms = len(self.session_manager.other_sessions()) > 0
         mod_n = session.total_modified_cells() if session is not None else 0
         mod_bytes = session.modified_byte_count() if session is not None else 0
+        cmp_n = len(compute_compare_counts(session)) if (session is not None and has_cmp) else 0
 
         if "rom.tree" in actions:
             actions["rom.tree"].setChecked(self.window.dock_host.is_dock_visible(ROM_DOCK_ID))
@@ -316,28 +320,33 @@ class _RomPluginCore:
             "rom.reset_hits": has_rom,
             "rom.compare_open": has_rom and has_other_roms,
             "rom.clear_compare": has_cmp,
-            "rom.undo": bool(session and session.can_undo),
-            "rom.redo": bool(session and session.can_redo),
+            "rom.undo": bool(session and session.can_undo and self._compare_view == "current"),
+            "rom.redo": bool(session and session.can_redo and self._compare_view == "current"),
             "rom.revert_all": mod_n > 0 or mod_bytes > 0,
         }
         for key, enabled in enable_map.items():
             if key in actions:
                 actions[key].setEnabled(enabled)
         if "rom.diff" in actions:
-            actions["rom.diff"].setText(
-                f"ROM Diff Summary ({mod_n})..." if mod_n > 0 else "ROM Diff Summary..."
-            )
+            if has_cmp:
+                actions["rom.diff"].setText(f"ROM Diff Summary ({cmp_n})...")
+            else:
+                stock_n = stock_diff_badge_count(session, mod_n)
+                actions["rom.diff"].setText(
+                    f"ROM Diff Summary ({stock_n})..." if stock_n > 0 else "ROM Diff Summary..."
+                )
+        allow_cmp = session_allows_compare_view(session)
         for mode in ("current", "compare", "delta", "pct_diff"):
             key = f"rom.view.{mode}"
             if key in actions:
                 actions[key].setChecked(self._compare_view == mode)
-                actions[key].setEnabled(has_rom and (mode == "current" or has_cmp or mod_n > 0))
+                actions[key].setEnabled(has_rom and (mode == "current" or allow_cmp))
         self._sync_live_menu_states(actions, has_rom=has_rom)
 
     def set_compare_view(self, mode: TableViewMode) -> None:
         self._compare_view = mode
         for card in self.window.workspace_area.canvas.all_cards():
-            if isinstance(card, (Rom3DWidgetCard, Rom2DWidgetCard)):
+            if isinstance(card, (Rom3DWidgetCard, Rom2DWidgetCard, RomParamsWidgetCard)):
                 card.set_view_mode(mode)
         _win_sync_menu_states(self.window)
 
@@ -348,6 +357,7 @@ class _RomPluginCore:
             get_tracker=lambda: self.tracker,
             get_catalog=lambda: self.window.controller.catalog,
             on_rom_edited=self._on_rom_edited,
+            on_view_mode_changed=self.set_compare_view,
             get_live_tuning=lambda: self._live_tuning,
             get_dialogs=lambda: self.window.services.dialogs,
             parent=parent,
@@ -362,6 +372,7 @@ class _RomPluginCore:
             get_tracker=lambda: self.tracker,
             get_catalog=lambda: self.window.controller.catalog,
             on_rom_edited=self._on_rom_edited,
+            on_view_mode_changed=self.set_compare_view,
             get_live_tuning=lambda: self._live_tuning,
             get_dialogs=lambda: self.window.services.dialogs,
             parent=parent,
@@ -370,13 +381,16 @@ class _RomPluginCore:
         return card
 
     def _make_romparams_card(self, spec: WidgetSpec, parent: QWidget | None) -> RomParamsWidgetCard:
-        return RomParamsWidgetCard(
+        card = RomParamsWidgetCard(
             spec,
             get_session=lambda: self.session,
             on_rom_edited=self._on_rom_edited,
+            on_view_mode_changed=self.set_compare_view,
             get_live_tuning=lambda: self._live_tuning,
             parent=parent,
         )
+        card.set_view_mode(self._compare_view)
+        return card
 
     def _on_shutdown(self) -> None:
         if hasattr(self.window.controller, "remove_bus_lifecycle_listener"):
@@ -488,6 +502,9 @@ class _RomPluginCore:
         raise NotImplementedError
 
     def _on_copy_table_from_open_rom(self, source_session_id: str, target_table_id: str) -> None:
+        raise NotImplementedError
+
+    def _on_copy_table_from_compare(self, target_table_id: str) -> None:
         raise NotImplementedError
 
     def clear_compare(self) -> None:

@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
 from nulz.qt_ui.rom._rom_ids import tag_rom3d_card
 from nulz.qt_ui.rom.card_3d_surface_paint import _Rom3DSurfaceCanvas
 from nulz.qt_ui.rom.card_common import _LiveBadgeState, _RomTableCardBase
+from nulz.qt_ui.rom.compare_ui import populate_compare_view_menu
 from nulz.qt_ui.rom.heatmap import set_tb_active
 from nulz.qt_ui.rom.help_popover import show_help_popover
 from nulz.qt_ui.rom.table_canvas import _RomTableCanvas
@@ -53,6 +54,7 @@ class Rom3DWidgetCard(_RomTableCardBase):
         get_tracker: Callable[[], RomLiveTracker],
         get_catalog: Callable[[], ChannelCatalog | None],
         on_rom_edited: Callable[[], None],
+        on_view_mode_changed: Callable[[TableViewMode], None] | None = None,
         get_live_tuning: Callable[[], LiveTuningManagerProtocol | None] | None = None,
         get_dialogs: Callable[[], DialogService] | None = None,
         parent: QWidget | None = None,
@@ -63,6 +65,7 @@ class Rom3DWidgetCard(_RomTableCardBase):
             get_tracker=get_tracker,
             get_catalog=get_catalog,
             on_rom_edited=on_rom_edited,
+            on_view_mode_changed=on_view_mode_changed,
             get_live_tuning=get_live_tuning,
             parent=parent,
         )
@@ -128,6 +131,11 @@ class Rom3DWidgetCard(_RomTableCardBase):
         self.hits_btn.setToolTip("Cycle cell overlay: Hits / Log Avg / Off")
         self.hits_btn.clicked.connect(self._cycle_hits)
         bar.addWidget(self.hits_btn)
+
+        self.view_mode_btn = QPushButton("Cur", self._toolbar_wrap)
+        self.view_mode_btn.setObjectName("RomTbBtn")
+        self.view_mode_btn.clicked.connect(self._open_view_mode_menu)
+        bar.addWidget(self.view_mode_btn)
 
         self.fit_btn = QPushButton("Fit", self._toolbar_wrap)
         self.fit_btn.setObjectName("RomTbBtn")
@@ -217,6 +225,7 @@ class Rom3DWidgetCard(_RomTableCardBase):
         self.table_canvas.math_requested.connect(self.open_math_dialog)
         self.table_canvas.axis_setup_requested.connect(self.open_axis_dialog)
         self.table_canvas.view_toggle_requested.connect(self._toggle_surface_view)
+        self.table_canvas.view_mode_requested.connect(self._on_view_mode_signal)
         self.table_canvas.projection_requested.connect(self._apply_projection_from_menu)
         self.table_canvas.overlay_changed.connect(self._sync_buttons_from_canvas)
         self._table_scroll.setWidget(self.table_canvas)
@@ -303,7 +312,9 @@ class Rom3DWidgetCard(_RomTableCardBase):
         menu.exec(self.unit_label.mapToGlobal(self.unit_label.rect().bottomLeft()))
 
     def extra_menu_actions(self, menu: QMenu) -> None:
-        menu.addAction("Edit Value...\tEnter", self.open_math_dialog)
+        is_current = self.table_canvas.view_mode == "current"
+        edit_act = menu.addAction("Edit Value...\tEnter", self.open_math_dialog)
+        edit_act.setEnabled(is_current)
         menu.addAction("Axis Setup...\tX", self.open_axis_dialog)
         menu.addAction("Table Properties & Raw Hex...", self.open_properties_dialog)
         units_menu = menu.addMenu("Display Units")
@@ -344,21 +355,16 @@ class Rom3DWidgetCard(_RomTableCardBase):
             act.setChecked(checked)
             act.triggered.connect(lambda c=False, fn=cb: fn(bool(c)))
         menu.addSeparator()
-        cur_vm = self.table_canvas.view_mode
-        view_modes: tuple[tuple[str, TableViewMode], ...] = (
-            ("View: Current", "current"),
-            ("View: Compare ROM", "compare"),
-            ("View: Delta", "delta"),
-            ("View: % Diff", "pct_diff"),
+        populate_compare_view_menu(
+            menu,
+            self.table_canvas.view_mode,
+            self._request_view_mode,
+            allow_compare_modes=self._allow_compare_modes(),
         )
-        for label, mode in view_modes:
-            act = menu.addAction(label)
-            act.setCheckable(True)
-            act.setChecked(cur_vm == mode)
-            act.triggered.connect(lambda _c=False, m=mode: self.set_view_mode(m))
         menu.addSeparator()
         menu.addAction("Reset Live Trail & Hits", self._reset_tracking)
-        menu.addAction("Revert Entire Table to Stock", self._revert_table)
+        rev_act = menu.addAction("Revert Entire Table to Stock", self._revert_table)
+        rev_act.setEnabled(is_current)
 
     def _toggle_surface_view(self) -> None:
         self.surface_btn.setChecked(not self.surface_btn.isChecked())
@@ -504,7 +510,7 @@ class Rom3DWidgetCard(_RomTableCardBase):
         self._last_meta_sig = None
         self.unit_label.setText("")
         self.unit_label.hide()
-        self.cmp_pill.hide()
+        self._sync_compare_controls(None, None)
         self.dirty_label.setText("")
         self.dirty_label.hide()
         self.mirror_badge.hide()
@@ -607,14 +613,7 @@ class Rom3DWidgetCard(_RomTableCardBase):
         self._apply_mirror_badge(session, tbl, t)
         self._refresh_axis_help(session, tracker, tbl)
         self._sync_table_canvas_size()
-
-        vm = self.table_canvas.view_mode
-        if vm != "current":
-            pill_txt = {"compare": "CMP", "delta": "DELTA", "pct_diff": "%DIFF"}.get(vm, vm)
-            self.cmp_pill.setText(pill_txt)
-            self.cmp_pill.show()
-        else:
-            self.cmp_pill.hide()
+        self._sync_compare_controls(session, tbl)
 
         if badge.mod_n > 0:
             self.dirty_label.setText(f"*{badge.mod_n}")
@@ -682,12 +681,17 @@ class Rom3DWidgetCard(_RomTableCardBase):
         lt_state = self._table_live_state(tbl) if rom_has_lt else LiveSyncState.IDLE
         lt_mgr = self._active_live_manager()
         lt_armed = bool(rom_has_lt and lt_mgr is not None and lt_mgr.armed)
+        cmp_sess = session.compare_session
         sig: tuple[object, ...] = (
             id(session),
             session.revision,
+            id(cmp_sess) if cmp_sess is not None else 0,
+            cmp_sess.revision if cmp_sess is not None else -1,
             self._theme.name,
             round(current_ui_scale(), 2),
             vm,
+            session.has_compare,
+            session.compare_label,
             mod_n,
             rom_has_lt,
             lt_state,
@@ -722,7 +726,6 @@ class Rom3DWidgetCard(_RomTableCardBase):
         self._cap_left.setStyleSheet(cap_style)
         self._cap_right.setStyleSheet(cap_style)
         fs10 = scaled_px(10)
-        fs9 = scaled_px(9)
         min_uh = scaled_px(16)
         max_uh = scaled_px(20)
         self.unit_label.setStyleSheet(
@@ -733,10 +736,7 @@ class Rom3DWidgetCard(_RomTableCardBase):
             f"QPushButton#RomUnitBtn:hover {{ background-color: {theme.raised}; "
             f"border-color: {theme.line}; }}"
         )
-        self.cmp_pill.setStyleSheet(
-            f"color: {theme.amber}; border: 1px solid {theme.amber}; border-radius: 2px; "
-            f"padding: 0 4px; font-family: {MONO_CSS}; font-size: {fs9}px; font-weight: 700;"
-        )
+        self._apply_cmp_pill_style(theme)
         self.dirty_label.setStyleSheet(
             f"color: {theme.amber}; font-family: {MONO_CSS}; font-size: {fs10}px; font-weight: 700;"
         )

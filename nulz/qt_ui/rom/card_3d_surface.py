@@ -203,7 +203,10 @@ class _Rom3DSurfaceCanvasBase(QWidget):
                 self.reset_camera()
                 return True
         if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_F2):
-            self.math_requested.emit("")
+            if self._view_mode != "current":
+                push_window_toast(self, "Switch to Current view to edit cells")
+            else:
+                self.math_requested.emit("")
             return True
         return self._dispatch_surface_edit_key(event, session, ctrl=ctrl, shift=shift)
 
@@ -217,12 +220,10 @@ class _Rom3DSurfaceCanvasBase(QWidget):
     ) -> bool:
         key = event.key()
         nudge = classify_nudge_key(event)
-        if (
-            nudge is not None
-            and session is not None
-            and self._table_id
-            and self._view_mode == "current"
-        ):
+        if nudge is not None and session is not None and self._table_id:
+            if self._view_mode != "current":
+                push_window_toast(self, "Switch to Current view to edit cells")
+                return True
             steps, coarse = nudge
             sel = self._selected_set() or {(0, 0)}
             with contextlib.suppress(KeyError, ValueError, ZeroDivisionError, IndexError):
@@ -232,14 +233,12 @@ class _Rom3DSurfaceCanvasBase(QWidget):
                     self.edited.emit()
                     self.update()
             return True
-        if ctrl and key == Qt.Key.Key_Z and session is not None:
-            changed = session.redo() is not None if shift else session.undo() is not None
-            if changed:
-                self.edited.emit()
-                self.update()
-            return True
-        if ctrl and key == Qt.Key.Key_Y and session is not None:
-            if session.redo() is not None:
+        if ctrl and key in (Qt.Key.Key_Z, Qt.Key.Key_Y) and session is not None:
+            if self._view_mode != "current":
+                push_window_toast(self, "Switch to Current view to edit cells")
+                return True
+            do_redo = key == Qt.Key.Key_Y or shift
+            if (session.redo() if do_redo else session.undo()) is not None:
                 self.edited.emit()
                 self.update()
             return True
@@ -257,7 +256,10 @@ class _Rom3DSurfaceCanvasBase(QWidget):
             if best is not None:
                 if self._set_selected is not None and best not in self._selected_set():
                     self._set_selected([best], best)
-                self.math_requested.emit("")
+                if self._view_mode != "current":
+                    push_window_toast(self, "Switch to Current view to edit cells")
+                else:
+                    self.math_requested.emit("")
                 event.accept()
                 return
         super().mouseDoubleClickEvent(event)
