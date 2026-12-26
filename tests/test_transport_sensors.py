@@ -648,6 +648,55 @@ class ExternalSensorsAndTimelineMergeTests(unittest.TestCase):
             self.assertEqual(pcan_frame.arbitration_id, 0x7E8)
             self.assertTrue(pcan_conn.supports_nonblocking_burst_drain)
 
+    def test_python_can_socketcan_accepts_local_is_rx_false_frames(self) -> None:
+        prov = PythonCanTransport(can_module=_FakeCanModule)
+        # Linux SocketCAN sets MSG_DONTROUTE (python-can is_rx=False) on frames
+        # sent by other local processes (including vcan0 traffic), while
+        # CAN_RAW_RECV_OWN_MSGS=0 already filters this socket's own TX frames.
+        with prov.open(
+            TransportConfig(
+                provider_id="python-can",
+                interface="socketcan",
+                channel="vcan0",
+                listen_only=False,
+            )
+        ) as sock_conn:
+            local_frame = _FakeCanModule.Message(
+                arbitration_id=0x7E8, data=b"\x02\x7e\x00\x00\x00\x00\x00\x00"
+            )
+            local_frame.is_rx = False
+            sock_conn.bus._rx.append(local_frame)
+            received = sock_conn.recv_frame(timeout_s=0.0)
+            self.assertIsNotNone(received)
+            assert received is not None
+            self.assertEqual(received.arbitration_id, 0x7E8)
+            self.assertEqual(received.data, b"\x02\x7e\x00\x00\x00\x00\x00\x00")
+
+        # Non-SocketCAN backends such as PCAN must continue skipping is_rx=False echoes.
+        with prov.open(
+            TransportConfig(
+                provider_id="python-can",
+                interface="pcan",
+                channel="PCAN_USBBUS1",
+                listen_only=False,
+            )
+        ) as pcan_conn:
+            echo = _FakeCanModule.Message(
+                arbitration_id=0x7E0, data=b"\x02\x3e\x00\x00\x00\x00\x00\x00"
+            )
+            echo.is_rx = False
+            reply = _FakeCanModule.Message(
+                arbitration_id=0x7E8, data=b"\x02\x7e\x00\x00\x00\x00\x00\x00"
+            )
+            reply.is_rx = True
+            pcan_conn.bus._rx.extend([echo, reply])
+            pcan_frame = pcan_conn.recv_frame(timeout_s=0.0)
+            self.assertIsNotNone(pcan_frame)
+            assert pcan_frame is not None
+            self.assertEqual(pcan_frame.arbitration_id, 0x7E8)
+            pcan_conn.bus._rx.append(echo)
+            self.assertIsNone(pcan_conn.recv_frame(timeout_s=0.0))
+
     def test_inbox_external_worker_exited_and_poll_crash_and_rollback(self) -> None:
         from nulz.inbox import Inbox, Origin, WorkerExited
         from nulz.transport.external_sensors import ExternalChannelDef
