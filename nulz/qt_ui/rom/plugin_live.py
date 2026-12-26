@@ -21,6 +21,7 @@ from nulz.qt_ui.rom.plugin_live_popover import (
     _LiveTuningPopover,
     _pill_resource_badge,
 )
+from nulz.qt_ui.rom.ui_helpers import safe_live_status
 from nulz.qt_ui.rom.widgets import (
     Rom2DWidgetCard,
     Rom3DWidgetCard,
@@ -211,15 +212,7 @@ class _RomPluginLiveBase(_RomPluginCore):
 
     @staticmethod
     def _live_status(mgr: LiveTuningManagerProtocol | None) -> LiveTuningStatus:
-        if mgr is None:
-            return LiveTuningStatus()
-        raw: object = getattr(mgr, "status", None)
-        if callable(raw):
-            res = raw()
-            return res if isinstance(res, LiveTuningStatus) else LiveTuningStatus()
-        if isinstance(raw, LiveTuningStatus):
-            return raw
-        return LiveTuningStatus()
+        return safe_live_status(mgr)
 
     def live_status_for(self, mgr: LiveTuningManagerProtocol | None) -> LiveTuningStatus:
         return self._live_status(mgr)
@@ -444,6 +437,7 @@ class _RomPluginLiveBase(_RomPluginCore):
                 self._push_live_error_toast(err_text, prefix="Live Edit enable failed")
                 return self._live_status(mgr)
             raise
+        self._refresh_live_tuning_ui()
         self.window.toasts.push(f"Live Edit enabled ({_format_resource_summary(status, sep=', ')})")
         return status
 
@@ -467,6 +461,7 @@ class _RomPluginLiveBase(_RomPluginCore):
                 self._push_live_error_toast(err_text, prefix="Live Edit disable failed")
                 return self._live_status(mgr)
             raise
+        self._refresh_live_tuning_ui()
         if (
             status.last_error
             and not _is_flash_only_notice(status.last_error)
@@ -586,6 +581,7 @@ class _RomPluginLiveBase(_RomPluginCore):
                 self._push_live_error_toast(err_text, prefix="ECU RAM revert failed")
                 return self._live_status(mgr)
             raise
+        self._refresh_live_tuning_ui()
         self.window.toasts.push("Reverted all live edits in ECU RAM")
         dashboard_analytics.track(
             "live_tuning_action",
@@ -650,6 +646,7 @@ class _RomPluginLiveBase(_RomPluginCore):
         else:
             allocs = cast("tuple[LiveAllocationItem, ...]", tuple(_iter_non_text(raw_res)))
             st = self._live_status(mgr)
+        self._refresh_live_tuning_ui()
         self.window.toasts.push(
             f"Discovered {len(allocs)} active ECU RAM allocation(s) "
             f"({_format_resource_summary(st, sep=', ')})"
@@ -716,20 +713,14 @@ class _RomPluginLiveBase(_RomPluginCore):
         popover.show()
 
     def _update_live_status_pill(self) -> None:
-        session = self.session
-        mgr = (
-            self._live_tuning
-            if (self._live_tuning is not None and self._live_tuning.session is session)
-            else None
-        )
-        rom_meta = session.definition.live_tuning if session is not None else None
-        if session is None or (rom_meta is None and mgr is None):
+        ui = self.live_tuning_ui_state()
+        if not ui.available:
             self._close_live_popover()
             self.window.set_topbar_widget_visible(self.live_status_pill, visible=False)
             return
 
         t = self.window.theme
-        st = self._live_status(mgr)
+        st = ui.status
         if st.ram_diverged:
             text = "Live \u00b7 Diverged"
             dot_col = "#ef4444" if t.is_dark else "#dc2626"

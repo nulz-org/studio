@@ -89,17 +89,30 @@ def test_live_tuning_popover_unmap_and_disable_choice_dialog(qt_app, tmp_path) -
     try:
         live_2d = session.table("tbl-live-2d")
 
-        # Click Live button while OFF -> compact popover with Enable & Reconnect Sync.
+        # Click Live button while OFF -> compact popover with Enable & Reconnect Sync only
+        # (even after offline ROM edits, Commit Changes to Flash stays hidden in Off).
+        sc_off = session.active_scaling(live_2d.id)
+        orig_off = session.read_cell(live_2d.id, 0, 0)
+        assert session.write_table_cells(
+            live_2d.id, {(0, 0): orig_off + sc_off.fine_step()}, label="Offline edit"
+        )
+        qt_app.processEvents()
+
         plugin._on_live_pill_clicked()
         qt_app.processEvents()
         pop = plugin._live_popover
         assert pop is not None and pop.isVisible()
         assert pop.header_label is not None and pop.header_label.text() == "Live Edit: Off"
+        assert pop.pool_summary_label is None
         assert "enable" in pop.action_buttons
         assert pop.action_buttons["enable"].text() == "Enable Live Edit"
         assert "reconnect" in pop.action_buttons
+        assert "revert" not in pop.action_buttons
+        assert "commit" not in pop.action_buttons
         assert_rendered_non_blank(render_to_image(pop))
         pop.close()
+        assert session.revert_table(live_2d.id)
+        qt_app.processEvents()
 
         # Enable Live Edit, edit live_2d -> popover shows pool bar, active slot + Unmap button.
         plugin.arm_live_tuning()
@@ -152,15 +165,36 @@ def test_live_tuning_popover_unmap_and_disable_choice_dialog(qt_app, tmp_path) -
         assert res is not None and not res.armed and res.locked_keep_ram
         assert plugin.live_status_pill.text() == "Live \u00b7 RAM active"
 
-        # Popover in RAM active state shows "Live Edit: RAM active" and "Revert RAM to Flash".
+        # Popover in RAM active state shows "Live Edit: RAM active", resource summary,
+        # "Revert RAM to Flash", and "Commit Changes to Flash...".
         plugin._on_live_pill_clicked()
         qt_app.processEvents()
         pop = plugin._live_popover
         assert pop is not None
         assert pop.header_label is not None and pop.header_label.text() == "Live Edit: RAM active"
+        assert pop.pool_summary_label is not None
         assert "revert" in pop.action_buttons
         assert pop.action_buttons["revert"].text() == "Revert RAM to Flash"
+        assert "commit" in pop.action_buttons
         pop.close()
+
+        # Popover in Diverged state (even with zero active slots after ECU reset)
+        # still shows resource summary, Revert RAM to Flash, and Commit Changes to Flash.
+        plugin.arm_live_tuning()
+        mgr.ecu_reset_cleared = True
+        window.controller.emit_bus_lifecycle("ecu_reset")
+        qt_app.processEvents()
+        assert not mgr.armed and mgr.status.ram_diverged and mgr.status.allocations == ()
+        plugin._on_live_pill_clicked()
+        qt_app.processEvents()
+        pop = plugin._live_popover
+        assert pop is not None
+        assert pop.header_label is not None and pop.header_label.text() == "Live Edit: Diverged"
+        assert pop.pool_summary_label is not None
+        assert "revert" in pop.action_buttons
+        assert "commit" in pop.action_buttons
+        pop.close()
+        mgr.ecu_reset_cleared = False
 
         # Re-enable and test option 2 -> "Revert ECU back to Flash".
         plugin.arm_live_tuning()
@@ -869,19 +903,29 @@ def test_multi_segment_table_properties_diff_jump_provider_tokens_and_2d_key_gua
         finally:
             dlg.close()
 
-        # 3. _RomTreeItemDelegate.sizeHint reserves badge width for live-badged items.
+        # 3. _RomTreeItemDelegate.sizeHint reserves badge width only when live tuning is active.
         live_item = plugin.tree_dock._table_items["tbl-live-2d"]
         flash_item = plugin.tree_dock._table_items["tbl-flash-2d"]
         delegate = plugin.tree_dock._tree_delegate
         opt = QStyleOptionViewItem()
         live_idx = plugin.tree_dock.tree.indexFromItem(live_item, 0)
         flash_idx = plugin.tree_dock.tree.indexFromItem(flash_item, 0)
+        assert not live_item.data(0, LIVE_BADGE_ROLE)
+        assert not flash_item.data(0, LIVE_BADGE_ROLE)
+        live_base_w = super(type(delegate), delegate).sizeHint(opt, live_idx).width()
+        assert delegate.sizeHint(opt, live_idx).width() == live_base_w
+
+        plugin.arm_live_tuning()
+        qt_app.processEvents()
         assert live_item.data(0, LIVE_BADGE_ROLE)
         assert not flash_item.data(0, LIVE_BADGE_ROLE)
         live_base_w = super(type(delegate), delegate).sizeHint(opt, live_idx).width()
         assert delegate.sizeHint(opt, live_idx).width() == live_base_w + delegate._badge_width()
         flash_base_w = super(type(delegate), delegate).sizeHint(opt, flash_idx).width()
         assert delegate.sizeHint(opt, flash_idx).width() == flash_base_w
+        plugin.disarm_live_tuning(revert=True)
+        qt_app.processEvents()
+        assert not live_item.data(0, LIVE_BADGE_ROLE)
 
         # 4. 2D curve canvas guards Ctrl+Up / Alt+Up and non-current view mode.
         tbl_2d = live_sess.table("tbl-live-2d")

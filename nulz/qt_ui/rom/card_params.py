@@ -471,6 +471,7 @@ class RomParamsWidgetCard(_RomParamsCardBase):
         cmp_counts = compute_compare_counts(session) if cmp_only else None
         grouped = self._collect_grouped_params(session, mod_counts, cmp_counts)
 
+        live_ctx = self._live_badge_context(session)
         first_tbl: TableDef | None = None
         for category, tables in grouped.items():
             if first_tbl is None and tables:
@@ -479,7 +480,7 @@ class RomParamsWidgetCard(_RomParamsCardBase):
             self._add_section_header(category, len(tables), is_collapsed=is_collapsed)
             if not is_collapsed:
                 for tbl in tables:
-                    self._add_param_row(session, tbl, is_modified=mod_counts.get(tbl.id, 0) > 0)
+                    self._add_param_row(tbl, live_ctx, is_modified=mod_counts.get(tbl.id, 0) > 0)
 
         if first_tbl is not None:
             chosen = next(
@@ -500,11 +501,12 @@ class RomParamsWidgetCard(_RomParamsCardBase):
         session = self._get_session()
         if session is None or not self._row_refs:
             return
+        live_ctx = self._live_badge_context(session)
         for ref in self._row_refs.values():
             badge = ref.get("live_badge")
             tbl = ref.get("tbl")
             if badge is not None and tbl is not None:
-                self._apply_live_badge(badge, tbl, session)
+                self._apply_live_badge(badge, tbl, live_ctx)
 
     def _resolve_sync_targets(self, only_table_id: str | None) -> list[tuple[str, _ParamRowRef]]:
         if only_table_id is None or only_table_id not in self._row_refs:
@@ -627,6 +629,7 @@ class RomParamsWidgetCard(_RomParamsCardBase):
         self._last_compare_sig = compare_session_signature(session, self._view_mode)
         mod_counts = session.modified_table_counts()
         self._sync_compare_bar(session)
+        live_ctx = self._live_badge_context(session)
         for tid, ref in self._resolve_sync_targets(only_table_id):
             tbl = ref["tbl"]
             is_mod = mod_counts.get(tid, 0) > 0
@@ -641,7 +644,7 @@ class RomParamsWidgetCard(_RomParamsCardBase):
             ref["rev_btn"].setVisible(is_mod and self._view_mode == "current")
             badge = ref.get("live_badge")
             if badge is not None:
-                self._apply_live_badge(badge, tbl, session)
+                self._apply_live_badge(badge, tbl, live_ctx, is_modified=is_mod)
             with contextlib.suppress(KeyError, ValueError, IndexError):
                 self._sync_row_value(session, tid, ref, cmp_info)
         if self._active_tid is not None and self._active_tid in self._row_refs:

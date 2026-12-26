@@ -34,7 +34,11 @@ from nulz.qt_ui.rom.dialogs import (
 )
 from nulz.qt_ui.rom.help_popover import show_help_popover
 from nulz.qt_ui.rom.table_canvas import _RomTableCanvas, live_badge_presentation
-from nulz.qt_ui.rom.ui_helpers import push_window_toast, safe_table_live_state
+from nulz.qt_ui.rom.ui_helpers import (
+    is_live_tuning_active,
+    push_window_toast,
+    safe_table_live_state,
+)
 from nulz.qt_ui.theme import MONO_CSS, ThemeTokens, current_ui_scale, scaled_px
 from nulz.rom.live_tuning import LiveSyncState, LiveTuningManagerProtocol
 from nulz.rom.ops import compare_table_availability
@@ -60,7 +64,7 @@ def _is_raw_scaling_spec(expression: str, units: str, name: str) -> bool:
 
 @dataclass(frozen=True)
 class _LiveBadgeState:
-    rom_has_lt: bool
+    live_active: bool
     lt_state: LiveSyncState
     mod_n: int
     lt_armed: bool
@@ -97,6 +101,7 @@ class _RomTableCardBase(WidgetCardBase):
         self._on_rom_edited = on_rom_edited
         self._on_view_mode_changed = on_view_mode_changed
         self._get_live_tuning = get_live_tuning
+        self._live_active: bool = False
         self._table_id = str(spec.options.get("table_id", ""))
         self._fit_to_card: bool = bool(spec.options.get("fit_to_card", False))
         self._last_meta_sig: tuple[object, ...] | None = None
@@ -251,14 +256,32 @@ class _RomTableCardBase(WidgetCardBase):
             return None
         return mgr
 
+    def _set_live_active(self, *, active: bool) -> None:
+        self._live_active = bool(active)
+        self.table_canvas.set_live_tuning_active(active=self._live_active)
+
     def _cell_live_state(self, addr: int) -> LiveSyncState:
+        if not self._live_active:
+            return LiveSyncState.IDLE
         mgr = self._active_live_manager()
         if mgr is None:
             return LiveSyncState.IDLE
         return mgr.cell_state(addr)
 
-    def _table_live_state(self, tbl: TableDef) -> LiveSyncState:
-        return safe_table_live_state(self._active_live_manager(), self._get_session(), tbl)
+    def _compute_live_badge_state(
+        self, session: RomSession, tbl: TableDef, mod_n: int
+    ) -> _LiveBadgeState:
+        mgr = self._active_live_manager()
+        lt_active = is_live_tuning_active(mgr, session)
+        self._set_live_active(active=lt_active)
+        lt_state = safe_table_live_state(mgr, session, tbl) if lt_active else LiveSyncState.IDLE
+        lt_armed = bool(lt_active and mgr is not None and mgr.armed)
+        return _LiveBadgeState(
+            live_active=lt_active,
+            lt_state=lt_state,
+            mod_n=mod_n,
+            lt_armed=lt_armed,
+        )
 
     def refresh_live_state(self) -> None:
         self._last_meta_sig = None
@@ -271,7 +294,7 @@ class _RomTableCardBase(WidgetCardBase):
         badge: _LiveBadgeState,
         theme: ThemeTokens,
     ) -> None:
-        if not badge.rom_has_lt:
+        if not badge.live_active:
             self.live_sync_badge.hide()
             return
         lt_lbl, lt_accent, lt_tip = live_badge_presentation(

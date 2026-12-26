@@ -478,6 +478,8 @@ class _RomTableCanvasPaintBase(_RomTableCanvasBase):
         return pix
 
     def _paint_live_sync_corners(self, painter: QPainter, tbl: TableDef, rects: _GridRects) -> None:
+        if not self._live_tuning_active:
+            return
         is_live_tbl = bool(tbl.live_tuning is not None and tbl.live_tuning.is_live_tunable)
         if not (
             is_live_tbl

@@ -252,7 +252,7 @@ class RomWorkbenchPlugin(_RomPluginSessionsBase):
             WidgetSpec(
                 id="rt-trace",
                 type="plot",
-                title="Live Tuning Trace",
+                title="Tuning Trace",
                 ids=("rpm", "bfs", "apc_command", "knock_timing_state"),
                 x=14,
                 y=21,

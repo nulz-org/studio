@@ -94,7 +94,7 @@ class _TreeBuildContext:
     cmp_only: bool
     preserve_state: bool
     prev_expanded: set[str]
-    rom_has_lt: bool
+    live_active: bool
     live_armed: bool
 
 
@@ -136,11 +136,11 @@ def _rank_category_name(name: str, node: _CategoryTreeNode) -> tuple[int, str]:
 def _tree_live_badge_kind(
     tbl: TableDef,
     *,
-    rom_has_live_tuning: bool = False,
+    live_active: bool = False,
     live_state: LiveSyncState = LiveSyncState.IDLE,
 ) -> str:
-    """Return compact QPainter badge kind for live-tunable tree items, or ``''`` for flash-only."""
-    if not rom_has_live_tuning:
+    """Return compact QPainter badge kind for live-tunable tree items, or ``''`` when inactive."""
+    if not live_active:
         return ""
     if tbl.live_tuning is None or not tbl.live_tuning.is_live_tunable:
         return ""
@@ -158,13 +158,13 @@ def _tree_item_label(  # noqa: PLR0913
     mod_n: int,
     *,
     cmp_n: int = 0,
-    rom_has_live_tuning: bool = False,
+    live_active: bool = False,
     live_state: LiveSyncState = LiveSyncState.IDLE,
     live_armed: bool = False,
 ) -> str:
     sync_tag = f" [{tbl.copy_count}x]" if tbl.mirrors else (" [sync]" if tbl.has_mirrors else "")
     lt_tag = ""
-    if rom_has_live_tuning:
+    if live_active:
         is_live = bool(tbl.live_tuning is not None and tbl.live_tuning.is_live_tunable)
         if is_live:
             if live_state == LiveSyncState.FAILED:
@@ -183,7 +183,7 @@ def _tree_item_label(  # noqa: PLR0913
 def _tree_item_tooltip(  # noqa: PLR0913
     tbl: TableDef,
     *,
-    rom_has_live_tuning: bool = False,
+    live_active: bool = False,
     live_state: LiveSyncState = LiveSyncState.IDLE,
     mod_n: int = 0,
     cmp_n: int = 0,
@@ -192,7 +192,7 @@ def _tree_item_tooltip(  # noqa: PLR0913
     tip_parts = [f"{tbl.name} ({tbl.type})"]
     if cmp_n > 0:
         tip_parts.append(f"Compare ROM: {cmp_n} differing cell(s)/axis(es)")
-    if rom_has_live_tuning:
+    if live_active:
         if tbl.live_tuning is not None and tbl.live_tuning.is_live_tunable:
             st_sfx = (
                 f" \u00b7 {live_state.value.upper()}" if live_state != LiveSyncState.IDLE else ""
