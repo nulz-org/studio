@@ -39,6 +39,7 @@ from nulz.plugins import (
     verify_file_sha256,
     write_install_meta,
 )
+from nulz.plugins.sdk import _CAPABILITY_OWNED_KEYS
 
 
 class _FakeHttpResponse:
@@ -185,6 +186,7 @@ def test_load_bundled_catalog_schema_and_entries() -> None:
     assert len(entries) >= 1
     assert "api.github.com" in ALLOWED_API_HOSTS
     assert "github.com" in ALLOWED_DOWNLOAD_HOSTS
+    valid_capabilities = frozenset(_CAPABILITY_OWNED_KEYS)
     for entry in entries:
         assert isinstance(entry, CatalogEntry)
         assert entry.plugin_id
@@ -193,6 +195,8 @@ def test_load_bundled_catalog_schema_and_entries() -> None:
         assert entry.asset_suffix.endswith(".zip")
         assert entry.api_version == PLUGIN_API_VERSION
         assert len(entry.capabilities) >= 1
+        assert len(set(entry.capabilities)) == len(entry.capabilities)
+        assert set(entry.capabilities) <= valid_capabilities
 
 
 def test_semver_and_sha256sums_helpers(tmp_path: Path) -> None:

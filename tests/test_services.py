@@ -5,9 +5,12 @@ from __future__ import annotations
 import dataclasses
 import subprocess
 import sys
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 from nulz.plugins.catalog import CatalogEntry, load_bundled_catalog
 from nulz.services import (
@@ -36,14 +39,17 @@ def test_services_module_is_toolkit_free() -> None:
     assert proc.returncode == 0, proc.stderr or proc.stdout
 
 
-def test_default_plugin_catalog_service_defaults_and_overrides() -> None:
+def test_default_plugin_catalog_service_defaults_and_overrides(tmp_path: Path) -> None:
     default_svc = DefaultPluginCatalogService()
     assert isinstance(default_svc, PluginCatalogService)
-    entries = default_svc.load_entries()
+    assert default_svc.cache_path is None
+    assert default_svc.urlopen_fn is None
+
+    isolated_svc = DefaultPluginCatalogService(cache_path=tmp_path / "missing-catalog-cache.json")
+    entries = isolated_svc.load_entries()
     bundled = load_bundled_catalog()
     assert entries == bundled
     assert all(isinstance(entry, CatalogEntry) for entry in entries)
-    assert default_svc.urlopen_fn is None
 
     sentinel_entries = cast("Any", (object(),))
 
