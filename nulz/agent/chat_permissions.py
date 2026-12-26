@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from nulz.agent.session_store import SessionStore
+    from nulz.agent.types import SessionMetadata
 
 
 class ToolPermissionGate:
@@ -189,7 +190,6 @@ def create_session_agreement(
     title: str,
     detail: str,
 ) -> tuple[SessionAgreement, list[SessionAgreement]]:
-    meta = store.load_metadata(session_id)
     now = time.time()
     agr = SessionAgreement(
         id=new_agent_id("agr"),
@@ -199,8 +199,12 @@ def create_session_agreement(
         created_at=now,
         updated_at=now,
     )
-    meta.agreements.append(agr)
-    store.save_metadata(meta)
+
+    def _append(meta: SessionMetadata) -> bool:
+        meta.agreements.append(agr)
+        return True
+
+    meta = store.update_metadata(session_id, _append)
     return agr, list(meta.agreements)
 
 
@@ -219,33 +223,38 @@ def update_session_agreement(
     agreement_id: str,
     patch: AgreementPatch,
 ) -> tuple[SessionAgreement | None, list[SessionAgreement]]:
-    meta = store.load_metadata(session_id)
-    for idx, cur in enumerate(meta.agreements):
-        if cur.id == agreement_id:
-            new_status: AgreementStatus = cur.status
-            if patch.status == "active":
-                new_status = "active"
-            elif patch.status == "revoked":
-                new_status = "revoked"
-            updated = replace(
-                cur,
-                title=(
-                    patch.title.strip()
-                    if patch.title is not None and patch.title.strip()
-                    else cur.title
-                ),
-                detail=(
-                    patch.detail.strip()
-                    if patch.detail is not None and patch.detail.strip()
-                    else cur.detail
-                ),
-                status=new_status,
-                updated_at=time.time(),
-            )
-            meta.agreements[idx] = updated
-            store.save_metadata(meta)
-            return updated, list(meta.agreements)
-    return None, list(meta.agreements)
+    updated_slot: list[SessionAgreement] = []
+
+    def _apply(meta: SessionMetadata) -> bool:
+        for idx, cur in enumerate(meta.agreements):
+            if cur.id == agreement_id:
+                new_status: AgreementStatus = cur.status
+                if patch.status == "active":
+                    new_status = "active"
+                elif patch.status == "revoked":
+                    new_status = "revoked"
+                updated = replace(
+                    cur,
+                    title=(
+                        patch.title.strip()
+                        if patch.title is not None and patch.title.strip()
+                        else cur.title
+                    ),
+                    detail=(
+                        patch.detail.strip()
+                        if patch.detail is not None and patch.detail.strip()
+                        else cur.detail
+                    ),
+                    status=new_status,
+                    updated_at=time.time(),
+                )
+                meta.agreements[idx] = updated
+                updated_slot.append(updated)
+                return True
+        return False
+
+    meta = store.update_metadata(session_id, _apply)
+    return (updated_slot[0] if updated_slot else None), list(meta.agreements)
 
 
 def delete_session_agreement(
@@ -253,10 +262,14 @@ def delete_session_agreement(
     session_id: str,
     agreement_id: str,
 ) -> tuple[bool, list[SessionAgreement]]:
-    meta = store.load_metadata(session_id)
-    before = len(meta.agreements)
-    meta.agreements = [a for a in meta.agreements if a.id != agreement_id]
-    if len(meta.agreements) == before:
-        return False, list(meta.agreements)
-    store.save_metadata(meta)
-    return True, list(meta.agreements)
+    deleted = False
+
+    def _delete(meta: SessionMetadata) -> bool:
+        nonlocal deleted
+        before = len(meta.agreements)
+        meta.agreements = [a for a in meta.agreements if a.id != agreement_id]
+        deleted = len(meta.agreements) != before
+        return deleted
+
+    meta = store.update_metadata(session_id, _delete)
+    return deleted, list(meta.agreements)

@@ -15,7 +15,10 @@ import threading
 import time
 from contextlib import suppress
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 from nulz import PRODUCT_SLUG, __version__
 from nulz.agent.types import (
@@ -202,6 +205,27 @@ class SessionStore:
             sdir.mkdir(parents=True, exist_ok=True)
             _atomic_write_json(sdir / "session.json", meta.to_dict())
         return meta
+
+    def update_metadata(
+        self,
+        session_id: str,
+        mutator: Callable[[SessionMetadata], bool | None],
+    ) -> SessionMetadata:
+        """Atomically load, mutate, and persist session metadata under ``self._lock``.
+
+        ``mutator`` must not re-enter ``SessionStore`` methods (``self._lock`` is non-reentrant).
+        Returning ``False`` skips writing and returns the unmodified metadata.
+        """
+        with self._lock:
+            meta_file = self.session_dir(session_id) / "session.json"
+            if not meta_file.is_file():
+                raise FileNotFoundError(f"Session not found: {session_id}")
+            meta = SessionMetadata.from_dict(json.loads(meta_file.read_text(encoding="utf-8")))
+            if mutator(meta) is False:
+                return meta
+            meta.updated_at = time.time()
+            _atomic_write_json(meta_file, meta.to_dict())
+            return meta
 
     def load_messages(self, session_id: str) -> list[ChatMessage]:
         with self._lock:

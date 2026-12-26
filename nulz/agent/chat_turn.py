@@ -200,10 +200,13 @@ def _run_engine_with_thread_recovery(  # noqa: PLR0913
     except EngineError as err:
         if not (err.recoverable_thread and req.thread_id is not None and not isolated_thread):
             raise
+
         # Automatic thread recovery with current workbench context and surviving agreements.
-        meta = agent.store.load_metadata(sid)
-        meta.thread_id = None
-        agent.store.save_metadata(meta)
+        def _clear_thread_id(meta: SessionMetadata) -> bool:
+            meta.thread_id = None
+            return True
+
+        agent.store.update_metadata(sid, _clear_thread_id)
         acc.clear()
         retry_req = EngineTurnRequest(
             prompt=req.prompt,
@@ -232,16 +235,18 @@ def _persist_turn_result(  # noqa: PLR0913
     opts: TurnOptions,
     flags: _TitleFlags,
 ) -> None:
-    meta = agent.store.load_metadata(sid)
-    if cfg is not None:
-        meta.engine = cfg.engine
-        meta.model = cfg.model
-        meta.effort = cfg.effort
-    if not opts.isolated_thread and result.thread_id is not None and result.thread_id:
-        meta.thread_id = result.thread_id
-    if result.context_usage is not None and not opts.isolated_thread:
-        meta.context_usage = result.context_usage
-    agent.store.save_metadata(meta)
+    def _apply_turn_meta(m: SessionMetadata) -> bool:
+        if cfg is not None:
+            m.engine = cfg.engine
+            m.model = cfg.model
+            m.effort = cfg.effort
+        if not opts.isolated_thread and result.thread_id is not None and result.thread_id:
+            m.thread_id = result.thread_id
+        if result.context_usage is not None and not opts.isolated_thread:
+            m.context_usage = result.context_usage
+        return True
+
+    meta = agent.store.update_metadata(sid, _apply_turn_meta)
 
     final_parts, final_activities = acc.snapshot()
     final_text = result.text
@@ -488,14 +493,16 @@ def _persist_compact_result(
     *,
     emit_idle_after: bool,
 ) -> None:
-    meta = agent.store.load_metadata(sid)
-    if res.thread_id is not None and res.thread_id:
-        meta.thread_id = res.thread_id
-    if res.after_usage is not None:
-        meta.context_usage = res.after_usage
-    if res.ok:
-        meta.compaction_count += 1
-    agent.store.save_metadata(meta)
+    def _apply_compact_meta(m: SessionMetadata) -> bool:
+        if res.thread_id is not None and res.thread_id:
+            m.thread_id = res.thread_id
+        if res.after_usage is not None:
+            m.context_usage = res.after_usage
+        if res.ok:
+            m.compaction_count += 1
+        return True
+
+    meta = agent.store.update_metadata(sid, _apply_compact_meta)
 
     sys_msg = ChatMessage(
         id=new_agent_id("msg"),

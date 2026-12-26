@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from nulz.agent.session_store import SessionStore
+    from nulz.agent.types import SessionMetadata
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -281,9 +282,9 @@ def _handle_manage_session_agreements(
     if action not in {"list", "create", "update", "revoke"}:
         raise ValidationError("action must be 'list', 'create', 'update', or 'revoke'.")
     session_id = str(args.get("session_id", "")).strip() or broker.active_session_id()
-    meta = broker.store.load_metadata(session_id)
 
     if action == "list":
+        meta = broker.store.load_metadata(session_id)
         include_revoked = bool(args.get("include_revoked", False))
         items = [a.to_dict() for a in meta.agreements if include_revoked or a.status == "active"]
         return {"session_id": session_id, "agreements": items}
@@ -302,28 +303,42 @@ def _handle_manage_session_agreements(
             created_at=now,
             updated_at=now,
         )
-        meta.agreements.append(agr)
-        broker.store.save_metadata(meta)
+
+        def _append_agreement(meta: SessionMetadata) -> bool:
+            meta.agreements.append(agr)
+            return True
+
+        meta = broker.store.update_metadata(session_id, _append_agreement)
         broker.notify_agreements(session_id, list(meta.agreements))
         return {"action": "create", "agreement": agr.to_dict()}
 
     agr_id = str(args.get("id", "")).strip()
     if not agr_id:
         raise ValidationError(f"id is required for action={action!r}.")
-    idx = next((i for i, a in enumerate(meta.agreements) if a.id == agr_id), -1)
-    if idx < 0:
-        raise McpToolError(f"Agreement not found: {agr_id!r}")
-    cur = meta.agreements[idx]
-    if action == "revoke":
-        updated = replace(cur, status="revoked", updated_at=now)
-    else:
-        title = str(args.get("title", cur.title)).strip() or cur.title
-        detail = str(args.get("detail", cur.detail)).strip() or cur.detail
-        updated = replace(cur, title=title, detail=detail, updated_at=now)
-    meta.agreements[idx] = updated
-    broker.store.save_metadata(meta)
+    raw_title = args.get("title")
+    raw_detail = args.get("detail")
+    updated_slot: list[SessionAgreement] = []
+
+    def _mutate_agreement(meta: SessionMetadata) -> bool:
+        idx = next((i for i, a in enumerate(meta.agreements) if a.id == agr_id), -1)
+        if idx < 0:
+            raise McpToolError(f"Agreement not found: {agr_id!r}")
+        cur = meta.agreements[idx]
+        if action == "revoke":
+            updated = replace(cur, status="revoked", updated_at=now)
+        else:
+            title = (str(raw_title).strip() if raw_title is not None else cur.title) or cur.title
+            detail = (
+                str(raw_detail).strip() if raw_detail is not None else cur.detail
+            ) or cur.detail
+            updated = replace(cur, title=title, detail=detail, updated_at=now)
+        meta.agreements[idx] = updated
+        updated_slot.append(updated)
+        return True
+
+    meta = broker.store.update_metadata(session_id, _mutate_agreement)
     broker.notify_agreements(session_id, list(meta.agreements))
-    return {"action": action, "agreement": updated.to_dict()}
+    return {"action": action, "agreement": updated_slot[0].to_dict()}
 
 
 def _handle_set_session_title(broker: ChatToolsBroker, args: dict[str, Any]) -> dict[str, Any]:
@@ -334,24 +349,32 @@ def _handle_set_session_title(broker: ChatToolsBroker, args: dict[str, Any]) -> 
     if len(cleaned) > 64:
         cleaned = cleaned[:64].rsplit(" ", 1)[0].strip() or cleaned[:64].strip()
     session_id = str(args.get("session_id", "")).strip() or broker.active_session_id()
-    meta = broker.store.load_metadata(session_id)
-    if meta.title_source == "user":
-        return {
-            "session_id": session_id,
-            "updated": False,
-            "reason": "user_locked",
-            "title": meta.title,
-        }
-    meta.title = cleaned
-    meta.title_source = "auto_model"
     msgs = broker.store.load_messages(session_id)
     substantive_count = sum(
         1
         for m in msgs
         if m.role == "user" and len(" ".join((m.text or "").split()).strip(" !?.:;,")) >= 8
     )
-    meta.title_turns = max(int(meta.title_turns), substantive_count)
-    broker.store.save_metadata(meta)
+    updated = False
+
+    def _apply_title(meta: SessionMetadata) -> bool:
+        nonlocal updated
+        if meta.title_source == "user":
+            return False
+        meta.title = cleaned
+        meta.title_source = "auto_model"
+        meta.title_turns = max(int(meta.title_turns), substantive_count)
+        updated = True
+        return True
+
+    meta = broker.store.update_metadata(session_id, _apply_title)
+    if not updated:
+        return {
+            "session_id": session_id,
+            "updated": False,
+            "reason": "user_locked",
+            "title": meta.title,
+        }
     broker.notify_title(session_id, cleaned)
     return {
         "session_id": session_id,
