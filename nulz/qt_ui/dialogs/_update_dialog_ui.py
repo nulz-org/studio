@@ -80,8 +80,59 @@ def set_button_accent(btn: QPushButton, *, accent: bool) -> None:
 class _SafeNotesBrowser(QTextBrowser):
     """Read-only release notes viewer that refuses to load external or local file resources."""
 
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._rendered_content_key: tuple[object, str, bool] | None = None
+
     def loadResource(self, _resource_type: int, _name: QUrl | str, /) -> None:
         return None
+
+    def clear(self, /) -> None:
+        self._rendered_content_key = None
+        super().clear()
+
+    def setMarkdown(self, markdown: str, /) -> None:
+        self._rendered_content_key = None
+        super().setMarkdown(markdown)
+
+    def setPlainText(self, text: str, /) -> None:
+        self._rendered_content_key = None
+        super().setPlainText(text)
+
+    def set_notes_content(
+        self,
+        text: str,
+        *,
+        markdown: bool = True,
+        context_key: object = None,
+    ) -> None:
+        """Render ``text`` only when content or selection context changed, preserving scroll."""
+        if not text:
+            if (
+                self._rendered_content_key is not None
+                or not self.isHidden()
+                or not self.document().isEmpty()
+            ):
+                self.clear()
+                self.hide()
+            return
+        next_key = (context_key, text, bool(markdown))
+        if self._rendered_content_key == next_key:
+            if self.isHidden():
+                self.show()
+            return
+        if markdown:
+            try:
+                self.setMarkdown(text)
+            except Exception:  # noqa: BLE001
+                self.setPlainText(text)
+        else:
+            self.setPlainText(text)
+        self._rendered_content_key = next_key
+        self.verticalScrollBar().setValue(0)
+        self.horizontalScrollBar().setValue(0)
+        if self.isHidden():
+            self.show()
 
 
 class _UpdateWorkerSignals(QObject):

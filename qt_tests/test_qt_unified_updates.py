@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Self
 from unittest import mock
 
+from PySide6.QtGui import QTextCursor
 from PySide6.QtWidgets import QLabel, QWidget
 
 from nulz import GITHUB_REPO, PRODUCT_SLUG
@@ -1386,6 +1387,98 @@ class QtUnifiedUpdatesTest(unittest.TestCase):
                 win.shutdown()
                 win.deleteLater()
                 self.app.processEvents()
+
+    def test_update_dialog_notes_preserve_scroll_and_selection_across_safety_polls(self) -> None:
+        long_notes = "\n".join(
+            f"### Section {i}\n- Bullet item {i} with detailed release notes text.\n"
+            for i in range(40)
+        )
+
+        def _make_plugin_update(plugin_id: str, name: str, notes: str) -> PluginUpdateInfo:
+            base_url = f"https://github.com/acme-org/{plugin_id}/releases/download/v1.5.1"
+            return PluginUpdateInfo(
+                plugin_id=plugin_id,
+                installed_version="1.0.0",
+                latest_version="1.5.1",
+                status="update_available",
+                github_repo=f"acme-org/{plugin_id.replace('.', '-')}",
+                display_name=name,
+                release=PluginReleaseInfo(
+                    plugin_id=plugin_id,
+                    github_repo=f"acme-org/{plugin_id.replace('.', '-')}",
+                    tag_name="v1.5.1",
+                    version="1.5.1",
+                    asset_name=f"{plugin_id}-1.5.1.zip",
+                    asset_url=f"{base_url}/p.zip",
+                    asset_size=1024,
+                    checksums_name="SHA256SUMS.txt",
+                    checksums_url=f"{base_url}/SHA256SUMS.txt",
+                    notes=notes,
+                ),
+                changelog_markdown=notes,
+            )
+
+        blocked = {"value": False}
+        plugin_a = _make_plugin_update("acme.alpha", "Acme Alpha", long_notes)
+        # Same text on a second plugin ensures row selection context still resets scroll.
+        plugin_b = _make_plugin_update("acme.beta", "Acme Beta", long_notes)
+
+        dlg = UpdateDialog(
+            auto_start_check=False,
+            safety_provider=lambda: InstallSafetyState(live_tuning_armed=blocked["value"]),
+            initial_plugin_updates={"acme.alpha": plugin_a, "acme.beta": plugin_b},
+        )
+        try:
+            dlg.show()
+            self.app.processEvents()
+            vbar = dlg.notes_browser.verticalScrollBar()
+            self.assertGreater(vbar.maximum(), 240)
+
+            cursor = dlg.notes_browser.textCursor()
+            cursor.setPosition(0)
+            cursor.setPosition(16, QTextCursor.MoveMode.KeepAnchor)
+            dlg.notes_browser.setTextCursor(cursor)
+            expected_selected = dlg.notes_browser.textCursor().selectedText()
+            self.assertTrue(expected_selected)
+            vbar.setValue(240)
+            self.app.processEvents()
+            self.assertEqual(vbar.value(), 240)
+
+            # Repeated safety timer ticks and safety banner toggles must not reset scroll/selection.
+            with mock.patch.object(
+                dlg.notes_browser,
+                "setMarkdown",
+                wraps=dlg.notes_browser.setMarkdown,
+            ) as spy_set_md:
+                dlg._safety_timer.timeout.emit()
+                self.app.processEvents()
+                blocked["value"] = True
+                dlg._safety_timer.timeout.emit()
+                self.app.processEvents()
+                blocked["value"] = False
+                dlg._sync_ui_state()
+                self.app.processEvents()
+                self.assertEqual(spy_set_md.call_count, 0)
+
+            self.assertEqual(vbar.value(), 240)
+            self.assertEqual(dlg.notes_browser.textCursor().selectedText(), expected_selected)
+
+            # Switching to another row resets scroll back to top even when changelog text matches.
+            dlg.updates_table.selectRow(2)
+            self.app.processEvents()
+            self.assertEqual(vbar.value(), 0)
+            self.assertIn("Section 0", dlg.notes_browser.toPlainText())
+
+            # Clearing notes invalidates the render cache so subsequent sync repopulates content.
+            dlg.notes_browser.clear()
+            self.assertEqual(dlg.notes_browser.toPlainText(), "")
+            dlg._sync_ui_state()
+            self.app.processEvents()
+            self.assertIn("Section 0", dlg.notes_browser.toPlainText())
+        finally:
+            dlg.reject()
+            dlg.deleteLater()
+            self.app.processEvents()
 
 
 if __name__ == "__main__":
