@@ -6,8 +6,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from PySide6.QtCore import QPoint, QRect, Qt
-from PySide6.QtGui import QImage, QPainter
+from PySide6.QtCore import QMimeData, QPoint, QPointF, QRect, Qt
+from PySide6.QtGui import QDragEnterEvent, QDragMoveEvent, QDropEvent, QImage, QPainter
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
@@ -26,6 +26,7 @@ from nulz.qt_ui.dialogs import (
     VirtualsDialog,
     WidgetEditorDialog,
 )
+from nulz.qt_ui.docks import CHANNEL_MIME_TYPE
 from nulz.qt_ui.shell import DashboardMainWindow
 from nulz.qt_ui.widgets import (
     AccelTimersWidgetCard,
@@ -836,6 +837,99 @@ class TelemetryWidgetsOffscreenTest(unittest.TestCase):
             card.close()
             card.deleteLater()
             self.app.processEvents()
+
+    def test_widget_card_drag_move_and_channel_drop_sequence(self) -> None:
+        ws = Workspace(
+            version=1,
+            active_tab_id="tab-dnd",
+            tabs=(
+                TabSpec(
+                    id="tab-dnd",
+                    name="Plot DnD",
+                    widgets=(
+                        WidgetSpec(
+                            id="w-plot",
+                            type="plot",
+                            title="Plot",
+                            ids=("engine_rpm", "coolant_temp_c"),
+                            x=0,
+                            y=0,
+                            w=16,
+                            h=12,
+                            options={"panes": [["engine_rpm"], ["coolant_temp_c"]]},
+                        ),
+                    ),
+                ),
+            ),
+        )
+        with tempfile.TemporaryDirectory() as td:
+            win = DashboardMainWindow(_make_plan(Path(td) / "settings.json", demo=False))
+            try:
+                win.resize(960, 600)
+                win.show()
+                win.commit_workspace(ws)
+                win._paint_tick()
+                self.app.processEvents()
+
+                plot_card = win.workspace_area.canvas.card("w-plot")
+                assert isinstance(plot_card, TimePlotWidgetCard)
+
+                dropped: list[tuple[str, str, QPoint]] = []
+                plot_card.channel_dropped.connect(
+                    lambda wid, ch, pos: dropped.append((wid, ch, QPoint(pos)))
+                )
+                target_pt = QPoint(plot_card.width() // 2, (plot_card.height() * 3) // 4)
+                btns = Qt.MouseButton.LeftButton
+                mods = Qt.KeyboardModifier.NoModifier
+
+                # Unrelated MIME data must remain ignored on enter and move.
+                plain_mime = QMimeData()
+                plain_mime.setText("not-a-channel")
+                plain_enter = QDragEnterEvent(
+                    target_pt, Qt.DropAction.CopyAction, plain_mime, btns, mods
+                )
+                self.app.sendEvent(plot_card, plain_enter)
+                self.assertFalse(plain_enter.isAccepted())
+                plain_move = QDragMoveEvent(
+                    target_pt, Qt.DropAction.CopyAction, plain_mime, btns, mods
+                )
+                self.app.sendEvent(plot_card, plain_move)
+                self.assertFalse(plain_move.isAccepted())
+
+                # Full enter -> move -> drop sequence with CHANNEL_MIME_TYPE succeeds and routes
+                # into the targeted sub-pane.
+                chan_mime = QMimeData()
+                chan_mime.setData(CHANNEL_MIME_TYPE, b"afr")
+                enter_ev = QDragEnterEvent(
+                    target_pt, Qt.DropAction.CopyAction, chan_mime, btns, mods
+                )
+                self.app.sendEvent(plot_card, enter_ev)
+                self.assertTrue(enter_ev.isAccepted())
+
+                move_ev = QDragMoveEvent(target_pt, Qt.DropAction.CopyAction, chan_mime, btns, mods)
+                self.app.sendEvent(plot_card, move_ev)
+                self.assertTrue(move_ev.isAccepted())
+
+                drop_ev = QDropEvent(
+                    QPointF(target_pt), Qt.DropAction.CopyAction, chan_mime, btns, mods
+                )
+                self.app.sendEvent(plot_card, drop_ev)
+                self.assertTrue(drop_ev.isAccepted())
+
+                self.assertEqual(len(dropped), 1)
+                self.assertEqual(dropped[0][0], "w-plot")
+                self.assertEqual(dropped[0][1], "afr")
+                self.assertEqual(dropped[0][2], target_pt)
+
+                updated = next(w for w in win.workspace.tabs[0].widgets if w.id == "w-plot")
+                self.assertIn("afr", updated.ids)
+                self.assertEqual(
+                    updated.options["panes"], [["engine_rpm"], ["coolant_temp_c", "afr"]]
+                )
+            finally:
+                win.shutdown()
+                win.deleteLater()
+                self.app.processEvents()
 
 
 if __name__ == "__main__":

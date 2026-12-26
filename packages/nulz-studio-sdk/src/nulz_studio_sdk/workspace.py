@@ -203,10 +203,12 @@ _TYPED_OPTION_SANITIZERS = {
 
 
 def _sanitize_typed_widget_options(widget_type: str, opts: dict[str, Any]) -> None:
-    if widget_type in ("instrument", "scale"):
-        default_face = "scale" if widget_type == "scale" else "history"
-        face = opts.get("face", default_face)
-        opts["face"] = face if face in ("history", "scale") else default_face
+    if widget_type == "instrument":
+        face = opts.get("face", "history")
+        opts["face"] = face if face in ("history", "plain") else "history"
+        return
+    if widget_type == "scale":
+        opts["face"] = "scale"
         return
     handler = _TYPED_OPTION_SANITIZERS.get(widget_type)
     if handler is not None:

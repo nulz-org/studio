@@ -26,6 +26,7 @@ from nulz.workspace import (
     grid_cols_for,
     group_ids_by_unit,
     resolve_plot_panes,
+    sanitize_widget_options,
 )
 
 
@@ -441,6 +442,70 @@ class GridSolverTest(unittest.TestCase):
         w_san = sanitized.tabs[0].widgets[1]
         self.assertEqual(w_san.alert_mode, "any")
         self.assertEqual(len(w_san.alerts), 2)
+
+    def test_instrument_and_scale_face_sanitization(self):
+        self.assertEqual(
+            sanitize_widget_options("instrument", {"face": "plain", "sparkline": False}),
+            {"face": "plain", "sparkline": False},
+        )
+        self.assertEqual(
+            sanitize_widget_options("instrument", {"face": "history"})["face"], "history"
+        )
+        self.assertEqual(sanitize_widget_options("instrument", {})["face"], "history")
+        self.assertEqual(
+            sanitize_widget_options("instrument", {"face": "bogus"})["face"], "history"
+        )
+        self.assertEqual(
+            sanitize_widget_options("instrument", {"face": "scale"})["face"], "history"
+        )
+
+        self.assertEqual(sanitize_widget_options("scale", {})["face"], "scale")
+        self.assertEqual(sanitize_widget_options("scale", {"face": "scale"})["face"], "scale")
+        self.assertEqual(sanitize_widget_options("scale", {"face": "plain"})["face"], "scale")
+        self.assertEqual(sanitize_widget_options("scale", {"face": "history"})["face"], "scale")
+        self.assertEqual(sanitize_widget_options("scale", {"face": "bogus"})["face"], "scale")
+
+        ws_doc = {
+            "version": 1,
+            "active": "t-plain",
+            "tabs": [
+                {
+                    "id": "t-plain",
+                    "name": "Plain",
+                    "widgets": [
+                        _w(
+                            "w-plain",
+                            "instrument",
+                            0,
+                            0,
+                            6,
+                            4,
+                            ("engine_rpm",),
+                            {"face": "plain", "sparkline": False},
+                        ).to_dict(),
+                        _w(
+                            "w-bad",
+                            "instrument",
+                            6,
+                            0,
+                            6,
+                            4,
+                            ("throttle_pct",),
+                            {"face": "unknown"},
+                        ).to_dict(),
+                    ],
+                }
+            ],
+            "colorMode": "significant",
+            "colors": {},
+            "virtuals": [],
+        }
+        loaded = Workspace.from_dict(ws_doc)
+        reloaded = Workspace.from_json(loaded.to_json())
+        by_id = {w.id: w for w in reloaded.tabs[0].widgets}
+        self.assertEqual(by_id["w-plain"].options["face"], "plain")
+        self.assertFalse(by_id["w-plain"].options["sparkline"])
+        self.assertEqual(by_id["w-bad"].options["face"], "history")
 
 
 if __name__ == "__main__":
