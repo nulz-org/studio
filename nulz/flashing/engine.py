@@ -575,13 +575,12 @@ class FlashStateMachine:
             raise RuntimeError("ECU returned empty ROM image during compare")
         final_id = _resolve_final_ecu_identity(provider, prior_id, ident_box)
         ident_box[0] = final_id
-        prot_prefix = max(0, int(caps.protected_prefix_bytes or 0))
         report = compare_rom_images(
             ecu_bytes,
             img,
             block_size=eff_block_size,
             erase_blocks=use_erase_blocks,
-            ignore_prefix_bytes=prot_prefix,
+            ignore_prefix_bytes=max(0, int(caps.protected_prefix_bytes or 0)),
         )
         summary = (
             "ECU flash and target image are byte-identical."
@@ -592,14 +591,13 @@ class FlashStateMachine:
                 + ", ".join(str(b) for b in report.differing_blocks)
             )
         )
-        final_blk_idx, final_blk_total = _compute_block_progress(
-            len(ecu_bytes), len(ecu_bytes), None, prog_caps
-        )
+        n = len(ecu_bytes)
+        final_blk_idx, final_blk_total = _compute_block_progress(n, n, None, prog_caps)
         self._set_state(
             "complete",
             on_progress=on_progress,
-            bytes_done=len(ecu_bytes),
-            bytes_total=len(ecu_bytes),
+            bytes_done=n,
+            bytes_total=n,
             block_index=final_blk_idx,
             block_total=final_blk_total,
             message=summary,
@@ -610,7 +608,7 @@ class FlashStateMachine:
             ok=True,
             operation="compare",
             state="complete",
-            bytes_transferred=len(ecu_bytes),
+            bytes_transferred=n,
             sha256=report.ecu_sha256,
             rom_bytes=ecu_bytes,
             compare_report=report,
