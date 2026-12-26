@@ -695,3 +695,46 @@ def test_read_cross_flash_identify_does_not_fallback_to_stale_last_read_bytes(
     finally:
         dlg.cleanup_signals()
         dlg.deleteLater()
+
+
+def test_log_compare_report_respects_protected_prefix_and_log_summary_flag() -> None:
+    """Direct log_compare_report logs writable-identical note unless already logged via progress."""
+    from types import SimpleNamespace
+
+    from nulz.flashing import FlashCapabilities, compare_rom_images
+    from nulz.qt_ui.dialogs._flash_dialog_ui import log_compare_report
+
+    ecu_img = bytearray(b"\x11" * 0x2000)
+    target_img = bytearray(ecu_img)
+    target_img[0x0010] ^= 0xFF
+    report = compare_rom_images(
+        bytes(ecu_img),
+        bytes(target_img),
+        block_size=0x1000,
+        ignore_prefix_bytes=0x1000,
+    )
+    assert report.identical is True
+    assert report.ecu_sha256 != report.image_sha256
+
+    class _FakeProvider:
+        def capabilities(self) -> FlashCapabilities:
+            return FlashCapabilities(protected_prefix_bytes=0x1000)
+
+    lines_with_summary: list[str] = []
+    dlg_with_summary = SimpleNamespace(
+        _append_log=lines_with_summary.append,
+        selected_provider=_FakeProvider,
+    )
+    log_compare_report(dlg_with_summary, report, log_summary=True)  # ty: ignore[invalid-argument-type]
+    assert len(lines_with_summary) == 2
+    assert "Compare: ECU" in lines_with_summary[0]
+    assert "Writable flash [0x1000..end] is identical" in lines_with_summary[1]
+
+    lines_no_summary: list[str] = []
+    dlg_no_summary = SimpleNamespace(
+        _append_log=lines_no_summary.append,
+        selected_provider=_FakeProvider,
+    )
+    log_compare_report(dlg_no_summary, report, log_summary=False)  # ty: ignore[invalid-argument-type]
+    assert len(lines_no_summary) == 1
+    assert "Compare: ECU" in lines_no_summary[0]

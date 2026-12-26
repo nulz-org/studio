@@ -24,10 +24,9 @@ from PySide6.QtGui import (
     QKeyEvent,
     QMouseEvent,
     QPainter,
+    QPaintEvent,
     QPalette,
-    QPixmap,
     QPolygonF,
-    QResizeEvent,
 )
 from PySide6.QtWidgets import (
     QApplication,
@@ -36,7 +35,9 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QStyle,
     QStyledItemDelegate,
+    QStyleOptionButton,
     QStyleOptionViewItem,
+    QStylePainter,
     QTreeWidget,
     QTreeWidgetItem,
     QWidget,
@@ -387,35 +388,24 @@ class _RomTreeItemDelegate(QStyledItemDelegate):
 
 
 class _ElidedPushButton(QPushButton):
-    """Push button that elides its label with '...' instead of hard-clipping when narrowed."""
+    """Push button that elides its painted label with '...' without mutating text()."""
 
     def __init__(self, text: str = "", parent: QWidget | None = None) -> None:
-        super().__init__("", parent)
-        self._full_text: str = ""
+        super().__init__(text, parent)
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        self.setText(text)
 
     def fullText(self) -> str:
-        return self._full_text
+        return self.text()
 
-    def setText(self, text: str) -> None:
-        self._full_text = str(text)
-        self._apply_elided()
-
-    def setIcon(self, icon: QIcon | QPixmap) -> None:
-        super().setIcon(icon)
-        self._apply_elided()
-
-    def _apply_elided(self) -> None:
+    def paintEvent(self, event: QPaintEvent) -> None:
+        del event
+        painter = QStylePainter(self)
+        opt = QStyleOptionButton()
+        self.initStyleOption(opt)
         icon_reserve = (self.iconSize().width() + 5) if not self.icon().isNull() else 0
         avail = max(12, self.width() - icon_reserve - 10)
-        elided = self.fontMetrics().elidedText(self._full_text, Qt.TextElideMode.ElideRight, avail)
-        if super().text() != elided:
-            super().setText(elided)
-
-    def resizeEvent(self, event: QResizeEvent) -> None:
-        super().resizeEvent(event)
-        self._apply_elided()
+        opt.text = self.fontMetrics().elidedText(opt.text, Qt.TextElideMode.ElideRight, avail)
+        painter.drawControl(QStyle.ControlElement.CE_PushButton, opt)
 
 
 class _DraggableRomTree(QTreeWidget):

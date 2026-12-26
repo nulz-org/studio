@@ -204,6 +204,11 @@ def test_qt_rom_compare_tree_dialogs_cards_and_edit_locks(qt_app, tmp_path):
 
         # Tree dock reflects compare diffs, filter button, and Diff count.
         assert plugin.tree_dock.diff_btn.fullText() == "Diff (5)"
+        assert plugin.tree_dock.diff_btn.text() == "Diff (5)"
+        plugin.tree_dock.diff_btn.resize(40, 26)
+        assert not plugin.tree_dock.diff_btn.grab().isNull()
+        assert plugin.tree_dock.diff_btn.text() == "Diff (5)"
+        assert plugin.tree_dock.diff_btn.fullText() == "Diff (5)"
         assert not plugin.tree_dock.compare_diff_only_btn.isHidden()
         plugin.tree_dock.compare_diff_only_btn.setChecked(True)
         assert big_tbl.id in plugin.tree_dock._table_items

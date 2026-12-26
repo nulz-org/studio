@@ -515,12 +515,20 @@ def test_flash_compare_rom_respects_protected_prefix_bytes() -> None:
             return FlashResult(ok=True, detail="noop")
 
     fsm = FlashStateMachine()
+    out_exact = fsm.compare_rom(_FakeProtectedProvider(), None, bytes(ecu_img))
+    assert out_exact.ok
+    assert out_exact.compare_report is not None
+    assert out_exact.compare_report.identical is True
+    assert "byte-identical" in out_exact.detail
+
     out = fsm.compare_rom(_FakeProtectedProvider(), None, bytes(target_img))
     assert out.ok
     assert out.compare_report is not None
     assert out.compare_report.identical is True
     assert out.compare_report.differing_bytes == 0
     assert out.compare_report.differing_blocks == ()
+    assert "Writable flash [0x1000..end] is identical" in out.detail
+    assert "byte-identical" not in out.detail
 
     # Now modify a writable calibration byte >= 0x1000 -> must report diff in block 1 only.
     target_img[0x1020] ^= 0x01
@@ -530,6 +538,25 @@ def test_flash_compare_rom_respects_protected_prefix_bytes() -> None:
     assert out2.compare_report.identical is False
     assert out2.compare_report.differing_bytes == 1
     assert out2.compare_report.differing_blocks == (1,)
+    assert "1 byte(s) differ across 1 erase block(s): 1" in out2.detail
+
+    # Edge cases of format_compare_summary when identical=True with mismatched SHA-256.
+    from nulz.flashing.rom_ops import compare_rom_images, format_compare_summary
+
+    short_report = compare_rom_images(
+        bytes(ecu_img[:0x800]),
+        bytes(target_img[:0x800]),
+        block_size=0x1000,
+        ignore_prefix_bytes=0x1000,
+    )
+    assert short_report.identical is True
+    assert short_report.ecu_sha256 != short_report.image_sha256
+    assert "entire image falls within immutable low-ROM < 0x1000" in format_compare_summary(
+        short_report, protected_prefix_bytes=0x1000
+    )
+    zero_prefix_msg = format_compare_summary(out.compare_report, protected_prefix_bytes=0)
+    assert "byte-identical" not in zero_prefix_msg
+    assert "ignored prefix" in zero_prefix_msg
     with pytest.raises(ValueError):
         copy_table_from_compare(
             RomSession(

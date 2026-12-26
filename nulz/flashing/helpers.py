@@ -20,6 +20,7 @@ from nulz.flashing.rom_ops import (
     _total_blocks_for_image,
     _validate_erase_blocks,
     compare_rom_images,
+    format_compare_summary,
     provider_capabilities,
     write_atomic_backup,
 )
@@ -441,6 +442,7 @@ __all__ = [
     "_verify_writable_image_checksums",
     "compare_rom_images",
     "format_advisory_supersession",
+    "format_compare_summary",
     "format_unknown_cross_flash_warning",
     "provider_capabilities",
     "resolve_advisory_supersession",

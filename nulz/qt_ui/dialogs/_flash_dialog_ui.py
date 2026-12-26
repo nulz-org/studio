@@ -31,7 +31,7 @@ from nulz.flashing import (
     is_point_of_no_return_state,
     provider_capabilities,
 )
-from nulz.flashing.engine import _format_size
+from nulz.flashing.rom_ops import _format_size, format_compare_summary
 from nulz.qt_ui.dialogs._dialog_ids import attach_flash_ui_ids
 from nulz.qt_ui.theme import MONO_CSS
 
@@ -692,26 +692,26 @@ def handle_progress(dlg: FlashDialog, prog: FlashProgress) -> None:
     dlg._sync_controls()  # noqa: SLF001
 
 
-def log_compare_report(dlg: FlashDialog, report: FlashCompareReport) -> None:
+def log_compare_report(
+    dlg: FlashDialog,
+    report: FlashCompareReport,
+    *,
+    log_summary: bool = True,
+) -> None:
     dlg._append_log(  # noqa: SLF001
         f"Compare: ECU {_format_size(report.ecu_size)} (SHA-256: {report.ecu_sha256[:12]}) vs "
         f"image {_format_size(report.image_size)} (SHA-256: {report.image_sha256[:12]})"
     )
     if report.identical:
+        if log_summary and report.ecu_sha256 != report.image_sha256:
+            prov = dlg.selected_provider()
+            prot_end = (
+                max(0, int(provider_capabilities(prov).protected_prefix_bytes or 0))
+                if prov is not None
+                else 0
+            )
+            dlg._append_log(format_compare_summary(report, protected_prefix_bytes=prot_end))  # noqa: SLF001
         return
-    prov = dlg.selected_provider()
-    prot_end = provider_capabilities(prov).protected_prefix_bytes if prov is not None else 0
-    if (
-        prot_end > 0
-        and report.ecu_size == report.image_size
-        and report.diff_regions
-        and all((r.offset + r.length) <= prot_end for r in report.diff_regions)
-        and not report.diff_regions_truncated
-    ):
-        dlg._append_log(  # noqa: SLF001
-            f"Writable flash [0x{prot_end:X}..end] is identical "
-            f"(only immutable low-ROM < 0x{prot_end:X} differs)."
-        )
     dlg._append_log(  # noqa: SLF001
         f"Differing bytes: {report.differing_bytes} across blocks: "
         + ", ".join(str(b) for b in report.differing_blocks)

@@ -305,6 +305,34 @@ def compare_rom_images(
     )
 
 
+def format_compare_summary(
+    report: FlashCompareReport,
+    *,
+    protected_prefix_bytes: int = 0,
+) -> str:
+    """Build a human-readable summary line for a ``FlashCompareReport``."""
+    prot_end = max(0, int(protected_prefix_bytes or 0))
+    if report.identical:
+        if report.ecu_sha256 == report.image_sha256:
+            return "ECU flash and target image are byte-identical."
+        if prot_end > 0 and report.ecu_size > prot_end:
+            return (
+                f"Writable flash [0x{prot_end:X}..end] is identical "
+                f"(only immutable low-ROM < 0x{prot_end:X} differs)."
+            )
+        if prot_end > 0:
+            return (
+                "No writable flash bytes differ "
+                f"(entire image falls within immutable low-ROM < 0x{prot_end:X})."
+            )
+        return "Writable flash region is identical (ignored prefix bytes differ)."
+    return (
+        f"{report.differing_bytes} byte(s) differ across "
+        f"{len(report.differing_blocks)} erase block(s): "
+        + ", ".join(str(b) for b in report.differing_blocks)
+    )
+
+
 def _compute_planned_block_progress(
     done: int,
     total: int,
@@ -493,6 +521,7 @@ def write_atomic_backup(  # noqa: PLR0913
 
 __all__ = [
     "compare_rom_images",
+    "format_compare_summary",
     "provider_capabilities",
     "write_atomic_backup",
 ]
