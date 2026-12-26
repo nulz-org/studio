@@ -52,13 +52,29 @@ class QtAnalyticsSettingsTest(unittest.TestCase):
                     assert dlg.result_value is not None
                     self.assertFalse(dlg.result_value.telemetry_enabled)
 
-                    with mock.patch.object(analytics, "set_enabled") as set_enabled_mock:
+                    call_order: list[str] = []
+                    with (
+                        mock.patch.object(
+                            analytics,
+                            "set_enabled",
+                            side_effect=lambda v: call_order.append(f"set_enabled:{v}"),
+                        ),
+                        mock.patch.object(
+                            analytics,
+                            "track",
+                            side_effect=lambda ev, *_a, **_kw: call_order.append(f"track:{ev}"),
+                        ),
+                    ):
                         win._apply_settings_result(
                             dlg.result_value,
                             prev_demo=True,
                             prev_conn=win._current_connection_snapshot(),
                         )
-                        set_enabled_mock.assert_called_with(False)
+                        self.assertIn("set_enabled:False", call_order)
+                        self.assertLess(
+                            call_order.index("set_enabled:False"),
+                            call_order.index("track:settings_changed"),
+                        )
 
                     reloaded = settings.load(settings_path)
                     self.assertFalse(reloaded.telemetry_enabled)

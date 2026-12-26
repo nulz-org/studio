@@ -167,8 +167,7 @@ class _ShellDialogsMixin:
             theme=general.theme,
             unit_system=general.unit_system,
         )
-        if general.telemetry_enabled:
-            dashboard_analytics.set_enabled(True)
+        dashboard_analytics.set_enabled(bool(general.telemetry_enabled))
         if changed_keys:
             dashboard_analytics.track(
                 "settings_changed",
@@ -180,8 +179,6 @@ class _ShellDialogsMixin:
                     "log_level": new_log_level,
                 },
             )
-        if not general.telemetry_enabled:
-            dashboard_analytics.set_enabled(False)
         self._apply_log_level(prev_log_level, new_log_level)
         self._apply_toolbar_button_style(general.toolbar_button_style)
         self.dock_host.set_hover_open(general.dock_hover_open)

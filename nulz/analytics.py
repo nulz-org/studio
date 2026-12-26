@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import faulthandler
-import json
 import locale
 import logging
 import os
@@ -19,7 +18,7 @@ from typing import TYPE_CHECKING, Any, TextIO
 
 from posthog import Posthog
 
-from nulz import TELEMETRY_API_KEY, TELEMETRY_HOST, __version__
+from nulz import TELEMETRY_HOST, TELEMETRY_PUBLIC_API_KEY, __version__
 from nulz._analytics_scrub import (
     ExceptionRateLimiter,
     FatalNativeCrashError,
@@ -33,8 +32,6 @@ if TYPE_CHECKING:
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 CRASH_LOG_NAME = "crash.log"
-_CATALOG_PATH = Path(__file__).resolve().parent / "plugins" / "plugin-catalog.json"
-_BUILTIN_SAFE_PLUGIN_IDS = frozenset({"core.workbench", "dbc_can", "subaru", "uds_flash"})
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 _FALSY = frozenset({"0", "false", "no", "off"})
 _IN_APP_MODULES = ["nulz", "nulz_studio_sdk", "nulz_telemetry"]
@@ -42,6 +39,80 @@ _IN_APP_MODULES = ["nulz", "nulz_studio_sdk", "nulz_telemetry"]
 
 def _ignore_posthog_error(*_args: object, **_kwargs: object) -> None:
     return
+
+
+def _discard_lane_queue(lane: object) -> None:
+    queue = getattr(lane, "queue", None)
+    if queue is None:
+        return
+    get_nowait = getattr(queue, "get_nowait", None)
+    task_done = getattr(queue, "task_done", None)
+    if not callable(get_nowait):
+        return
+    while True:
+        try:
+            get_nowait()
+        except Exception:  # noqa: BLE001
+            break
+        if callable(task_done):
+            with contextlib.suppress(Exception):
+                task_done()
+
+
+def _pause_and_discard_lanes(client: object) -> None:
+    lanes = getattr(client, "_lanes", ())
+    if not isinstance(lanes, (list, tuple)):
+        return
+    for lane in lanes:
+        close_fn = getattr(lane, "close", None)
+        if callable(close_fn):
+            with contextlib.suppress(Exception):
+                close_fn()
+        consumers = getattr(lane, "consumers", ())
+        if isinstance(consumers, (list, tuple)):
+            for consumer in consumers:
+                pause_fn = getattr(consumer, "pause", None)
+                if callable(pause_fn):
+                    with contextlib.suppress(Exception):
+                        pause_fn()
+        _discard_lane_queue(lane)
+
+
+def _quiet_shutdown(client: object) -> None:
+    shutdown_fn = getattr(client, "shutdown", None)
+    if callable(shutdown_fn):
+        with contextlib.suppress(Exception):
+            shutdown_fn()
+
+
+def _stop_posthog_client(
+    client: object,
+    *,
+    drain: bool,
+    timeout_seconds: float = 1.5,
+) -> None:
+    if not drain:
+        with contextlib.suppress(Exception):
+            setattr(client, "disabled", True)  # noqa: B010
+        _pause_and_discard_lanes(client)
+        threading.Thread(
+            target=_quiet_shutdown,
+            args=(client,),
+            name="nulz-analytics-optout",
+            daemon=True,
+        ).start()
+        return
+
+    worker = threading.Thread(
+        target=_quiet_shutdown,
+        args=(client,),
+        name="nulz-analytics-shutdown",
+        daemon=True,
+    )
+    worker.start()
+    worker.join(timeout=max(0.0, float(timeout_seconds)))
+    if worker.is_alive():
+        _pause_and_discard_lanes(client)
 
 
 def _silence_posthog_logger() -> None:
@@ -68,7 +139,7 @@ def resolve_endpoint(environ: Mapping[str, str] | None = None) -> tuple[str, str
     """Resolve ``(host, api_key)`` from environment overrides or brand defaults."""
     env = os.environ if environ is None else environ
     host = (env.get("NULZ_TELEMETRY_HOST") or TELEMETRY_HOST).strip().rstrip("/")
-    api_key = (env.get("NULZ_TELEMETRY_API_KEY") or TELEMETRY_API_KEY).strip()
+    api_key = (env.get("NULZ_TELEMETRY_PUBLIC_API_KEY") or TELEMETRY_PUBLIC_API_KEY).strip()
     return host, api_key
 
 
@@ -105,17 +176,28 @@ def detect_locale() -> str:
 @lru_cache(maxsize=1)
 def official_plugin_ids() -> frozenset[str]:
     """Return known built-in and catalog plugin IDs safe to include in telemetry."""
-    ids = set(_BUILTIN_SAFE_PLUGIN_IDS)
-    try:
-        data = json.loads(_CATALOG_PATH.read_text(encoding="utf-8"))
-        entries = data.get("plugins") if isinstance(data, dict) else None
-        if isinstance(entries, list):
-            for entry in entries:
-                if isinstance(entry, dict) and isinstance(entry.get("id"), str):
-                    ids.add(entry["id"])
-    except (OSError, ValueError, TypeError):
-        pass
+    from nulz.plugins import (  # noqa: PLC0415
+        DBC_CAN_PLUGIN_ID,
+        SUBARU_PLUGIN_ID,
+        UDS_FLASH_PLUGIN_ID,
+    )
+    from nulz.plugins.catalog_models import load_bundled_catalog  # noqa: PLC0415
+    from nulz.plugins.host_context import CORE_PLUGIN_ID  # noqa: PLC0415
+
+    ids = {CORE_PLUGIN_ID, DBC_CAN_PLUGIN_ID, SUBARU_PLUGIN_ID, UDS_FLASH_PLUGIN_ID}
+    with contextlib.suppress(Exception):
+        for entry in load_bundled_catalog():
+            if entry.plugin_id:
+                ids.add(entry.plugin_id)
     return frozenset(ids)
+
+
+@lru_cache(maxsize=1)
+def official_provider_ids() -> frozenset[str]:
+    """Return built-in flash/demo provider IDs safe to include in telemetry."""
+    from nulz.plugins import UDS_FLASH_PROVIDER_ID  # noqa: PLC0415
+
+    return frozenset({UDS_FLASH_PROVIDER_ID, "sim.flash", "universal"})
 
 
 def sanitize_plugin_id(plugin_id: str | None) -> str:
@@ -124,6 +206,19 @@ def sanitize_plugin_id(plugin_id: str | None) -> str:
     if not raw:
         return "none"
     if raw in official_plugin_ids():
+        return raw
+    return "custom"
+
+
+def sanitize_provider_id(provider_id: str | None) -> str:
+    """Return ``provider_id`` if built-in or under an official plugin namespace."""
+    raw = (provider_id or "").strip()
+    if not raw:
+        return "none"
+    known_plugins = official_plugin_ids()
+    if raw in official_provider_ids() or raw in known_plugins:
+        return raw
+    if any(raw.startswith(pid + ".") for pid in known_plugins):
         return raw
     return "custom"
 
@@ -175,7 +270,7 @@ class AnalyticsClient:
         distinct_id: str,
         enabled: bool = True,
         host: str = TELEMETRY_HOST,
-        api_key: str = TELEMETRY_API_KEY,
+        api_key: str = TELEMETRY_PUBLIC_API_KEY,
         theme: str = "dark",
         unit_system: str = "metric",
         smoke_test: bool = False,
@@ -267,9 +362,11 @@ class AnalyticsClient:
             elif self._client is not None:
                 client_to_close = self._client
                 self._client = None
+        if not enabled:
+            with self._edit_lock:
+                self._pending_edits.clear()
         if client_to_close is not None:
-            with contextlib.suppress(Exception):
-                client_to_close.shutdown()
+            _stop_posthog_client(client_to_close, drain=False)
 
     def update_context(
         self,
@@ -308,6 +405,8 @@ class AnalyticsClient:
         debounce_sec: float = 15.0,
     ) -> None:
         """Coalesce rapid ROM table edits into periodic summary events."""
+        if not self.is_active:
+            return
         to_emit: list[tuple[str, str, int]] = []
         now = time.monotonic()
         with self._edit_lock:
@@ -328,7 +427,7 @@ class AnalyticsClient:
         for wt, o, cnt in to_emit:
             self.track("rom_table_edited", {"widget_type": wt, "op": o, "cells_count": cnt})
 
-    def capture_exception(
+    def capture_exception(  # noqa: PLR0913
         self,
         exc: BaseException | tuple[type[BaseException], BaseException, TracebackType | None],
         *,
@@ -336,8 +435,9 @@ class AnalyticsClient:
         handled: bool = False,
         level: str = "error",
         properties: Mapping[str, Any] | None = None,
+        mark_session_error: bool = True,
     ) -> None:
-        if not handled:
+        if not handled and mark_session_error:
             self._had_unhandled_error = True
         with self._lock:
             client = self._client if self.is_active else None
@@ -367,6 +467,7 @@ class AnalyticsClient:
                 handled=False,
                 level="fatal",
                 properties={"native_traceback": prev_trace},
+                mark_session_error=False,
             )
         try:
             crash_log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -409,10 +510,7 @@ class AnalyticsClient:
                         crash_path.unlink()
 
         if client is not None:
-            with contextlib.suppress(Exception):
-                client.flush(timeout_seconds=1.5)
-            with contextlib.suppress(Exception):
-                client.shutdown()
+            _stop_posthog_client(client, drain=True, timeout_seconds=1.5)
 
 
 _GLOBAL_LOCK = threading.Lock()
@@ -553,7 +651,7 @@ def track_flash_preflight(
         "flash_preflight_completed",
         {
             "operation": operation,
-            "provider": sanitize_plugin_id(provider_id),
+            "provider": sanitize_provider_id(provider_id),
             "passed": bool(passed),
             "blocker_codes": list(blocker_codes)[:10],
         },
@@ -571,7 +669,7 @@ def track_flash_finished(  # noqa: PLR0913
 ) -> None:
     props: dict[str, Any] = {
         "operation": operation,
-        "provider": sanitize_plugin_id(provider_id),
+        "provider": sanitize_provider_id(provider_id),
         "outcome": outcome,
         "duration_sec": max(0, int(duration_sec)),
     }

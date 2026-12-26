@@ -6,6 +6,7 @@ import threading
 from typing import TYPE_CHECKING, Any
 
 from nulz import PRODUCT_NAME
+from nulz import analytics as dashboard_analytics
 from nulz.qt_ui.dialogs._update_dialog_plugins import (
     ordered_plugin_updates,
     refresh_updates_table,
@@ -378,8 +379,13 @@ def launch_verified_app_download(
     download = dlg._verified_download  # noqa: SLF001
     if download is None or dlg._installing or dlg._plugin_applying:  # noqa: SLF001
         return
+    target_version = download.release.version
     safety = dlg._safety_provider()  # noqa: SLF001
     if check_install_safety(safety):
+        dashboard_analytics.track(
+            "app_update_action",
+            {"action": "install", "target_version": target_version, "outcome": "blocked"},
+        )
         dlg._sync_ui_state()  # noqa: SLF001
         return
 
@@ -405,7 +411,16 @@ def launch_verified_app_download(
         if outcome is not None:
             should_quit = bool(outcome.should_quit)
     except (ChecksumError, UnsafeInstallError, UpdateError, OSError) as exc:
-        prefix = "Install blocked" if isinstance(exc, UnsafeInstallError) else "Update failed"
+        is_blocked = isinstance(exc, UnsafeInstallError)
+        dashboard_analytics.track(
+            "app_update_action",
+            {
+                "action": "install",
+                "target_version": target_version,
+                "outcome": "blocked" if is_blocked else "failed",
+            },
+        )
+        prefix = "Install blocked" if is_blocked else "Update failed"
         dlg.progress_detail.setText(f"{prefix}: {exc}")
         dlg.progress_detail.show()
         if isinstance(exc, ChecksumError):
@@ -416,6 +431,10 @@ def launch_verified_app_download(
 
     if outcome is None:
         return
+    dashboard_analytics.track(
+        "app_update_action",
+        {"action": "install", "target_version": target_version, "outcome": "ok"},
+    )
     dlg.progress_detail.setText(outcome.message)
     dlg.progress_detail.show()
     dlg._sync_dialog_size()  # noqa: SLF001

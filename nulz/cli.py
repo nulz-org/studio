@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import math
 import sys
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
@@ -18,7 +20,7 @@ from nulz.recording import RecoverySummary, recover_recording
 
 if TYPE_CHECKING:
     import logging
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Generator, Sequence
 
 DESCRIPTION = (
     "nulz - universal multi-ECU telemetry, ROM calibration, flashing, and AI/MCP workbench."
@@ -438,6 +440,26 @@ def format_recovery_message(recovered: RecoverySummary) -> str:
     )
 
 
+@contextlib.contextmanager
+def _cli_analytics_session() -> Generator[None, None, None]:
+    configured = False
+    if dashboard_analytics.get_client() is None:
+        s = dashboard_settings.load(None)
+        if s.telemetry_enabled:
+            dashboard_analytics.configure(
+                distinct_id=s.telemetry_id or str(uuid.uuid4()),
+                enabled=True,
+                theme=s.theme,
+                unit_system=s.unit_system,
+            )
+            configured = True
+    try:
+        yield
+    finally:
+        if configured:
+            dashboard_analytics.shutdown()
+
+
 def run_plan(
     plan: LaunchPlan,
     *,
@@ -460,11 +482,12 @@ def run_plan(
             raise SystemExit(message) from error
         return 0
     if isinstance(plan, McpStdioProxy):
-        dashboard_analytics.track("mcp_server_started", {"transport": "stdio"})
-        try:
-            return active_services.run_mcp_stdio(plan.config_dir)
-        except RuntimeError as error:
-            raise SystemExit(str(error)) from error
+        with _cli_analytics_session():
+            dashboard_analytics.track("mcp_server_started", {"transport": "stdio"})
+            try:
+                return active_services.run_mcp_stdio(plan.config_dir)
+            except RuntimeError as error:
+                raise SystemExit(str(error)) from error
     if plan.log_file is not None:
         if isinstance(plan, LaunchDashboard) and plan.settings is not None:
             active_services.configure_log(
@@ -474,21 +497,22 @@ def run_plan(
         else:
             active_services.configure_log(plan.log_file)
     if isinstance(plan, RecoverRecording):
-        try:
-            recovered = active_services.recover(plan.source, plan.output)
-        except (OSError, ValueError) as error:
-            dashboard_analytics.track("recording_recovered", {"outcome": "failed"})
-            active_log.error(
-                "recovery failed; source retained at %s: %s",
-                plan.source,
-                error,
-            )
-            raise SystemExit(str(error)) from error
-        dashboard_analytics.track("recording_recovered", {"outcome": "ok"})
-        message = format_recovery_message(recovered)
-        active_log.warning(message)
-        active_services.write_stdout(message)
-        return 0
+        with _cli_analytics_session():
+            try:
+                recovered = active_services.recover(plan.source, plan.output)
+            except (OSError, ValueError) as error:
+                dashboard_analytics.track("recording_recovered", {"outcome": "failed"})
+                active_log.error(
+                    "recovery failed; source retained at %s: %s",
+                    plan.source,
+                    error,
+                )
+                raise SystemExit(str(error)) from error
+            dashboard_analytics.track("recording_recovered", {"outcome": "ok"})
+            message = format_recovery_message(recovered)
+            active_log.warning(message)
+            active_services.write_stdout(message)
+            return 0
     return launch(plan)
 
 

@@ -725,11 +725,7 @@ class DashboardController(
             "source_connect_started",
             {
                 "transport": "demo",
-                "protocol": (
-                    "universal"
-                    if resolved_id == "universal"
-                    else dashboard_analytics.sanitize_plugin_id(resolved_id)
-                ),
+                "protocol": dashboard_analytics.sanitize_provider_id(resolved_id),
                 "listen_only": True,
                 "external_sensors_count": len(self._external_sensors),
             },

@@ -622,4 +622,5 @@ def _materialize_rom(
         tables=tuple(tables),
         xml_checksums=tuple(resolved.checksums),
         source_path=resolved.source_path,
+        format_id="romraider-xml",
     )

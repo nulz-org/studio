@@ -689,7 +689,7 @@ class FlashStateMachine:
             )
         self._cancel_event.clear()
         started_at = time.monotonic()
-        prov_id = dashboard_analytics.sanitize_plugin_id(provider.provider_id)
+        prov_id = dashboard_analytics.sanitize_provider_id(provider.provider_id)
         dashboard_analytics.track(
             "flash_started", {"operation": "write", "provider": prov_id, "write_mode": mode}
         )

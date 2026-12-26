@@ -417,7 +417,9 @@ class _ShellUpdatesMixin:
                 "trigger": "auto",
                 "channel": self.controller.settings.update_channel,
                 "app_update_available": self._available_update is not None,
-                "plugin_updates_count": len(self._available_plugin_updates),
+                "plugin_updates_count": sum(
+                    1 for info in self._available_plugin_updates.values() if info.should_notify
+                ),
             },
         )
         self._maybe_push_unified_update_notification()

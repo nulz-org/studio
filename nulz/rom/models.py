@@ -344,6 +344,7 @@ class RomDefinition:
     xml_checksums: tuple[XmlChecksumDef, ...] = ()
     source_path: Path | None = None
     live_tuning: LiveTuningRomMeta | None = None
+    format_id: str = ""
 
     def table_by_id(self, table_id: str) -> TableDef | None:
         for table in self.tables:
