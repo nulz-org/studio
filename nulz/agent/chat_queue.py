@@ -14,7 +14,13 @@ from nulz.agent.engine import AgentEngine, EngineConfig, EngineTurnRequest
 
 if TYPE_CHECKING:
     from nulz.agent.session_store import SessionStore
-    from nulz.agent.types import AgentEvent, AgentEventKind, ChatMessage, QueuedMessage
+    from nulz.agent.types import (
+        AgentEvent,
+        AgentEventKind,
+        ChatMessage,
+        QueuedMessage,
+        SessionMetadata,
+    )
 
 _logger = logging.getLogger(__name__)
 
@@ -173,6 +179,68 @@ class ChatQueue:
             return list(self._items), self._paused
 
 
+class SessionTitleGuard:
+    """Serializes manual session renames and deletions against background auto-title workers."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._generations: dict[str, int] = {}
+
+    def bump(self, session_id: str) -> int:
+        with self._lock:
+            nxt = self._generations.get(session_id, 0) + 1
+            self._generations[session_id] = nxt
+            return nxt
+
+    def snapshot(self, session_id: str) -> int:
+        with self._lock:
+            return self._generations.get(session_id, 0)
+
+    def is_stale(self, session_id: str, generation: int) -> bool:
+        with self._lock:
+            return self._generations.get(session_id, 0) != generation
+
+    def apply_if_fresh(
+        self,
+        session_id: str,
+        generation: int,
+        store: SessionStore,
+        mutator: Callable[[SessionMetadata], bool],
+    ) -> bool:
+        applied = False
+        with self._lock:
+            if self._generations.get(session_id, 0) != generation:
+                return False
+
+            def _wrapped(meta: SessionMetadata) -> bool:
+                nonlocal applied
+                applied = bool(mutator(meta))
+                return applied
+
+            store.update_metadata(session_id, _wrapped)
+        return applied
+
+    def rename(
+        self,
+        store: SessionStore,
+        session_id: str,
+        cleaned_title: str,
+        *,
+        source: str = "user",
+    ) -> SessionMetadata:
+        with self._lock:
+            if cleaned_title:
+                self._generations[session_id] = self._generations.get(session_id, 0) + 1
+
+                def _apply(meta: SessionMetadata) -> bool:
+                    meta.title = cleaned_title
+                    meta.title_source = source
+                    return True
+
+                return store.update_metadata(session_id, _apply)
+            return store.load_metadata(session_id)
+
+
 @dataclass(frozen=True)
 class AutoTitleContext:
     session_id: str
@@ -183,6 +251,125 @@ class AutoTitleContext:
     allow_refine: bool = False
     force: bool = False
     target_turns: int = 0
+    title_guard: SessionTitleGuard | None = None
+    title_generation: int = 0
+
+
+class AutoTitleScheduler:
+    """Coordinates per-session background auto-title workers and queued forced refreshes."""
+
+    def __init__(
+        self,
+        *,
+        store: SessionStore,
+        engine_factory: EngineFactory,
+        emit: Callable[[AgentEventKind, dict[str, Any] | None], None],
+    ) -> None:
+        self.guard = SessionTitleGuard()
+        self._store = store
+        self._engine_factory = engine_factory
+        self._emit = emit
+        self._lock = threading.Lock()
+        self._inflight: set[str] = set()
+        self._pending_force: dict[str, tuple[EngineConfig, int]] = {}
+        self._closed = False
+
+    def is_inflight(self, session_id: str) -> bool:
+        with self._lock:
+            return session_id in self._inflight or session_id in self._pending_force
+
+    def cancel_pending(self, session_id: str) -> None:
+        self.guard.bump(session_id)
+        with self._lock:
+            self._pending_force.pop(session_id, None)
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            self._pending_force.clear()
+
+    def schedule(
+        self,
+        session_id: str,
+        cfg: EngineConfig,
+        *,
+        allow_refine: bool = False,
+        force: bool = False,
+        target_turns: int = 0,
+    ) -> None:
+        title_gen = self.guard.snapshot(session_id)
+        with self._lock:
+            if self._closed:
+                return
+            if session_id in self._inflight:
+                if force:
+                    self._pending_force[session_id] = (cfg, title_gen)
+                return
+            self._inflight.add(session_id)
+        self._start_worker(
+            AutoTitleContext(
+                session_id=session_id,
+                cfg=cfg,
+                store=self._store,
+                engine_factory=self._engine_factory,
+                emit=self._emit,
+                allow_refine=allow_refine,
+                force=force,
+                target_turns=target_turns,
+                title_guard=self.guard,
+                title_generation=title_gen,
+            )
+        )
+
+    def _start_worker(self, ctx: AutoTitleContext) -> None:
+        try:
+            threading.Thread(
+                target=run_auto_title_worker,
+                args=(ctx, lambda sid=ctx.session_id: self._on_worker_done(sid)),
+                daemon=True,
+                name="dashboard-auto-title",
+            ).start()
+        except Exception:
+            with self._lock:
+                self._inflight.discard(ctx.session_id)
+            raise
+
+    def _on_worker_done(self, session_id: str) -> None:
+        with self._lock:
+            if self._closed:
+                self._pending_force.pop(session_id, None)
+                self._inflight.discard(session_id)
+                return
+            pending = self._pending_force.pop(session_id, None)
+            if pending is None:
+                self._inflight.discard(session_id)
+                return
+        pending_cfg, pending_gen = pending
+        if self.guard.is_stale(session_id, pending_gen):
+            with self._lock:
+                self._inflight.discard(session_id)
+            return
+        try:
+            self._start_worker(
+                AutoTitleContext(
+                    session_id=session_id,
+                    cfg=pending_cfg,
+                    store=self._store,
+                    engine_factory=self._engine_factory,
+                    emit=self._emit,
+                    allow_refine=True,
+                    force=True,
+                    target_turns=0,
+                    title_guard=self.guard,
+                    title_generation=pending_gen,
+                )
+            )
+        except Exception:
+            _logger.debug(
+                "Failed to start queued forced auto-title worker for %s",
+                session_id,
+                exc_info=True,
+            )
 
 
 def _collect_title_dialog(
@@ -240,42 +427,97 @@ def _build_auto_title_prompt(
     )
 
 
+def _is_ctx_title_stale(ctx: AutoTitleContext) -> bool:
+    return ctx.title_guard is not None and ctx.title_guard.is_stale(
+        ctx.session_id, ctx.title_generation
+    )
+
+
+def _apply_ctx_metadata_update(
+    ctx: AutoTitleContext,
+    mutator: Callable[[SessionMetadata], bool],
+) -> bool:
+    if ctx.title_guard is not None:
+        return ctx.title_guard.apply_if_fresh(
+            ctx.session_id, ctx.title_generation, ctx.store, mutator
+        )
+    applied = False
+
+    def _wrapped(meta: SessionMetadata) -> bool:
+        nonlocal applied
+        applied = bool(mutator(meta))
+        return applied
+
+    ctx.store.update_metadata(ctx.session_id, _wrapped)
+    return applied
+
+
+def _should_apply_auto_title(
+    ctx: AutoTitleContext,
+    latest: SessionMetadata,
+    initial_state: tuple[str, str],
+) -> bool:
+    if ctx.force:
+        initial_title, initial_source = initial_state
+        return not (
+            latest.title_source == "user"
+            and (latest.title != initial_title or latest.title_source != initial_source)
+        )
+    return latest.title_source != "user" and (
+        ctx.allow_refine or latest.title_source != "auto_model"
+    )
+
+
+def _record_auto_title_keep(ctx: AutoTitleContext, effective_turns: int) -> None:
+    def _record_keep(latest: SessionMetadata) -> bool:
+        if latest.title_source == "user":
+            return False
+        latest.title_turns = max(int(latest.title_turns), effective_turns)
+        return True
+
+    _apply_ctx_metadata_update(ctx, _record_keep)
+
+
 def _apply_auto_title_candidate(
     ctx: AutoTitleContext,
     candidate: str,
     effective_turns: int,
     *,
     is_refine: bool,
+    initial_state: tuple[str, str] = ("", ""),
 ) -> None:
     if is_refine and candidate.lower() == "keep":
-        latest = ctx.store.load_metadata(ctx.session_id)
-        if latest.title_source != "user":
-            latest.title_turns = max(int(latest.title_turns), effective_turns)
-            ctx.store.save_metadata(latest)
+        _record_auto_title_keep(ctx, effective_turns)
         return
     if not candidate or candidate.lower() == "keep":
         return
-    latest = ctx.store.load_metadata(ctx.session_id)
-    if ctx.force or (
-        latest.title_source != "user" and (ctx.allow_refine or latest.title_source != "auto_model")
-    ):
+
+    def _apply_candidate(latest: SessionMetadata) -> bool:
+        if not _should_apply_auto_title(ctx, latest, initial_state):
+            return False
         latest.title = candidate
         latest.title_source = "auto_model"
         latest.title_turns = max(int(latest.title_turns), effective_turns)
-        ctx.store.save_metadata(latest)
+        return True
+
+    if _apply_ctx_metadata_update(ctx, _apply_candidate):
         ctx.emit("session_updated", {"session_id": ctx.session_id, "title": candidate})
 
 
 def _apply_heuristic_fallback_title(ctx: AutoTitleContext, first_substantive: str) -> None:
     try:
-        latest = ctx.store.load_metadata(ctx.session_id)
-        if latest.title_source != "default":
-            return
         fallback = _heuristic_title(first_substantive)
-        if fallback is not None and fallback:
+        if fallback is None or not fallback:
+            return
+
+        def _apply_fallback(latest: SessionMetadata) -> bool:
+            if latest.title_source != "default":
+                return False
             latest.title = fallback
             latest.title_source = "heuristic"
-            ctx.store.save_metadata(latest)
+            return True
+
+        if _apply_ctx_metadata_update(ctx, _apply_fallback):
             ctx.emit("session_updated", {"session_id": ctx.session_id, "title": fallback})
     except Exception:
         _logger.debug("Ignoring heuristic title fallback error", exc_info=True)
@@ -287,12 +529,16 @@ def run_auto_title_worker(ctx: AutoTitleContext, on_done: Callable[[], None]) ->
     candidate = ""
     first_substantive = ""
     try:
+        if _is_ctx_title_stale(ctx):
+            return
         meta = ctx.store.load_metadata(ctx.session_id)
         if not ctx.force and (
             meta.title_source == "user"
             or (not ctx.allow_refine and meta.title_source == "auto_model")
         ):
             return
+        initial_title = meta.title
+        initial_title_source = meta.title_source
         substantive_count, first_substantive, excerpt_lines = _collect_title_dialog(
             ctx.store.load_messages(ctx.session_id)
         )
@@ -303,6 +549,8 @@ def run_auto_title_worker(ctx: AutoTitleContext, on_done: Callable[[], None]) ->
             ctx.allow_refine and not ctx.force and bool(meta.title) and meta.title != "New Session"
         )
         title_prompt = _build_auto_title_prompt(meta.title, excerpt_lines, is_refine=is_refine)
+        if _is_ctx_title_stale(ctx):
+            return
         temp_engine = ctx.engine_factory(ctx.cfg.engine)
         res = temp_engine.run_turn(
             ctx.cfg,
@@ -319,7 +567,13 @@ def run_auto_title_worker(ctx: AutoTitleContext, on_done: Callable[[], None]) ->
             ),
         )
         candidate = _clean_session_title(res.text, max_len=56)
-        _apply_auto_title_candidate(ctx, candidate, effective_turns, is_refine=is_refine)
+        _apply_auto_title_candidate(
+            ctx,
+            candidate,
+            effective_turns,
+            is_refine=is_refine,
+            initial_state=(initial_title, initial_title_source),
+        )
     except Exception:
         _logger.debug("Auto-title worker failed for session %s", ctx.session_id, exc_info=True)
     finally:

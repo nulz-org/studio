@@ -17,7 +17,7 @@ from nulz.agent.chat_permissions import (
 )
 from nulz.agent.chat_queue import (
     KNOWN_SLASH_COMMANDS,
-    AutoTitleContext,
+    AutoTitleScheduler,
     ChatQueue,
     EngineFactory,
     EventListener,
@@ -25,7 +25,6 @@ from nulz.agent.chat_queue import (
     _heuristic_title,  # noqa: F401
     _is_substantive_prompt,  # noqa: F401
     parse_slash_command,
-    run_auto_title_worker,
 )
 from nulz.agent.chat_turn import (
     TurnOptions,
@@ -111,7 +110,11 @@ class ChatAgent:
         self._cancel_requested = threading.Event()
         self._queue = ChatQueue()
         self._model_catalog_cache: dict[tuple[str, str], ModelCatalog] = {}
-        self._auto_title_inflight: set[str] = set()
+        self._auto_title = AutoTitleScheduler(
+            store=self.store,
+            engine_factory=self._engine_factory,
+            emit=self._emit,
+        )
         self._pending_question_requests: dict[str, QuestionRequest] = {}
         self._active_turn_qa_recorder: Callable[[dict[str, Any]], None] | None = None
         self._permissions = ToolPermissionGate(
@@ -277,6 +280,7 @@ class ChatAgent:
         self._permissions.revoke_session_grants(session_id)
         if revoked_grant is not None:
             _safe_call("grant revoke", revoked_grant.revoke)
+        self._auto_title.cancel_pending(session_id)
         deleted = self.store.delete_session(session_id)
         if session_id == self._active_session_id:
             remaining = self.store.list_sessions()
@@ -363,11 +367,8 @@ class ChatAgent:
         source: str = "user",
     ) -> SessionMetadata:
         cleaned = _clean_session_title(title, max_len=64)
-        meta = self.store.load_metadata(session_id)
+        meta = self._auto_title.guard.rename(self.store, session_id, cleaned, source=source)
         if cleaned:
-            meta.title = cleaned
-            meta.title_source = source
-            self.store.save_metadata(meta)
             self._emit("session_updated", {"session_id": session_id, "title": cleaned})
         return meta
 
@@ -398,32 +399,13 @@ class ChatAgent:
         target_turns: int = 0,
     ) -> None:
         """Ask the configured engine in an isolated one-shot worker to name/refine the title."""
-        with self._lock:
-            if session_id in self._auto_title_inflight:
-                return
-            self._auto_title_inflight.add(session_id)
-
-        ctx = AutoTitleContext(
-            session_id=session_id,
-            cfg=cfg,
-            store=self.store,
-            engine_factory=self._engine_factory,
-            emit=self._emit,
+        self._auto_title.schedule(
+            session_id,
+            cfg,
             allow_refine=allow_refine,
             force=force,
             target_turns=target_turns,
         )
-
-        def _on_done() -> None:
-            with self._lock:
-                self._auto_title_inflight.discard(session_id)
-
-        threading.Thread(
-            target=run_auto_title_worker,
-            args=(ctx, _on_done),
-            daemon=True,
-            name="dashboard-auto-title",
-        ).start()
 
     def request_auto_title(self, session_id: str | None = None) -> bool:
         """Manually trigger a model-backed auto-title refresh for a session."""
@@ -769,6 +751,7 @@ class ChatAgent:
             _safe_call("engine cancel", engine.cancel)
 
     def close(self) -> None:
+        self._auto_title.close()
         self.stop()
         with self._lock:
             engine = self._engine
