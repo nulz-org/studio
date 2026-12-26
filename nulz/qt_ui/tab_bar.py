@@ -69,7 +69,7 @@ class WorkspaceTabBar(QWidget):
         self.new_tab_btn.setFixedSize(scaled_px(24), scaled_px(24))
         self.new_tab_btn.setIconSize(QSize(scaled_px(13), scaled_px(13)))
         self.new_tab_btn.setIcon(render_icon("plus", DARK_THEME.soft, scaled_px(13)))
-        self.new_tab_btn.setToolTip("New tab (Alt+T)")
+        self.new_tab_btn.setToolTip("New tab (Ctrl+T)")
         self.new_tab_btn.clicked.connect(self.new_tab_requested.emit)
         self._layout.addWidget(self.new_tab_btn, 0, Qt.AlignmentFlag.AlignVCenter)
 

@@ -133,9 +133,9 @@ class _ShellLayoutMixin:
         self.act_replay = _mk(
             "Toggle Replay Bar",
             "Replay",
-            "Show / Hide Replay Bar (Alt+R)",
+            "Show / Hide Replay Bar (Alt+Shift+R)",
             self.toggle_replay_mode,
-            shortcut="Alt+R",
+            shortcut="Alt+Shift+R",
         )
         self.act_replay.setCheckable(True)
         self.act_flasher = _mk(

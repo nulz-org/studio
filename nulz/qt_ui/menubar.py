@@ -371,7 +371,7 @@ def _build_view_menu(window: DashboardMainWindow) -> QMenu:
         lambda: window.open_widget_editor(None),
         shortcut="Alt+A",
     )
-    _add_action(window, view_menu, "view.new_tab", "New Tab...", window.new_tab, shortcut="Alt+T")
+    _add_action(window, view_menu, "view.new_tab", "New Tab...", window.new_tab, shortcut="Ctrl+T")
     view_menu.addSeparator()
     _add_action(
         window,
@@ -484,7 +484,7 @@ def _build_tools_menu(
         "ch.virtuals",
         "Virtual Parameters (fx)...",
         window.open_virtuals_dialog,
-        shortcut="Alt+V",
+        shortcut="Alt+Shift+V",
     )
     for contrib in inline_tools:
         _populate_contribution_menu(window, tools_menu, contrib)

@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QPointF, Qt
-from PySide6.QtGui import QAction, QMouseEvent
+from PySide6.QtGui import QAction, QKeySequence, QMouseEvent, QShortcut
 from PySide6.QtWidgets import (
     QDialog,
     QFrame,
@@ -1147,6 +1147,83 @@ class QtWorkbenchShellTest(unittest.TestCase):
             finally:
                 neutral_win.shutdown()
                 neutral_win.deleteLater()
+                self.app.processEvents()
+
+    def test_menubar_mnemonics_do_not_collide_with_window_shortcuts(self) -> None:
+        def _extract_mnemonic(title: str) -> str:
+            idx = 0
+            while idx < len(title):
+                if title[idx] == "&":
+                    if idx + 1 < len(title) and title[idx + 1] == "&":
+                        idx += 2
+                        continue
+                    if idx + 1 < len(title):
+                        return f"Alt+{title[idx + 1].upper()}"
+                idx += 1
+            return ""
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            win = DashboardMainWindow(make_plan(root / "settings.json"))
+            try:
+                from nulz.qt_ui.agent.plugin import install_agent_plugin
+                from nulz.qt_ui.rom.plugin import install_rom_plugin
+
+                install_rom_plugin(win)
+                install_agent_plugin(
+                    win,
+                    config_dir=root / "agent",
+                    auto_start=False,
+                    write_runtime_file=False,
+                )
+                mnemonics: dict[str, str] = {}
+                for act in win.menuBar().actions():
+                    if isinstance(act.menu(), QMenu):
+                        seq = _extract_mnemonic(act.text())
+                        if seq:
+                            mnemonics[seq] = act.text()
+                # Also guard non-macOS "&Help" mnemonic when running tests on macOS.
+                mnemonics.setdefault("Alt+H", "&Help")
+                self.assertIn("Alt+T", mnemonics)
+                self.assertIn("Alt+V", mnemonics)
+                self.assertIn("Alt+R", mnemonics)
+
+                collisions: list[tuple[str, str, str]] = []
+                for act in win.findChildren(QAction):
+                    for seq in act.shortcuts():
+                        key = seq.toString(QKeySequence.SequenceFormat.PortableText)
+                        if key in mnemonics:
+                            collisions.append((key, act.text(), mnemonics[key]))
+                for sc in win.findChildren(QShortcut):
+                    key = sc.key().toString(QKeySequence.SequenceFormat.PortableText)
+                    if key in mnemonics:
+                        collisions.append((key, "QShortcut", mnemonics[key]))
+                self.assertEqual(collisions, [])
+
+                self.assertEqual(
+                    win.menu_actions["view.new_tab"]
+                    .shortcut()
+                    .toString(QKeySequence.SequenceFormat.PortableText),
+                    "Ctrl+T",
+                )
+                self.assertEqual(
+                    win.menu_actions["ch.virtuals"]
+                    .shortcut()
+                    .toString(QKeySequence.SequenceFormat.PortableText),
+                    "Alt+Shift+V",
+                )
+                self.assertEqual(
+                    win.menu_actions["rec.replay"]
+                    .shortcut()
+                    .toString(QKeySequence.SequenceFormat.PortableText),
+                    "Alt+Shift+R",
+                )
+                self.assertIn("Ctrl+T", win.tab_bar.new_tab_btn.toolTip())
+                self.assertIn("Alt+Shift+V", win.channel_dock.virtuals_btn.toolTip())
+                self.assertIn("Alt+Shift+R", win.act_replay.toolTip())
+            finally:
+                win.shutdown()
+                win.deleteLater()
                 self.app.processEvents()
 
 
