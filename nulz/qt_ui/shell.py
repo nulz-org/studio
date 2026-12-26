@@ -233,9 +233,13 @@ class DashboardMainWindow(
         else:
             self._transport_provider = getattr(plan, "transport", "python-can") or "python-can"
         self._transport_interface: str = (
-            "can"
-            if self._transport_provider in {"j2534", "sm2", "gs_usb"}
-            else ("kline" if self._transport_provider == "serial-kline" else "pcan")
+            "pcan"
+            if self._transport_provider == "python-can"
+            else (
+                "can"
+                if self._transport_provider in {"j2534", "sm2", "gs_usb"}
+                else ("kline" if self._transport_provider == "serial-kline" else "")
+            )
         )
         self._transport_options: dict[str, Any] = {}
         self._channel: str = (
@@ -244,6 +248,12 @@ class DashboardMainWindow(
             else ("0" if self._transport_provider in {"sm2", "gs_usb"} else "")
         )
         if saved_conn.provider_id and saved_conn.provider_id != self._transport_provider:
+            return
+        if (
+            transport_explicit
+            and not saved_conn.provider_id
+            and self._transport_provider != "python-can"
+        ):
             return
         if saved_conn.interface:
             fixed_ifaces = {
@@ -267,6 +277,29 @@ class DashboardMainWindow(
             self._transport_options = dict(saved_conn.options)
         if not plan.listen_only:
             self._ack = not bool(saved_conn.listen_only)
+
+    def _resolve_default_transport_interface(self) -> None:
+        """Fill a missing transport interface from the active provider in the registry."""
+        if self._transport_interface:
+            return
+        pid = (self._transport_provider or "").strip().lower()
+        if not pid:
+            return
+        try:
+            prov = self.controller.transport_registry.get(pid)
+        except KeyError:
+            return
+        live_ifaces = prov.live_can_interfaces()
+        if live_ifaces:
+            self._transport_interface = str(live_ifaces[0]).strip().lower()
+            return
+        supported = prov.supported_interfaces()
+        if supported:
+            self._transport_interface = str(supported[0]).strip().lower()
+            return
+        default_iface = str(prov.default_config().interface or "").strip().lower()
+        if default_iface:
+            self._transport_interface = default_iface
 
     def _sync_controller_adapter_config(self) -> None:
         """Keep controller adapter metadata aligned with UI settings when live CAN is idle."""
@@ -363,6 +396,7 @@ class DashboardMainWindow(
             self._get_plugin_settings,
             self._set_plugin_settings,
         )
+        self._resolve_default_transport_interface()
         self._sync_controller_adapter_config()
 
     def _init_registries(  # noqa: PLR0913

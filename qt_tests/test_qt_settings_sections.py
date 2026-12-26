@@ -8,13 +8,17 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from nulz import settings
+from nulz import cli, settings
 from nulz.qt_ui.dialogs.settings_dialog import SettingsDialog, SoundOverridesDialog
 from nulz.qt_ui.shell import DashboardMainWindow
 from nulz.transport import (
     J2534Transport,
     PythonCanTransport,
     SerialKlineTransport,
+    TransportCapabilities,
+    TransportConfig,
+    TransportConnection,
+    TransportProvider,
     TransportRegistry,
 )
 from qt_tests._qt_workbench_helpers import ensure_qt_app, make_plan
@@ -488,6 +492,116 @@ class QtSettingsIndependentPersistenceTest(unittest.TestCase):
             finally:
                 win.shutdown()
                 win.deleteLater()
+                self.app.processEvents()
+
+    def test_external_cli_transport_resolves_provider_interface_without_pcan_fallback(self) -> None:
+        from nulz.plugins.builtins import create_plugin_host
+
+        class _StubExtCanProvider(TransportProvider):
+            provider_id = "acme-virtual-can"
+            display_name = "Acme Virtual CAN"
+            kind = "can"
+            capabilities = TransportCapabilities(can_frames=True, raw_tx=True, listen_only=True)
+
+            def supported_interfaces(self) -> tuple[str, ...]:
+                return ("acme_can",)
+
+            def open(self, config: TransportConfig) -> TransportConnection:
+                raise RuntimeError(f"unused open({config})")
+
+        class _StubExtKlineProvider(TransportProvider):
+            provider_id = "acme-virtual-kline"
+            display_name = "Acme Virtual K-Line"
+            kind = "kline"
+            capabilities = TransportCapabilities(kline_bytes=True)
+
+            def supported_interfaces(self) -> tuple[str, ...]:
+                return ("kline",)
+
+            def open(self, config: TransportConfig) -> TransportConnection:
+                raise RuntimeError(f"unused open({config})")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings_path = root / "settings.json"
+            settings.save(
+                settings_path,
+                settings.Settings(
+                    connection=settings.ConnectionSettings(
+                        provider_id="",
+                        interface="pcan",
+                        channel="PCAN_USBBUS2",
+                        bitrate=500000,
+                    )
+                ),
+            )
+
+            host = create_plugin_host(include_entry_points=False, include_subaru=False)
+            host.transports.register(_StubExtCanProvider())
+            host.transports.register(_StubExtKlineProvider())
+
+            plan_can = cli.parse_cli(
+                [
+                    "--no-auto-connect",
+                    "--no-log-file",
+                    "--settings",
+                    str(settings_path),
+                    "--transport",
+                    "acme-virtual-can",
+                ]
+            )
+            assert isinstance(plan_can, cli.LaunchDashboard)
+            win_can = DashboardMainWindow(plan_can, plugin_host=host)
+            try:
+                self.assertEqual(win_can._transport_provider, "acme-virtual-can")
+                self.assertEqual(win_can._transport_interface, "acme_can")
+                self.assertEqual(win_can.controller.transport_interface, "acme_can")
+                self.assertEqual(win_can._channel, "")
+            finally:
+                win_can.shutdown()
+                win_can.deleteLater()
+                self.app.processEvents()
+
+            plan_kline = cli.parse_cli(
+                [
+                    "--no-auto-connect",
+                    "--no-log-file",
+                    "--settings",
+                    str(settings_path),
+                    "--transport",
+                    "acme-virtual-kline",
+                ]
+            )
+            assert isinstance(plan_kline, cli.LaunchDashboard)
+            win_kline = DashboardMainWindow(plan_kline, plugin_host=host)
+            try:
+                self.assertEqual(win_kline._transport_provider, "acme-virtual-kline")
+                self.assertEqual(win_kline._transport_interface, "kline")
+                self.assertEqual(win_kline.controller.transport_interface, "kline")
+            finally:
+                win_kline.shutdown()
+                win_kline.deleteLater()
+                self.app.processEvents()
+
+            plan_unknown = cli.parse_cli(
+                [
+                    "--no-auto-connect",
+                    "--no-log-file",
+                    "--settings",
+                    str(settings_path),
+                    "--transport",
+                    "unregistered-ext",
+                ]
+            )
+            assert isinstance(plan_unknown, cli.LaunchDashboard)
+            win_unknown = DashboardMainWindow(plan_unknown, plugin_host=host)
+            try:
+                self.assertEqual(win_unknown._transport_provider, "unregistered-ext")
+                self.assertEqual(win_unknown._transport_interface, "")
+                self.assertEqual(win_unknown.controller.transport_interface, "")
+            finally:
+                win_unknown.shutdown()
+                win_unknown.deleteLater()
                 self.app.processEvents()
 
 

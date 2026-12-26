@@ -104,7 +104,10 @@ class _ShellPluginsMixin:
         visible: bool | None = None,
     ) -> QAction:
         bar = self.top_bar if toolbar is None else toolbar
-        want_visible = (not widget.isHidden()) if visible is None else bool(visible)
+        explicitly_hidden = widget.isHidden() and widget.testAttribute(
+            Qt.WidgetAttribute.WA_WState_ExplicitShowHide
+        )
+        want_visible = (not explicitly_hidden) if visible is None else bool(visible)
         act = bar.insertWidget(before, widget) if before is not None else bar.addWidget(widget)
         if isinstance(widget, QToolButton):
             widget.setAutoRaise(False)
@@ -656,6 +659,9 @@ class _ShellPluginsMixin:
             disabled_ids=effective_disabled,
             enabled_ids=effective_enabled,
         )
+        if not self._transport_interface:
+            self._resolve_default_transport_interface()
+            self._sync_controller_adapter_config()
         self.plugin_host.load_ui(self)
         self.mount_plugin_ui_contributions()
         refresh_defs = getattr(self.rom_plugin, "refresh_plugin_definitions", None)
