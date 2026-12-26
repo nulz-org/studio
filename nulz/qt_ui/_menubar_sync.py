@@ -165,6 +165,7 @@ def _apply_menu_action_states(  # noqa: PLR0913
         "tools.flasher",
         "tools.dtc_manager",
         "tools.ecu_tools",
+        "tools.service_functions",
         "tools.plugins",
         "tools.protocol",
         "rec.trc",
@@ -228,7 +229,7 @@ def sync_menu_states(window: DashboardMainWindow, *, force: bool = False) -> Non
     )
     avail_ver = _available_update_version(window)
     plugin_update_count = _available_plugin_update_count(window)
-    flashing = window.flashing_active
+    flashing = bool(getattr(window, "bus_exclusive_active", window.flashing_active))
     demo_sources = (
         window.controller.available_demo_sources()
         if hasattr(window.controller, "available_demo_sources")

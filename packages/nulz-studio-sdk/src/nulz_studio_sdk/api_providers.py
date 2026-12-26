@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 from nulz_studio_sdk.diagnostics import DiagnosticsProviderProtocol, DiagnosticTargetSpec
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Sequence
 
     from nulz_studio_sdk.records import EventRecord, VirtualParam
     from nulz_studio_sdk.workspace import SessionPreset
@@ -193,6 +194,11 @@ class DiagnosticsExtensionProvider(ABC):  # noqa: B024
     def dtc_descriptions(self) -> Mapping[str, str]:
         return dict[str, str]()
 
+    def dtc_descriptions_for_target(self, target_id: str) -> Mapping[str, str]:
+        """Return optional target-scoped DTC descriptions overriding flat lookups."""
+        del target_id
+        return dict[str, str]()
+
     def diagnostic_targets(self) -> Sequence[DiagnosticTargetSpec]:
         return ()
 
@@ -244,6 +250,49 @@ class DiagnosticsRegistry:
                 if code and text:
                     merged[str(code).strip().upper()] = str(text).strip()
         return merged
+
+    def merged_dtc_descriptions_for_target(self, target_id: str) -> dict[str, str]:
+        """Merge target-scoped DTC descriptions for ``target_id`` across registered providers."""
+        tid = str(target_id or "").strip()
+        if not tid:
+            return {}
+        merged: dict[str, str] = {}
+        tid_lower = tid.lower()
+        for provider in self.providers():
+            fn = getattr(provider, "dtc_descriptions_for_target", None)
+            if not callable(fn):
+                continue
+            mapping = fn(tid)
+            if (not mapping) and tid != tid_lower:
+                mapping = fn(tid_lower)
+            if isinstance(mapping, Mapping):
+                for code, text in mapping.items():
+                    if code and text:
+                        merged[str(code).strip().upper()] = str(text).strip()
+        return merged
+
+    def all_target_dtc_descriptions(self) -> dict[str, dict[str, str]]:
+        """Return merged target-scoped DTC tables for every registered diagnostic target."""
+        out: dict[str, dict[str, str]] = {}
+        for target in self.diagnostic_targets():
+            tid = target.target_id.strip()
+            if not tid:
+                continue
+            scoped = self.merged_dtc_descriptions_for_target(tid)
+            if scoped:
+                out[tid.lower()] = scoped
+        return out
+
+    def create_provider(
+        self,
+        session: Any,  # noqa: ANN401
+    ) -> DiagnosticsProviderProtocol | None:
+        """Return the first plugin-provided ``DiagnosticsProviderProtocol`` matching ``session``."""
+        for provider in self.providers():
+            created = provider.create_provider(session)
+            if created is not None:
+                return created
+        return None
 
     def diagnostic_targets(self) -> tuple[DiagnosticTargetSpec, ...]:
         """Return ordered unique diagnostic targets contributed by plugins."""

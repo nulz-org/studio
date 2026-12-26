@@ -390,7 +390,13 @@ class DtcManagerDialog(QDialog):
         sess = self.current_session()
         if sess is None:
             return None
-        return DiagnosticsProvider(sess, catalog=self._build_catalog(sess))
+        tgt = self.current_target()
+        return DiagnosticsProvider.for_session(
+            sess,
+            catalog=self._build_catalog(sess),
+            target_id=tgt.target_id if tgt is not None else sess.protocol_id,
+            diagnostics_registry=self._diagnostics_registry,
+        )
 
     def _set_busy_ui(self, *, busy: bool, cancellable: bool = False) -> None:
         self._worker_busy = bool(busy)
@@ -452,9 +458,11 @@ class DtcManagerDialog(QDialog):
         return ans == QMessageBox.StandardButton.Yes
 
     def _ensure_bus_available(self) -> bool:
-        if not callable(self._live_bus_conflict_provider):
-            return True
-        reason = (self._live_bus_conflict_provider() or "").strip()
+        reason = (
+            (self._live_bus_conflict_provider() or "").strip()
+            if callable(self._live_bus_conflict_provider)
+            else ""
+        )
         if not reason:
             return True
         if not callable(self._on_disconnect_live_bus):
@@ -468,7 +476,19 @@ class DtcManagerDialog(QDialog):
         if not ok:
             self._set_status("Operation cancelled while live telemetry stream is active.")
             return False
-        self._on_disconnect_live_bus()
+        try:
+            self._on_disconnect_live_bus()
+        except Exception as exc:  # noqa: BLE001
+            self._set_status(f"Could not disconnect live stream: {exc}")
+            return False
+        remaining = (
+            (self._live_bus_conflict_provider() or "").strip()
+            if callable(self._live_bus_conflict_provider)
+            else ""
+        )
+        if remaining:
+            self._set_status(f"Adapter is still busy ({remaining}).")
+            return False
         return True
 
     def _open_target_connection(

@@ -12,7 +12,6 @@ from nulz.diagnostics import (
     DiagnosticTargetSpec,
     DtcDescriptionCatalog,
 )
-from nulz.model import DEFAULT_BITRATE, is_valid_live_can_bitrate
 from nulz.protocols.base import DtcEntry, ProtocolError, ProtocolSession
 from nulz.qt_ui.dialogs._dtc_dialog_ui import (
     _AdapterSnapshot,
@@ -141,43 +140,16 @@ def _build_target_transport_config(
     target: DiagnosticTargetSpec,
     snap: _AdapterSnapshot,
 ) -> TransportConfig:
-    hint = (target.transport_hint or "").strip().lower()
-    iface = snap.interface
-    bitrate = snap.bitrate
-    options: dict[str, object] = dict(snap.transport_options)
-    if hint == "kline":
-        if snap.provider_id in {"j2534", "sm2"} and iface not in {"iso14230", "iso9141"}:
-            iface = "iso14230"
-        elif snap.provider_id == "serial-kline" and not iface:
-            iface = "kline"
-        if bitrate <= 0 or is_valid_live_can_bitrate(bitrate):
-            bitrate = 10_400
-        protocol = iface if iface in {"iso14230", "iso9141"} else "kline"
-    elif hint == "can":
-        if snap.provider_id in {"j2534", "sm2"} and iface in {"iso14230", "iso9141"}:
-            iface = "can"
-        if not is_valid_live_can_bitrate(bitrate):
-            bitrate = DEFAULT_BITRATE
-        protocol = (
-            "iso15765" if (snap.provider_id in {"j2534", "sm2"} and iface == "iso15765") else "can"
-        )
-        if protocol == "iso15765":
-            tx_id = _opt_int(target.protocol_options, "tx_id")
-            rx_id = _opt_int(target.protocol_options, "rx_id")
-            if tx_id >= 0 and rx_id >= 0:
-                options["isotp_tx_id"] = tx_id
-                options["isotp_rx_id"] = rx_id
-    else:
-        protocol = iface or "can"
-    return TransportConfig(
+    from nulz.diagnostics import build_target_transport_config  # noqa: PLC0415
+
+    return build_target_transport_config(
+        target,
         provider_id=snap.provider_id,
-        interface=iface,
+        interface=snap.interface,
         channel=snap.channel,
-        bitrate=bitrate,
-        listen_only=False,
+        bitrate=snap.bitrate,
         reset_channel=snap.reset_channel,
-        protocol=protocol,
-        options=options,
+        transport_options=snap.transport_options,
     )
 
 
@@ -240,7 +212,12 @@ def run_on_target(
     try:
         sess = create_target_session(dlg, tgt, conn)
         with sess:
-            dprov = DiagnosticsProvider(sess, catalog=catalog)
+            dprov = DiagnosticsProvider.for_session(
+                sess,
+                catalog=catalog,
+                target_id=tgt.target_id,
+                diagnostics_registry=dlg._diagnostics_registry,  # noqa: SLF001
+            )
             return fn(dprov)
     finally:
         if owns:
@@ -342,7 +319,12 @@ def _query_one_scan_target(  # noqa: PLR0913
     try:
         sess = create_target_session(dlg, tgt, conn)
         with sess:
-            dprov = DiagnosticsProvider(sess, catalog=catalog)
+            dprov = DiagnosticsProvider.for_session(
+                sess,
+                catalog=catalog,
+                target_id=tgt.target_id,
+                diagnostics_registry=dlg._diagnostics_registry,  # noqa: SLF001
+            )
             entries = dprov.read_dtcs(
                 include_pending=include_pending,
                 include_permanent=include_permanent,

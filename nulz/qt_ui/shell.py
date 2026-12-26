@@ -512,6 +512,7 @@ class DashboardMainWindow(
         self._update_quit_approved: bool = False
         self._pending_discard_workspace: bool = False
         self._flashing_active: bool = False
+        self._service_action_active: bool = False
         self._update_cancel_event = threading.Event()
         # Unparented QObject so Python refcounting keeps it alive until background thread exits.
         self._update_bridge = _BackgroundUpdateBridge()
@@ -586,6 +587,10 @@ class DashboardMainWindow(
         return self._flashing_active
 
     @property
+    def bus_exclusive_active(self) -> bool:
+        return bool(self._flashing_active or self._service_action_active)
+
+    @property
     def replay_bar_open(self) -> bool:
         return self._replay_bar_open
 
@@ -658,16 +663,21 @@ class DashboardMainWindow(
         self.controller.request_close()
         self.controller.drain_until_idle(timeout=2.0)
 
+    def _close_block_reason(self) -> str:
+        if self._flashing_active:
+            return "Cannot close while ECU flashing is active."
+        if self._service_action_active:
+            return "Cannot close while a diagnostic service function is active."
+        if self._plugin_apply_in_flight:
+            return "Cannot close while a plugin update is being applied."
+        return ""
+
     def closeEvent(self, event: QCloseEvent) -> None:
         if not self.closed:
-            if self._flashing_active:
+            block_reason = self._close_block_reason()
+            if block_reason:
                 if hasattr(self, "toasts"):
-                    self.toasts.push("Cannot close while ECU flashing is active.")
-                event.ignore()
-                return
-            if self._plugin_apply_in_flight:
-                if hasattr(self, "toasts"):
-                    self.toasts.push("Cannot close while a plugin update is being applied.")
+                    self.toasts.push(block_reason)
                 event.ignore()
                 return
             if self._update_quit_approved:

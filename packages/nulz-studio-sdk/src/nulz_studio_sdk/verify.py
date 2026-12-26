@@ -25,6 +25,7 @@ from nulz_studio_sdk.api import (
     PluginManifest,
     is_api_compatible,
 )
+from nulz_studio_sdk.data_pack import validate_plugin_data_pack
 from nulz_studio_sdk.host import (
     _MAX_MANIFEST_BYTES,
     PluginHost,
@@ -49,6 +50,7 @@ _CAPABILITY_OWNED_KEYS: Mapping[str, tuple[str, ...]] = {
     "checksum": ("checksum",),
     "log_format": ("log_format",),
     "diagnostics": ("diagnostics",),
+    "service_action": ("service_action",),
     "preset": ("preset", "dyno_preset"),
     "dyno_preset": ("dyno_preset",),
     "can_decoder": ("can_decoder",),
@@ -378,6 +380,7 @@ def _registry_counts(host: PluginHost) -> dict[str, int]:
         "checksum": len(host.checksums.providers()),
         "log_format": len(host.log_formats.all()),
         "diagnostics": len(host.diagnostics.providers()),
+        "service_action": len(host.service_actions.providers()),
         "preset": len(host.presets.providers()),
         "event_rule": len(host.event_rules.providers()),
         "axis_binding": len(host.axis_bindings.all()),
@@ -605,6 +608,12 @@ def _verify_loaded_plugin_checks(  # noqa: PLR0913
 
     if manifest is None:
         return
+
+    if rec.source_path:
+        try:
+            validate_plugin_data_pack(rec.source_path)
+        except Exception as exc:  # noqa: BLE001
+            issues.append(ContractIssue("error", "invalid_data_pack", str(exc)))
 
     _check_declared_capabilities(manifest, owned, issues)
 

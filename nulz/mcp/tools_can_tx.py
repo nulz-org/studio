@@ -10,6 +10,7 @@ from nulz.controller_types import CONTROL_QUEUE_SIZE
 from nulz.mcp.bridge import (
     CanTxConfirmationRequest,
     CanTxFrameSpec,
+    bus_exclusive_block_reason,
     detect_dangerous_sids,
 )
 from nulz.mcp.errors import McpToolError
@@ -141,8 +142,14 @@ def _submit_one_chunk(
     capture_seq: bool,
     expected_generation: int | None,
 ) -> tuple[str, str, int | None, int | None]:
-    if bridge.is_flashing_active():
-        return ("flashing", "Blocked while ECU flashing is active.", None, None)
+    block_reason = bus_exclusive_block_reason(bridge)
+    if block_reason is not None:
+        return (
+            "flashing" if bridge.is_flashing_active() else "service_action",
+            block_reason,
+            None,
+            None,
+        )
     ctrl = bridge.controller()
     if expected_generation is not None and (
         int(ctrl.generation) != expected_generation
@@ -268,7 +275,7 @@ def _send_isotp_flow_control(
     expected_generation: int | None,
 ) -> tuple[bool, str, int | None]:
     def _send_fc() -> tuple[bool, str, int | None]:
-        if bridge.is_flashing_active():
+        if bus_exclusive_block_reason(bridge) is not None:
             return False, "bus_changed", None
         ctrl = bridge.controller()
         if expected_generation is not None and int(ctrl.generation) != expected_generation:
@@ -433,8 +440,9 @@ def _parse_expect_options(
 
 
 def _preflight_can_tx(bridge: WorkbenchBridge) -> tuple[str, int, bool, int, int]:
-    if bridge.is_flashing_active():
-        raise McpToolError("Blocked while ECU flashing is active.")
+    block_reason = bus_exclusive_block_reason(bridge)
+    if block_reason is not None:
+        raise McpToolError(block_reason)
     ctrl = bridge.controller()
     if ctrl.player is not None:
         raise McpToolError("CAN transmit is unavailable while replay is active.")

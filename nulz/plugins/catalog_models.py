@@ -62,7 +62,7 @@ class CatalogEntry:
     github_repo: str = ""
     asset_prefix: str = ""
     asset_suffix: str = ".zip"
-    api_version: str = PLUGIN_API_VERSION
+    api_version: str = "1.0"
     capabilities: tuple[str, ...] = ()
     homepage: str = ""
     tags: tuple[str, ...] = ()
@@ -124,7 +124,7 @@ class PluginInstallMeta:
 
     plugin_id: str
     version: str
-    api_version: str = PLUGIN_API_VERSION
+    api_version: str = "1.0"
     github_repo: str = ""
     asset_prefix: str = ""
     asset_suffix: str = ".zip"
@@ -165,7 +165,7 @@ class PluginInstallMeta:
         ver = str(raw.get("version") or "").strip()
         if not ver:
             raise ValueError(f"install metadata for {pid!r} missing version")
-        api_ver = str(raw.get("api_version") or PLUGIN_API_VERSION).strip()
+        api_ver = str(raw.get("api_version") or "1.0").strip()
         parse_api_version(api_ver)
         repo = str(raw.get("github_repo") or "").strip()
         if repo:
@@ -239,7 +239,7 @@ class PluginReleaseInfo:
     asset_size: int
     checksums_name: str
     checksums_url: str
-    api_version: str = PLUGIN_API_VERSION
+    api_version: str = "1.0"
     published_at: str = ""
     html_url: str = ""
     notes: str = ""
@@ -350,7 +350,7 @@ def _parse_catalog_payload(raw: object) -> tuple[CatalogEntry, ...]:
             github_repo=str(item.get("github_repo") or ""),
             asset_prefix=str(item.get("asset_prefix") or ""),
             asset_suffix=str(item.get("asset_suffix") or ".zip"),
-            api_version=str(item.get("api_version") or PLUGIN_API_VERSION),
+            api_version=str(item.get("api_version") or "1.0"),
             capabilities=tuple(item.get("capabilities") or ()),
             homepage=str(item.get("homepage") or ""),
             tags=tuple(item.get("tags") or ()),

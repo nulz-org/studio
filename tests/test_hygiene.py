@@ -83,7 +83,13 @@ class HygieneChecksTest(unittest.TestCase):
         from nulz.mcp.errors import McpToolError
         from nulz.mcp.protocol import McpProtocolHandler
         from nulz.model import FrameRecord, SnapshotRecord
-        from nulz.plugins.api import PluginManifest
+        from nulz.plugins.api import (
+            DataPackManifest,
+            PluginManifest,
+            ServiceActionProvider,
+            ServiceActionRegistry,
+            ServiceActionRunner,
+        )
         from nulz.plugins.host import PluginHost
         from nulz.protocols.uds import UdsProtocol, UdsSession
         from nulz.rom.checksums import ChecksumError, default_checksum_registry
@@ -107,6 +113,10 @@ class HygieneChecksTest(unittest.TestCase):
             (EventRecord, nulz_studio_sdk.EventRecord),
             (PluginManifest, nulz_studio_sdk.PluginManifest),
             (PluginHost, nulz_studio_sdk.PluginHost),
+            (ServiceActionProvider, nulz_studio_sdk.ServiceActionProvider),
+            (ServiceActionRegistry, nulz_studio_sdk.ServiceActionRegistry),
+            (ServiceActionRunner, nulz_studio_sdk.ServiceActionRunner),
+            (DataPackManifest, nulz_studio_sdk.DataPackManifest),
             (FlashCapabilities, nulz_studio_sdk.FlashCapabilities),
             (McpToolError, nulz_studio_sdk.McpToolError),
             (McpProtocolHandler, nulz_studio_sdk.McpProtocolHandler),

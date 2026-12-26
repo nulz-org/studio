@@ -256,6 +256,17 @@ class TableDef:
     def is_param(self) -> bool:
         return self.type in ("1D", "Switch", "BitwiseSwitch")
 
+    def matches_query(self, query: str) -> bool:
+        """Return True when ``query`` matches table id, name, category, or any BitwiseSwitch bit."""
+        q = query.strip().lower()
+        if not q:
+            return True
+        if q in self.id.lower() or q in self.name.lower() or q in self.category.lower():
+            return True
+        if self.is_bitwise and self.bits is not None and bool(self.bits):
+            return any(q in bit.name.lower() for bit in self.bits)
+        return False
+
     @property
     def rows(self) -> int:
         return self.size_y if self.type == "3D" else 1

@@ -481,6 +481,13 @@ def _build_tools_menu(
     _add_action(
         window,
         tools_menu,
+        "tools.service_functions",
+        "Service Functions...",
+        window.open_service_functions_dialog,
+    )
+    _add_action(
+        window,
+        tools_menu,
         "ch.virtuals",
         "Virtual Parameters (fx)...",
         window.open_virtuals_dialog,

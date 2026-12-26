@@ -13,6 +13,7 @@ if TYPE_CHECKING:
     )
     from nulz.qt_ui.dialogs.dtc_manager_dialog import DtcManagerDialog
     from nulz.qt_ui.dialogs.flash_dialog import FlashDialog
+    from nulz.qt_ui.dialogs.service_functions_dialog import ServiceFunctionsDialog
     from nulz.qt_ui.dialogs.settings_dialog import SettingsDialog
     from nulz.qt_ui.dialogs.update_dialog import UpdateDialog
     from nulz.qt_ui.dialogs.widget_editor import WidgetEditorDialog
@@ -187,5 +188,28 @@ def attach_widget_editor_ui_ids(dlg: WidgetEditorDialog) -> None:
             (getattr(dlg, "dup_btn", None), "dialog.widget_editor.dup_btn"),
             (getattr(dlg, "remove_btn", None), "dialog.widget_editor.remove_btn"),
             (dlg.save_btn, "dialog.widget_editor.save_btn"),
+        ]
+    )
+
+
+def attach_service_functions_ui_ids(dlg: ServiceFunctionsDialog) -> None:
+    """Attach stable ``ui_id`` properties to ServiceFunctionsDialog controls."""
+    set_ui_ids(
+        [
+            (dlg, "dialog.service_functions"),
+            (dlg.connection_btn, "dialog.service_functions.connection_btn"),
+            (dlg.target_combo, "dialog.service_functions.target"),
+            (dlg.category_combo, "dialog.service_functions.category"),
+            (dlg.search_edit, "dialog.service_functions.search"),
+            (dlg.action_list, "dialog.service_functions.action_list"),
+            (dlg.preconditions_table, "dialog.service_functions.preconditions"),
+            (dlg.check_btn, "dialog.service_functions.check_btn"),
+            (dlg.start_btn, "dialog.service_functions.start_btn"),
+            (dlg.update_btn, "dialog.service_functions.update_btn"),
+            (dlg.poll_btn, "dialog.service_functions.poll_btn"),
+            (dlg.stop_btn, "dialog.service_functions.stop_btn"),
+            (dlg.stop_all_btn, "dialog.service_functions.stop_all_btn"),
+            (dlg.values_table, "dialog.service_functions.values"),
+            (dlg.status_label, "dialog.service_functions.status"),
         ]
     )

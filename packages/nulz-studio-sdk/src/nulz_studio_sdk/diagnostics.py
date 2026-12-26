@@ -26,9 +26,45 @@ class DiagnosticTargetSpec:
     order: int = 100
 
 
+@dataclass(frozen=True)
+class FreezeFrameField:
+    """One parameter captured in an ECU freeze-frame snapshot."""
+
+    name: str
+    value: float | str
+    unit: str = ""
+
+
+@dataclass(frozen=True)
+class FreezeFrameSnapshot:
+    """Freeze-frame snapshot returned by ``DiagnosticsProvider.read_freeze_frame``."""
+
+    protocol_id: str
+    dtc_code: str | None = None
+    fields: tuple[FreezeFrameField, ...] = ()
+    raw_hex: str = ""
+    note: str = ""
+
+
 @runtime_checkable
 class DiagnosticsProviderProtocol(Protocol):
-    """Protocol implemented by session-bound diagnostic providers."""
+    """Protocol implemented by session-bound diagnostic providers.
+
+    Providers may also implement an optional method::
+
+        def read_freeze_frame(
+            self,
+            *,
+            dtc_entry: DtcEntry | None = None,
+            frame_number: int | None = None,
+            timeout_s: float = 1.0,
+        ) -> FreezeFrameSnapshot: ...
+
+    When present and returning a ``FreezeFrameSnapshot``, ``DiagnosticsProvider``
+    delegates freeze-frame reads to it. It is intentionally omitted from this
+    ``@runtime_checkable`` protocol so providers without freeze-frame support
+    remain structurally compatible.
+    """
 
     @property
     def protocol_id(self) -> str: ...
@@ -52,4 +88,6 @@ class DiagnosticsProviderProtocol(Protocol):
 __all__ = [
     "DiagnosticTargetSpec",
     "DiagnosticsProviderProtocol",
+    "FreezeFrameField",
+    "FreezeFrameSnapshot",
 ]

@@ -25,8 +25,10 @@ from nulz_studio_sdk.api import (
     PresetRegistry,
     ProtocolRegistry,
     RomFormatRegistry,
+    ServiceActionRegistry,
     TransportRegistry,
     is_api_compatible,
+    load_data_pack_manifest,
     parse_api_version,
 )
 from nulz_studio_sdk.extensions import (
@@ -87,6 +89,7 @@ from nulz_studio_sdk.log_formats import LogFormatRegistry
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping, Sequence
 
+    from nulz_studio_sdk.data_pack import DataPackManifest
     from nulz_studio_sdk.rom_supersession import PluginRomDefSource
 else:
     from collections.abc import Mapping
@@ -115,6 +118,7 @@ class PluginHost:
         checksums: ChecksumRegistry | None = None,
         log_formats: LogFormatRegistry | None = None,
         diagnostics: DiagnosticsRegistry | None = None,
+        service_actions: ServiceActionRegistry | None = None,
         presets: PresetRegistry | None = None,
         event_rules: EventRuleRegistry | None = None,
         axis_bindings: AxisBindingRegistry | None = None,
@@ -145,6 +149,9 @@ class PluginHost:
         self.checksums = checksums if checksums is not None else ChecksumRegistry()
         self.log_formats = log_formats if log_formats is not None else LogFormatRegistry()
         self.diagnostics = diagnostics if diagnostics is not None else DiagnosticsRegistry()
+        self.service_actions = (
+            service_actions if service_actions is not None else ServiceActionRegistry()
+        )
         self.presets = presets if presets is not None else PresetRegistry()
         self.event_rules = event_rules if event_rules is not None else EventRuleRegistry()
         self.axis_bindings = axis_bindings if axis_bindings is not None else AxisBindingRegistry()
@@ -495,7 +502,7 @@ class PluginHost:
 
         pid = manifest.plugin_id
         ownership = _ScopedOwnership()
-        ctx = PluginContext(self, pid, ownership)
+        ctx = PluginContext(self, pid, ownership, source_path=spec.source_path)
         try:
             plugin.register_core(ctx)
         except Exception as exc:  # noqa: BLE001
@@ -758,6 +765,13 @@ class PluginHost:
             self._rom_definition_sources,
             self.rom_formats,
         )
+
+    def get_plugin_data_pack(self, plugin_id: str) -> DataPackManifest | None:
+        """Load the validated ``data/pack.toml`` manifest for a discovered plugin, if present."""
+        rec = self._records.get(_record_key(plugin_id))
+        if rec is None or not rec.source_path:
+            return None
+        return load_data_pack_manifest(rec.source_path, strict_assets=True)
 
     def rom_definition_source_metadata(self) -> tuple[PluginRomDefSource, ...]:
         """Return plugin ownership metadata for bundled and registered ROM definitions."""

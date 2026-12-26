@@ -13,6 +13,7 @@ from nulz.qt_ui.dialogs.export_loop_dialog import ExportLoopDialog
 from nulz.qt_ui.dialogs.plugins_dialog import PluginManagerDialog
 from nulz.qt_ui.dialogs.presets_dialog import PresetsDialog
 from nulz.qt_ui.dialogs.protocol_info_dialog import ProtocolInfoDialog
+from nulz.qt_ui.dialogs.service_functions_dialog import ServiceFunctionsDialog
 from nulz.qt_ui.dialogs.settings_dialog import SettingsDialog
 from nulz.qt_ui.dialogs.update_dialog import UpdateDialog
 from nulz.qt_ui.dialogs.virtuals_dialog import VirtualsDialog
@@ -28,6 +29,7 @@ __all__ = [
     "PluginManagerDialog",
     "PresetsDialog",
     "ProtocolInfoDialog",
+    "ServiceFunctionsDialog",
     "SettingsDialog",
     "UpdateDialog",
     "VirtualsDialog",

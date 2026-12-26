@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from nulz.mcp.bridge import CanTxConfirmationRequest
+from nulz.mcp.bridge import CanTxConfirmationRequest, bus_exclusive_block_reason
 from nulz.mcp.errors import McpToolError
 from nulz.mcp.protocol import ToolRegistry, ToolSpec
 from nulz.mcp.tools_can_tx import (
@@ -57,8 +57,9 @@ def _discover_adapters_payload(bridge: WorkbenchBridge) -> dict[str, Any]:
     # Fetch only the registry reference on the UI thread; run OS/driver
     # discovery off the Qt GUI thread so scanning never freezes the UI.
     def _get_reg() -> TransportRegistry:
-        if bridge.is_flashing_active():
-            raise McpToolError("Blocked while ECU flashing is active.")
+        block_reason = bus_exclusive_block_reason(bridge)
+        if block_reason is not None:
+            raise McpToolError(block_reason)
         return bridge.controller().transport_registry
 
     reg = bridge.invoke(_get_reg)
@@ -122,8 +123,9 @@ def _can_connection_status(bridge: WorkbenchBridge) -> dict[str, Any]:
 
 
 def _can_connection_disconnect(bridge: WorkbenchBridge) -> dict[str, Any]:
-    if bridge.is_flashing_active():
-        raise McpToolError("Blocked while ECU flashing is active.")
+    block_reason = bus_exclusive_block_reason(bridge)
+    if block_reason is not None:
+        raise McpToolError(block_reason)
     revoked = bridge.can_tx_gate().revoke_session_grants()
     ctrl = bridge.controller()
     ctrl.stop_source()
@@ -156,8 +158,9 @@ def _validate_connect_params(
     is_reconnect: bool,
     bitrate_val: int | None,
 ) -> _ValidatedConnectParams:
-    if bridge.is_flashing_active():
-        raise McpToolError("Blocked while ECU flashing is active.")
+    block_reason = bus_exclusive_block_reason(bridge)
+    if block_reason is not None:
+        raise McpToolError(block_reason)
     ctrl = bridge.controller()
     if is_reconnect:
         raw_provider = (
@@ -226,8 +229,9 @@ def _execute_can_connect(
     params: _ValidatedConnectParams,
     revoked: list[int],
 ) -> dict[str, Any]:
-    if bridge.is_flashing_active():
-        raise McpToolError("Blocked while ECU flashing is active.")
+    block_reason = bus_exclusive_block_reason(bridge)
+    if block_reason is not None:
+        raise McpToolError(block_reason)
     ctrl = bridge.controller()
     prev_provider = str(getattr(ctrl, "transport_provider", "") or "").strip().lower()
     preserved_opts = (

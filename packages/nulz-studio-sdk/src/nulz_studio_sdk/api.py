@@ -35,7 +35,19 @@ from nulz_studio_sdk.api_runtime import (
     LiveTuningRegistry,
     LogParamAliasRegistry,
 )
-from nulz_studio_sdk.diagnostics import DiagnosticsProviderProtocol, DiagnosticTargetSpec
+from nulz_studio_sdk.data_pack import (
+    DataPackAsset,
+    DataPackManifest,
+    load_data_pack_manifest,
+    normalize_pack_rel_path,
+    validate_plugin_data_pack,
+)
+from nulz_studio_sdk.diagnostics import (
+    DiagnosticsProviderProtocol,
+    DiagnosticTargetSpec,
+    FreezeFrameField,
+    FreezeFrameSnapshot,
+)
 from nulz_studio_sdk.dyno import VehicleDynoProfile
 from nulz_studio_sdk.log_formats import LogFormatProvider, LogFormatRegistry
 from nulz_studio_sdk.protocols import ProtocolProvider, ProtocolRegistry
@@ -45,12 +57,32 @@ from nulz_studio_sdk.rom import (
     RomFormatProvider,
     RomFormatRegistry,
 )
+from nulz_studio_sdk.service_action_runner import ServiceActionRunner
+from nulz_studio_sdk.service_actions import (
+    ServiceActionCategory,
+    ServiceActionConfirmationError,
+    ServiceActionConflictError,
+    ServiceActionError,
+    ServiceActionEvent,
+    ServiceActionParamChoice,
+    ServiceActionParamKind,
+    ServiceActionParamSpec,
+    ServiceActionPrecondition,
+    ServiceActionPreconditionError,
+    ServiceActionPreconditionResult,
+    ServiceActionProvider,
+    ServiceActionRegistry,
+    ServiceActionResult,
+    ServiceActionSafetyError,
+    ServiceActionSpec,
+    ServiceActionStatus,
+)
 from nulz_studio_sdk.transport import TransportProvider, TransportRegistry
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
-PLUGIN_API_VERSION = "1.0"
+PLUGIN_API_VERSION = "1.1"
 
 _API_VERSION_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
 _PLUGIN_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
@@ -93,7 +125,7 @@ class PluginManifest:
     plugin_id: str
     name: str
     version: str
-    api_version: str = PLUGIN_API_VERSION
+    api_version: str = "1.0"
     description: str = ""
     author: str = ""
     capabilities: tuple[str, ...] = ()
@@ -297,6 +329,8 @@ __all__ = [
     "CanFrameDecoderRegistry",
     "ChecksumProvider",
     "ChecksumRegistry",
+    "DataPackAsset",
+    "DataPackManifest",
     "DemoScenarioSpec",
     "DemoSourceMode",
     "DemoSourceProvider",
@@ -312,6 +346,8 @@ __all__ = [
     "FlashProvider",
     "FlashRegistry",
     "FlashResult",
+    "FreezeFrameField",
+    "FreezeFrameSnapshot",
     "LiveTuningProvider",
     "LiveTuningRegistry",
     "LogFormatProvider",
@@ -326,12 +362,33 @@ __all__ = [
     "ProtocolRegistry",
     "RomFormatProvider",
     "RomFormatRegistry",
+    "ServiceActionCategory",
+    "ServiceActionConfirmationError",
+    "ServiceActionConflictError",
+    "ServiceActionError",
+    "ServiceActionEvent",
+    "ServiceActionParamChoice",
+    "ServiceActionParamKind",
+    "ServiceActionParamSpec",
+    "ServiceActionPrecondition",
+    "ServiceActionPreconditionError",
+    "ServiceActionPreconditionResult",
+    "ServiceActionProvider",
+    "ServiceActionRegistry",
+    "ServiceActionResult",
+    "ServiceActionRunner",
+    "ServiceActionSafetyError",
+    "ServiceActionSpec",
+    "ServiceActionStatus",
     "TransportProvider",
     "TransportRegistry",
     "VehicleDynoProfile",
     "WorkbenchPlugin",
     "evaluate_scale_expression",
     "is_api_compatible",
+    "load_data_pack_manifest",
+    "normalize_pack_rel_path",
     "parse_api_version",
+    "validate_plugin_data_pack",
     "validate_plugin_id",
 ]

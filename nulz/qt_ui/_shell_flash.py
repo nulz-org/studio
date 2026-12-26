@@ -35,18 +35,33 @@ class _ActiveRomFlashContext:
 class _ShellFlashMixin:
     """ECU flashing lock state, live CAN bus teardown, and FlashDialog launcher."""
 
+    def _revoke_bridge_can_tx_grants(self: DashboardMainWindow, context: str) -> None:
+        if self.agent_plugin is None:
+            return
+        bridge = getattr(self.agent_plugin, "bridge", None)
+        if bridge is not None:
+            try:
+                bridge.can_tx_gate().revoke_session_grants()
+            except Exception:
+                LOG.debug("failed to revoke CAN TX grants on %s", context, exc_info=True)
+
     def _set_flashing_active(self: DashboardMainWindow, active: bool) -> None:  # noqa: FBT001
         new_val = bool(active)
         if self._flashing_active == new_val:
             return
         self._flashing_active = new_val
-        if new_val and self.agent_plugin is not None:
-            bridge = getattr(self.agent_plugin, "bridge", None)
-            if bridge is not None:
-                try:
-                    bridge.can_tx_gate().revoke_session_grants()
-                except Exception:
-                    LOG.debug("failed to revoke CAN TX grants on flash start", exc_info=True)
+        if new_val:
+            self._revoke_bridge_can_tx_grants("flash start")
+        self._sync_topbar_button_states()
+        self._sync_menu_states(force=True)
+
+    def _set_service_action_active(self: DashboardMainWindow, active: bool) -> None:  # noqa: FBT001
+        new_val = bool(active)
+        if self._service_action_active == new_val:
+            return
+        self._service_action_active = new_val
+        if new_val:
+            self._revoke_bridge_can_tx_grants("service action start")
         self._sync_topbar_button_states()
         self._sync_menu_states(force=True)
 
@@ -57,6 +72,8 @@ class _ShellFlashMixin:
             reasons.append("active live CAN/diagnostic connection")
         if safety.recording:
             reasons.append("active telemetry recording")
+        if safety.service_action_active:
+            reasons.append("active service function")
         lt = getattr(self.rom_plugin, "live_tuning", None) if self.rom_plugin is not None else None
         if lt is not None and getattr(lt, "armed", False):
             reasons.append("active Live Edit session")
@@ -216,7 +233,7 @@ class _ShellFlashMixin:
                 self._active_flash_dialog = None
             else:
                 return
-        if self._flashing_active:
+        if self.bus_exclusive_active:
             return
         dashboard_analytics.track("flash_dialog_opened", {})
 

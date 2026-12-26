@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import uuid
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from nulz import PRODUCT_NAME, PRODUCT_SLUG
 from nulz import analytics as dashboard_analytics
@@ -20,6 +20,7 @@ from nulz.qt_ui.dialogs import (
     ExportLoopDialog,
     PresetsDialog,
     ProtocolInfoDialog,
+    ServiceFunctionsDialog,
     SettingsDialog,
     VirtualsDialog,
     WidgetEditorDialog,
@@ -31,7 +32,7 @@ from nulz.qt_ui.dialogs._settings_dialog_apply import (
 from nulz.workspace import SessionPreset, TabSpec, WidgetSpec, Workspace, find_free_rect
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
 
     from PySide6.QtWidgets import QWidget
 
@@ -328,7 +329,9 @@ class _ShellDialogsMixin:
         section: str | int | None = None,
         parent: QWidget | None = None,
     ) -> bool:
-        if self._reveal_active_settings_dialog(section) or self._flashing_active:
+        if self._reveal_active_settings_dialog(section):
+            return False
+        if self.bus_exclusive_active:
             return False
         prev_ui_scale = self.controller.settings.ui_scale
         dlg_ref: list[SettingsDialog] = []
@@ -433,16 +436,15 @@ class _ShellDialogsMixin:
         )
         return True
 
-    def open_dtc_manager_dialog(self: DashboardMainWindow) -> None:
-        if self._flashing_active:
-            return
-        rom_session = self.rom_plugin.session if self.rom_plugin is not None else None
-        dlg_ref: list[DtcManagerDialog] = []
+    def _exec_diag_transport_dialog(
+        self: DashboardMainWindow,
+        factory: Callable[[dict[str, Any]], DtcManagerDialog | ServiceFunctionsDialog],
+    ) -> None:
+        dlg_ref: list[DtcManagerDialog | ServiceFunctionsDialog] = []
 
         def _open_conn_settings() -> bool:
             changed = self.open_settings_dialog(
-                section="connection",
-                parent=dlg_ref[0] if dlg_ref else self,
+                section="connection", parent=dlg_ref[0] if dlg_ref else self
             )
             if changed and dlg_ref:
                 dlg_ref[0].sync_connection_settings(
@@ -455,47 +457,67 @@ class _ShellDialogsMixin:
                 )
             return changed
 
-        dlg = DtcManagerDialog(
-            self.controller,
-            rom_session=rom_session,
-            transport_registry=self.plugin_host.transports,
-            protocol_registry=self.plugin_host.protocols,
-            diagnostics_registry=self.plugin_host.diagnostics,
-            default_transport_provider=self._transport_provider,
-            default_interface=self._transport_interface,
-            default_channel=self._channel,
-            default_channel_label=self._cached_channel_display_label(),
-            default_transport_options=dict(self._transport_options),
-            default_bitrate=self._bitrate,
-            default_reset_channel=bool(getattr(self.controller, "reset_channel", False)),
-            live_bus_conflict_provider=self._flash_bus_conflict_reason,
-            on_disconnect_live_bus=self._disconnect_live_bus_for_flashing,
-            on_open_connection_settings=_open_conn_settings,
-            parent=self,
-        )
+        shared: dict[str, Any] = {
+            "transport_registry": self.plugin_host.transports,
+            "protocol_registry": self.plugin_host.protocols,
+            "diagnostics_registry": self.plugin_host.diagnostics,
+            "default_transport_provider": self._transport_provider,
+            "default_interface": self._transport_interface,
+            "default_channel": self._channel,
+            "default_channel_label": self._cached_channel_display_label(),
+            "default_transport_options": dict(self._transport_options),
+            "default_bitrate": self._bitrate,
+            "default_reset_channel": bool(getattr(self.controller, "reset_channel", False)),
+            "live_bus_conflict_provider": self._flash_bus_conflict_reason,
+            "on_disconnect_live_bus": self._disconnect_live_bus_for_flashing,
+            "on_open_connection_settings": _open_conn_settings,
+            "parent": self,
+        }
+        dlg = factory(shared)
         dlg_ref.append(dlg)
         try:
             dlg.exec()
         finally:
             dlg.deleteLater()
 
+    def open_dtc_manager_dialog(self: DashboardMainWindow) -> None:
+        if not self.bus_exclusive_active:
+            rom_session = self.rom_plugin.session if self.rom_plugin is not None else None
+            self._exec_diag_transport_dialog(
+                lambda kw: DtcManagerDialog(self.controller, rom_session=rom_session, **kw)
+            )
+
     def open_ecu_tools_dialog(self: DashboardMainWindow) -> None:
-        if self._flashing_active:
+        if not self.bus_exclusive_active:
+            dlg = EcuToolsDialog(self.controller, parent=self)
+            try:
+                dlg.exec()
+            finally:
+                dlg.deleteLater()
+
+    def open_service_functions_dialog(self: DashboardMainWindow) -> None:
+        if self.bus_exclusive_active:
             return
-        dlg = EcuToolsDialog(self.controller, parent=self)
         try:
-            dlg.exec()
+            self._exec_diag_transport_dialog(
+                lambda kw: ServiceFunctionsDialog(
+                    self.controller,
+                    service_action_registry=self.plugin_host.service_actions,
+                    on_active_changed=self._set_service_action_active,
+                    **kw,
+                )
+            )
         finally:
-            dlg.deleteLater()
+            self._set_service_action_active(False)  # noqa: FBT003
 
     def open_protocol_info_dialog(self: DashboardMainWindow) -> None:
-        if self._flashing_active:
+        if self.bus_exclusive_active:
             return
 
         def _open_conn() -> None:
             self.open_settings_dialog(section="connection")
 
-        dlg = ProtocolInfoDialog(
+        ProtocolInfoDialog(
             self.controller,
             channel=self._format_channel_display() or self._channel,
             ack=self._ack,
@@ -504,17 +526,15 @@ class _ShellDialogsMixin:
             on_open_settings=_open_conn,
             plugin_contributors=tuple(self._protocol_info_contributors),
             parent=self,
-        )
-        dlg.exec()
+        ).exec()
 
     def open_events_dialog(self: DashboardMainWindow) -> None:
-        dlg = EventsDialog(
+        EventsDialog(
             self.controller,
             on_seek=self._on_replay_seek,
             on_events_changed=self._paint_tick,
             parent=self,
-        )
-        dlg.exec()
+        ).exec()
 
     def open_export_loop_dialog(self: DashboardMainWindow) -> None:
         if self.controller.player is None:

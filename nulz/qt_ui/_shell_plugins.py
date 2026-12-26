@@ -704,7 +704,7 @@ class _ShellPluginsMixin:
         catalog_entries: Sequence[CatalogEntry] | None = None,
         urlopen_fn: Callable[..., Any] | None = None,
     ) -> None:
-        if self._flashing_active:
+        if self.bus_exclusive_active:
             return
         self._invalidate_background_update_check()
         from nulz.qt_ui.dialogs.plugins_dialog import PluginManagerDialog  # noqa: PLC0415

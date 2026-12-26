@@ -124,6 +124,7 @@ class _ShellUpdatesMixin:
                 live_can or retiring_live or live_protocols or live_sensors or pending_live_io
             ),
             live_tuning_armed=live_tuning_armed,
+            service_action_active=bool(getattr(self, "_service_action_active", False)),
             plugin_settings_dialog_open=plugin_settings_open,
         )
 
@@ -573,7 +574,12 @@ class _ShellUpdatesMixin:
     def confirm_close_for_update(self: DashboardMainWindow) -> bool:
         """Run window close-guards and unsaved-work prompts before spawning an update installer."""
         self._pending_discard_workspace = False
-        if self.closed or self._flashing_active or self._plugin_apply_in_flight:
+        if (
+            self.closed
+            or self._flashing_active
+            or self._service_action_active
+            or self._plugin_apply_in_flight
+        ):
             return False
         for guard in tuple(self._close_guards):
             if not guard():

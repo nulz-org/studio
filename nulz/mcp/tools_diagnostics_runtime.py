@@ -16,14 +16,14 @@ from nulz.diagnostics import (
 )
 from nulz.mcp.bridge import CanTxConfirmationRequest
 from nulz.mcp.errors import McpToolError
-from nulz.model import DEFAULT_BITRATE, is_valid_live_can_bitrate
 from nulz.protocols.base import DtcEntry, ProtocolSession
-from nulz.transport.base import TransportConfig, TransportConnection
 
 if TYPE_CHECKING:
+    from nulz_studio_sdk.api_providers import DiagnosticsRegistry
+
     from nulz.mcp.bridge import WorkbenchBridge
     from nulz.protocols.base import ProtocolRegistry
-    from nulz.transport.base import TransportRegistry
+    from nulz.transport.base import TransportConfig, TransportConnection, TransportRegistry
 
 _LOGGER = logging.getLogger(__name__)
 T = TypeVar("T")
@@ -49,6 +49,7 @@ class _DiagnosticsSnapshot:
     transport_reg: TransportRegistry | None
     proto_reg: ProtocolRegistry | None
     catalog: DtcDescriptionCatalog
+    diag_reg: DiagnosticsRegistry | None = None
 
 
 def _opt_int(options: Mapping[str, object] | None, key: str, default: int = -1) -> int:
@@ -84,7 +85,11 @@ def _transport_kind_for(provider_id: str, interface: str) -> str:
     return ""
 
 
-def _build_adapter_info(ctrl: object) -> _DiagAdapterInfo:
+def _build_adapter_info(
+    ctrl: object,
+    *,
+    service_action_active: bool = False,
+) -> _DiagAdapterInfo:
     provider_id = str(getattr(ctrl, "transport_provider", "") or "").strip().lower()
     interface = str(getattr(ctrl, "transport_interface", "") or "").strip().lower()
     channel = str(getattr(ctrl, "pcan_channel", "") or "").strip()
@@ -118,6 +123,8 @@ def _build_adapter_info(ctrl: object) -> _DiagAdapterInfo:
         busy_parts.append("previous live CAN worker is still shutting down")
     if bus_rec_active:
         busy_parts.append("active CAN bus recording")
+    if service_action_active:
+        busy_parts.append("active service function session")
     raw_opts = getattr(ctrl, "transport_options", None)
     opts_tuple = (
         tuple(sorted((str(k), v) for k, v in raw_opts.items()))
@@ -170,7 +177,9 @@ def _snapshot_diagnostics_context(bridge: WorkbenchBridge) -> _DiagnosticsSnapsh
     proto_reg = getattr(ctrl, "protocol_registry", None)
     diag_reg = getattr(host, "diagnostics", None) if host is not None else None
 
-    adapter = _build_adapter_info(ctrl)
+    svc_fn = getattr(bridge, "is_service_action_active", None)
+    service_active = bool(svc_fn()) if callable(svc_fn) else False
+    adapter = _build_adapter_info(ctrl, service_action_active=service_active)
     targets = _collect_targets(proto_reg, diag_reg)
 
     active_sessions: dict[str, ProtocolSession] = {}
@@ -194,6 +203,7 @@ def _snapshot_diagnostics_context(bridge: WorkbenchBridge) -> _DiagnosticsSnapsh
         transport_reg=transport_reg,
         proto_reg=proto_reg,
         catalog=catalog,
+        diag_reg=diag_reg,
     )
 
 
@@ -286,46 +296,16 @@ def _build_target_transport_config(
     target: DiagnosticTargetSpec,
     adapter: _DiagAdapterInfo,
 ) -> TransportConfig:
-    hint = (target.transport_hint or "").strip().lower()
-    iface = adapter.interface
-    bitrate = adapter.bitrate
-    options: dict[str, Any] = dict(adapter.transport_options)
-    if hint == "kline":
-        if adapter.provider_id in ("j2534", "sm2") and iface not in ("iso14230", "iso9141"):
-            iface = "iso14230"
-        elif adapter.provider_id == "serial-kline" and not iface:
-            iface = "kline"
-        if bitrate <= 0 or is_valid_live_can_bitrate(bitrate):
-            bitrate = 10_400
-        protocol = iface if iface in ("iso14230", "iso9141") else "kline"
-    elif hint == "can":
-        if adapter.provider_id in ("j2534", "sm2") and iface in ("iso14230", "iso9141"):
-            iface = "can"
-        if not is_valid_live_can_bitrate(bitrate):
-            bitrate = DEFAULT_BITRATE
-        protocol = (
-            "iso15765"
-            if (adapter.provider_id in ("j2534", "sm2") and iface == "iso15765")
-            else "can"
-        )
-        if protocol == "iso15765":
-            tx_id = _opt_int(target.protocol_options, "tx_id")
-            rx_id = _opt_int(target.protocol_options, "rx_id")
-            if tx_id >= 0 and rx_id >= 0:
-                options["isotp_tx_id"] = tx_id
-                options["isotp_rx_id"] = rx_id
-    else:
-        protocol = iface or "can"
+    from nulz.diagnostics import build_target_transport_config  # noqa: PLC0415
 
-    return TransportConfig(
+    return build_target_transport_config(
+        target,
         provider_id=adapter.provider_id,
-        interface=iface,
+        interface=adapter.interface,
         channel=adapter.channel,
-        bitrate=bitrate,
-        listen_only=False,
-        protocol=protocol,
+        bitrate=adapter.bitrate,
         reset_channel=adapter.reset_channel,
-        options=options,
+        transport_options=dict(adapter.transport_options),
     )
 
 
@@ -359,6 +339,20 @@ def _close_connection_quietly(conn: TransportConnection) -> None:
         _LOGGER.debug("Diagnostic transport close failed", exc_info=True)
 
 
+def _make_diag_provider(
+    session: ProtocolSession,
+    snap: _DiagnosticsSnapshot,
+    *,
+    target_id: str | None = None,
+) -> DiagnosticsProvider:
+    return DiagnosticsProvider.for_session(
+        session,
+        catalog=snap.catalog,
+        target_id=target_id,
+        diagnostics_registry=snap.diag_reg,
+    )
+
+
 def _run_on_target(
     target: DiagnosticTargetSpec,
     snap: _DiagnosticsSnapshot,
@@ -372,7 +366,7 @@ def _run_on_target(
         proto_prov = snap.proto_reg.get(target.protocol_id)
         sess = proto_prov.create_session(conn, **dict(target.protocol_options or {}))
         with sess:
-            dprov = DiagnosticsProvider(sess, catalog=snap.catalog)
+            dprov = _make_diag_provider(sess, snap, target_id=target.target_id)
             return fn(dprov)
     finally:
         _close_connection_quietly(conn)

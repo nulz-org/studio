@@ -303,6 +303,7 @@ class InstallSafetyState:
     flashing: bool = False
     live_connected: bool = False
     live_tuning_armed: bool = False
+    service_action_active: bool = False
     plugin_settings_dialog_open: bool = False
 
 
@@ -322,6 +323,11 @@ def check_install_safety(state: InstallSafetyState) -> tuple[str, ...]:
         )
     if state.live_tuning_armed:
         reasons.append("Live tuning is armed. Disarm live tuning before installing an update.")
+    if state.service_action_active:
+        reasons.append(
+            "An active diagnostic service function is running. "
+            "Stop all active service functions before installing an update."
+        )
     return tuple(reasons)
 
 

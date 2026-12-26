@@ -301,6 +301,8 @@ class WorkbenchBridge(Protocol):
 
     def is_flashing_active(self) -> bool: ...
 
+    def is_service_action_active(self) -> bool: ...
+
     def confirm_can_tx(self, request: CanTxConfirmationRequest) -> CanTxApprovalDecision: ...
 
     def confirm_rom_edit(self, request: RomEditConfirmationRequest) -> bool: ...
@@ -376,6 +378,16 @@ class WorkbenchBridge(Protocol):
     ) -> None: ...
 
 
+def bus_exclusive_block_reason(bridge: WorkbenchBridge) -> str | None:
+    """Return a block reason when ECU flashing or a service function owns the CAN bus."""
+    if bridge.is_flashing_active():
+        return "Blocked while ECU flashing is active."
+    svc_fn = getattr(bridge, "is_service_action_active", None)
+    if callable(svc_fn) and svc_fn():
+        return "Blocked while a service function is active."
+    return None
+
+
 class HeadlessWorkbenchBridge:
     """Direct synchronous WorkbenchBridge for toolkit-free unit and integration tests."""
 
@@ -412,6 +424,7 @@ class HeadlessWorkbenchBridge:
         self._temp_artifacts: tempfile.TemporaryDirectory[str] | None = None
         self._closed = False
         self._flashing_active = False
+        self._service_action_active = False
         self.rom_edit_notifications: list[dict[str, Any]] = []
         self.notices: list[str] = []
 
@@ -449,6 +462,14 @@ class HeadlessWorkbenchBridge:
 
     def is_flashing_active(self) -> bool:
         return bool(self._flashing_active)
+
+    def set_service_action_active(self, active: bool) -> None:  # noqa: FBT001
+        self._service_action_active = bool(active)
+        if self._service_action_active:
+            self._can_tx_gate.revoke_session_grants()
+
+    def is_service_action_active(self) -> bool:
+        return bool(self._service_action_active)
 
     def close(self) -> None:
         self._closed = True
@@ -489,6 +510,10 @@ class HeadlessWorkbenchBridge:
         return self._can_tx_gate
 
     def confirm_can_tx(self, request: CanTxConfirmationRequest) -> CanTxApprovalDecision:
+        if self.is_flashing_active():
+            return CanTxApprovalDecision("deny", "Blocked while ECU flashing is active.")
+        if self.is_service_action_active():
+            return CanTxApprovalDecision("deny", "Blocked while a service function is active.")
         if self._can_tx_confirmer is None:
             return CanTxApprovalDecision(
                 decision="deny",
