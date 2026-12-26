@@ -10,7 +10,6 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from nulz.extensions import default_widget_registry
 from nulz.mcp.errors import McpToolError, NotFoundError, ValidationError
 from nulz.mcp.protocol import ToolRegistry, ToolSpec
 from nulz.mcp.tools_write_common import (
@@ -18,6 +17,7 @@ from nulz.mcp.tools_write_common import (
     _require_rom_session,
     _require_strict_int,
     _validate_workspace_or_raise,
+    _widget_registry,
     _workspace_with_tab,
 )
 from nulz.workspace import (
@@ -35,6 +35,7 @@ from nulz.workspace import (
 )
 
 if TYPE_CHECKING:
+    from nulz.extensions import WidgetRegistry
     from nulz.mcp.bridge import WorkbenchBridge
 
 _MAX_NOTE_IMAGE_BYTES = 8 * 1024 * 1024
@@ -58,7 +59,8 @@ def _mutate_existing_tab(
         next_ws = _validate_workspace_or_raise(
             _workspace_with_tab(
                 ws, tab_id, TabSpec(id=target.id, name=name, widgets=target.widgets)
-            )
+            ),
+            registry=_widget_registry(bridge),
         )
         bridge.commit_workspace(next_ws)
         return {"action": "rename", "tab_id": tab_id, "name": name}
@@ -83,7 +85,8 @@ def _mutate_existing_tab(
         new_name = str(args.get("name", "")).strip() or f"{target.name} Copy"
         cloned = TabSpec(id=new_tid, name=new_name, widgets=cloned_widgets)
         next_ws = _validate_workspace_or_raise(
-            replace(ws, tabs=(*ws.tabs, cloned), active_tab_id=new_tid)
+            replace(ws, tabs=(*ws.tabs, cloned), active_tab_id=new_tid),
+            registry=_widget_registry(bridge),
         )
         bridge.commit_workspace(next_ws, notice=f"Duplicated tab · {new_name}")
         return {"action": "duplicate", "tab_id": new_tid, "name": new_name}
@@ -122,7 +125,8 @@ def _handle_manage_tabs(bridge: WorkbenchBridge, args: dict[str, Any]) -> dict[s
             tid = new_id("tab")
             tab = TabSpec(id=tid, name=name, widgets=())
             next_ws = _validate_workspace_or_raise(
-                replace(ws, tabs=(*ws.tabs, tab), active_tab_id=tid)
+                replace(ws, tabs=(*ws.tabs, tab), active_tab_id=tid),
+                registry=_widget_registry(bridge),
             )
             bridge.commit_workspace(next_ws, notice=f"Created tab · {name}")
             return {"action": "create", "tab_id": tid, "name": name}
@@ -184,13 +188,16 @@ def _hydrate_note_options(w_type: str, opts: dict[str, Any]) -> dict[str, Any]:
 
 
 def _apply_widget_add(
-    tab_id: str, cur_widgets: list[WidgetSpec], item: dict[str, Any]
+    tab_id: str,
+    cur_widgets: list[WidgetSpec],
+    item: dict[str, Any],
+    *,
+    widget_registry: WidgetRegistry,
 ) -> tuple[list[WidgetSpec], dict[str, Any]]:
     if len(cur_widgets) >= MAX_WIDGETS_PER_TAB:
         raise ValidationError(f"Maximum of {MAX_WIDGETS_PER_TAB} widgets per tab reached.")
-    w_reg = default_widget_registry()
     w_type = str(item.get("type", "instrument")).strip()
-    type_spec = w_reg.get(w_type)
+    type_spec = widget_registry.get(w_type)
     if type_spec is None:
         raise ValidationError(f"Unknown widget type: {w_type!r}")
     dw = _require_strict_int(item.get("w", type_spec.default_w), "widget w")
@@ -279,6 +286,7 @@ def _apply_widget_batch(
 ) -> dict[str, Any]:
     if not isinstance(ops, list) or not ops:
         raise ValidationError("operations must be a non-empty list for action='batch'.")
+    w_reg = _widget_registry(bridge)
     cur_widgets = list(tab.widgets)
     results: list[dict[str, Any]] = []
     for idx, op_item in enumerate(ops):
@@ -286,7 +294,9 @@ def _apply_widget_batch(
             raise ValidationError(f"operations[{idx}] must be an object.")
         sub = str(op_item.get("action", "")).strip()
         if sub == "add":
-            cur_widgets, res = _apply_widget_add(tab.id, cur_widgets, op_item)
+            cur_widgets, res = _apply_widget_add(
+                tab.id, cur_widgets, op_item, widget_registry=w_reg
+            )
             results.append(res)
         elif sub == "update":
             cur_widgets, res = _apply_widget_update(tab.id, cur_widgets, op_item)
@@ -303,7 +313,8 @@ def _apply_widget_batch(
     next_ws = _validate_workspace_or_raise(
         _workspace_with_tab(
             ws, tab.id, TabSpec(id=tab.id, name=tab.name, widgets=tuple(cur_widgets))
-        )
+        ),
+        registry=w_reg,
     )
     bridge.commit_workspace(next_ws, notice=f"Updated {len(results)} widgets · {tab.name}")
     return {"action": "batch", "tab_id": tab.id, "count": len(results), "results": results}
@@ -372,7 +383,8 @@ def _mutate_existing_widget(
         next_ws = _validate_workspace_or_raise(
             _workspace_with_tab(
                 ws, tab.id, TabSpec(id=tab.id, name=tab.name, widgets=(*tab.widgets, cloned))
-            )
+            ),
+            registry=_widget_registry(bridge),
         )
         bridge.commit_workspace(next_ws)
         return {"action": "duplicate", "tab_id": tab.id, "widget_id": cloned.id}
@@ -381,7 +393,8 @@ def _mutate_existing_widget(
     next_ws = _validate_workspace_or_raise(
         _workspace_with_tab(
             ws, tab.id, TabSpec(id=tab.id, name=tab.name, widgets=tuple(cur_widgets))
-        )
+        ),
+        registry=_widget_registry(bridge),
     )
     bridge.commit_workspace(next_ws)
     return res
@@ -413,12 +426,14 @@ def _handle_manage_widgets(bridge: WorkbenchBridge, args: dict[str, Any]) -> dic
         if action == "batch":
             return _apply_widget_batch(bridge, ws, tab, args.get("operations"))
         if action == "add":
+            w_reg = _widget_registry(bridge)
             cur_widgets = list(tab.widgets)
-            cur_widgets, res = _apply_widget_add(tab.id, cur_widgets, args)
+            cur_widgets, res = _apply_widget_add(tab.id, cur_widgets, args, widget_registry=w_reg)
             next_ws = _validate_workspace_or_raise(
                 _workspace_with_tab(
                     ws, tab.id, TabSpec(id=tab.id, name=tab.name, widgets=tuple(cur_widgets))
-                )
+                ),
+                registry=w_reg,
             )
             bridge.commit_workspace(next_ws, notice=f"Added widget · {res['title']}")
             return res
@@ -447,7 +462,7 @@ def _save_preset(
         description=desc,
     )
     try:
-        entry = SessionPreset.from_dict(entry.to_dict())
+        entry = SessionPreset.from_dict(entry.to_dict(), registry=_widget_registry(bridge))
     except ValueError as exc:
         raise ValidationError(str(exc)) from exc
     if existing_idx >= 0:
@@ -576,18 +591,12 @@ def register_write_workspace_tools(registry: ToolRegistry, bridge: WorkbenchBrid
                     "widget_id": {"type": "string"},
                     "type": {
                         "type": "string",
-                        "enum": [
-                            "instrument",
-                            "scale",
-                            "plot",
-                            "table",
-                            "bars",
-                            "timers",
-                            "note",
-                            "rom3d",
-                            "rom2d",
-                            "romparams",
-                        ],
+                        "description": (
+                            "Widget type ID registered in the active widget registry "
+                            "(built-in types include instrument, scale, plot, table, bars, "
+                            "timers, road_dyno, note; plugins may register additional types "
+                            "such as rom3d, rom2d, romparams)."
+                        ),
                     },
                     "title": {"type": "string"},
                     "ids": {"type": "array", "items": {"type": "string"}},

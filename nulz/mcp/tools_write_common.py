@@ -9,6 +9,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from nulz.extensions import WidgetRegistry, default_widget_registry
 from nulz.mcp.errors import McpToolError, ValidationError
 from nulz.workspace import TabSpec, Workspace
 
@@ -112,8 +113,21 @@ def _workspace_with_tab(ws: Workspace, tab_id: str, new_tab: TabSpec) -> Workspa
     return replace(ws, tabs=tuple(new_tab if t.id == tab_id else t for t in ws.tabs))
 
 
-def _validate_workspace_or_raise(ws: Workspace) -> Workspace:
+def _widget_registry(bridge: WorkbenchBridge) -> WidgetRegistry:
+    ctrl = bridge.controller()
+    host = getattr(ctrl, "plugin_host", None)
+    widgets = getattr(host, "widgets", None)
+    if isinstance(widgets, WidgetRegistry):
+        return widgets
+    return default_widget_registry()
+
+
+def _validate_workspace_or_raise(
+    ws: Workspace,
+    *,
+    registry: WidgetRegistry | None = None,
+) -> Workspace:
     try:
-        return Workspace.from_dict(ws.to_dict())
+        return Workspace.from_dict(ws.to_dict(), registry=registry)
     except ValueError as exc:
         raise ValidationError(str(exc)) from exc
