@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, cast, runtime_checkable
 
-from nulz.rom.live_tuning import LiveSyncState, LiveTuningManagerProtocol
+from nulz.rom.live_tuning import LiveSyncState, LiveTuningManagerProtocol, LiveTuningStatus
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -74,6 +75,50 @@ def attach_rom_table_to_chat(
     att = build_rom_attachment(win, table_id, cells=cells)
     if att is not None:
         agent_plugin.attach_to_chat(att)
+
+
+@dataclass(frozen=True)
+class LiveTuningUiState:
+    """Unified UI gating snapshot for Live Tuning menus, topbar pill, and popover."""
+
+    session: RomSession | None
+    mgr: LiveTuningManagerProtocol | None
+    status: LiveTuningStatus
+    available: bool
+    active: bool
+
+
+def safe_live_status(mgr: LiveTuningManagerProtocol | None) -> LiveTuningStatus:
+    """Read ``LiveTuningStatus`` from ``mgr`` whether exposed as a property or method."""
+    if mgr is None:
+        return LiveTuningStatus()
+    raw: object = getattr(mgr, "status", None)
+    if callable(raw):
+        res = raw()
+        return res if isinstance(res, LiveTuningStatus) else LiveTuningStatus()
+    if isinstance(raw, LiveTuningStatus):
+        return raw
+    return LiveTuningStatus()
+
+
+def is_live_tuning_status_active(status: LiveTuningStatus) -> bool:
+    """Return True when live tuning is armed or has active/diverged ECU RAM state."""
+    return bool(
+        status.armed
+        or status.locked_keep_ram
+        or status.ram_diverged
+        or status.active_allocation_count > 0
+    )
+
+
+def is_live_tuning_active(
+    mgr: LiveTuningManagerProtocol | None,
+    session: RomSession | None,
+) -> bool:
+    """Return True when ``mgr`` matches ``session`` and has active live-tuning or RAM state."""
+    if mgr is None or session is None or mgr.session is not session:
+        return False
+    return bool(getattr(mgr, "armed", False)) or is_live_tuning_status_active(safe_live_status(mgr))
 
 
 def safe_table_live_state(

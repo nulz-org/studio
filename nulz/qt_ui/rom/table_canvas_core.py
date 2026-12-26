@@ -148,6 +148,7 @@ class _RomTableCanvasBase(QWidget):
         self._get_session = get_session
         self._get_tracker = get_tracker
         self._cell_live_state_fn: Callable[[int], LiveSyncState] | None = cell_live_state_fn
+        self._live_tuning_active: bool = True
         self._get_dialogs: Callable[[], DialogService] | None = get_dialogs
         self._table_id = table_id
         self._theme: ThemeTokens = DARK_THEME
@@ -313,9 +314,15 @@ class _RomTableCanvasBase(QWidget):
         self._cell_live_state_fn = fn
         self.update()
 
+    def set_live_tuning_active(self, *, active: bool) -> None:
+        flag = bool(active)
+        if flag != self._live_tuning_active:
+            self._live_tuning_active = flag
+            self.update()
+
     def _cell_live_state(self, tbl: TableDef, row: int, col: int) -> LiveSyncState:
         fn = self._cell_live_state_fn
-        if fn is None:
+        if not self._live_tuning_active or fn is None:
             return LiveSyncState.IDLE
         width = max(1, tbl.element_width)
         rel = tbl.storage_index(row, col) * width

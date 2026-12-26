@@ -45,6 +45,7 @@ from nulz.qt_ui.rom.tree_widgets import (
 from nulz.qt_ui.rom.ui_helpers import (
     attach_rom_table_to_chat,
     has_agent_plugin,
+    is_live_tuning_active,
     safe_table_live_state,
 )
 from nulz.qt_ui.theme import DARK_THEME, MONO_CSS, ThemeTokens, scaled_px
@@ -365,6 +366,11 @@ class RomCalibrationTreeDock(QFrame):
         self._get_live_tuning = getter
         self.refresh_live_state()
 
+    def _is_live_active(self) -> bool:
+        if self._get_live_tuning is None or self._session is None:
+            return False
+        return is_live_tuning_active(self._get_live_tuning(), self._session)
+
     def _is_live_armed(self) -> bool:
         if self._get_live_tuning is None or self._session is None:
             return False
@@ -518,8 +524,8 @@ class RomCalibrationTreeDock(QFrame):
                 cat_item.setText(0, label)
                 cat_item.setToolTip(0, label)
 
-        rom_has_lt = self._session.definition.live_tuning is not None
-        live_armed = self._is_live_armed() if rom_has_lt else False
+        live_active = self._is_live_active()
+        live_armed = self._is_live_armed() if live_active else False
         badge_changed = False
         for tbl_id, child in self._table_items.items():
             try:
@@ -528,26 +534,24 @@ class RomCalibrationTreeDock(QFrame):
                 continue
             mod_n = mod_counts.get(tbl_id, 0)
             cmp_n = cmp_counts.get(tbl_id, 0)
-            lt_state = self._table_live_state(tbl) if rom_has_lt else LiveSyncState.IDLE
+            lt_state = self._table_live_state(tbl) if live_active else LiveSyncState.IDLE
             want_txt = _tree_item_label(
                 tbl,
                 mod_n,
                 cmp_n=cmp_n,
-                rom_has_live_tuning=rom_has_lt,
+                live_active=live_active,
                 live_state=lt_state,
                 live_armed=live_armed,
             )
             want_tip = _tree_item_tooltip(
                 tbl,
-                rom_has_live_tuning=rom_has_lt,
+                live_active=live_active,
                 live_state=lt_state,
                 mod_n=mod_n,
                 cmp_n=cmp_n,
                 live_armed=live_armed,
             )
-            want_badge = _tree_live_badge_kind(
-                tbl, rom_has_live_tuning=rom_has_lt, live_state=lt_state
-            )
+            want_badge = _tree_live_badge_kind(tbl, live_active=live_active, live_state=lt_state)
             if child.data(0, LIVE_BADGE_ROLE) != want_badge:
                 child.setData(0, LIVE_BADGE_ROLE, want_badge)
                 badge_changed = True
@@ -597,14 +601,14 @@ class RomCalibrationTreeDock(QFrame):
                 cat_item.setExpanded(True)
 
         for tbl, mod_n, cmp_n in node.tables:
-            lt_state = self._table_live_state(tbl) if ctx.rom_has_lt else LiveSyncState.IDLE
+            lt_state = self._table_live_state(tbl) if ctx.live_active else LiveSyncState.IDLE
             child = QTreeWidgetItem(
                 [
                     _tree_item_label(
                         tbl,
                         mod_n,
                         cmp_n=cmp_n,
-                        rom_has_live_tuning=ctx.rom_has_lt,
+                        live_active=ctx.live_active,
                         live_state=lt_state,
                         live_armed=ctx.live_armed,
                     )
@@ -614,14 +618,14 @@ class RomCalibrationTreeDock(QFrame):
             child.setData(
                 0,
                 LIVE_BADGE_ROLE,
-                _tree_live_badge_kind(tbl, rom_has_live_tuning=ctx.rom_has_lt, live_state=lt_state),
+                _tree_live_badge_kind(tbl, live_active=ctx.live_active, live_state=lt_state),
             )
             _apply_tree_item_visuals(child, tbl, mod_n, cmp_n, ctx.palette)
             child.setToolTip(
                 0,
                 _tree_item_tooltip(
                     tbl,
-                    rom_has_live_tuning=ctx.rom_has_lt,
+                    live_active=ctx.live_active,
                     live_state=lt_state,
                     mod_n=mod_n,
                     cmp_n=cmp_n,
@@ -665,7 +669,7 @@ class RomCalibrationTreeDock(QFrame):
             cmp_only=cmp_only,
             max_lvl=self.max_user_level(),
         )
-        rom_has_lt = self._session.definition.live_tuning is not None
+        live_active = self._is_live_active()
         ctx = _TreeBuildContext(
             palette=_build_icon_palette(self._theme),
             query=query,
@@ -673,8 +677,8 @@ class RomCalibrationTreeDock(QFrame):
             cmp_only=cmp_only,
             preserve_state=preserve_state,
             prev_expanded=prev_expanded,
-            rom_has_lt=rom_has_lt,
-            live_armed=self._is_live_armed() if rom_has_lt else False,
+            live_active=live_active,
+            live_armed=self._is_live_armed() if live_active else False,
         )
         self._populate_category_node(None, root_node, 0, "", ctx)
         self._has_user_tree_state = True

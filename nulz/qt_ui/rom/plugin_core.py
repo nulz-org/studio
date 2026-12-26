@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QSize, Qt
-from PySide6.QtWidgets import QPushButton, QToolButton, QWidget
+from PySide6.QtWidgets import QMenu, QPushButton, QToolButton, QWidget
 
 from nulz.qt_ui.rom.compare_ui import session_allows_compare_view, stock_diff_badge_count
 from nulz.qt_ui.rom.plugin_live_popover import (
@@ -24,6 +24,7 @@ from nulz.qt_ui.rom.tree_dock import (
     ROM_TABLE_MIME_TYPE,
     RomCalibrationTreeDock,
 )
+from nulz.qt_ui.rom.ui_helpers import LiveTuningUiState, is_live_tuning_status_active
 from nulz.qt_ui.rom.widgets import (
     Rom2DWidgetCard,
     Rom3DWidgetCard,
@@ -58,6 +59,19 @@ if TYPE_CHECKING:
     )
     from nulz.rom.ops import TableViewMode
     from nulz.workspace import TabSpec, WidgetSpec, Workspace
+
+
+def _set_menu_separator_visible(action: QAction, *, visible: bool) -> None:
+    parent = action.parent()
+    if not isinstance(parent, QMenu):
+        return
+    menu_actions = parent.actions()
+    try:
+        idx = menu_actions.index(action)
+    except ValueError:
+        return
+    if idx > 0 and menu_actions[idx - 1].isSeparator():
+        menu_actions[idx - 1].setVisible(visible)
 
 
 def _win_sync_menu_states(window: DashboardMainWindow, *, force: bool = False) -> None:
@@ -261,40 +275,62 @@ class _RomPluginCore:
             return f"{mod_bytes} modified byte(s)"
         return "unsaved byte edits"
 
-    def _sync_live_menu_states(self, actions: dict[str, QAction], *, has_rom: bool) -> None:
-        lt_mgr = (
+    def live_tuning_ui_state(self) -> LiveTuningUiState:
+        session = self.session
+        mgr = (
             self._live_tuning
-            if (self._live_tuning is not None and self._live_tuning.session is self.session)
+            if (
+                session is not None
+                and self._live_tuning is not None
+                and self._live_tuning.session is session
+            )
             else None
         )
-        lt_status = self.live_status_for(lt_mgr)
-        lt_avail = lt_mgr is not None or self.has_live_tuning_provider(self.session)
+        status = self.live_status_for(mgr)
+        available = session is not None and (
+            mgr is not None or self.has_live_tuning_provider(session)
+        )
+        active = mgr is not None and (
+            bool(getattr(mgr, "armed", False)) or is_live_tuning_status_active(status)
+        )
+        return LiveTuningUiState(
+            session=session,
+            mgr=mgr,
+            status=status,
+            available=available,
+            active=active,
+        )
+
+    def _sync_live_menu_states(self, actions: dict[str, QAction], *, has_rom: bool) -> None:
+        ui = self.live_tuning_ui_state()
+        lt_status = ui.status
+        lt_avail = ui.available
+        lt_active = ui.active
         if "rom.live.toggle_arm" in actions:
-            actions["rom.live.toggle_arm"].setEnabled(lt_avail)
-            actions["rom.live.toggle_arm"].setChecked(lt_status.armed)
-            actions["rom.live.toggle_arm"].setText(
-                "Disable Live Edit..." if lt_status.armed else "Enable Live Edit"
-            )
+            toggle_act = actions["rom.live.toggle_arm"]
+            _set_menu_separator_visible(toggle_act, visible=lt_avail)
+            toggle_act.setVisible(lt_avail)
+            toggle_act.setEnabled(lt_avail)
+            toggle_act.setChecked(lt_status.armed)
+            toggle_act.setText("Disable Live Edit..." if lt_status.armed else "Enable Live Edit")
         if "rom.live.revert_all" in actions:
-            actions["rom.live.revert_all"].setEnabled(
-                lt_mgr is not None
-                and (
-                    lt_status.armed
-                    or lt_status.locked_keep_ram
-                    or lt_status.ram_diverged
-                    or lt_status.active_allocation_count > 0
-                    or lt_status.connected
-                )
-            )
+            act = actions["rom.live.revert_all"]
+            act.setVisible(lt_active)
+            act.setEnabled(lt_active)
         if "rom.live.verify" in actions:
-            actions["rom.live.verify"].setEnabled(
-                lt_mgr is not None
-                and (lt_status.connected or lt_status.armed or lt_status.locked_keep_ram)
+            act = actions["rom.live.verify"]
+            act.setVisible(lt_active)
+            act.setEnabled(
+                lt_active and (lt_status.connected or lt_status.armed or lt_status.locked_keep_ram)
             )
         if "rom.live.reconnect" in actions:
-            actions["rom.live.reconnect"].setEnabled(lt_avail)
+            act = actions["rom.live.reconnect"]
+            act.setVisible(lt_avail)
+            act.setEnabled(lt_avail)
         if "rom.live.commit_flash" in actions:
-            actions["rom.live.commit_flash"].setEnabled(has_rom)
+            act = actions["rom.live.commit_flash"]
+            act.setVisible(lt_active)
+            act.setEnabled(lt_active and has_rom)
 
     def _sync_rom_menu_states(self, actions: dict[str, QAction]) -> None:
         session = self.session

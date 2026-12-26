@@ -41,7 +41,7 @@ from nulz.qt_ui.rom.card_params_compare import (
     resolve_switch_display_state,
 )
 from nulz.qt_ui.rom.table_canvas import live_badge_presentation
-from nulz.qt_ui.rom.ui_helpers import safe_table_live_state
+from nulz.qt_ui.rom.ui_helpers import is_live_tuning_active, safe_table_live_state
 from nulz.qt_ui.theme import MONO_CSS, format_axis_value, scaled_px
 from nulz.rom.defs import ScalingDef, TableDef
 
@@ -49,7 +49,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from nulz.rom.engine import RomSession
-    from nulz.rom.live_tuning import LiveSyncState, LiveTuningManagerProtocol
+    from nulz.rom.live_tuning import LiveTuningManagerProtocol
     from nulz.rom.ops import TableViewMode
     from nulz.rom.ops_compare import ParamCompareInfo
     from nulz.workspace import WidgetSpec
@@ -74,6 +74,14 @@ class _ParamRowRef(TypedDict, total=False):
     edit: QLineEdit
     unit_lbl: QLabel
     scaling: ScalingDef
+
+
+@dataclass(frozen=True)
+class _ParamLiveContext:
+    session: RomSession
+    mgr: LiveTuningManagerProtocol | None
+    active: bool
+    armed: bool
 
 
 @dataclass(frozen=True)
@@ -381,23 +389,34 @@ class _RomParamsCardBase(WidgetCardBase):
             "font-size: 10px; font-weight: 700;"
         )
 
-    def _table_live_state(self, session: RomSession, tbl: TableDef) -> LiveSyncState:
+    def _live_badge_context(self, session: RomSession) -> _ParamLiveContext:
         mgr = self._get_live_tuning() if self._get_live_tuning is not None else None
-        return safe_table_live_state(mgr, session, tbl)
+        if mgr is None or mgr.session is not session:
+            return _ParamLiveContext(session=session, mgr=None, active=False, armed=False)
+        armed = bool(getattr(mgr, "armed", False))
+        active = armed or is_live_tuning_active(mgr, session)
+        return _ParamLiveContext(session=session, mgr=mgr, active=active, armed=armed)
 
-    def _apply_live_badge(self, badge: QLabel, tbl: TableDef, session: RomSession) -> None:
-        if session.definition.live_tuning is None:
+    def _apply_live_badge(
+        self,
+        badge: QLabel,
+        tbl: TableDef,
+        live_ctx: _ParamLiveContext,
+        *,
+        is_modified: bool | None = None,
+    ) -> None:
+        if not live_ctx.active:
             badge.hide()
             return
-        lt_state = self._table_live_state(session, tbl)
-        mgr = self._get_live_tuning() if self._get_live_tuning is not None else None
-        lt_armed = bool(mgr is not None and mgr.session is session and mgr.armed)
+        lt_state = safe_table_live_state(live_ctx.mgr, live_ctx.session, tbl)
         lbl, accent, tip = live_badge_presentation(
             tbl,
             lt_state,
             self._theme,
-            is_modified=session.is_table_modified(tbl.id),
-            live_armed=lt_armed,
+            is_modified=(
+                live_ctx.session.is_table_modified(tbl.id) if is_modified is None else is_modified
+            ),
+            live_armed=live_ctx.armed,
         )
         badge.setText(lbl)
         badge.setToolTip(tip)
@@ -411,8 +430,8 @@ class _RomParamsCardBase(WidgetCardBase):
     def _build_row_name_header(
         self,
         row_widget: QFrame,
-        session: RomSession,
         tbl: TableDef,
+        live_ctx: _ParamLiveContext,
         *,
         is_modified: bool,
         is_cmp_diff: bool = False,
@@ -460,7 +479,7 @@ class _RomParamsCardBase(WidgetCardBase):
         live_badge = QLabel("", name_wrap)
         live_badge.setObjectName("ParamLiveBadge")
         live_badge.setFixedHeight(16)
-        self._apply_live_badge(live_badge, tbl, session)
+        self._apply_live_badge(live_badge, tbl, live_ctx, is_modified=is_modified)
         nrow.addWidget(live_badge, 0, Qt.AlignmentFlag.AlignVCenter)
 
         cmp_badge = QLabel("", name_wrap)
@@ -665,7 +684,10 @@ class _RomParamsCardBase(WidgetCardBase):
         ctx.row_ref["scaling"] = scaling
         return edit
 
-    def _add_param_row(self, session: RomSession, tbl: TableDef, *, is_modified: bool) -> None:
+    def _add_param_row(
+        self, tbl: TableDef, live_ctx: _ParamLiveContext, *, is_modified: bool
+    ) -> None:
+        session = live_ctx.session
         row_widget = QFrame(self._container)
         row_widget.setObjectName("ParamRow")
         row_widget.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
@@ -681,7 +703,7 @@ class _RomParamsCardBase(WidgetCardBase):
         cmp_info = resolve_param_compare_info(session, tbl.id, self._view_mode)
         is_cmp_diff = bool(session.has_compare and cmp_info is not None and cmp_info.differs)
         name_wrap, row_ref = self._build_row_name_header(
-            row_widget, session, tbl, is_modified=is_modified, is_cmp_diff=is_cmp_diff
+            row_widget, tbl, live_ctx, is_modified=is_modified, is_cmp_diff=is_cmp_diff
         )
         ctx = _RowBuildCtx(
             row_widget=row_widget,

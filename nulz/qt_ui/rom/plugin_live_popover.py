@@ -28,6 +28,7 @@ if TYPE_CHECKING:
 
     from PySide6.QtGui import QHideEvent
 
+    from nulz.qt_ui.rom.ui_helpers import LiveTuningUiState
     from nulz.qt_ui.shell import DashboardMainWindow
     from nulz.rom.engine import RomSession
     from nulz.rom.live_tuning import (
@@ -48,15 +49,7 @@ class _LiveTuningSignalBridge(QObject):
 class _LivePopoverHost(Protocol):
     window: DashboardMainWindow
 
-    @property
-    def session(self) -> RomSession | None: ...
-
-    @property
-    def live_tuning(self) -> LiveTuningManagerProtocol | None: ...
-
-    def live_status_for(self, mgr: LiveTuningManagerProtocol | None) -> LiveTuningStatus: ...
-
-    def has_live_tuning_provider(self, session: RomSession | None) -> bool: ...
+    def live_tuning_ui_state(self) -> LiveTuningUiState: ...
 
     def close_live_popover(self) -> None: ...
 
@@ -218,9 +211,10 @@ class _LiveTuningPopover(QFrame):
             hdr_row.addWidget(rom_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
         self._root.addLayout(hdr_row)
 
-    def _add_resource_section(self, st: LiveTuningStatus) -> None:
-        if not (st.armed or st.locked_keep_ram or st.active_allocation_count > 0):
+    def _add_resource_section(self, ui_state: LiveTuningUiState) -> None:
+        if not ui_state.active:
             return
+        st = ui_state.status
         t = self._plugin.window.theme
         self.pool_summary_label = QLabel(_format_resource_summary(st), self)
         self.pool_summary_label.setStyleSheet(
@@ -360,30 +354,17 @@ class _LiveTuningPopover(QFrame):
         self._root.addWidget(btn)
         return btn
 
-    def _add_actions_section(
-        self,
-        st: LiveTuningStatus,
-        session: RomSession | None,
-        mgr: LiveTuningManagerProtocol | None,
-        *,
-        lt_avail: bool,
-    ) -> None:
+    def _add_actions_section(self, ui_state: LiveTuningUiState) -> None:
         plugin = self._plugin
+        st = ui_state.status
+        session = ui_state.session
+        mgr = ui_state.mgr
         t = plugin.window.theme
         sep2 = QFrame(self)
         sep2.setFrameShape(QFrame.Shape.HLine)
         sep2.setStyleSheet(f"color: {t.thin};")
         self._root.addWidget(sep2)
 
-        has_edits = bool(
-            session is not None
-            and (
-                session.total_modified_cells() > 0
-                or session.modified_byte_count() > 0
-                or st.active_allocation_count > 0
-                or st.locked_keep_ram
-            )
-        )
         if st.armed:
             self._add_action_button(
                 "disable",
@@ -411,29 +392,29 @@ class _LiveTuningPopover(QFrame):
             "enable",
             "Enable Live Edit",
             lambda: plugin.arm_live_tuning(interactive=True),
-            enabled=lt_avail,
+            enabled=ui_state.available,
         )
         self._add_action_button(
             "reconnect",
             "Reconnect Sync",
             lambda: plugin.live_reconnect_sync(interactive=True),
-            enabled=lt_avail,
+            enabled=ui_state.available,
         )
-        if st.locked_keep_ram or st.ram_diverged or st.active_allocation_count > 0:
+        if ui_state.active:
             self._add_action_button(
                 "revert",
                 "Revert RAM to Flash",
                 lambda: plugin.live_revert_all(interactive=True),
                 enabled=mgr is not None,
             )
-        if has_edits:
-            self._add_action_button(
-                "commit",
-                "Commit Changes to Flash...",
-                plugin.commit_live_to_rom_flash,
-                enabled=session is not None,
-                close_on_click=True,
-            )
+            if session is not None:
+                self._add_action_button(
+                    "commit",
+                    "Commit Changes to Flash...",
+                    plugin.commit_live_to_rom_flash,
+                    enabled=True,
+                    close_on_click=True,
+                )
 
     def rebuild(self) -> None:
         self._rebuild_gen += 1
@@ -444,26 +425,18 @@ class _LiveTuningPopover(QFrame):
         self.pool_summary_label = None
 
         plugin = self._plugin
-        session = plugin.session
         t = plugin.window.theme
-        mgr = (
-            plugin.live_tuning
-            if (plugin.live_tuning is not None and plugin.live_tuning.session is session)
-            else None
-        )
-        st = plugin.live_status_for(mgr)
-        lt_avail = session is not None and (
-            mgr is not None or plugin.has_live_tuning_provider(session)
-        )
+        ui_state = plugin.live_tuning_ui_state()
+        st = ui_state.status
 
         self.setStyleSheet(
             f"QFrame#LiveTuningPopover {{ background-color: {t.surface}; "
             f"border: 1px solid {t.line}; border-radius: 6px; }}"
         )
 
-        self._add_header_section(st, session)
-        self._add_resource_section(st)
-        self._add_allocations_section(st, mgr)
+        self._add_header_section(st, ui_state.session)
+        self._add_resource_section(ui_state)
+        self._add_allocations_section(st, ui_state.mgr)
 
         if st.last_error and not _is_flash_only_notice(st.last_error):
             err_col = "#ef4444" if t.is_dark else "#dc2626"
@@ -475,7 +448,7 @@ class _LiveTuningPopover(QFrame):
             )
             self._root.addWidget(err_lbl)
 
-        self._add_actions_section(st, session, mgr, lt_avail=lt_avail)
+        self._add_actions_section(ui_state)
 
         self.adjustSize()
         if self.isVisible():

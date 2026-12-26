@@ -22,13 +22,12 @@ from PySide6.QtWidgets import (
 
 from nulz.qt_ui.rom._rom_ids import tag_rom3d_card
 from nulz.qt_ui.rom.card_3d_surface_paint import _Rom3DSurfaceCanvas
-from nulz.qt_ui.rom.card_common import _LiveBadgeState, _RomTableCardBase
+from nulz.qt_ui.rom.card_common import _RomTableCardBase
 from nulz.qt_ui.rom.compare_ui import populate_compare_view_menu
 from nulz.qt_ui.rom.heatmap import set_tb_active
 from nulz.qt_ui.rom.help_popover import show_help_popover
 from nulz.qt_ui.rom.table_canvas import _RomTableCanvas
 from nulz.qt_ui.theme import MONO_CSS, ThemeTokens, current_ui_scale, scaled_px
-from nulz.rom.live_tuning import LiveSyncState, LiveTuningManagerProtocol
 from nulz.rom.tracker import RomLiveTracker, convert_axis_live_value, interpolate_map_output
 
 if TYPE_CHECKING:
@@ -36,9 +35,11 @@ if TYPE_CHECKING:
 
     from nulz.channels import ChannelCatalog
     from nulz.qt_ui.grid import WidgetRenderContext
+    from nulz.qt_ui.rom.card_common import _LiveBadgeState
     from nulz.qt_ui.services import DialogService
     from nulz.rom.defs import TableDef
     from nulz.rom.engine import RomSession
+    from nulz.rom.live_tuning import LiveTuningManagerProtocol
     from nulz.rom.ops import TableViewMode
     from nulz.workspace import WidgetSpec
 
@@ -508,6 +509,7 @@ class Rom3DWidgetCard(_RomTableCardBase):
 
     def _clear_stale_meta(self) -> None:
         self._last_meta_sig = None
+        self._set_live_active(active=False)
         self.unit_label.setText("")
         self.unit_label.hide()
         self._sync_compare_controls(None, None)
@@ -677,11 +679,8 @@ class Rom3DWidgetCard(_RomTableCardBase):
         tracker = self._get_tracker()
         vm = self.table_canvas.view_mode
         mod_n = len(session.modified_cells(tbl.id))
-        rom_has_lt = session.definition.live_tuning is not None
-        lt_state = self._table_live_state(tbl) if rom_has_lt else LiveSyncState.IDLE
-        lt_mgr = self._active_live_manager()
-        lt_armed = bool(rom_has_lt and lt_mgr is not None and lt_mgr.armed)
         cmp_sess = session.compare_session
+        badge = self._compute_live_badge_state(session, tbl, mod_n)
         sig: tuple[object, ...] = (
             id(session),
             session.revision,
@@ -692,16 +691,10 @@ class Rom3DWidgetCard(_RomTableCardBase):
             vm,
             session.has_compare,
             session.compare_label,
-            mod_n,
-            rom_has_lt,
-            lt_state,
-            lt_armed,
+            badge,
         )
         if sig != self._last_meta_sig:
             self._last_meta_sig = sig
-            badge = _LiveBadgeState(
-                rom_has_lt=rom_has_lt, lt_state=lt_state, mod_n=mod_n, lt_armed=lt_armed
-            )
             self._refresh_static_meta(session, tracker, tbl, badge)
 
         live_txt = self._compute_live_readout_text(session, tracker, tbl)

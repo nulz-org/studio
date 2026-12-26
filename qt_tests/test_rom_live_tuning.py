@@ -5,6 +5,7 @@ from __future__ import annotations
 from unittest import mock
 
 import pytest
+from PySide6.QtWidgets import QMenu
 
 from nulz import cli
 from nulz.channels import ChannelSpec
@@ -50,17 +51,28 @@ def test_live_tuning_provider_lookup_sync_badges_and_flash_only_rejection(qt_app
         live_3d = session.table("tbl-live-3d")
         live_scalar = session.table("tbl-live-scalar")
 
-        # Initial off state: topbar button shows "Live" and compact tree live icon.
+        # Initial off state: topbar button shows "Live" as quick entry point,
+        # while tree/card badges and active-only ROM menu items stay hidden.
         assert not plugin.live_status_pill.isHidden()
         assert window._topbar_widget_actions[plugin.live_status_pill].isVisible()
         assert plugin.live_status_pill.text() == "Live"
         assert not plugin.live_status_pill.icon().isNull()
         assert "[LIVE]" not in plugin.tree_dock._table_items[live_2d.id].text(0)
         assert "[FLASH]" not in plugin.tree_dock._table_items[flash_2d.id].text(0)
-        assert plugin.tree_dock._table_items[live_2d.id].data(0, LIVE_BADGE_ROLE) == "live"
+        assert plugin.tree_dock._table_items[live_2d.id].data(0, LIVE_BADGE_ROLE) == ""
         assert plugin.tree_dock._table_items[flash_2d.id].data(0, LIVE_BADGE_ROLE) == ""
-        assert "Live Tuning: LIVE" in plugin.tree_dock._table_items[live_2d.id].toolTip(0)
-        assert "FLASH-ONLY" in plugin.tree_dock._table_items[flash_2d.id].toolTip(0)
+        assert "Live Tuning:" not in plugin.tree_dock._table_items[live_2d.id].toolTip(0)
+        assert "FLASH-ONLY" not in plugin.tree_dock._table_items[flash_2d.id].toolTip(0)
+        for avail_act in ("rom.live.toggle_arm", "rom.live.reconnect"):
+            assert window._menu_actions[avail_act].isVisible()
+            assert window._menu_actions[avail_act].isEnabled()
+        for inactive_act in (
+            "rom.live.revert_all",
+            "rom.live.verify",
+            "rom.live.commit_flash",
+        ):
+            assert not window._menu_actions[inactive_act].isVisible()
+            assert not window._menu_actions[inactive_act].isEnabled()
 
         # Open 2D (live + flash-only), 3D (live), and Parameters cards.
         spec_live_2d = plugin.open_table_widget(live_2d.id)
@@ -85,21 +97,42 @@ def test_live_tuning_provider_lookup_sync_badges_and_flash_only_rejection(qt_app
         assert isinstance(card_live_3d, Rom3DWidgetCard)
         assert isinstance(card_params, RomParamsWidgetCard)
 
-        assert not card_live_2d.live_sync_badge.isHidden()
-        assert card_live_2d.live_sync_badge.text() == "LIVE"
-        assert card_flash_2d.live_sync_badge.text() == "FLASH-ONLY"
-        assert card_live_3d.live_sync_badge.text() == "LIVE"
-        assert card_params._row_refs[live_scalar.id]["live_badge"].text() == "LIVE"
-        assert card_params._row_refs["tbl-flash-scalar"]["live_badge"].text() == "FLASH-ONLY"
+        assert card_live_2d.live_sync_badge.isHidden()
+        assert card_flash_2d.live_sync_badge.isHidden()
+        assert card_live_3d.live_sync_badge.isHidden()
+        assert card_params._row_refs[live_scalar.id]["live_badge"].isHidden()
+        assert card_params._row_refs["tbl-flash-scalar"]["live_badge"].isHidden()
 
-        # Enable Live Edit and verify topbar button + ROM menu action state.
+        # Enable Live Edit and verify topbar button, ROM menu actions, tree, and card badges.
         status = plugin.arm_live_tuning()
         qt_app.processEvents()
         assert status is not None and status.armed
         assert plugin.live_status_pill.text() == "Live \u00b7 0/8"
         arm_action = window._menu_actions["rom.live.toggle_arm"]
+        assert arm_action.isVisible()
         assert arm_action.isChecked()
         assert arm_action.text() == "Disable Live Edit..."
+        for active_act in (
+            "rom.live.revert_all",
+            "rom.live.verify",
+            "rom.live.reconnect",
+            "rom.live.commit_flash",
+        ):
+            assert window._menu_actions[active_act].isVisible()
+        assert plugin.tree_dock._table_items[live_2d.id].data(0, LIVE_BADGE_ROLE) == "live"
+        assert plugin.tree_dock._table_items[flash_2d.id].data(0, LIVE_BADGE_ROLE) == ""
+        assert "Live Tuning: LIVE" in plugin.tree_dock._table_items[live_2d.id].toolTip(0)
+        assert "FLASH-ONLY" in plugin.tree_dock._table_items[flash_2d.id].toolTip(0)
+        assert not card_live_2d.live_sync_badge.isHidden()
+        assert card_live_2d.live_sync_badge.text() == "LIVE"
+        assert not card_flash_2d.live_sync_badge.isHidden()
+        assert card_flash_2d.live_sync_badge.text() == "FLASH-ONLY"
+        assert not card_live_3d.live_sync_badge.isHidden()
+        assert card_live_3d.live_sync_badge.text() == "LIVE"
+        assert not card_params._row_refs[live_scalar.id]["live_badge"].isHidden()
+        assert card_params._row_refs[live_scalar.id]["live_badge"].text() == "LIVE"
+        assert not card_params._row_refs["tbl-flash-scalar"]["live_badge"].isHidden()
+        assert card_params._row_refs["tbl-flash-scalar"]["live_badge"].text() == "FLASH-ONLY"
 
         # Edit a cell on the live 2D table -> syncs to RAM and updates cell/card/tree badges.
         sc_live = session.active_scaling(live_2d.id)
@@ -233,7 +266,9 @@ def test_live_tuning_bus_lifecycle_disconnect_ecu_reset_map_slot_and_revert(
         assert not mgr.armed
         assert mgr.status.ram_diverged
         assert plugin.live_status_pill.text() == "Live \u00b7 Diverged"
+        assert not card_live_2d.live_sync_badge.isHidden()
         assert card_live_2d.live_sync_badge.text() == "SYNCED"
+        assert window._menu_actions["rom.live.revert_all"].isVisible()
 
         # Re-enable recovers active slots.
         plugin.arm_live_tuning()
@@ -257,9 +292,11 @@ def test_live_tuning_bus_lifecycle_disconnect_ecu_reset_map_slot_and_revert(
         assert mgr.status.ram_diverged
         assert mgr.status.allocations == ()
         assert plugin.live_status_pill.text() == "Live \u00b7 Diverged"
+        assert not card_live_2d.live_sync_badge.isHidden()
         assert card_live_2d.live_sync_badge.text() == "FAILED"
+        assert window._menu_actions["rom.live.revert_all"].isVisible()
 
-        # Revert All clears divergence and restores LIVE badge (compact icon in tree).
+        # Revert All clears divergence and hides active-only badges and RAM menu items again.
         rev_status = plugin.live_revert_all()
         qt_app.processEvents()
         assert rev_status is not None
@@ -267,9 +304,20 @@ def test_live_tuning_bus_lifecycle_disconnect_ecu_reset_map_slot_and_revert(
         assert not mgr.armed
         assert not mgr.status.ram_diverged
         assert plugin.live_status_pill.text() == "Live"
-        assert card_live_2d.live_sync_badge.text() == "LIVE"
+        assert card_live_2d.live_sync_badge.isHidden()
         assert "[LIVE]" not in plugin.tree_dock._table_items[live_2d.id].text(0)
-        assert plugin.tree_dock._table_items[live_2d.id].data(0, LIVE_BADGE_ROLE) == "live"
+        assert plugin.tree_dock._table_items[live_2d.id].data(0, LIVE_BADGE_ROLE) == ""
+        assert "Live Tuning:" not in plugin.tree_dock._table_items[live_2d.id].toolTip(0)
+        for avail_act in ("rom.live.toggle_arm", "rom.live.reconnect"):
+            assert window._menu_actions[avail_act].isVisible()
+            assert window._menu_actions[avail_act].isEnabled()
+        for inactive_act in (
+            "rom.live.revert_all",
+            "rom.live.verify",
+            "rom.live.commit_flash",
+        ):
+            assert not window._menu_actions[inactive_act].isVisible()
+            assert not window._menu_actions[inactive_act].isEnabled()
     finally:
         window.shutdown()
         window.close()
@@ -308,11 +356,21 @@ def test_live_tuning_lock_ram_verify_reconnect_and_commit_to_flash_handoff(
         # Readback verification succeeds against simulated ECU RAM.
         assert plugin.live_verify_readback() is True
 
-        # Disarm with revert=False keeps changes active in RAM (no "LOCKED" jargon in UI).
+        # Disarm with revert=False keeps changes active in RAM (no "LOCKED" jargon in UI),
+        # so live badges and RAM menu actions stay visible.
         lock_status = plugin.disarm_live_tuning(revert=False)
         qt_app.processEvents()
         assert lock_status is not None and lock_status.locked_keep_ram
         assert plugin.live_status_pill.text() == "Live \u00b7 RAM active"
+        assert not card_params._row_refs[live_scalar.id]["live_badge"].isHidden()
+        assert card_params._row_refs[live_scalar.id]["live_badge"].text() == "SYNCED"
+        for active_act in (
+            "rom.live.revert_all",
+            "rom.live.verify",
+            "rom.live.reconnect",
+            "rom.live.commit_flash",
+        ):
+            assert window._menu_actions[active_act].isVisible()
 
         # Reconnect Sync discovers mapped slot.
         discovered = plugin.live_reconnect_sync()
@@ -361,6 +419,17 @@ def test_non_live_tuning_rom_hides_live_ui_and_disables_actions(qt_app, tmp_path
         raw_plugin if isinstance(raw_plugin, RomWorkbenchPlugin) else install_rom_plugin(window)
     )
     try:
+        # Before opening any ROM, all live menu actions and their leading separator stay hidden.
+        for action_id in (
+            "rom.live.toggle_arm",
+            "rom.live.revert_all",
+            "rom.live.verify",
+            "rom.live.reconnect",
+            "rom.live.commit_flash",
+        ):
+            assert not window._menu_actions[action_id].isVisible()
+            assert not window._menu_actions[action_id].isEnabled()
+
         plugin.load_definition_pack(pack_path, persist=False)
         session = plugin.open_rom(
             rom2_path,
@@ -405,8 +474,116 @@ def test_non_live_tuning_rom_hides_live_ui_and_disables_actions(qt_app, tmp_path
             "rom.live.revert_all",
             "rom.live.verify",
             "rom.live.reconnect",
+            "rom.live.commit_flash",
         ):
+            assert not window._menu_actions[action_id].isVisible()
             assert not window._menu_actions[action_id].isEnabled()
+        toggle_act = window._menu_actions["rom.live.toggle_arm"]
+        rom_menu = toggle_act.parent()
+        assert isinstance(rom_menu, QMenu)
+        rom_menu_actions = rom_menu.actions()
+        sep_idx = rom_menu_actions.index(toggle_act) - 1
+        assert sep_idx >= 0 and rom_menu_actions[sep_idx].isSeparator()
+        assert not rom_menu_actions[sep_idx].isVisible()
+    finally:
+        window.shutdown()
+        window.close()
+        qt_app.processEvents()
+
+
+def test_live_meta_rom_without_provider_hides_all_live_ui(qt_app, tmp_path) -> None:
+    """A ROM declaring live_tuning metadata without an active provider must show zero live UI."""
+    pack_path, rom1_path, _rom2_path = create_synthetic_live_roms_and_pack(tmp_path)
+    plan = cli.parse_cli(
+        [
+            "--demo",
+            "--no-auto-connect",
+            "--no-log-file",
+            "--settings",
+            str(tmp_path / "settings.json"),
+        ]
+    )
+    assert isinstance(plan, cli.LaunchDashboard)
+    window = DashboardMainWindow(plan)
+    raw_plugin = getattr(window, "rom_plugin", None)
+    plugin = (
+        raw_plugin if isinstance(raw_plugin, RomWorkbenchPlugin) else install_rom_plugin(window)
+    )
+    try:
+        plugin.load_definition_pack(pack_path, persist=False)
+        session = plugin.open_rom(
+            rom1_path,
+            persist=False,
+            reveal_dock=False,
+            interactive=False,
+        )
+        qt_app.processEvents()
+
+        assert session.definition.live_tuning is not None
+        assert plugin.live_tuning is None
+        assert plugin.live_status_pill.isHidden()
+        assert not window._topbar_widget_actions[plugin.live_status_pill].isVisible()
+
+        for action_id in (
+            "rom.live.toggle_arm",
+            "rom.live.revert_all",
+            "rom.live.verify",
+            "rom.live.reconnect",
+            "rom.live.commit_flash",
+        ):
+            assert not window._menu_actions[action_id].isVisible()
+            assert not window._menu_actions[action_id].isEnabled()
+
+        for item in plugin.tree_dock._table_items.values():
+            assert item.data(0, LIVE_BADGE_ROLE) == ""
+            assert "Live Tuning:" not in item.toolTip(0)
+
+        spec_2d = plugin.open_table_widget("tbl-live-2d")
+        spec_3d = plugin.open_table_widget("tbl-live-3d")
+        spec_params = plugin.open_params_widget(category="Limiters")
+        assert spec_2d is not None and spec_3d is not None and spec_params is not None
+        qt_app.processEvents()
+
+        cards = window.workspace_area.canvas._cards
+        card_2d = cards[spec_2d.id]
+        card_3d = cards[spec_3d.id]
+        card_params = cards[spec_params.id]
+        assert isinstance(card_2d, Rom2DWidgetCard)
+        assert isinstance(card_3d, Rom3DWidgetCard)
+        assert isinstance(card_params, RomParamsWidgetCard)
+        assert card_2d.live_sync_badge.isHidden()
+        assert card_3d.live_sync_badge.isHidden()
+        assert all(ref["live_badge"].isHidden() for ref in card_params._row_refs.values())
+
+        # Installing a provider on live reload exposes entry points, keeping badges off until armed.
+        provider = MockLiveTuningProvider()
+        window.plugin_host.live_tuning_providers.register(provider)
+        plugin.on_plugins_reloaded()
+        qt_app.processEvents()
+        assert not plugin.live_status_pill.isHidden()
+        assert window._topbar_widget_actions[plugin.live_status_pill].isVisible()
+        assert window._menu_actions["rom.live.toggle_arm"].isVisible()
+        assert window._menu_actions["rom.live.reconnect"].isVisible()
+        assert not window._menu_actions["rom.live.revert_all"].isVisible()
+        assert card_2d.live_sync_badge.isHidden()
+
+        # Arming shows badges; unloading the provider cleans everything up again.
+        plugin.arm_live_tuning()
+        qt_app.processEvents()
+        assert not card_2d.live_sync_badge.isHidden()
+        assert window._menu_actions["rom.live.revert_all"].isVisible()
+
+        window.plugin_host.live_tuning_providers.unregister(provider.provider_id)
+        plugin.on_plugins_reloaded()
+        qt_app.processEvents()
+        assert plugin.live_status_pill.isHidden()
+        assert not window._topbar_widget_actions[plugin.live_status_pill].isVisible()
+        assert not window._menu_actions["rom.live.toggle_arm"].isVisible()
+        assert not window._menu_actions["rom.live.reconnect"].isVisible()
+        assert not window._menu_actions["rom.live.revert_all"].isVisible()
+        assert card_2d.live_sync_badge.isHidden()
+        assert card_3d.live_sync_badge.isHidden()
+        assert all(ref["live_badge"].isHidden() for ref in card_params._row_refs.values())
     finally:
         window.shutdown()
         window.close()
@@ -638,6 +815,89 @@ def test_live_tuning_receives_live_telemetry_context_updates_and_reset(qt_app, t
         # Live plugin reload tears down old manager cleanly and re-binds if still available.
         plugin.on_plugins_reloaded()
         assert plugin._live_tuning is not None
+    finally:
+        window.shutdown()
+        window.close()
+        qt_app.processEvents()
+
+
+def test_live_tuning_paint_and_params_avoid_per_cell_status_lookups(qt_app, tmp_path) -> None:
+    """Painting table cells and refreshing parameter rows must not poll mgr.status per cell/row."""
+    window, plugin, session, _provider, mgr, _rom2 = make_window_with_syn_live(tmp_path)
+    try:
+        live_3d = session.table("tbl-live-3d")
+        live_scalar = session.table("tbl-live-scalar")
+        spec_3d = plugin.open_table_widget(live_3d.id)
+        spec_params = plugin.open_params_widget(category=live_scalar.category)
+        assert spec_3d is not None and spec_params is not None
+        qt_app.processEvents()
+
+        cards = window.workspace_area.canvas._cards
+        card_3d = cards[spec_3d.id]
+        card_params = cards[spec_params.id]
+        assert isinstance(card_3d, Rom3DWidgetCard)
+        assert isinstance(card_params, RomParamsWidgetCard)
+        assert len(card_params._row_refs) >= 2
+
+        status_reads = 0
+        cell_reads = 0
+        orig_status_prop = type(mgr).status
+        orig_cell_state = mgr.cell_state
+
+        def _counting_status(self_mgr: MockLiveTuningManager) -> LiveTuningStatus:
+            nonlocal status_reads
+            status_reads += 1
+            assert orig_status_prop.fget is not None
+            return orig_status_prop.fget(self_mgr)
+
+        def _counting_cell_state(addr: int) -> LiveSyncState:
+            nonlocal cell_reads
+            cell_reads += 1
+            return orig_cell_state(addr)
+
+        with (
+            mock.patch.object(type(mgr), "status", property(_counting_status)),
+            mock.patch.object(mgr, "cell_state", side_effect=_counting_cell_state),
+        ):
+            # Off state: painting table canvas triggers zero mgr.status and zero cell_state reads.
+            status_reads = 0
+            cell_reads = 0
+            assert_rendered_non_blank(render_to_image(card_3d.table_canvas))
+            assert status_reads == 0
+            assert cell_reads == 0
+
+            # Params rebuild / refresh / sync_values_in_place read mgr.status at most once each.
+            status_reads = 0
+            card_params.refresh_live_state()
+            assert status_reads == 1
+
+            status_reads = 0
+            card_params.sync_values_in_place()
+            assert status_reads == 1
+
+            status_reads = 0
+            card_params.rebuild_list()
+            assert status_reads == 1
+
+            # Arm, edit 3D table, and disarm with revert=False -> RAM active (armed=False).
+            plugin.arm_live_tuning()
+            sc_3d = session.active_scaling(live_3d.id)
+            assert session.write_table_cells(
+                live_3d.id,
+                {(0, 0): session.read_cell(live_3d.id, 0, 0) + sc_3d.fine_step()},
+                label="Live 3D edit for paint check",
+            )
+            plugin.disarm_live_tuning(revert=False)
+            qt_app.processEvents()
+            assert not mgr.armed and mgr.status.locked_keep_ram
+            assert card_3d.table_canvas._cell_live_state(live_3d, 0, 0) == LiveSyncState.SYNCED
+
+            # RAM active paint still performs zero mgr.status reads while querying cell states.
+            status_reads = 0
+            cell_reads = 0
+            assert_rendered_non_blank(render_to_image(card_3d.table_canvas))
+            assert status_reads == 0
+            assert cell_reads > 0
     finally:
         window.shutdown()
         window.close()
