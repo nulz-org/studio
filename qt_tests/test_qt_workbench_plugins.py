@@ -783,6 +783,63 @@ class QtWorkbenchPluginManagerTest(unittest.TestCase):
                 win.deleteLater()
                 self.app.processEvents()
 
+    def test_live_installed_status_pill_is_visible_on_already_shown_window(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            win = DashboardMainWindow(make_plan(root / "settings.json"))
+            try:
+                win.show()
+                self.app.processEvents()
+
+                dlg = PluginManagerDialog(
+                    win.plugin_host,
+                    plugins_dir=win._plugins_dir,
+                    plugin_dirs=win._plugin_dirs,
+                    disabled_plugins=win.controller.settings.disabled_plugins,
+                    enabled_plugins=win.controller.settings.enabled_plugins,
+                    on_disabled_changed=win._store_plugin_toggle_state,
+                    on_toggle_state_changed=win._store_plugin_toggle_state,
+                    on_reload_plugins=win._reload_plugins_live,
+                    on_apply_verified_plugin=win.apply_verified_plugin_live,
+                    catalog_entries=(),
+                    parent=win,
+                )
+                try:
+                    starter_dir = (
+                        Path(__file__).resolve().parents[1]
+                        / "nulz"
+                        / "plugins"
+                        / "starter_template"
+                    )
+                    ok, _msg = dlg.install_from_path(starter_dir)
+                    self.assertTrue(ok)
+                    self.app.processEvents()
+
+                    pill = win._mounted_plugin_pills.get("example.starter.pill")
+                    self.assertIsInstance(pill, QLabel)
+                    assert isinstance(pill, QLabel)
+                    act = win._topbar_widget_actions.get(pill)
+                    self.assertIsNotNone(act)
+                    assert act is not None
+                    self.assertTrue(act.isVisible())
+                    self.assertTrue(pill.isVisible())
+                    self.assertTrue(win.ext_bar.isVisible())
+
+                    # An explicitly hidden topbar widget must still stay hidden on live mount.
+                    hidden_lbl = QLabel("HIDDEN_PILL", win)
+                    hidden_lbl.hide()
+                    win.add_topbar_extension_widget(hidden_lbl)
+                    self.app.processEvents()
+                    hidden_act = win._topbar_widget_actions[hidden_lbl]
+                    self.assertFalse(hidden_act.isVisible())
+                    self.assertFalse(hidden_lbl.isVisible())
+                finally:
+                    dlg.deleteLater()
+            finally:
+                win.shutdown()
+                win.deleteLater()
+                self.app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()
