@@ -510,7 +510,7 @@ def _apply_op_outcome_state(dlg: FlashDialog, outcome: FlashSessionOutcome) -> N
         if outcome.ok and outcome.rom_bytes is not None:
             dlg._reference_image = outcome.rom_bytes  # noqa: SLF001
             dlg._ecu_baseline_bytes = outcome.rom_bytes  # noqa: SLF001
-        dlg._log_compare_report(outcome.compare_report)  # noqa: SLF001
+        dlg._log_compare_report(outcome.compare_report, log_summary=False)  # noqa: SLF001
     if outcome.operation in {"write", "recovery"}:
         _apply_write_outcome(dlg, outcome)
 

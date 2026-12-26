@@ -35,6 +35,7 @@ from nulz.flashing.helpers import (
     _verify_writable_image_checksums,
     compare_rom_images,
     format_advisory_supersession,
+    format_compare_summary,
     format_unknown_cross_flash_warning,
     provider_capabilities,
     resolve_advisory_supersession,
@@ -575,22 +576,15 @@ class FlashStateMachine:
             raise RuntimeError("ECU returned empty ROM image during compare")
         final_id = _resolve_final_ecu_identity(provider, prior_id, ident_box)
         ident_box[0] = final_id
+        prot_prefix = max(0, int(caps.protected_prefix_bytes or 0))
         report = compare_rom_images(
             ecu_bytes,
             img,
             block_size=eff_block_size,
             erase_blocks=use_erase_blocks,
-            ignore_prefix_bytes=max(0, int(caps.protected_prefix_bytes or 0)),
+            ignore_prefix_bytes=prot_prefix,
         )
-        summary = (
-            "ECU flash and target image are byte-identical."
-            if report.identical
-            else (
-                f"{report.differing_bytes} byte(s) differ across "
-                f"{len(report.differing_blocks)} erase block(s): "
-                + ", ".join(str(b) for b in report.differing_blocks)
-            )
-        )
+        summary = format_compare_summary(report, protected_prefix_bytes=prot_prefix)
         n = len(ecu_bytes)
         final_blk_idx, final_blk_total = _compute_block_progress(n, n, None, prog_caps)
         self._set_state(

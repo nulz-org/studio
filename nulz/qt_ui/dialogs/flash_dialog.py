@@ -486,8 +486,8 @@ class FlashDialog(FlashDialogFields, QDialog):
     def _close_connection(self, conn: object, owns_conn: bool) -> None:  # noqa: FBT001
         close_flash_connection(conn, owns_conn=owns_conn)
 
-    def _log_compare_report(self, report: FlashCompareReport) -> None:
-        log_compare_report(self, report)
+    def _log_compare_report(self, report: FlashCompareReport, *, log_summary: bool = True) -> None:
+        log_compare_report(self, report, log_summary=log_summary)
 
     def _begin_worker(self, *, operation: FlashOperation, target_fn: Callable[[], object]) -> int:
         return begin_worker_op(self, operation=operation, target_fn=target_fn)
