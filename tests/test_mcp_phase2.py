@@ -721,3 +721,272 @@ def test_dynamic_plugin_mcp_servers_and_neutral_health_payload(tmp_path):
     finally:
         server.stop()
         ctrl.close()
+
+
+def test_workspace_mcp_uses_plugin_host_widget_registry(tmp_path):
+    from nulz.extensions import WidgetTypeSpec, default_widget_registry
+    from nulz.workspace import TabSpec, WidgetSpec, Workspace
+
+    ctrl = DashboardController(settings_path=tmp_path / "settings.json")
+    for spec in (
+        WidgetTypeSpec(
+            type_id="rom3d",
+            label="ROM 3D",
+            category="calibration",
+            default_w=12,
+            default_h=6,
+            validate_options=lambda opts: {
+                "table_id": str(opts.get("table_id", "")),
+                "normalized": True,
+            },
+        ),
+        WidgetTypeSpec(
+            type_id="rom2d",
+            label="ROM 2D",
+            category="calibration",
+            default_w=10,
+            default_h=5,
+        ),
+        WidgetTypeSpec(
+            type_id="romparams",
+            label="ROM Params",
+            category="calibration",
+            default_w=8,
+            default_h=6,
+        ),
+        WidgetTypeSpec(
+            type_id="custom_plugin_gauge",
+            label="Custom Plugin Gauge",
+            category="telemetry",
+            default_w=6,
+            default_h=4,
+            validate_options=lambda opts: {
+                "unit": str(opts.get("unit", "psi")),
+                "validated": True,
+            },
+        ),
+    ):
+        ctrl.plugin_host.widgets.register(spec, replace=True)
+
+    # Confirm plugin widget types are isolated from default_widget_registry().
+    default_reg = default_widget_registry()
+    assert not default_reg.has("rom3d")
+    assert not default_reg.has("rom2d")
+    assert not default_reg.has("romparams")
+    assert not default_reg.has("custom_plugin_gauge")
+
+    starter_tab = TabSpec(
+        id="tab-rom-tuning",
+        name="ROM Tuning",
+        widgets=(
+            WidgetSpec(id="w-rom3d", type="rom3d", title="3D", ids=(), x=0, y=0, w=12, h=6),
+            WidgetSpec(id="w-rom2d", type="rom2d", title="2D", ids=(), x=12, y=0, w=10, h=5),
+            WidgetSpec(
+                id="w-romparams",
+                type="romparams",
+                title="Params",
+                ids=(),
+                x=0,
+                y=6,
+                w=8,
+                h=6,
+            ),
+        ),
+    )
+    starter_ws = Workspace(active_tab_id=starter_tab.id, tabs=(starter_tab,))
+    bridge = HeadlessWorkbenchBridge(
+        ctrl,
+        workspace=starter_ws,
+        artifacts_dir=tmp_path / "artifacts",
+    )
+    server = DashboardMcpServer(
+        bridge,
+        auth=AuthStore(config_dir=tmp_path / "cfg"),
+        port=0,
+        write_runtime_file=False,
+        auto_register_repo_proxies=False,
+    )
+    try:
+        tab = _tool_json(server, "manage_tabs", {"action": "create", "name": "Telemetry"})
+        _tool_json(
+            server,
+            "manage_tabs",
+            {"action": "rename", "tab_id": tab["tab_id"], "name": "Telemetry 2"},
+        )
+        dup_tab = _tool_json(
+            server,
+            "manage_tabs",
+            {"action": "duplicate", "tab_id": "tab-rom-tuning", "name": "ROM Copy"},
+        )
+        assert dup_tab["name"] == "ROM Copy"
+
+        added = _tool_json(
+            server,
+            "manage_widgets",
+            {
+                "action": "add",
+                "tab_id": tab["tab_id"],
+                "type": "rom3d",
+                "title": "Ignition 3D",
+                "options": {"table_id": "ign_main"},
+            },
+        )
+        assert added["type"] == "rom3d"
+        ws_after_add = bridge.workspace()
+        tel_tab = next(t for t in ws_after_add.tabs if t.id == tab["tab_id"])
+        added_spec = next(w for w in tel_tab.widgets if w.id == added["widget_id"])
+        assert added_spec.options == {"table_id": "ign_main", "normalized": True}
+
+        _tool_json(
+            server,
+            "manage_widgets",
+            {
+                "action": "update",
+                "tab_id": tab["tab_id"],
+                "widget_id": added["widget_id"],
+                "title": "Ignition 3D Updated",
+                "options": {"table_id": "fuel_main"},
+            },
+        )
+        dup_w = _tool_json(
+            server,
+            "manage_widgets",
+            {"action": "duplicate", "tab_id": "tab-rom-tuning", "widget_id": "w-rom2d"},
+        )
+        assert dup_w["action"] == "duplicate"
+
+        batch = _tool_json(
+            server,
+            "manage_widgets",
+            {
+                "action": "batch",
+                "tab_id": tab["tab_id"],
+                "operations": [
+                    {"action": "add", "type": "rom2d", "title": "Boost 2D"},
+                    {"action": "add", "type": "custom_plugin_gauge", "title": "Batch Gauge"},
+                    {"action": "update", "widget_id": added["widget_id"], "title": "Ign Final"},
+                    {"action": "remove", "widget_id": added["widget_id"]},
+                ],
+            },
+        )
+        assert batch["count"] == 4
+
+        # Custom plugin widget types outside core built-ins must work for add and update too.
+        custom_added = _tool_json(
+            server,
+            "manage_widgets",
+            {
+                "action": "add",
+                "tab_id": tab["tab_id"],
+                "type": "custom_plugin_gauge",
+                "title": "Boost Gauge",
+                "options": {"unit": "bar"},
+            },
+        )
+        assert custom_added["type"] == "custom_plugin_gauge"
+        tel_tab_after_custom = next(t for t in bridge.workspace().tabs if t.id == tab["tab_id"])
+        custom_spec = next(
+            w for w in tel_tab_after_custom.widgets if w.id == custom_added["widget_id"]
+        )
+        assert custom_spec.options == {"unit": "bar", "validated": True}
+        _tool_json(
+            server,
+            "manage_widgets",
+            {
+                "action": "update",
+                "tab_id": tab["tab_id"],
+                "widget_id": custom_added["widget_id"],
+                "type": "custom_plugin_gauge",
+                "title": "Boost Gauge Updated",
+                "options": {"unit": "kPa"},
+            },
+        )
+        dyno_added = _tool_json(
+            server,
+            "manage_widgets",
+            {
+                "action": "add",
+                "tab_id": tab["tab_id"],
+                "type": "road_dyno",
+                "title": "Road Dyno",
+            },
+        )
+        assert dyno_added["type"] == "road_dyno"
+
+        preset = _tool_json(
+            server,
+            "manage_presets",
+            {"action": "save", "name": "ROM Layout"},
+        )
+        _tool_json(server, "manage_tabs", {"action": "delete", "tab_id": dup_tab["tab_id"]})
+        applied = _tool_json(
+            server,
+            "manage_presets",
+            {"action": "apply", "preset_id": preset["preset_id"]},
+        )
+        assert applied["preset_id"] == preset["preset_id"]
+        assert any(t.id == dup_tab["tab_id"] for t in bridge.workspace().tabs)
+
+        # Truly unknown widget types must still be rejected by runtime widget registry validation.
+        bad = _call_tool(
+            server,
+            "manage_widgets",
+            {"action": "add", "tab_id": tab["tab_id"], "type": "nonexistent_widget"},
+        )
+        assert bad["isError"] is True
+        assert "validation_error" in bad["content"][0]["text"]
+        assert "unknown widget type" in bad["content"][0]["text"].lower()
+
+        bad_batch = _call_tool(
+            server,
+            "manage_widgets",
+            {
+                "action": "batch",
+                "tab_id": tab["tab_id"],
+                "operations": [{"action": "add", "type": "nonexistent_widget"}],
+            },
+        )
+        assert bad_batch["isError"] is True
+        assert "unknown widget type" in bad_batch["content"][0]["text"].lower()
+
+        import pytest
+
+        from nulz.mcp.errors import ValidationError
+        from nulz.mcp.tools_write_common import _validate_workspace_or_raise
+
+        bad_ws = Workspace(
+            active_tab_id="tab-bad",
+            tabs=(
+                TabSpec(
+                    id="tab-bad",
+                    name="Bad",
+                    widgets=(
+                        WidgetSpec(
+                            id="w-bad",
+                            type="nonexistent_widget",
+                            title="Bad",
+                            ids=(),
+                            x=0,
+                            y=0,
+                            w=4,
+                            h=4,
+                        ),
+                    ),
+                ),
+            ),
+        )
+        with pytest.raises(ValidationError, match="unknown widget type"):
+            _validate_workspace_or_raise(bad_ws, registry=ctrl.plugin_host.widgets)
+
+        # Controllers without plugin_host.widgets fall back to default_widget_registry().
+        from types import SimpleNamespace
+        from typing import Any, cast
+
+        from nulz.mcp.tools_write_common import _widget_registry
+
+        fallback_bridge = SimpleNamespace(controller=SimpleNamespace)
+        fallback_reg = _widget_registry(cast("Any", fallback_bridge))
+        assert fallback_reg.has("instrument")
+        assert not fallback_reg.has("rom3d")
+    finally:
+        ctrl.close()
