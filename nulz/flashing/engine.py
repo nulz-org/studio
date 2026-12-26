@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import contextlib
 import threading
+import time
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from nulz import analytics as dashboard_analytics
 from nulz.flashing.helpers import (
     _atomic_write_bytes,
     _block_index_for_offset,
@@ -179,7 +181,7 @@ class FlashStateMachine:
                 image_sha256=img_sha,
             )
         try:
-            return self._preflight_write_unlocked(
+            report = self._preflight_write_unlocked(
                 provider,
                 connection,
                 image,
@@ -193,6 +195,14 @@ class FlashStateMachine:
                 supersessions=supersessions,
                 write_mode=write_mode,
             )
+            blockers = [c.code for c in report.checks if not c.passed]
+            dashboard_analytics.track_flash_preflight(
+                operation=operation,
+                provider_id=provider.provider_id,
+                passed=report.passed,
+                blocker_codes=blockers,
+            )
+            return report
         finally:
             self._op_lock.release()
 
@@ -678,8 +688,13 @@ class FlashStateMachine:
                 error="another flashing operation is already in progress",
             )
         self._cancel_event.clear()
+        started_at = time.monotonic()
+        prov_id = dashboard_analytics.sanitize_plugin_id(provider.provider_id)
+        dashboard_analytics.track(
+            "flash_started", {"operation": "write", "provider": prov_id, "write_mode": mode}
+        )
         try:
-            return execute_write_rom(
+            outcome = execute_write_rom(
                 self,
                 provider,
                 connection,
@@ -695,6 +710,17 @@ class FlashStateMachine:
                 supersessions=supersessions,
                 on_progress=on_progress,
             )
+            res_str = (
+                "ok" if outcome.ok else ("cancelled" if outcome.state == "aborted" else "failed")
+            )
+            dashboard_analytics.track_flash_finished(
+                operation="write",
+                provider_id=provider.provider_id,
+                outcome=res_str,
+                duration_sec=round(time.monotonic() - started_at),
+                write_mode=mode,
+            )
+            return outcome
         finally:
             self._ensure_terminal_state()
             self._op_lock.release()

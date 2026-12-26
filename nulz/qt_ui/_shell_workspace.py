@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 from PySide6.QtWidgets import QInputDialog, QMessageBox
 
+from nulz import analytics as dashboard_analytics
 from nulz.workspace import (
     TabSpec,
     WidgetSpec,
@@ -57,6 +58,7 @@ class _ShellWorkspaceMixin:
             if rect is not None:
                 placed = spec.with_rect(rect)
         self._replace_active_tab_widgets((*active.widgets, placed))
+        dashboard_analytics.track("widget_added", {"widget_type": placed.type})
         if notice is not None and notice != "":
             self.toasts.push(notice)
         return placed
@@ -102,6 +104,7 @@ class _ShellWorkspaceMixin:
             color_mode=self._workspace.color_mode,
         )
         self.commit_workspace(ws, notice=f"Created tab · {new_t.name}")
+        dashboard_analytics.track("tab_created", {"tab_count": len(ws.tabs)})
 
     def rename_tab(self: DashboardMainWindow, tab_id: str) -> None:
         target = next((t for t in self._workspace.tabs if t.id == tab_id), None)
@@ -382,6 +385,7 @@ class _ShellWorkspaceMixin:
             options={"sparkline": True},
         )
         self._replace_active_tab_widgets((*active.widgets, widget))
+        dashboard_analytics.track("widget_added", {"widget_type": widget.type})
 
     def _on_channel_dropped_on_canvas(
         self: DashboardMainWindow, channel_key: str, col: int, row: int

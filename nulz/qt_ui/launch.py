@@ -7,12 +7,14 @@ import ctypes
 import importlib
 import signal
 import sys
+import uuid
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import Qt, QTimer, qVersion
 from PySide6.QtWidgets import QApplication
 
-from nulz import BUNDLE_IDENTIFIER, PRODUCT_NAME, __version__
+from nulz import BUNDLE_IDENTIFIER, PRODUCT_NAME, PRODUCT_SLUG, __version__
+from nulz import analytics as dashboard_analytics
 from nulz import cli as dashboard_cli
 from nulz import logfile as dashboard_log
 from nulz.qt_ui.agent import install_agent_plugin
@@ -162,6 +164,8 @@ def _run_smoke_test(
     for mod_name in (
         "nulz_studio_sdk",
         "nulz_telemetry",
+        "posthog",
+        "nulz.analytics",
         "nulz.telemetry",
         "nulz.protocols.uds",
         "nulz.transport.isotp",
@@ -190,6 +194,68 @@ def _configure_app_identity(app: QApplication, *, platform: str | None = None) -
     app.setApplicationVersion(__version__)
 
 
+def _init_analytics_for_window(
+    window: DashboardMainWindow,
+    plan: dashboard_cli.LaunchDashboard,
+) -> dashboard_analytics.AnalyticsClient:
+    s = window.controller.settings
+    telemetry_id = s.telemetry_id
+    if not telemetry_id:
+        telemetry_id = str(uuid.uuid4())
+        if not plan.smoke_test:
+            window.controller.store_settings(telemetry_id=telemetry_id)
+    client = dashboard_analytics.configure(
+        distinct_id=telemetry_id,
+        enabled=bool(s.telemetry_enabled),
+        theme=s.theme,
+        unit_system=s.unit_system,
+        smoke_test=plan.smoke_test,
+    )
+    if not plan.smoke_test:
+        crash_log_path = (
+            dashboard_log.log_directory(PRODUCT_NAME, PRODUCT_SLUG, log_file=plan.log_file)
+            / dashboard_analytics.CRASH_LOG_NAME
+        )
+        client.enable_faulthandler(crash_log_path)
+        ws = window.workspace
+        plugin_ids = list(window.plugin_host.loaded_plugin_ids())
+        client.track(
+            "app_started",
+            {
+                "mode": "demo" if plan.demo else "gui",
+                "plugin_count": len(plugin_ids),
+                "official_plugins": dashboard_analytics.filter_official_plugins(plugin_ids),
+                "ui_rate": s.ui_rate,
+                "ui_scale": s.ui_scale,
+                "update_channel": s.update_channel,
+                "tab_count": len(ws.tabs),
+                "widget_count": sum(len(tab.widgets) for tab in ws.tabs),
+            },
+        )
+    return client
+
+
+def _finish_analytics_for_window(
+    window: DashboardMainWindow,
+    plan: dashboard_cli.LaunchDashboard,
+    client: dashboard_analytics.AnalyticsClient,
+    *,
+    unhandled_failed: bool,
+) -> None:
+    if not plan.smoke_test:
+        ws = window.workspace
+        client.track(
+            "app_closed",
+            {
+                "session_duration_sec": client.session_duration_sec,
+                "tab_count": len(ws.tabs),
+                "widget_count": sum(len(tab.widgets) for tab in ws.tabs),
+                "had_unhandled_error": unhandled_failed or client.had_unhandled_error,
+            },
+        )
+    dashboard_analytics.shutdown()
+
+
 def launch_qt(plan: dashboard_cli.LaunchDashboard) -> int:
     """Start the PySide6 workbench window for ``plan`` and return its exit code."""
     _set_windows_app_user_model_id()
@@ -213,6 +279,11 @@ def launch_qt(plan: dashboard_cli.LaunchDashboard) -> int:
     ) -> None:
         unhandled_failed["value"] = True
         LOG.error("unhandled Qt exception", exc_info=(exc_type, exc_value, exc_tb))
+        dashboard_analytics.capture_exception(
+            (exc_type, exc_value, exc_tb),
+            source="qt",
+            handled=False,
+        )
         previous_excepthook(exc_type, exc_value, exc_tb)
 
     sys.excepthook = _excepthook
@@ -232,6 +303,7 @@ def launch_qt(plan: dashboard_cli.LaunchDashboard) -> int:
     window.mount_plugin_ui_contributions()
     window.restore_saved_dock_layout()
     signal_poll = _install_close_signals(app, window)
+    analytics_client = _init_analytics_for_window(window, plan)
 
     try:
         if plan.smoke_test:
@@ -241,6 +313,12 @@ def launch_qt(plan: dashboard_cli.LaunchDashboard) -> int:
         window.shutdown()
         return int(code)
     finally:
+        _finish_analytics_for_window(
+            window,
+            plan,
+            analytics_client,
+            unhandled_failed=unhandled_failed["value"],
+        )
         signal_poll.stop()
         sys.excepthook = previous_excepthook
         if owns_app:

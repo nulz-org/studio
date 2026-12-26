@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
 from nulz import PRODUCT_NAME, PRODUCT_SLUG, __version__
+from nulz import analytics as dashboard_analytics
 from nulz import logfile as dashboard_log
 from nulz import settings as dashboard_settings
 from nulz.model import DEFAULT_BITRATE
@@ -459,6 +460,7 @@ def run_plan(
             raise SystemExit(message) from error
         return 0
     if isinstance(plan, McpStdioProxy):
+        dashboard_analytics.track("mcp_server_started", {"transport": "stdio"})
         try:
             return active_services.run_mcp_stdio(plan.config_dir)
         except RuntimeError as error:
@@ -475,12 +477,14 @@ def run_plan(
         try:
             recovered = active_services.recover(plan.source, plan.output)
         except (OSError, ValueError) as error:
+            dashboard_analytics.track("recording_recovered", {"outcome": "failed"})
             active_log.error(
                 "recovery failed; source retained at %s: %s",
                 plan.source,
                 error,
             )
             raise SystemExit(str(error)) from error
+        dashboard_analytics.track("recording_recovered", {"outcome": "ok"})
         message = format_recovery_message(recovered)
         active_log.warning(message)
         active_services.write_stdout(message)

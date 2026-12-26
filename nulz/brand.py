@@ -14,3 +14,5 @@ PLUGIN_CATALOG_REMOTE_URL = (
     f"https://github.com/{GITHUB_REPO}/releases/latest/download/{PLUGIN_CATALOG_ASSET_NAME}"
 )
 MCP_DASHBOARD_SERVER_NAME = "nulz"
+TELEMETRY_HOST = "https://ingest.nulz.org"
+TELEMETRY_API_KEY = "phc_oArJrbCFKxJt3pZG6gXwLjVC352aeeAmkREGu8xeEkSj"

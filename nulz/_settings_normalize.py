@@ -253,6 +253,8 @@ class Settings:
     window_geometry: str = ""
     dock_hover_open: bool = False
     log_level: str = DEFAULT_LOG_LEVEL
+    telemetry_enabled: bool = True
+    telemetry_id: str = ""
 
 
 def normalize_ui_scale(raw: object) -> float:

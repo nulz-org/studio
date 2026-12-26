@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from nulz import analytics as dashboard_analytics
 from nulz import presets as dashboard_presets
 from nulz.qt_ui.services import resolve_dialog_service
 from nulz.qt_ui.ui_ids import set_ui_ids
@@ -207,6 +208,10 @@ class PresetsDialog(QDialog):
             self._on_load_preset(preset)
         else:
             self._on_load(preset.workspace, preset.name)
+        dashboard_analytics.track(
+            "preset_loaded",
+            {"source": "builtin" if _builtin else "user"},
+        )
         self.accept()
 
     def _save_current(self) -> None:
@@ -234,6 +239,13 @@ class PresetsDialog(QDialog):
         self._on_presets_changed(tuple(self._user_presets))
         if self._on_preset_saved is not None:
             self._on_preset_saved(new_preset)
+        dashboard_analytics.track(
+            "preset_saved",
+            {
+                "tab_count": len(self._current.tabs),
+                "widget_count": sum(len(t.widgets) for t in self._current.tabs),
+            },
+        )
         self._rebuild()
 
     def _rename_selected(self) -> None:
@@ -324,6 +336,7 @@ class PresetsDialog(QDialog):
             raw = json.loads(Path(chosen).read_text(encoding="utf-8"))
             workspace = Workspace.from_dict(raw, registry=self._registry)
         except (OSError, UnicodeError, ValueError) as error:
+            dashboard_analytics.track("workspace_io", {"action": "import", "outcome": "failed"})
             self.error_label.setText(f"Invalid session JSON: {error}")
             self.error_label.show()
             return
@@ -336,6 +349,7 @@ class PresetsDialog(QDialog):
         ):
             return
         self._on_load(workspace, Path(chosen).name)
+        dashboard_analytics.track("workspace_io", {"action": "import", "outcome": "ok"})
         self.accept()
 
     def _export_json(self) -> None:
@@ -356,7 +370,9 @@ class PresetsDialog(QDialog):
             self.error_label.setText("")
             self.error_label.hide()
         except OSError as error:
+            dashboard_analytics.track("workspace_io", {"action": "export", "outcome": "failed"})
             self.error_label.setText(str(error))
             self.error_label.show()
             return
+        dashboard_analytics.track("workspace_io", {"action": "export", "outcome": "ok"})
         self.error_label.setText("")

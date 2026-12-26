@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 from PySide6.QtCore import QSize, Qt
 from PySide6.QtWidgets import QToolBar, QToolButton, QWidget
 
+from nulz import analytics as dashboard_analytics
 from nulz import logfile as dashboard_log
 from nulz import settings as dashboard_settings
 from nulz.extensions import MenuContribution
@@ -622,7 +623,19 @@ class _ShellPluginsMixin:
         )
         self._plugin_apply_in_flight = True
         try:
-            return self._execute_live_plugin_swap(verified, pid, overwrite=overwrite, plan=plan)
+            ok, res, detail = self._execute_live_plugin_swap(
+                verified, pid, overwrite=overwrite, plan=plan
+            )
+            dashboard_analytics.track(
+                "plugin_action",
+                {
+                    "action": "update" if overwrite else "install",
+                    "source": "catalog",
+                    "plugin_id": dashboard_analytics.sanitize_plugin_id(pid),
+                    "outcome": "ok" if ok else "failed",
+                },
+            )
+            return ok, res, detail
         finally:
             self._plugin_apply_in_flight = False
 

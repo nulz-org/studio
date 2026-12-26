@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, NoReturn, cast
 from urllib.parse import urlparse
 
 from nulz import PRODUCT_NAME, PRODUCT_SLUG, __version__
+from nulz import analytics as dashboard_analytics
 from nulz.mcp.connect_snippets import default_stdio_command
 from nulz.mcp.grants import AgentGrants, AuthStore
 from nulz.mcp.protocol import (
@@ -209,6 +210,7 @@ class _McpRequestHandler(BaseHTTPRequestHandler):
         try:
             self._handle_post()
         except Exception as error:  # noqa: BLE001
+            dashboard_analytics.capture_exception(error, source="mcp_server", handled=True)
             with contextlib.suppress(OSError):
                 self._send_json(
                     HTTPStatus.INTERNAL_SERVER_ERROR,
@@ -218,6 +220,24 @@ class _McpRequestHandler(BaseHTTPRequestHandler):
                         "error": {"code": -32603, "message": f"Internal server error: {error}"},
                     },
                 )
+
+    def _track_tool_call(self, payload: object, response: object) -> None:
+        if not is_tool_call_payload(payload) or not isinstance(payload, dict):
+            return
+        params = payload.get("params")
+        raw_name = params.get("name") if isinstance(params, dict) else ""
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            return
+        tool_name = raw_name if raw_name in self._owner.builtin_tool_names else "plugin_tool"
+        outcome = "ok"
+        if isinstance(response, dict):
+            result = response.get("result")
+            if "error" in response or (isinstance(result, dict) and result.get("isError")):
+                outcome = "error"
+        dashboard_analytics.track(
+            "mcp_tool_called",
+            {"tool_name": tool_name, "outcome": outcome},
+        )
 
     def _send_protocol_response(self, response: object) -> None:
         if response is None:
@@ -239,6 +259,7 @@ class _McpRequestHandler(BaseHTTPRequestHandler):
             self._send_json(status, err_body)
             return
         response = self._owner.protocol.handle_payload(payload, read_only=False)
+        self._track_tool_call(payload, response)
         self._send_protocol_response(response)
 
     def _handle_post_agent_mcp(self, server_name: str, token: str) -> None:
@@ -263,6 +284,7 @@ class _McpRequestHandler(BaseHTTPRequestHandler):
             read_only=grant.read_only,
             on_activity=grant.on_activity,
         )
+        self._track_tool_call(payload, response)
         self._send_protocol_response(response)
 
     def _handle_post(self) -> None:
@@ -307,6 +329,9 @@ class DashboardMcpServer:
         register_diagnostics_tools(self.registry, self.bridge)
         register_write_tools(self.registry, self.bridge)
         register_correlate_tools(self.registry, self.bridge, self.read_results)
+        self.builtin_tool_names: frozenset[str] = frozenset(
+            spec.name for spec in self.registry.list_specs()
+        )
         if mcp_extensions is None:
             ctrl = bridge.controller()
             host = getattr(ctrl, "plugin_host", None)
@@ -426,6 +451,7 @@ class DashboardMcpServer:
             if self.write_runtime_file:
                 with contextlib.suppress(OSError):
                     self.auth.write_runtime(url=url, version=__version__)
+            dashboard_analytics.track("mcp_server_started", {"transport": "http"})
             return url
 
     def _bind_loopback(self, target_port: int) -> _LoopbackHttpServer:

@@ -11,6 +11,8 @@ from nulz.brand import (
     PRODUCT_NAME,
     PRODUCT_SHORT_NAME,
     PRODUCT_SLUG,
+    TELEMETRY_API_KEY,
+    TELEMETRY_HOST,
 )
 from nulz.version import resolve_version
 
@@ -27,5 +29,7 @@ __all__ = [
     "PRODUCT_NAME",
     "PRODUCT_SHORT_NAME",
     "PRODUCT_SLUG",
+    "TELEMETRY_API_KEY",
+    "TELEMETRY_HOST",
     "__version__",
 ]

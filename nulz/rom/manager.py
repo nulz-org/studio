@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
+from nulz import analytics as dashboard_analytics
 from nulz.rom.codec import match_compatible_scaling, match_table_in_definition
 from nulz.rom.engine import RomSession
 
@@ -428,6 +429,11 @@ class RomSessionManager:
         self._order.append(sid)
         if activate or self._active_id is None:
             self._active_id = sid
+        dashboard_analytics.track_rom_opened(
+            def_format=str(getattr(session.definition, "format_id", "") or "rom"),
+            has_checksum_provider=session.has_checksum_provider,
+            open_rom_count=len(self._entries),
+        )
         return sid
 
     def open_image(
@@ -509,6 +515,7 @@ class RomSessionManager:
         compare = self.entry(compare_session_id)
         target.session.set_compare_session(compare.session, label=compare.stable_title())
         target.compare_session_id = compare.session_id
+        dashboard_analytics.track("rom_compare_started", {"source": "open_rom"})
 
     def other_sessions(self, session_id: str | None = None) -> tuple[ManagedRomSession, ...]:
         exclude = session_id if session_id is not None else self._active_id

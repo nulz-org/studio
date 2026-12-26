@@ -145,6 +145,7 @@ class SettingsDialog(QDialog):
     log_level_combo: QComboBox
     app_logs_dir_edit: QLineEdit
     open_app_logs_btn: QPushButton
+    telemetry_check: QCheckBox
     update_channel_combo: QComboBox
     check_updates_now_btn: QPushButton
     auto_update_check: QCheckBox
@@ -160,6 +161,7 @@ class SettingsDialog(QDialog):
         theme: str,
         logs_dir: str = "",
         log_level: str = DEFAULT_LOG_LEVEL,
+        telemetry_enabled: bool = True,
         app_logs_dir: str | Path | None = None,
         show_fps_overlay: bool = False,
         channel: str,
@@ -293,6 +295,7 @@ class SettingsDialog(QDialog):
                 self,
                 log_level=log_level,
                 app_logs_dir=self._app_logs_dir,
+                telemetry_enabled=telemetry_enabled,
             ),
             "Advanced",
             "advanced",

@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from nulz import PRODUCT_NAME, PRODUCT_SLUG
+from nulz import analytics as dashboard_analytics
 from nulz import logfile as dashboard_log
 from nulz import settings as dashboard_settings
 from nulz.channels import assign_workspace_colors
@@ -126,7 +127,8 @@ class _ShellDialogsMixin:
         extra_store_kwargs: Mapping[str, object] | None = None,
         sync_menus: bool = True,
     ) -> None:
-        prev_log_level = self.controller.settings.log_level
+        prev_settings = self.controller.settings
+        prev_log_level = prev_settings.log_level
         new_log_level = dashboard_settings.normalize_log_level(general.log_level)
         norm_scheme = dashboard_settings.normalize_sound_scheme(general.sound_scheme)
         norm_overrides = dashboard_settings.normalize_sound_overrides(general.sound_overrides)
@@ -134,6 +136,7 @@ class _ShellDialogsMixin:
             "theme": general.theme,
             "logs_dir": general.logs_dir,
             "log_level": new_log_level,
+            "telemetry_enabled": bool(general.telemetry_enabled),
             "show_fps_overlay": general.show_fps_overlay,
             "record_trc": general.record_trc,
             "ui_scale": general.ui_scale,
@@ -147,12 +150,38 @@ class _ShellDialogsMixin:
             "toolbar_button_style": general.toolbar_button_style,
             "dock_hover_open": general.dock_hover_open,
         }
+        changed_keys = sorted(
+            key
+            for key, new_val in store_kwargs.items()
+            if getattr(prev_settings, key, None) != new_val
+        )
         if ui_rate is not None:
             store_kwargs["ui_rate"] = ui_rate
+            if prev_settings.ui_rate != ui_rate:
+                changed_keys.append("ui_rate")
         if extra_store_kwargs is not None:
             store_kwargs.update(extra_store_kwargs)
         self.controller.store_settings(**store_kwargs)
         self.controller.flush_settings(timeout=1.5)
+        dashboard_analytics.update_context(
+            theme=general.theme,
+            unit_system=general.unit_system,
+        )
+        if general.telemetry_enabled:
+            dashboard_analytics.set_enabled(True)
+        if changed_keys:
+            dashboard_analytics.track(
+                "settings_changed",
+                {
+                    "changed_keys": changed_keys,
+                    "theme": general.theme,
+                    "unit_system": general.unit_system,
+                    "ui_rate": ui_rate if ui_rate is not None else prev_settings.ui_rate,
+                    "log_level": new_log_level,
+                },
+            )
+        if not general.telemetry_enabled:
+            dashboard_analytics.set_enabled(False)
         self._apply_log_level(prev_log_level, new_log_level)
         self._apply_toolbar_button_style(general.toolbar_button_style)
         self.dock_host.set_hover_open(general.dock_hover_open)
@@ -343,6 +372,7 @@ class _ShellDialogsMixin:
             theme=self.controller.settings.theme,
             logs_dir=self.controller.settings.logs_dir,
             log_level=self.controller.settings.log_level,
+            telemetry_enabled=bool(self.controller.settings.telemetry_enabled),
             app_logs_dir=dashboard_log.log_directory(
                 PRODUCT_NAME,
                 PRODUCT_SLUG,
@@ -500,6 +530,10 @@ class _ShellDialogsMixin:
         )
         if dlg.exec() == dlg.DialogCode.Accepted and dlg.exported_path is not None:
             self.remember_dialog_dir("export_loop", dlg.exported_path)
+            dashboard_analytics.track(
+                "replay_loop_exported",
+                {"format": dlg.exported_path.suffix.lstrip(".").lower() or "unknown"},
+            )
             self.toasts.push(f"Exporting loop \u00b7 {dlg.exported_path.name}")
 
     def open_presets_dialog(self: DashboardMainWindow) -> None:
@@ -591,6 +625,7 @@ class _ShellDialogsMixin:
             if rect is not None:
                 spec = spec.with_rect(rect)
             self._replace_active_tab_widgets((*active.widgets, spec))
+            dashboard_analytics.track("widget_added", {"widget_type": spec.type})
         else:
             updated = tuple(spec if w.id == target.id else w for w in active.widgets)
             self._replace_active_tab_widgets(updated)
@@ -669,6 +704,10 @@ class _ShellDialogsMixin:
             color_mode=self._workspace.color_mode,
         )
         self.commit_workspace(ws, notice=f"Updated virtual parameters ({len(dlg.result_virtuals)})")
+        dashboard_analytics.track(
+            "virtual_channel_saved",
+            {"total_virtuals": len(dlg.result_virtuals)},
+        )
 
     def open_colors_dialog(self: DashboardMainWindow) -> None:
         if self._colors_dialog_opener is not None:

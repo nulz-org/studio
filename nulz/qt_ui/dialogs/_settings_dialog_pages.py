@@ -139,6 +139,7 @@ class SettingsDialogResult:
     channel_label: str = ""
     transport_options: dict[str, Any] = field(default_factory=dict)
     log_level: str = DEFAULT_LOG_LEVEL
+    telemetry_enabled: bool = True
     demo_source: str = "auto"
     connection_updated: bool = True
 
@@ -645,6 +646,7 @@ def build_advanced_page(
     *,
     log_level: str,
     app_logs_dir: Path,
+    telemetry_enabled: bool = True,
 ) -> QWidget:
     adv_tab = QWidget(dlg.pages_stack)
     adv_layout = QVBoxLayout(adv_tab)
@@ -687,6 +689,17 @@ def build_advanced_page(
     app_dir_row.addWidget(dlg.open_app_logs_btn)
     app_log_form.addRow("Log folder:", app_dir_row)
     adv_layout.addLayout(app_log_form)
+    dlg.telemetry_check = QCheckBox("Send anonymous usage statistics and crash reports", adv_tab)
+    dlg.telemetry_check.setChecked(bool(telemetry_enabled))
+    adv_layout.addWidget(dlg.telemetry_check)
+    telemetry_hint = QLabel(
+        "Anonymous feature events and scrubbed crash traces only. "
+        "Never sends ROMs, logs, VINs, or file paths.",
+        adv_tab,
+    )
+    telemetry_hint.setProperty("role", "muted")
+    telemetry_hint.setWordWrap(True)
+    adv_layout.addWidget(telemetry_hint)
     adv_layout.addStretch(1)
     return adv_tab
 

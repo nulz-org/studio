@@ -11,6 +11,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from nulz import analytics as dashboard_analytics
 from nulz import logfile as dashboard_log
 from nulz import presentation as dashboard_presentation
 from nulz import settings as dashboard_settings
@@ -563,6 +564,15 @@ class DashboardController(
         if was_active and not was_demo and self._disconnect_emitted_gen != prev_generation:
             self._disconnect_emitted_gen = prev_generation
             self.emit_bus_lifecycle("disconnected")
+        if was_active:
+            dashboard_analytics.track(
+                "source_disconnected",
+                {
+                    "transport": "demo" if was_demo else self.transport_provider,
+                    "protocol": self.transport_interface if not was_demo else "demo",
+                    "reason": "user",
+                },
+            )
         for cb in tuple(self._source_stop_callbacks):
             try:
                 cb()
@@ -710,6 +720,19 @@ class DashboardController(
             args=(self.stop_event, port),
             port=port,
             name="telemetry-demo",
+        )
+        dashboard_analytics.track(
+            "source_connect_started",
+            {
+                "transport": "demo",
+                "protocol": (
+                    "universal"
+                    if resolved_id == "universal"
+                    else dashboard_analytics.sanitize_plugin_id(resolved_id)
+                ),
+                "listen_only": True,
+                "external_sensors_count": len(self._external_sensors),
+            },
         )
         self.worker.start()
         return True

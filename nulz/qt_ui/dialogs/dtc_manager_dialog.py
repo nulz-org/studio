@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from nulz import analytics as dashboard_analytics
 from nulz.diagnostics import (
     DiagnosticsProvider,
     DiagnosticTargetSpec,
@@ -605,9 +606,17 @@ class DtcManagerDialog(QDialog):
         if not self._finish_worker_op(op_id):
             return
         if err:
+            dashboard_analytics.track(
+                "dtc_scan_completed",
+                {"scope": "single", "dtcs_found_count": 0, "outcome": "failed"},
+            )
             self._set_status(err, err_tip)
             return
         typed_rows = list(rows) if isinstance(rows, (list, tuple)) else []
+        dashboard_analytics.track(
+            "dtc_scan_completed",
+            {"scope": "single", "dtcs_found_count": len(typed_rows), "outcome": "ok"},
+        )
         self._apply_read_result(typed_rows, status)
 
     def _on_worker_freeze_finished(
@@ -636,8 +645,10 @@ class DtcManagerDialog(QDialog):
         if not self._finish_worker_op(op_id):
             return
         if err or not ok:
+            dashboard_analytics.track("dtc_cleared", {"outcome": "failed"})
             self._set_status(err or status, err_tip)
             return
+        dashboard_analytics.track("dtc_cleared", {"outcome": "ok"})
         self._apply_clear_result(status)
 
     def _selected_dtc_entry(self) -> DtcEntry | None:

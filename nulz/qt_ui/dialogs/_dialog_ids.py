@@ -64,6 +64,7 @@ def attach_settings_ui_ids(dlg: SettingsDialog) -> None:
             (dlg.log_level_combo, "dialog.settings.log_level"),
             (dlg.app_logs_dir_edit, "dialog.settings.app_logs_dir"),
             (dlg.open_app_logs_btn, "dialog.settings.open_app_logs_btn"),
+            (dlg.telemetry_check, "dialog.settings.telemetry_check"),
         ]
     )
 

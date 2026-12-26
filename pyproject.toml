@@ -8,6 +8,7 @@ requires-python = ">=3.11,<3.12"
 dependencies = [
   "nulz-studio-sdk",
   "nulz-telemetry>=0.1.2,<1",
+  "posthog>=8.20.1,<9",
 ]
 
 [project.scripts]
@@ -225,9 +226,9 @@ extend_exclude = [
 
 [tool.deptry.per_rule_ignores]
 # Optional GUI and hardware/packaging runtime dependencies provided via locked requirements files.
-DEP001 = ["PySide6", "PySide6QtAds", "shiboken6", "can", "certifi", "serial"]
-# pyusb is a transitive dependency of nulz-gsusb.
-DEP003 = ["usb"]
+DEP001 = ["PySide6", "PySide6QtAds", "shiboken6", "can", "serial"]
+# pyusb is a transitive dependency of nulz-gsusb; certifi is a transitive dependency of posthog/requests.
+DEP003 = ["usb", "certifi"]
 # Optional adapter dependencies installed in dev group.
 DEP004 = ["nulz_gsusb", "nulz_sm2"]
 

@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 from PySide6.QtCore import QSize, Qt
 from PySide6.QtWidgets import QMessageBox
 
+from nulz import analytics as dashboard_analytics
 from nulz import settings as dashboard_settings
 from nulz.qt_ui.icons import render_icon
 from nulz.qt_ui.rom.dialogs import (
@@ -469,6 +470,14 @@ class RomWorkbenchPlugin(_RomPluginSessionsBase):
             options={"table_id": table_id},
         )
         self.tracker.watch_table(table_id)
+        dashboard_analytics.track(
+            "rom_table_opened",
+            {
+                "widget_type": w_type,
+                "has_compare": bool(self.session.has_compare),
+                "has_mirror_group": bool(getattr(tbl, "mirror_group", "")),
+            },
+        )
         return self.window.add_widget_spec(spec, notice=f"Opened {tbl.name}")
 
     def open_params_widget(
@@ -550,6 +559,10 @@ class RomWorkbenchPlugin(_RomPluginSessionsBase):
     def open_diff_dialog(self) -> None:
         if self.session is None:
             return
+        dashboard_analytics.track(
+            "rom_diff_viewed",
+            {"diff_tables_count": len(self.session.modified_table_counts())},
+        )
 
         def _jump(tid: str) -> None:
             self.open_table_widget(tid)
@@ -593,6 +606,7 @@ class RomWorkbenchPlugin(_RomPluginSessionsBase):
             self.open_info_dialog()
 
     def _on_rom_edited(self) -> None:
+        dashboard_analytics.record_rom_table_edit(widget_type="rom", op="edit")
         self._refresh_chrome(tree_mode="badges")
 
     def _on_theme_changed(self, theme: ThemeTokens) -> None:
