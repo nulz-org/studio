@@ -10,6 +10,7 @@ from PySide6.QtCore import QEvent, QPoint, QSize, Qt, Signal
 from PySide6.QtGui import (
     QColor,
     QDragEnterEvent,
+    QDragMoveEvent,
     QDropEvent,
     QEnterEvent,
     QFont,
@@ -609,6 +610,12 @@ class WidgetCardBase(QFrame):
             event.acceptProposedAction()
             return
         super().dragEnterEvent(event)
+
+    def dragMoveEvent(self, event: QDragMoveEvent) -> None:
+        if event.mimeData().hasFormat(CHANNEL_MIME_TYPE):
+            event.acceptProposedAction()
+            return
+        super().dragMoveEvent(event)
 
     def dropEvent(self, event: QDropEvent) -> None:
         if event.mimeData().hasFormat(CHANNEL_MIME_TYPE):
