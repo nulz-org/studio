@@ -44,6 +44,7 @@ if TYPE_CHECKING:
     from nulz.mcp.grants import ToolActivity
 
 _logger = logging.getLogger(__name__)
+_BUSY_ERROR_MSG = "Agent is busy. Wait for the active turn to finish or stop it first."
 
 
 @dataclass(frozen=True)
@@ -58,6 +59,11 @@ class TurnOptions:
 
 def _noop() -> None:
     return None
+
+
+def _is_turn_cancelled(agent: ChatAgent) -> bool:
+    """Re-read the concurrent cancellation flag without type narrowing across setup steps."""
+    return agent.is_cancel_requested
 
 
 @dataclass
@@ -207,14 +213,17 @@ def _run_engine_with_thread_recovery(  # noqa: PLR0913
             read_only=req.read_only,
             is_waiting_for_user=req.is_waiting_for_user,
             on_permission_request=req.on_permission_request,
+            is_cancelled=req.is_cancelled,
         )
+        if _is_turn_cancelled(agent):
+            return EngineTurnResult(text="", stopped=True)
         return engine.run_turn(cfg, retry_req, callbacks=callbacks)
 
 
 def _persist_turn_result(  # noqa: PLR0913
     agent: ChatAgent,
     sid: str,
-    cfg: EngineConfig,
+    cfg: EngineConfig | None,
     *,
     result: EngineTurnResult,
     acc: _TurnAccumulator,
@@ -222,9 +231,10 @@ def _persist_turn_result(  # noqa: PLR0913
     flags: _TitleFlags,
 ) -> None:
     meta = agent.store.load_metadata(sid)
-    meta.engine = cfg.engine
-    meta.model = cfg.model
-    meta.effort = cfg.effort
+    if cfg is not None:
+        meta.engine = cfg.engine
+        meta.model = cfg.model
+        meta.effort = cfg.effort
     if not opts.isolated_thread and result.thread_id is not None and result.thread_id:
         meta.thread_id = result.thread_id
     if result.context_usage is not None and not opts.isolated_thread:
@@ -250,8 +260,8 @@ def _persist_turn_result(  # noqa: PLR0913
         metadata={
             "stopped": result.stopped,
             "read_only": opts.read_only,
-            "engine": cfg.engine,
-            "model": cfg.model,
+            "engine": meta.engine,
+            "model": meta.model,
         },
     )
     agent.store.append_message(sid, assistant_msg)
@@ -267,7 +277,8 @@ def _persist_turn_result(  # noqa: PLR0913
     if opts.emit_idle_on_finish:
         agent.set_status("idle")
     if (
-        opts.allow_auto_title
+        cfg is not None
+        and opts.allow_auto_title
         and not result.stopped
         and flags.has_substantive_prompt
         and meta.title_source != "user"
@@ -325,18 +336,19 @@ def _prepare_turn_request(  # noqa: PLR0913
             agent.broker.is_waiting_for_question() or agent.is_waiting_for_permission()
         ),
         on_permission_request=lambda preq: acc.record_permission_activity(agent, sid, preq),
+        is_cancelled=lambda: agent.is_cancel_requested,
     )
 
 
 def execute_chat_turn(agent: ChatAgent, text: str, opts: TurnOptions) -> bool:
     """Execute one user turn against the configured CLI engine and persist outputs."""
-    agent.clear_cancel_flag()
     sid = agent.active_session_id
     meta = agent.store.load_metadata(sid)
 
     agent_cfg = agent.bridge.controller().settings.agent
     if (
-        not opts.read_only
+        not _is_turn_cancelled(agent)
+        and not opts.read_only
         and not opts.isolated_thread
         and agent_cfg.auto_compact
         and meta.thread_id is not None
@@ -357,45 +369,62 @@ def execute_chat_turn(agent: ChatAgent, text: str, opts: TurnOptions) -> bool:
     agent.store.append_message(sid, user_msg)
     flags = _compute_title_flags(agent, sid, meta)
     agent.emit_event("message_added", user_msg.to_dict())
-    agent.set_status("running", "Starting agent turn")
-
     acc = _TurnAccumulator(activities=[], turn_parts=[], parts_lock=threading.Lock())
+    if not agent.set_status_if_not_cancelled("running", "Starting agent turn"):
+        _persist_turn_result(
+            agent,
+            sid,
+            None,
+            result=EngineTurnResult(text="", stopped=True),
+            acc=acc,
+            opts=opts,
+            flags=flags,
+        )
+        return False
+
     agent.set_active_qa_recorder(acc.record_qa_part)
     deactivate_grant: Callable[[], None] = _noop
     try:
-        cfg = agent.build_engine_config()
-        engine = agent.get_engine(cfg.engine)
-        grant = agent.require_active_grant()
-        deactivate_grant = grant.activate(
-            on_activity=lambda act: acc.record_tool_activity(agent, act),
-            read_only=opts.read_only,
-        )
-        endpoints = agent.build_mcp_endpoints(grant.token, read_only=opts.read_only)
-        req = _prepare_turn_request(
-            agent,
-            sid,
-            meta,
-            text=text,
-            opts=opts,
-            flags=flags,
-            endpoints=endpoints,
-            acc=acc,
-        )
-        callbacks = EngineTurnCallbacks(
-            on_text_delta=lambda delta: acc.record_text(agent, delta),
-            on_thinking_delta=lambda delta: acc.record_thinking(agent, delta),
-            on_context_usage=lambda usage: agent.emit_event("context_usage", usage.to_dict()),
-        )
-        result = _run_engine_with_thread_recovery(
-            agent,
-            sid,
-            engine,
-            cfg,
-            req=req,
-            callbacks=callbacks,
-            acc=acc,
-            isolated_thread=opts.isolated_thread,
-        )
+        cfg: EngineConfig | None = None
+        if _is_turn_cancelled(agent):
+            result = EngineTurnResult(text="", stopped=True)
+        else:
+            cfg = agent.build_engine_config()
+            engine = agent.get_engine(cfg.engine)
+            grant = agent.require_active_grant()
+            deactivate_grant = grant.activate(
+                on_activity=lambda act: acc.record_tool_activity(agent, act),
+                read_only=opts.read_only,
+            )
+            endpoints = agent.build_mcp_endpoints(grant.token, read_only=opts.read_only)
+            req = _prepare_turn_request(
+                agent,
+                sid,
+                meta,
+                text=text,
+                opts=opts,
+                flags=flags,
+                endpoints=endpoints,
+                acc=acc,
+            )
+            callbacks = EngineTurnCallbacks(
+                on_text_delta=lambda delta: acc.record_text(agent, delta),
+                on_thinking_delta=lambda delta: acc.record_thinking(agent, delta),
+                on_context_usage=lambda usage: agent.emit_event("context_usage", usage.to_dict()),
+            )
+            if _is_turn_cancelled(agent):
+                result = EngineTurnResult(text="", stopped=True)
+            else:
+                result = _run_engine_with_thread_recovery(
+                    agent,
+                    sid,
+                    engine,
+                    cfg,
+                    req=req,
+                    callbacks=callbacks,
+                    acc=acc,
+                    isolated_thread=opts.isolated_thread,
+                )
         _persist_turn_result(agent, sid, cfg, result=result, acc=acc, opts=opts, flags=flags)
     except Exception as error:  # noqa: BLE001
         err_text = str(error) or type(error).__name__
@@ -412,11 +441,51 @@ def execute_chat_turn(agent: ChatAgent, text: str, opts: TurnOptions) -> bool:
             _logger.debug("Ignoring grant deactivation error", exc_info=True)
 
 
+def _persist_compact_result(
+    agent: ChatAgent,
+    sid: str,
+    res: CompactionResult,
+    *,
+    emit_idle_after: bool,
+) -> None:
+    meta = agent.store.load_metadata(sid)
+    if res.thread_id is not None and res.thread_id:
+        meta.thread_id = res.thread_id
+    if res.after_usage is not None:
+        meta.context_usage = res.after_usage
+    if res.ok:
+        meta.compaction_count += 1
+    agent.store.save_metadata(meta)
+
+    sys_msg = ChatMessage(
+        id=new_agent_id("msg"),
+        role="system",
+        text=res.detail or ("Context compacted." if res.ok else "Compaction failed."),
+        metadata={"compacted": res.ok},
+    )
+    agent.store.append_message(sid, sys_msg)
+    agent.emit_event("message_added", sys_msg.to_dict())
+    agent.emit_event(
+        "compacted",
+        {
+            "ok": res.ok,
+            "detail": res.detail,
+            "context_usage": meta.context_usage.to_dict(),
+            "compaction_count": meta.compaction_count,
+        },
+    )
+    if emit_idle_after:
+        agent.set_status("idle")
+
+
 def run_compact_turn(agent: ChatAgent, *, emit_idle_after: bool = True) -> CompactionResult:
     """Compact conversation context on the active session."""
+    if not agent.set_status_if_not_cancelled("compacting", "Compacting conversation context"):
+        if emit_idle_after:
+            agent.set_status("idle")
+        return CompactionResult(ok=False, detail="Compaction cancelled.")
     sid = agent.active_session_id
     meta = agent.store.load_metadata(sid)
-    agent.set_status("compacting", "Compacting conversation context")
     deactivate: Callable[[], None] = _noop
     try:
         cfg = agent.build_engine_config()
@@ -429,41 +498,19 @@ def run_compact_turn(agent: ChatAgent, *, emit_idle_after: bool = True) -> Compa
             extra_servers=extra_names,
             prompt_fragments=agent.server.system_prompt_fragments(),
         )
+        if _is_turn_cancelled(agent):
+            if emit_idle_after:
+                agent.set_status("idle")
+            return CompactionResult(ok=False, detail="Compaction cancelled.")
         res = engine.compact(
             cfg,
             thread_id=meta.thread_id,
             mcp_servers=endpoints,
             system_prompt=sys_prompt,
             current_usage=meta.context_usage,
+            is_cancelled=lambda: agent.is_cancel_requested,
         )
-        meta = agent.store.load_metadata(sid)
-        if res.thread_id is not None and res.thread_id:
-            meta.thread_id = res.thread_id
-        if res.after_usage is not None:
-            meta.context_usage = res.after_usage
-        if res.ok:
-            meta.compaction_count += 1
-        agent.store.save_metadata(meta)
-
-        sys_msg = ChatMessage(
-            id=new_agent_id("msg"),
-            role="system",
-            text=res.detail or ("Context compacted." if res.ok else "Compaction failed."),
-            metadata={"compacted": res.ok},
-        )
-        agent.store.append_message(sid, sys_msg)
-        agent.emit_event("message_added", sys_msg.to_dict())
-        agent.emit_event(
-            "compacted",
-            {
-                "ok": res.ok,
-                "detail": res.detail,
-                "context_usage": meta.context_usage.to_dict(),
-                "compaction_count": meta.compaction_count,
-            },
-        )
-        if emit_idle_after:
-            agent.set_status("idle")
+        _persist_compact_result(agent, sid, res, emit_idle_after=emit_idle_after)
     except Exception as error:  # noqa: BLE001
         err_text = str(error) or type(error).__name__
         agent.emit_event("error", {"error": err_text})
@@ -485,8 +532,11 @@ def run_selfcheck_turn(
     emit_idle_after: bool = True,
 ) -> SelfCheckReport:
     """Run ``/selfcheck`` and record the Markdown report in the active session."""
+    if not agent.set_status_if_not_cancelled("running", "Running /selfcheck"):
+        if emit_idle_after:
+            agent.set_status("idle")
+        return SelfCheckReport(ok=False, full=full, steps=())
     sid = agent.active_session_id
-    agent.set_status("running", "Running /selfcheck")
     try:
         agent_cfg = agent.bridge.controller().settings.agent
         eng = None
@@ -500,6 +550,7 @@ def run_selfcheck_turn(
             engine_config=cfg,
             full=full,
             mcp_endpoints_factory=lambda tok: agent.build_mcp_endpoints(tok, read_only=True),
+            is_cancelled=lambda: agent.is_cancel_requested,
         )
         msg = ChatMessage(
             id=new_agent_id("msg"),
@@ -521,17 +572,17 @@ def run_selfcheck_turn(
 
 
 def _launch_compact_command(agent: ChatAgent, *, blocking: bool) -> dict[str, Any]:
-    if not blocking:
-        agent.set_status("compacting", "Compacting conversation context")
+    if not agent.try_begin_turn("compacting", "Compacting conversation context"):
+        return {"accepted": False, "error": _BUSY_ERROR_MSG, "preserve_draft": True}
 
     def _compact_and_drain() -> None:
         res = run_compact_turn(agent, emit_idle_after=False)
         if res.ok:
             agent.drain_queue_from_worker(allow_auto_title=not blocking)
-            if agent.status != "error":
-                agent.set_status("idle")
         else:
             agent.pause_queue_if_non_empty()
+        if agent.status != "error":
+            agent.set_status("idle")
 
     return agent.launch_background(_compact_and_drain, blocking=blocking, preserve_draft=True)
 
@@ -543,8 +594,8 @@ def _launch_selfcheck_command(
     blocking: bool,
 ) -> dict[str, Any]:
     full = arg.lower() == "full"
-    if not blocking:
-        agent.set_status("running", "Running /selfcheck")
+    if not agent.try_begin_turn("running", "Running /selfcheck"):
+        return {"accepted": False, "error": _BUSY_ERROR_MSG, "preserve_draft": True}
 
     def _selfcheck_and_drain() -> None:
         run_selfcheck_turn(agent, full=full, emit_idle_after=False)
@@ -563,8 +614,8 @@ def _launch_debug_command(
     blocking: bool,
 ) -> dict[str, Any]:
     question = arg or "Inspect current dashboard state, protocol health, and any errors."
-    if not blocking:
-        agent.set_status("running", "Starting agent turn")
+    if not agent.try_begin_turn("running", "Starting agent turn"):
+        return {"accepted": False, "error": _BUSY_ERROR_MSG, "preserve_draft": True}
 
     def _debug_and_drain() -> None:
         ok = execute_chat_turn(

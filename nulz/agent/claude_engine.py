@@ -465,13 +465,18 @@ class ClaudeEngine:
         threading.Thread(target=_drain_stderr_lines, args=(proc, stderr_lines), daemon=True).start()
         threading.Thread(target=_reader, daemon=True).start()
 
+    def _is_cancelled(self, request: EngineTurnRequest) -> bool:
+        return self._cancel_event.is_set() or (
+            request.is_cancelled is not None and request.is_cancelled()
+        )
+
     def _wait_for_turn_done(
         self,
         request: EngineTurnRequest,
         state: _ClaudeTurnState,
     ) -> None:
         while not state.done.is_set():
-            if self._cancel_event.is_set():
+            if self._is_cancelled(request):
                 state.stopped = True
                 break
             if request.is_waiting_for_user():
@@ -479,6 +484,29 @@ class ClaudeEngine:
             elif time.monotonic() - state.last_activity > request.idle_timeout_s:
                 raise EngineError(f"Claude CLI idle timeout after {request.idle_timeout_s:.0f}s.")
             state.done.wait(timeout=0.1)
+        if self._is_cancelled(request):
+            state.stopped = True
+
+    def _send_prompt_and_wait(
+        self,
+        proc: subprocess.Popen[bytes],
+        request: EngineTurnRequest,
+        state: _ClaudeTurnState,
+    ) -> None:
+        try:
+            self._write_json(
+                proc,
+                {
+                    "type": "user",
+                    "message": {"role": "user", "content": self._build_user_content(request)},
+                },
+            )
+        except OSError:
+            if self._is_cancelled(request):
+                state.stopped = True
+                return
+            raise
+        self._wait_for_turn_done(request, state)
 
     def run_turn(
         self,
@@ -488,6 +516,8 @@ class ClaudeEngine:
     ) -> EngineTurnResult:
         cb = callbacks or EngineTurnCallbacks()
         self._cancel_event.clear()
+        if self._is_cancelled(request):
+            return EngineTurnResult(text="", thread_id=request.thread_id, stopped=True)
         binary = resolve_engine_binary(self.engine_name, configured_path=config.binary_override)
         if binary is None or not binary:
             raise EngineError(
@@ -510,6 +540,9 @@ class ClaudeEngine:
             env = build_subprocess_env(extra_env=config.extra_env)
             cmd = build_cli_command(binary, args, env=env)
             _validate_claude_command(binary, cmd)
+            if self._is_cancelled(request):
+                cleanup()
+                return EngineTurnResult(text="", thread_id=request.thread_id, stopped=True)
             proc = spawn_cli_process(cmd, cwd=config.cwd, env=env)
         except BaseException:
             cleanup()
@@ -519,17 +552,13 @@ class ClaudeEngine:
 
         state = _ClaudeTurnState(session_id=request.thread_id, callbacks=cb)
         stderr_lines: list[str] = []
-        self._start_turn_readers(proc, config, request, state, stderr_lines)
 
         try:
-            self._write_json(
-                proc,
-                {
-                    "type": "user",
-                    "message": {"role": "user", "content": self._build_user_content(request)},
-                },
-            )
-            self._wait_for_turn_done(request, state)
+            if self._is_cancelled(request):
+                state.stopped = True
+            else:
+                self._start_turn_readers(proc, config, request, state, stderr_lines)
+                self._send_prompt_and_wait(proc, request, state)
         finally:
             with self._lock:
                 self._active_proc = None
@@ -537,7 +566,7 @@ class ClaudeEngine:
             cleanup()
 
         has_thread = request.thread_id is not None and bool(request.thread_id)
-        if state.error_msg is not None and state.error_msg:
+        if not state.stopped and state.error_msg is not None and state.error_msg:
             raise EngineError(
                 state.error_msg,
                 recoverable_thread=has_thread and looks_like_missing_thread(state.error_msg),
@@ -557,7 +586,7 @@ class ClaudeEngine:
             stopped=state.stopped,
         )
 
-    def compact(
+    def compact(  # noqa: PLR0913
         self,
         config: EngineConfig,
         *,
@@ -565,6 +594,7 @@ class ClaudeEngine:
         mcp_servers: tuple[McpServerEndpoint, ...] = (),
         system_prompt: str = "",
         current_usage: ContextUsage | None = None,
+        is_cancelled: Callable[[], bool] | None = None,
     ) -> CompactionResult:
         if thread_id is None or not thread_id:
             return CompactionResult(ok=False, detail="No active Claude session to compact.")
@@ -577,6 +607,7 @@ class ClaudeEngine:
                 mcp_servers=mcp_servers,
                 read_only=True,
                 idle_timeout_s=120.0,
+                is_cancelled=is_cancelled,
             ),
         )
         return CompactionResult(
@@ -585,7 +616,11 @@ class ClaudeEngine:
             summary=result.text,
             before_usage=current_usage,
             after_usage=result.context_usage,
-            detail="Claude session compacted via /compact.",
+            detail=(
+                "Claude session compaction cancelled."
+                if result.stopped
+                else "Claude session compacted via /compact."
+            ),
         )
 
     def cancel(self) -> None:

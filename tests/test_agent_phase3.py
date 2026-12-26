@@ -1133,8 +1133,9 @@ def test_chat_agent_load_models_cache_isolated_by_binary_override(tmp_path):
             mcp_servers=(),
             system_prompt="",
             current_usage=None,
+            is_cancelled=None,
         ):
-            del config, thread_id, mcp_servers, system_prompt, current_usage
+            del config, thread_id, mcp_servers, system_prompt, current_usage, is_cancelled
             raise NotImplementedError
 
         def cancel(self) -> None:
