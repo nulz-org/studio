@@ -430,7 +430,7 @@ class RomSessionManager:
         if activate or self._active_id is None:
             self._active_id = sid
         dashboard_analytics.track_rom_opened(
-            def_format=str(getattr(session.definition, "format_id", "") or "rom"),
+            def_format=str(getattr(session.definition, "format_id", "") or "unknown"),
             has_checksum_provider=session.has_checksum_provider,
             open_rom_count=len(self._entries),
         )

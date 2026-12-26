@@ -673,6 +673,7 @@ def _parse_rom_definition_raw(
             tables=tables,
             source_path=source_path,
             live_tuning=live_tuning,
+            format_id="nulz-json",
         ),
         inherits_from,
     )

@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import logging
+import socket
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
 from posthog import Posthog
 
-from nulz import TELEMETRY_API_KEY, TELEMETRY_HOST, analytics, logfile, settings
+from nulz import TELEMETRY_HOST, TELEMETRY_PUBLIC_API_KEY, analytics, cli, logfile, settings
 from nulz._analytics_scrub import (
     ExceptionRateLimiter,
     FatalNativeCrashError,
@@ -19,6 +21,8 @@ from nulz._analytics_scrub import (
     scrub_path,
     scrub_text,
 )
+from nulz.rom.def_parsing import parse_rom_definition_dict
+from nulz.rom.romraider_xml import parse_romraider_xml
 
 
 def _raise_error(exc: BaseException) -> None:
@@ -44,7 +48,7 @@ def _offline_posthog_factory(captured: list[dict[str, Any]]):
 
 def test_env_opt_out_and_endpoint_resolution() -> None:
     assert TELEMETRY_HOST == "https://ingest.nulz.org"
-    assert TELEMETRY_API_KEY.startswith("phc_")
+    assert TELEMETRY_PUBLIC_API_KEY.startswith("phc_")
     assert analytics.is_env_disabled({}) is False
     assert analytics.is_env_disabled({"DO_NOT_TRACK": "1"}) is True
     assert analytics.is_env_disabled({"NULZ_TELEMETRY": "0"}) is True
@@ -54,10 +58,13 @@ def test_env_opt_out_and_endpoint_resolution() -> None:
 
     host, key = analytics.resolve_endpoint({})
     assert host == "https://ingest.nulz.org"
-    assert key == TELEMETRY_API_KEY
+    assert key == TELEMETRY_PUBLIC_API_KEY
 
     host2, key2 = analytics.resolve_endpoint(
-        {"NULZ_TELEMETRY_HOST": "https://custom.nulz.org/", "NULZ_TELEMETRY_API_KEY": "phc_test"}
+        {
+            "NULZ_TELEMETRY_HOST": "https://custom.nulz.org/",
+            "NULZ_TELEMETRY_PUBLIC_API_KEY": "phc_test",
+        }
     )
     assert host2 == "https://custom.nulz.org"
     assert key2 == "phc_test"
@@ -111,7 +118,11 @@ def test_real_posthog_sdk_capture_and_exception_scrubbing() -> None:
         client.track("app_started", {"mode": "gui", "plugin_count": 2, "ignored_none": None})
         client.update_context(theme="day", unit_system="imperial")
         try:
-            _raise_error(ValueError(r"Failed to open C:\Users\alice\roms\secret.bin"))
+            _raise_error(
+                ValueError(
+                    r"Failed to open C:\Users\John Doe\roms\secret.bin for VIN JN1BV7AR8EM690123"
+                )
+            )
         except ValueError as exc:
             client.capture_exception(exc, source="qt", handled=False)
     finally:
@@ -142,8 +153,14 @@ def test_real_posthog_sdk_capture_and_exception_scrubbing() -> None:
     assert len(exc_list) == 1
     primary = exc_list[0]
     assert primary["type"] == "ValueError"
-    assert "alice" not in primary["value"]
-    assert "<user_home>" in primary["value"]
+    assert primary["mechanism"]["handled"] is False
+    assert primary["mechanism"]["type"] == "qt"
+    assert "John" not in primary["value"]
+    assert "Doe" not in primary["value"]
+    assert "secret.bin" not in primary["value"]
+    assert "JN1BV7AR8EM690123" not in primary["value"]
+    assert "<path>" in primary["value"]
+    assert "<vin>" in primary["value"]
     frames = primary["stacktrace"]["frames"]
     assert frames
     for frame in frames:
@@ -154,19 +171,51 @@ def test_real_posthog_sdk_capture_and_exception_scrubbing() -> None:
         assert "/Users/" not in str(frame.get("abs_path", ""))
 
 
-def test_scrub_paths_and_rate_limiting() -> None:
+def test_scrub_paths_vins_and_rate_limiting() -> None:
     root = Path("/Users/dev/src/studio")
     assert scrub_path("/Users/dev/src/studio/nulz/rom/engine.py", project_root=root) == (
         "nulz/rom/engine.py"
     )
-    assert scrub_path(r"C:\Users\bob\AppData\Local\Temp\_MEI12345\nulz\app.py") == (
+    assert scrub_path(r"C:\Users\John Doe\AppData\Local\Temp\_MEI12345\nulz\app.py") == (
         "<bundle>/nulz/app.py"
     )
     assert scrub_path("/home/carol/.venv/lib/python3.11/site-packages/posthog/client.py") == (
         "<site-packages>/posthog/client.py"
     )
-    assert "bob" not in scrub_text(r"bad path C:\Users\bob\secret.bin")
-    assert "carol" not in scrub_text("failed at /home/carol/tuning/car.rom")
+    assert scrub_path("/usr/lib/python3.11/json/decoder.py") == "<stdlib>/json/decoder.py"
+    assert scrub_path("/Volumes/TuningDrive/Customer/rom.bin") == "<path>"
+    assert scrub_path(r"D:\Tunes\Client A\stage2.bin") == "<path>"
+
+    scrubbed_win = scrub_text(r"Failed reading C:\Users\John Doe\My Tunes\secret.bin: denied")
+    assert "John" not in scrubbed_win
+    assert "Doe" not in scrubbed_win
+    assert "secret.bin" not in scrubbed_win
+    assert "<path>" in scrubbed_win
+
+    scrubbed_quoted = scrub_text("File '/Volumes/My Disk/customer car.bin' invalid")
+    assert "My Disk" not in scrubbed_quoted
+    assert "customer" not in scrubbed_quoted
+    assert "'<path>'" in scrubbed_quoted
+
+    scrubbed_drive = scrub_text(r"Cannot open D:\Tunes\Customer\car.rom")
+    assert "Customer" not in scrubbed_drive
+    assert "<path>" in scrubbed_drive
+
+    scrubbed_vin = scrub_text("ECU VIN 1HGCM82633A004352 mismatched")
+    assert "1HGCM82633A004352" not in scrubbed_vin
+    assert "<vin>" in scrubbed_vin
+
+    # Preserve UUIDs, hex digests, URLs, and relative in-app paths.
+    uuid_str = "550e8400-e29b-41d4-a716-446655440000"
+    hex_17 = "deadbeef012345678"
+    hex_32 = "0123456789abcdef0123456789abcdef"
+    url = "https://ingest.nulz.org/i/v1/analytics/events"
+    preserved = scrub_text(f"id={uuid_str} h1={hex_17} h2={hex_32} url={url} HTTP/1.1")
+    assert uuid_str in preserved
+    assert hex_17 in preserved
+    assert hex_32 in preserved
+    assert url in preserved
+    assert "HTTP/1.1" in preserved
 
     now = [100.0]
     limiter = ExceptionRateLimiter(
@@ -198,15 +247,12 @@ def test_scrub_paths_and_rate_limiting() -> None:
     first = scrub_event(dict(sample), limiter=limiter)
     assert first is not None
     assert "vars" not in first["properties"]["$exception_list"][0]["stacktrace"]["frames"][0]
-    # Duplicate within 60s window dropped.
     assert scrub_event(dict(sample), limiter=limiter) is None
-    # After 60s window passes, allowed again up to max_per_session.
     now[0] += 61.0
     assert scrub_event(dict(sample), limiter=limiter) is not None
     now[0] += 61.0
     assert scrub_event(dict(sample), limiter=limiter) is not None
     now[0] += 61.0
-    # 4th exceeds max_per_session=3.
     assert scrub_event(dict(sample), limiter=limiter) is None
 
 
@@ -228,21 +274,23 @@ def test_faulthandler_crash_recovery_and_clean_exit(tmp_path: Path) -> None:
     )
     try:
         assert client.enable_faulthandler(crash_log) is True
-        assert client.had_unhandled_error is True
+        assert client.had_unhandled_error is False
     finally:
         client.shutdown()
 
-    # Empty crash.log is cleaned up on clean shutdown.
     assert not crash_log.exists()
     assert len(captured) == 1
     props = captured[0]["properties"]
     assert props["source"] == "faulthandler"
     assert props["$exception_level"] == "fatal"
     assert "ivan" not in props["native_traceback"]
-    assert "<user_home>" in props["native_traceback"]
-    assert captured[0]["properties"]["$exception_list"][0]["type"] == FatalNativeCrashError.__name__
+    assert "<path>" in props["native_traceback"]
+    exc_item = props["$exception_list"][0]
+    assert exc_item["type"] == FatalNativeCrashError.__name__
+    assert exc_item["mechanism"]["handled"] is False
+    assert exc_item["mechanism"]["type"] == "faulthandler"
+    assert exc_item["mechanism"]["synthetic"] is True
 
-    # Missing file returns None safely.
     assert read_and_clear_crash_log(crash_log) is None
 
 
@@ -263,12 +311,17 @@ def test_runtime_toggle_debounced_edits_and_fail_silent() -> None:
     assert captured[0]["event"] == "rom_table_edited"
     assert captured[0]["properties"]["cells_count"] == 7
 
+    # Pending edits must be cleared on opt-out and ignored while disabled.
+    client.record_rom_table_edit(widget_type="rom2d", op="cell_edit", cells_count=5)
     client.set_enabled(False)
     assert not client.is_active
+    client.record_rom_table_edit(widget_type="rom2d", op="cell_edit", cells_count=9)
     client.track("should_not_send")
+    client.set_enabled(True)
+    client.flush()
     assert len(captured) == 1
+    client.shutdown()
 
-    # Client that raises inside capture must stay fail-silent.
     class _BrokenPosthog:
         def __init__(self, *_a: Any, **_kw: Any) -> None:
             self.super_properties: dict[str, Any] = {}
@@ -298,15 +351,76 @@ def test_runtime_toggle_debounced_edits_and_fail_silent() -> None:
     broken.shutdown()
 
 
-def test_official_plugin_sanitization_and_settings_persistence(tmp_path: Path) -> None:
+def test_opt_out_and_shutdown_are_bounded_against_blackhole_network() -> None:
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(8)
+    port = srv.getsockname()[1]
+    accepted: list[socket.socket] = []
+
+    def _accept_loop() -> None:
+        srv.settimeout(0.2)
+        deadline = time.monotonic() + 4.0
+        while time.monotonic() < deadline:
+            try:
+                conn, _ = srv.accept()
+                accepted.append(conn)
+            except OSError:
+                continue
+
+    accepter = threading.Thread(target=_accept_loop, daemon=True)
+    accepter.start()
+    try:
+        c1 = analytics.AnalyticsClient(
+            distinct_id="bh-optout",
+            enabled=True,
+            host=f"http://127.0.0.1:{port}",
+            api_key="phc_test",
+            environ={},
+        )
+        for i in range(45):
+            c1.track("probe", {"i": i})
+        t0 = time.monotonic()
+        c1.set_enabled(False)
+        assert (time.monotonic() - t0) < 0.5
+
+        c2 = analytics.AnalyticsClient(
+            distinct_id="bh-shutdown",
+            enabled=True,
+            host=f"http://127.0.0.1:{port}",
+            api_key="phc_test",
+            environ={},
+        )
+        for i in range(45):
+            c2.track("probe", {"i": i})
+        t1 = time.monotonic()
+        c2.shutdown()
+        assert (time.monotonic() - t1) < 2.5
+    finally:
+        for conn in accepted:
+            conn.close()
+        srv.close()
+
+
+def test_official_plugin_provider_sanitization_and_settings(tmp_path: Path) -> None:
+    assert "nulz.vq" in analytics.official_plugin_ids()
+    assert analytics.sanitize_plugin_id("nulz.vq") == "nulz.vq"
     assert analytics.sanitize_plugin_id("subaru") == "subaru"
     assert analytics.sanitize_plugin_id("dbc_can") == "dbc_can"
+    assert analytics.sanitize_plugin_id("uds_flash") == "uds_flash"
     assert analytics.sanitize_plugin_id("private.secret.ecu") == "custom"
     assert analytics.sanitize_plugin_id("") == "none"
-    assert analytics.filter_official_plugins(["subaru", "private.pack", "dbc_can"]) == [
+    assert analytics.filter_official_plugins(["nulz.vq", "subaru", "private.pack", "dbc_can"]) == [
         "dbc_can",
+        "nulz.vq",
         "subaru",
     ]
+
+    assert analytics.sanitize_provider_id("j2534.uds") == "j2534.uds"
+    assert analytics.sanitize_provider_id("universal") == "universal"
+    assert analytics.sanitize_provider_id("nulz.vq.hitachi") == "nulz.vq.hitachi"
+    assert analytics.sanitize_provider_id("private.flasher") == "custom"
+    assert analytics.sanitize_provider_id("") == "none"
 
     defaults = settings.normalize({})
     assert defaults.telemetry_enabled is True
@@ -324,6 +438,67 @@ def test_official_plugin_sanitization_and_settings_persistence(tmp_path: Path) -
 
     assert settings.normalize_telemetry_id("bad\nid") == ""
     assert settings.normalize_telemetry_id("a" * 65) == ""
+
+
+def test_rom_definition_format_ids() -> None:
+    json_def = parse_rom_definition_dict(
+        {
+            "rom_id": {
+                "xmlid": "TESTJSON",
+                "internal_id_address": 0,
+                "internal_id_string": "TEST",
+                "file_size": 1024,
+            },
+            "tables": [],
+        }
+    )
+    assert json_def.format_id == "nulz-json"
+
+    xml_pack = parse_romraider_xml(
+        """<roms><rom><romid>
+        <xmlid>TESTXML</xmlid>
+        <internalidaddress>0x0</internalidaddress>
+        <internalidstring>TEST</internalidstring>
+        <filesize>1024</filesize>
+        </romid></rom></roms>"""
+    )
+    assert len(xml_pack.roms) == 1
+    assert xml_pack.roms[0].format_id == "romraider-xml"
+
+
+def test_cli_analytics_session_configures_and_shuts_down(monkeypatch) -> None:
+    calls: list[str] = []
+    monkeypatch.setattr(analytics, "get_client", lambda: None)
+    monkeypatch.setattr(
+        settings,
+        "load",
+        lambda _p: settings.Settings(telemetry_enabled=True, telemetry_id="cli-uuid"),
+    )
+    monkeypatch.setattr(
+        analytics,
+        "configure",
+        lambda **_kw: calls.append("configure"),
+    )
+    monkeypatch.setattr(
+        analytics,
+        "track",
+        lambda ev, _props=None: calls.append(f"track:{ev}"),
+    )
+    monkeypatch.setattr(analytics, "shutdown", lambda: calls.append("shutdown"))
+
+    class _FakeServices(cli.DefaultCliServices):
+        def run_mcp_stdio(self, config_dir: Path | None) -> int:
+            del config_dir
+            calls.append("run_mcp_stdio")
+            return 0
+
+    code = cli.run_plan(
+        cli.McpStdioProxy(config_dir=None),
+        launch=lambda _p: 0,
+        services=_FakeServices(),
+    )
+    assert code == 0
+    assert calls == ["configure", "track:mcp_server_started", "run_mcp_stdio", "shutdown"]
 
 
 def test_logfile_hooks_forward_unhandled_exceptions(monkeypatch) -> None:

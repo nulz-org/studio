@@ -636,7 +636,7 @@ class _RomSessionBase:
         self.source_path = dest.resolve()
         self._saved_bytes = payload
         dashboard_analytics.track_rom_saved(
-            def_format=str(getattr(self.definition, "format_id", "") or "rom"),
+            def_format=str(getattr(self.definition, "format_id", "") or "unknown"),
             checksum_recalculated=bool(recalculate_checksums and self.has_checksum_provider),
             tables_modified_count=len(self.modified_table_counts()),
         )
