@@ -574,11 +574,18 @@ class HeadlessWorkbenchBridge:
     def load_compare_rom(self, path: Path) -> list[str]:
         if self._rom_session is None:
             raise McpToolError("Open a primary ROM before loading a compare ROM.")
-        return self._rom_session.load_compare(Path(path).resolve())
+        host = getattr(self._controller, "plugin_host", None)
+        checksum_registry = getattr(host, "checksums", None)
+        return self._rom_session.load_compare(
+            Path(path).resolve(),
+            pack=self._rom_pack,
+            checksum_registry=checksum_registry,
+        )
 
     def clear_compare_rom(self) -> None:
         if self._rom_session is not None:
             self._rom_session.clear_compare()
+        self._ui_focus = replace(self._ui_focus, rom_compare_view="current")
 
     def notify_rom_edited(
         self,

@@ -326,6 +326,56 @@ def copy_table_between_sessions(
     )
 
 
+def copy_table_from_compare(
+    session: RomSession,
+    target_table_id: str,
+    *,
+    copy_axes: bool = True,
+) -> CrossRomCopyResult:
+    """Copy a table from the attached Compare ROM (session or raw bytes) into ``session``."""
+    if not session.has_compare:
+        raise ValueError("No compare ROM is loaded.")
+    dst_tbl = session.table(target_table_id)
+    if session.compare_session is not None:
+        matched = session.find_compare_table(target_table_id)
+        if matched is None:
+            raise KeyError(
+                f"Table {dst_tbl.name!r} not found in compare ROM "
+                f"{session.compare_session.definition.rom_id.xmlid}"
+            )
+        src_sess, src_tbl = matched
+        return copy_table_between_sessions(
+            src_sess,
+            src_tbl.id,
+            session,
+            target_table_id,
+            copy_axes=copy_axes,
+        )
+    if session.compare_bytes is None:
+        raise ValueError("No compare ROM is loaded.")
+    cmp_sess = RomSession(
+        session.definition,
+        session.compare_bytes,
+        source_path=session.compare_path,
+    )
+    cmp_sess.set_table_scaling(target_table_id, session.active_scaling(target_table_id))
+    if dst_tbl.x_axis is not None:
+        cmp_sess.set_axis_scaling(
+            target_table_id, "x", session.active_axis_scaling(target_table_id, "x")
+        )
+    if dst_tbl.y_axis is not None:
+        cmp_sess.set_axis_scaling(
+            target_table_id, "y", session.active_axis_scaling(target_table_id, "y")
+        )
+    return copy_table_between_sessions(
+        cmp_sess,
+        target_table_id,
+        session,
+        target_table_id,
+        copy_axes=copy_axes,
+    )
+
+
 class RomSessionManager:
     """Manages multiple simultaneously open ``RomSession`` instances and cross-ROM compare/copy."""
 

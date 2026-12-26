@@ -276,6 +276,7 @@ class _RomSessionBase:
         self._axis_cache: dict[tuple[str, str, ImageSource], tuple[float | str, ...]] = {}
         self._modified_cells_cache: dict[str, frozenset[tuple[int, int]]] = {}
         self._modified_counts_cache: dict[str, int] | None = None
+        self._compare_counts_cache: tuple[tuple[object, ...], dict[str, int]] | None = None
         self._active_table_scalings: dict[str, ScalingDef] = {}
         self._active_axis_scalings: dict[tuple[str, str], ScalingDef] = {}
         self._transaction_listeners: list[TransactionListener] = []
@@ -341,6 +342,7 @@ class _RomSessionBase:
 
     def _bump_revision(self, *, clear_compare_only: bool = False) -> None:
         self._revision += 1
+        self._compare_counts_cache = None
         if clear_compare_only:
             for key in [k for k in self._matrix_cache if k[1] == "compare"]:
                 del self._matrix_cache[key]

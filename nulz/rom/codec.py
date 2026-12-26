@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import math
 import os
+import re
 import stat
 import struct
 import tempfile
@@ -66,8 +67,18 @@ _UNSIGNED_SPEC: dict[tuple[int, str], str] = {
 ImageSource = Literal["current", "stock", "compare"]
 
 
+_UNIT_QUALIFIER_RE = re.compile(
+    r"\s*\[(?:cand|candidate|est|estimated|draft|approx|unverified|beta)\]\s*$",
+    re.IGNORECASE,
+)
+
+
 def _norm_unit(scaling: ScalingDef) -> str:
     return (scaling.units or "").strip().casefold()
+
+
+def _strip_unit_qualifier(unit: str) -> str:
+    return _UNIT_QUALIFIER_RE.sub("", unit).strip()
 
 
 def _is_raw_scaling(scaling: ScalingDef) -> bool:
@@ -86,15 +97,20 @@ def match_compatible_scaling(
 ) -> ScalingDef | None:
     """Resolve a scaling from ``available``/``current`` whose units match ``target``.
 
-    Returns ``None`` if no compatible scaling exists (e.g., ``psi`` vs ``kPa`` without
-    a matching scaling, ``0.0%`` vs non-percent-scaled ``%``, or ``raw`` vs an
-    engineering-unit scaling).
+    Exact normalized unit matches take priority. When no exact match exists, known
+    provenance qualifiers (such as ``[cand]``, ``[est]``, ``[draft]``) are stripped before
+    comparing non-empty engineering units, preferring an unqualified base unit over another
+    qualified variant. Semantic qualifiers (such as ``[abs]`` vs ``[gauge]`` or ``[bank1]``
+    vs ``[bank2]``) are preserved and never conflated. Returns ``None`` if no compatible
+    scaling exists.
     """
     target_unit = _norm_unit(target)
+    target_base = _strip_unit_qualifier(target_unit)
     target_raw = _is_raw_scaling(target)
     target_pct = target.is_percent_scaled
+    candidates = (current, *available)
 
-    def _matches(cand: ScalingDef) -> bool:
+    def _matches_exact(cand: ScalingDef) -> bool:
         if target_raw:
             return _is_raw_scaling(cand)
         return (
@@ -103,9 +119,28 @@ def match_compatible_scaling(
             and cand.is_percent_scaled == target_pct
         )
 
-    if _matches(current):
-        return current
-    return next((cand for cand in available if _matches(cand)), None)
+    exact = next((cand for cand in candidates if _matches_exact(cand)), None)
+    if exact is not None or target_raw or not target_base:
+        return exact
+
+    def _matches_unqualified_base(cand: ScalingDef) -> bool:
+        return (
+            not _is_raw_scaling(cand)
+            and cand.is_percent_scaled == target_pct
+            and _norm_unit(cand) == target_base
+        )
+
+    unqualified = next((cand for cand in candidates if _matches_unqualified_base(cand)), None)
+    if unqualified is not None:
+        return unqualified
+
+    def _matches_base(cand: ScalingDef) -> bool:
+        if _is_raw_scaling(cand) or cand.is_percent_scaled != target_pct:
+            return False
+        cand_base = _strip_unit_qualifier(_norm_unit(cand))
+        return bool(cand_base) and cand_base == target_base
+
+    return next((cand for cand in candidates if _matches_base(cand)), None)
 
 
 def match_table_in_definition(source_tbl: TableDef, target_def: RomDefinition) -> TableDef | None:

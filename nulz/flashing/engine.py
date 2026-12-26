@@ -575,11 +575,13 @@ class FlashStateMachine:
             raise RuntimeError("ECU returned empty ROM image during compare")
         final_id = _resolve_final_ecu_identity(provider, prior_id, ident_box)
         ident_box[0] = final_id
+        prot_prefix = max(0, int(caps.protected_prefix_bytes or 0))
         report = compare_rom_images(
             ecu_bytes,
             img,
             block_size=eff_block_size,
             erase_blocks=use_erase_blocks,
+            ignore_prefix_bytes=prot_prefix,
         )
         summary = (
             "ECU flash and target image are byte-identical."

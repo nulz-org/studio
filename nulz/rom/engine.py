@@ -109,18 +109,53 @@ class RomSession(_RomSessionBase):
             checksum_registry=checksum_registry,
         )
 
-    def load_compare(self, compare_path: Path | str) -> list[str]:
+    def load_compare(
+        self,
+        compare_path: Path | str,
+        *,
+        pack: RomDefinitionPack | None = None,
+        checksum_registry: ChecksumRegistry | None = None,
+    ) -> list[str]:
         path = Path(compare_path)
         data = safe_read_file_bytes(path, max_bytes=MAX_ROM_IMAGE_BYTES)
         notes: list[str] = []
-        if len(data) != len(self.stock_bytes):
-            notes.append(
-                f"Compare image size {len(data)} differs from primary {len(self.stock_bytes)}"
-            )
-        if not self.definition.match_image(data):
+        id_matched_same_def = self.definition.match_image(data)
+        if not id_matched_same_def and pack is not None:
+            fallback_notes: list[str] = []
+            matched = pack.match_image(data) or _match_image_fallback(data, pack, fallback_notes)
+            if matched is not None and matched != self.definition:
+                cmp_sess = type(self)(
+                    matched,
+                    data,
+                    source_path=path,
+                    warnings=fallback_notes,
+                    checksum_registry=checksum_registry,
+                )
+                self.set_compare_session(
+                    cmp_sess,
+                    label=f"{matched.rom_id.xmlid} \u00b7 {path.name}",
+                )
+                return fallback_notes
+            if matched == self.definition:
+                id_matched_same_def = True
+                notes.extend(fallback_notes)
+        if not id_matched_same_def:
+            if len(data) != len(self.stock_bytes):
+                notes.append(
+                    f"Compare image size {len(data)} differs from primary {len(self.stock_bytes)}"
+                )
             notes.append(
                 f"Compare image {path.name} does not match primary ROM ID "
                 f"{self.definition.rom_id.xmlid}"
+                + (
+                    " and no matching ROM definition was found in loaded definition packs"
+                    if pack is not None
+                    else ""
+                )
+            )
+        elif not notes and len(data) != len(self.stock_bytes):
+            notes.append(
+                f"Compare image size {len(data)} differs from primary {len(self.stock_bytes)}"
             )
         self.compare_bytes = data
         self.compare_path = path
