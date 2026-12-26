@@ -7,8 +7,9 @@ from nulz.qt_ui.rom.dialogs_defs import (
     TablePropertiesDialog,
     format_hex_dump,
 )
+from nulz.qt_ui.rom.dialogs_diff import RomDiffSummaryDialog
 from nulz.qt_ui.rom.dialogs_edit import AxisSetupDialog, PclinkMathDialog
-from nulz.qt_ui.rom.dialogs_info import RomDiffSummaryDialog, RomInfoDialog
+from nulz.qt_ui.rom.dialogs_info import RomInfoDialog
 
 __all__ = [
     "AxisSetupDialog",

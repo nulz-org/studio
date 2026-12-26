@@ -41,6 +41,7 @@ from nulz.qt_ui.rom.widgets import (
     RomParamsWidgetCard,
 )
 from nulz.qt_ui.theme import ThemeTokens, scaled_px
+from nulz.rom.ops import compute_compare_counts
 from nulz.workspace import TabSpec, WidgetSpec, Workspace
 
 if TYPE_CHECKING:
@@ -518,10 +519,16 @@ class RomWorkbenchPlugin(_RomPluginSessionsBase):
                 self.open_table_widget(table_id, col=col, row=row, force_new=True)
 
     def undo_edit(self) -> None:
+        if self._compare_view != "current":
+            self.window.toasts.push("Switch to Current view to edit cells")
+            return
         if self.session is not None and self.session.undo() is not None:
             self._on_rom_edited()
 
     def redo_edit(self) -> None:
+        if self._compare_view != "current":
+            self.window.toasts.push("Switch to Current view to edit cells")
+            return
         if self.session is not None and self.session.redo() is not None:
             self._on_rom_edited()
 
@@ -558,6 +565,7 @@ class RomWorkbenchPlugin(_RomPluginSessionsBase):
             self.session,
             on_jump=_jump,
             on_changed=self._on_rom_edited,
+            on_copy_from_compare=self.copy_table_from_compare,
             parent=self.window,
         )
         dlg.exec()
@@ -617,7 +625,8 @@ class RomWorkbenchPlugin(_RomPluginSessionsBase):
             cmp_lbl = session.compare_label or (
                 str(session.compare_path) if session.compare_path is not None else "Compare ROM"
             )
-            tip_lines.append(f"Compare: {cmp_lbl}")
+            cmp_n = len(compute_compare_counts(session))
+            tip_lines.append(f"Compare: {cmp_lbl} ({cmp_n} differing table(s))")
         return tip_lines
 
     def _format_status_pill_text(

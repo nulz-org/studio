@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QPainter, QPaintEvent, QPen, QPixmap, QPolygonF
 
+from nulz.qt_ui.rom.compare_ui import format_axis_tick, read_baseline_axis_values
 from nulz.qt_ui.rom.heatmap import delta_color, heatmap_color, rom_mono_font
 from nulz.qt_ui.rom.table_canvas_core import (
     LIVE_SYNC_INDICATOR_COLORS,
@@ -16,7 +17,11 @@ from nulz.qt_ui.rom.table_canvas_core import (
     _StaticCacheKey,
 )
 from nulz.qt_ui.theme import scaled_px
-from nulz.rom.ops import compute_view_matrix
+from nulz.rom.ops import (
+    compare_table_availability,
+    compute_view_matrix,
+    format_delta_value,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -58,6 +63,34 @@ class _TableRenderSnapshot:
     y_scaling: ScalingDef | None
     modified: set[tuple[int, int]]
     rects: _GridRects
+    x_diff_indices: frozenset[int] = frozenset()
+    y_diff_indices: frozenset[int] = frozenset()
+
+
+def _axis_value_differs(a: float | str, b: float | str) -> bool:
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        fa, fb = float(a), float(b)
+        a_fin, b_fin = math.isfinite(fa), math.isfinite(fb)
+        if not (a_fin and b_fin):
+            return (a_fin != b_fin) or (not (math.isnan(fa) and math.isnan(fb)) and fa != fb)
+        return abs(fa - fb) > 1e-9
+    return str(a) != str(b)
+
+
+def _differing_axis_indices(
+    compare_vals: Sequence[float | str],
+    primary_vals: Sequence[float | str],
+    count: int,
+) -> frozenset[int]:
+    diffs: set[int] = set()
+    for idx in range(count):
+        in_cmp = idx < len(compare_vals)
+        in_pri = idx < len(primary_vals)
+        if in_cmp != in_pri or (
+            in_cmp and _axis_value_differs(compare_vals[idx], primary_vals[idx])
+        ):
+            diffs.add(idx)
+    return frozenset(diffs)
 
 
 class _RomTableCanvasPaintBase(_RomTableCanvasBase):
@@ -147,20 +180,26 @@ class _RomTableCanvasPaintBase(_RomTableCanvasBase):
 
         hdr_px = max(8, min(11, int(min(rects.cell_h, rects.cell_w * 0.34, 15) * 0.72)))
         p.setFont(rom_mono_font(hdr_px, bold=True))
+        diff_bar_col = QColor(t.amber)
         for c in range(tbl.cols):
             rect = QRectF(rects.left + c * rects.cell_w, 0, rects.cell_w, rects.top)
             is_sel_c = c in sel_cols
             p.fillRect(rect, axis_sel_bg if is_sel_c else axis_bg)
             p.setPen(QPen(grid_line, 0.8))
             p.drawRect(rect)
-            xv = snap.x_vals[c] if c < len(snap.x_vals) else c
-            label = (
-                snap.x_scaling.format_value(xv)
-                if (snap.x_scaling is not None and isinstance(xv, (int, float)))
-                else str(xv)
-            )
+            label = format_axis_tick(snap.x_vals, c, snap.x_scaling)
             p.setPen(QColor("#ffffff") if is_sel_c else axis_ink)
             p.drawText(rect, Qt.AlignmentFlag.AlignCenter, label)
+            if c in snap.x_diff_indices:
+                p.fillRect(
+                    QRectF(
+                        rect.left() + 1.0,
+                        rect.bottom() - 2.0,
+                        max(0.0, rect.width() - 2.0),
+                        2.0,
+                    ),
+                    diff_bar_col,
+                )
 
         if tbl.is_3d:
             for r in range(tbl.rows):
@@ -175,18 +214,30 @@ class _RomTableCanvasPaintBase(_RomTableCanvasBase):
                 p.fillRect(rect, axis_sel_bg if is_sel_r else axis_bg)
                 p.setPen(QPen(grid_line, 0.8))
                 p.drawRect(rect)
-                yv = snap.y_vals[r] if r < len(snap.y_vals) else r
-                label = (
-                    snap.y_scaling.format_value(yv)
-                    if (snap.y_scaling is not None and isinstance(yv, (int, float)))
-                    else str(yv)
-                )
+                label = format_axis_tick(snap.y_vals, r, snap.y_scaling)
                 p.setPen(QColor("#ffffff") if is_sel_r else axis_ink)
                 p.drawText(
                     rect.adjusted(2, 0, -4, 0),
                     Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
                     label,
                 )
+                if r in snap.y_diff_indices:
+                    p.fillRect(
+                        QRectF(
+                            rect.left() + 1.0,
+                            rect.bottom() - 2.0,
+                            max(0.0, rect.width() - 2.0),
+                            2.0,
+                        ),
+                        diff_bar_col,
+                    )
+
+    def _format_cell_text(self, val: float, scaling: ScalingDef) -> str:
+        if self._view_mode == "pct_diff":
+            return format_delta_value(val, scaling, mode="pct_diff")
+        if self._view_mode == "delta":
+            return format_delta_value(val, scaling, mode="delta")
+        return scaling.format_value(val)
 
     def _format_cell_appearance(
         self,
@@ -199,7 +250,7 @@ class _RomTableCanvasPaintBase(_RomTableCanvasBase):
             return QColor(t.cell), "--", False
         if self._view_mode in ("delta", "pct_diff"):
             bg = delta_color(val, stats.max_abs, t)
-            txt = f"{val:+.1f}%" if self._view_mode == "pct_diff" else f"{val:+.2g}"
+            txt = self._format_cell_text(val, scaling)
             return bg, txt, abs(val) >= 1e-6
         if self._gradient:
             return (
@@ -231,9 +282,12 @@ class _RomTableCanvasPaintBase(_RomTableCanvasBase):
             has_finite=bool(finite_vals),
         )
 
-        sample_txt = scaling.format_value(vmax) if stats.has_finite else "0"
-        min_txt_len = len(scaling.format_value(vmin)) if stats.has_finite else 3
-        max_chars = max(3, len(sample_txt), min_txt_len)
+        if stats.has_finite:
+            sample_txt = self._format_cell_text(vmax, scaling)
+            min_txt_len = len(self._format_cell_text(vmin, scaling))
+            max_chars = max(3, len(sample_txt), min_txt_len)
+        else:
+            max_chars = 3
         by_width = int((rects.cell_w - 4.0) / (max_chars * 0.72))
         cell_px = max(7, min(11, int(rects.cell_h * 0.62), by_width))
         cell_font = rom_mono_font(cell_px, bold=True)
@@ -284,6 +338,70 @@ class _RomTableCanvasPaintBase(_RomTableCanvasBase):
                     p.drawRect(rect.adjusted(1.0, 1.0, -1.0, -1.0))
         return heat_flags
 
+    def _paint_unavailable_banner(self, p: QPainter, rects: _GridRects, reason: str) -> None:
+        t = self._theme
+        grid_rect = QRectF(
+            rects.left,
+            rects.top,
+            max(20.0, rects.width - rects.left - 1.0),
+            max(20.0, rects.height - rects.top - 1.0),
+        )
+        font = rom_mono_font(scaled_px(10), bold=True)
+        p.setFont(font)
+        fm = p.fontMetrics()
+        max_pill_w = max(40.0, grid_rect.width() - 16.0)
+        elided = fm.elidedText(
+            reason,
+            Qt.TextElideMode.ElideRight,
+            int(max(12.0, max_pill_w - 20.0)),
+        )
+        pill_w = min(max_pill_w, float(fm.horizontalAdvance(elided)) + 20.0)
+        pill_h = max(24.0, float(fm.height()) + 10.0)
+        pill_rect = QRectF(
+            grid_rect.center().x() - pill_w * 0.5,
+            grid_rect.center().y() - pill_h * 0.5,
+            pill_w,
+            pill_h,
+        )
+        bg = QColor(t.dialog_bg if t.is_dark else t.bg)
+        bg.setAlpha(235)
+        p.setBrush(bg)
+        p.setPen(QPen(QColor(t.amber), 1.2))
+        p.drawRoundedRect(pill_rect, 4.0, 4.0)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QColor(t.amber))
+        p.drawText(pill_rect.adjusted(8.0, 0.0, -8.0, 0.0), Qt.AlignmentFlag.AlignCenter, elided)
+
+    def _resolve_axis_display(
+        self,
+        session: RomSession,
+        tbl: TableDef,
+    ) -> tuple[Sequence[float | str], Sequence[float | str], frozenset[int], frozenset[int]]:
+        primary_x = session.read_axis_values_cached(tbl.id, "x")
+        primary_y: Sequence[float | str] = (
+            session.read_axis_values_cached(tbl.id, "y") if tbl.is_3d else ()
+        )
+        if self._view_mode == "current":
+            return primary_x, primary_y, frozenset(), frozenset()
+        base_x = read_baseline_axis_values(session, tbl.id, "x")
+        x_diffs: frozenset[int] = (
+            _differing_axis_indices(base_x, primary_x, tbl.cols)
+            if base_x is not None
+            else frozenset()
+        )
+        x_vals: Sequence[float | str] = (
+            base_x if (self._view_mode == "compare" and base_x is not None) else primary_x
+        )
+        y_vals: Sequence[float | str] = primary_y
+        y_diffs: frozenset[int] = frozenset()
+        if tbl.is_3d:
+            base_y = read_baseline_axis_values(session, tbl.id, "y")
+            if base_y is not None:
+                y_diffs = _differing_axis_indices(base_y, primary_y, tbl.rows)
+                if self._view_mode == "compare":
+                    y_vals = base_y
+        return x_vals, y_vals, x_diffs, y_diffs
+
     def _ensure_static_pixmap(self, session: RomSession, tbl: TableDef) -> QPixmap:
         w, h = max(1, self.width()), max(1, self.height())
         dpr = max(1.0, float(self.devicePixelRatioF()))
@@ -315,8 +433,7 @@ class _RomTableCanvasPaintBase(_RomTableCanvasBase):
                 if self._view_mode == "current"
                 else compute_view_matrix(session, tbl.id, self._view_mode)
             )
-            x_vals = session.read_axis_values_cached(tbl.id, "x")
-            y_vals = session.read_axis_values_cached(tbl.id, "y") if tbl.is_3d else ()
+            x_vals, y_vals, x_diffs, y_diffs = self._resolve_axis_display(session, tbl)
         except (ValueError, IndexError) as exc:
             p.setPen(QColor(t.muted))
             p.drawText(
@@ -343,10 +460,16 @@ class _RomTableCanvasPaintBase(_RomTableCanvasBase):
             ),
             modified=session.modified_cells(tbl.id),
             rects=rects,
+            x_diff_indices=x_diffs,
+            y_diff_indices=y_diffs,
         )
 
         self._paint_axis_headers(p, snap)
         heat_flags = self._paint_cells(p, snap)
+        if self._view_mode != "current" and session.has_compare:
+            avail, reason = compare_table_availability(session, tbl.id)
+            if not avail and reason:
+                self._paint_unavailable_banner(p, rects, reason)
 
         p.end()
         self._static_pixmap = pix

@@ -1,18 +1,16 @@
-"""ROM diff summary and ROM identity / mirror / checksum inspection dialogs."""
+"""ROM identity, mirror parity, and checksum inspection dialog."""
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
 from PySide6.QtWidgets import (
-    QComboBox,
     QDialog,
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
     QLabel,
-    QMessageBox,
     QPushButton,
     QTableWidget,
     QTableWidgetItem,
@@ -20,200 +18,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from nulz.qt_ui.theme import format_axis_value
+from nulz.qt_ui.rom.dialogs_diff import RomDiffSummaryDialog
 from nulz.qt_ui.ui_ids import set_ui_ids
 from nulz.rom.checksums import ChecksumError, ChecksumProvider
-from nulz.rom.ops import TableDiffSummary, compute_diff_summary
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from nulz.rom.engine import RomSession
-
-
-def _fmt_diff_delta(val: float | None) -> str:
-    if val is None:
-        return "--"
-    sign = "+" if val > 0 else ""
-    return f"{sign}{format_axis_value(val, abs(val))}"
-
-
-class RomDiffSummaryDialog(QDialog):
-    """Table-by-table diff summary against Stock or Compare image with quick jump and revert."""
-
-    def __init__(
-        self,
-        session: RomSession,
-        *,
-        on_jump: Callable[[str], None] | None = None,
-        on_changed: Callable[[], None] | None = None,
-        parent: QWidget | None = None,
-    ) -> None:
-        super().__init__(parent)
-        self._session = session
-        self._on_jump = on_jump
-        self._on_changed = on_changed
-        self._rows: list[TableDiffSummary] = []
-
-        self.setWindowTitle(f"ROM Diff Summary \u2014 {session.definition.rom_id.xmlid}")
-        self.resize(740, 440)
-
-        root = QVBoxLayout(self)
-        root.addLayout(self._build_top_bar())
-        self.table = self._build_diff_table()
-        root.addWidget(self.table, 1)
-        root.addLayout(self._build_action_bar(on_jump=on_jump))
-
-        set_ui_ids(
-            (
-                (self, "dialog.rom_diff"),
-                (self.against_combo, "dialog.rom_diff.against"),
-                (self.summary_label, "dialog.rom_diff.summary"),
-                (self.table, "dialog.rom_diff.table"),
-                (self.jump_btn, "dialog.rom_diff.jump_btn"),
-                (self.revert_table_btn, "dialog.rom_diff.revert_table_btn"),
-                (self.revert_all_btn, "dialog.rom_diff.revert_all_btn"),
-            )
-        )
-        self.refresh()
-
-    def _build_top_bar(self) -> QHBoxLayout:
-        top = QHBoxLayout()
-        top.addWidget(QLabel("Compare against:"))
-        self.against_combo = QComboBox(self)
-        self.against_combo.addItem("Original Loaded Image (Stock)", "stock")
-        if self._session.has_compare:
-            name = self._session.compare_label or (
-                self._session.compare_path.name if self._session.compare_path else "Compare ROM"
-            )
-            self.against_combo.addItem(f"Compare ROM ({name})", "compare")
-            self.against_combo.setCurrentIndex(1)
-        self.against_combo.currentIndexChanged.connect(self.refresh)
-        top.addWidget(self.against_combo)
-        top.addStretch(1)
-        self.summary_label = QLabel("")
-        self.summary_label.setProperty("role", "muted")
-        top.addWidget(self.summary_label)
-        return top
-
-    def _build_diff_table(self) -> QTableWidget:
-        table = QTableWidget(0, 7, self)
-        table.setHorizontalHeaderLabels(
-            ["Table", "Category", "Type", "Changed", "Min \u0394", "Max \u0394", "Mean \u0394"]
-        )
-        hdr = table.horizontalHeader()
-        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        for col in range(1, 7):
-            hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
-        table.verticalHeader().setVisible(False)
-        table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
-        table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        table.cellDoubleClicked.connect(self._jump_selected)
-        table.currentCellChanged.connect(lambda *_a: self._sync_revert_buttons())
-        return table
-
-    def _build_action_bar(self, *, on_jump: Callable[[str], None] | None) -> QHBoxLayout:
-        actions = QHBoxLayout()
-        self.jump_btn = QPushButton("Open Table", self)
-        self.jump_btn.clicked.connect(self._jump_selected)
-        self.jump_btn.setVisible(on_jump is not None)
-        actions.addWidget(self.jump_btn)
-
-        self.revert_table_btn = QPushButton("Revert Table to Stock", self)
-        self.revert_table_btn.clicked.connect(self._revert_selected)
-        actions.addWidget(self.revert_table_btn)
-
-        self.revert_all_btn = QPushButton("Revert All to Stock", self)
-        self.revert_all_btn.clicked.connect(self._revert_all)
-        actions.addWidget(self.revert_all_btn)
-
-        actions.addStretch(1)
-        close_btn = QPushButton("Close", self)
-        close_btn.clicked.connect(self.accept)
-        actions.addWidget(close_btn)
-        return actions
-
-    def refresh(self) -> None:
-        against = self.against_combo.currentData() or "stock"
-        self._rows = compute_diff_summary(self._session, against=against)
-        self.table.setRowCount(len(self._rows))
-        total_cells = 0
-        for i, item in enumerate(self._rows):
-            total_cells += item.changed_cells
-            self.table.setItem(i, 0, QTableWidgetItem(item.name))
-            self.table.setItem(i, 1, QTableWidgetItem(item.category))
-            self.table.setItem(i, 2, QTableWidgetItem(item.type))
-            self.table.setItem(i, 3, QTableWidgetItem(f"{item.changed_cells} / {item.total_cells}"))
-            self.table.setItem(i, 4, QTableWidgetItem(_fmt_diff_delta(item.min_delta)))
-            self.table.setItem(i, 5, QTableWidgetItem(_fmt_diff_delta(item.max_delta)))
-            self.table.setItem(i, 6, QTableWidgetItem(_fmt_diff_delta(item.mean_delta)))
-        stock_mod_tables = sum(
-            1 for cnt in self._session.modified_table_counts().values() if cnt > 0
-        )
-        mod_bytes = self._session.modified_byte_count()
-        extra_bytes = (
-            f" \u00b7 {mod_bytes} modified byte(s) (axes/raw)"
-            if not self._rows and mod_bytes > 0 and against == "stock"
-            else ""
-        )
-        self.summary_label.setText(
-            f"{len(self._rows)} modified table(s) \u00b7 {total_cells} cell(s){extra_bytes}"
-        )
-        self.revert_all_btn.setEnabled(stock_mod_tables > 0 or mod_bytes > 0)
-        self._sync_revert_buttons()
-
-    def _sync_revert_buttons(self) -> None:
-        item = self._selected_summary()
-        self.revert_table_btn.setEnabled(
-            item is not None and self._session.is_table_modified(item.table_id)
-        )
-
-    def _selected_summary(self) -> TableDiffSummary | None:
-        row = self.table.currentRow()
-        if 0 <= row < len(self._rows):
-            return self._rows[row]
-        return None
-
-    def _jump_selected(self) -> None:
-        item = self._selected_summary()
-        if item is not None and self._on_jump is not None:
-            self._on_jump(item.table_id)
-            self.accept()
-
-    def _revert_selected(self) -> None:
-        item = self._selected_summary()
-        if item is None:
-            return
-        if self._session.revert_table(item.table_id):
-            if self._on_changed is not None:
-                self._on_changed()
-            self.refresh()
-
-    def _revert_all(self) -> None:
-        stock_mod_tables = sum(
-            1 for cnt in self._session.modified_table_counts().values() if cnt > 0
-        )
-        mod_bytes = self._session.modified_byte_count()
-        if stock_mod_tables == 0 and mod_bytes == 0:
-            return
-        prompt_txt = (
-            f"Revert all {stock_mod_tables} modified table(s) to stock?"
-            if stock_mod_tables > 0
-            else f"Revert all {mod_bytes} modified byte(s) to stock?"
-        )
-        ans = QMessageBox.question(
-            self,
-            "Revert All Tables",
-            prompt_txt,
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if ans != QMessageBox.StandardButton.Yes:
-            return
-        if self._session.revert_all():
-            if self._on_changed is not None:
-                self._on_changed()
-            self.refresh()
 
 
 class RomInfoDialog(QDialog):
@@ -503,3 +315,6 @@ class RomInfoDialog(QDialog):
 
     def _verify_export_preview(self) -> None:
         self._populate_checksums(recalculated=True)
+
+
+__all__ = ["RomDiffSummaryDialog", "RomInfoDialog"]

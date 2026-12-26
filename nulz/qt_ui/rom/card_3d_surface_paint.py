@@ -10,8 +10,13 @@ from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QPainter, QPaintEvent, QPen, QPolygonF
 
 from nulz.qt_ui.rom.card_3d_surface import _Rom3DSurfaceCanvasBase
-from nulz.qt_ui.rom.heatmap import heatmap_color, rom_mono_font
-from nulz.rom.ops import compute_view_matrix
+from nulz.qt_ui.rom.compare_ui import format_axis_tick, read_baseline_axis_values
+from nulz.qt_ui.rom.heatmap import delta_color, heatmap_color, rom_mono_font
+from nulz.rom.ops import (
+    compare_table_availability,
+    compute_view_matrix,
+    format_delta_value,
+)
 from nulz.rom.tracker import convert_axis_live_value, interpolate_map_output
 
 if TYPE_CHECKING:
@@ -40,14 +45,6 @@ class _SurfaceSceneData:
     y_axis_name: str
 
 
-def _fmt_surface_axis(ax_sc: ScalingDef | None, values: Sequence[float | str], idx: int) -> str:
-    if ax_sc is not None and 0 <= idx < len(values):
-        raw = values[idx]
-        if isinstance(raw, (int, float)):
-            return ax_sc.format_value(raw)
-    return str(idx)
-
-
 class _Rom3DSurfaceCanvas(_Rom3DSurfaceCanvasBase):
     """Interactive pure-QPainter 3D surface viewer supporting Persp/Iso and Orbit/Edit Z-drag."""
 
@@ -62,7 +59,12 @@ class _Rom3DSurfaceCanvas(_Rom3DSurfaceCanvasBase):
         if not math.isfinite(val):
             return "--"
         if self._view_mode == "pct_diff":
-            return f"{val:+.1f}%"
+            return format_delta_value(val, scene.scaling, mode="pct_diff")
+        if self._view_mode == "delta":
+            txt = format_delta_value(val, scene.scaling, mode="delta")
+            if with_unit and scene.unit and not txt.endswith(scene.unit):
+                return f"{txt} {scene.unit}"
+            return txt
         txt = scene.scaling.format_value(val)
         if with_unit and scene.unit and not txt.endswith(scene.unit):
             return f"{txt} {scene.unit}"
@@ -76,8 +78,15 @@ class _Rom3DSurfaceCanvas(_Rom3DSurfaceCanvasBase):
             mat = tuple(
                 tuple(float(v) if v is not None else math.nan for v in row) for row in raw_view
             )
-        x_vals = session.read_axis_values_cached(tbl.id, "x")
-        y_vals = session.read_axis_values_cached(tbl.id, "y")
+        x_vals: Sequence[float | str] = session.read_axis_values_cached(tbl.id, "x")
+        y_vals: Sequence[float | str] = session.read_axis_values_cached(tbl.id, "y")
+        if self._view_mode == "compare":
+            base_x = read_baseline_axis_values(session, tbl.id, "x")
+            if base_x is not None:
+                x_vals = base_x
+            base_y = read_baseline_axis_values(session, tbl.id, "y")
+            if base_y is not None:
+                y_vals = base_y
         vals = [v for row in mat for v in row if math.isfinite(v)]
         vmin = min(vals) if vals else 0.0
         vmax = max(vals) if vals else 1.0
@@ -164,7 +173,7 @@ class _Rom3DSurfaceCanvas(_Rom3DSurfaceCanvasBase):
         painter.setFont(rom_mono_font(9, bold=False))
         painter.setPen(QColor(t.soft))
         for ny_i, ypt in ((0, z0), (rows // 2, y_mid_pt), (rows - 1, y1)):
-            ytxt = _fmt_surface_axis(scene.y_scaling, scene.y_vals, ny_i)
+            ytxt = format_axis_tick(scene.y_vals, ny_i, scene.y_scaling)
             tw = painter.fontMetrics().horizontalAdvance(ytxt)
             painter.drawText(
                 QRectF(ypt.x() - tw - 6.0, ypt.y() + 2.0, tw + 4.0, 13.0),
@@ -188,7 +197,7 @@ class _Rom3DSurfaceCanvas(_Rom3DSurfaceCanvasBase):
         painter.setFont(rom_mono_font(9, bold=False))
         painter.setPen(QColor(t.soft))
         for nx_i, xpt in ((0, y1), (cols // 2, x_mid_pt), (cols - 1, x1)):
-            xtxt = _fmt_surface_axis(scene.x_scaling, scene.x_vals, nx_i)
+            xtxt = format_axis_tick(scene.x_vals, nx_i, scene.x_scaling)
             tw = painter.fontMetrics().horizontalAdvance(xtxt)
             painter.drawText(
                 QRectF(xpt.x() + 5.0, xpt.y() + 2.0, tw + 4.0, 13.0),
@@ -244,12 +253,22 @@ class _Rom3DSurfaceCanvas(_Rom3DSurfaceCanvasBase):
                 sort_y = 0.25 * (
                     pts[r][c].y() + pts[r][c + 1].y() + pts[r + 1][c + 1].y() + pts[r + 1][c].y()
                 )
-                quads.append((sort_y, (avg_val - scene.vmin) / scene.vspan, poly))
+                quads.append((sort_y, avg_val, poly))
         quads.sort(key=lambda item: item[0])
 
+        is_delta = self._view_mode in ("delta", "pct_diff")
+        max_abs = (
+            max((abs(v) for row in scene.mat for v in row if math.isfinite(v)), default=1.0) or 1.0
+            if is_delta
+            else 1.0
+        )
         wire_pen = QPen(QColor("#181b20" if t.is_dark else t.line), 0.75)
-        for _sy, norm_v, poly in quads:
-            fill = heatmap_color(norm_v, t)
+        for _sy, avg_val, poly in quads:
+            fill = (
+                delta_color(avg_val, max_abs, t)
+                if is_delta
+                else heatmap_color((avg_val - scene.vmin) / scene.vspan, t)
+            )
             fill.setAlpha(225)
             painter.setBrush(fill)
             painter.setPen(wire_pen)
@@ -350,8 +369,8 @@ class _Rom3DSurfaceCanvas(_Rom3DSurfaceCanvasBase):
         if self._edit_node is not None:
             er, ec = self._edit_node
             escr = self._projected_nodes.get(self._edit_node)
-            xv = _fmt_surface_axis(scene.x_scaling, scene.x_vals, ec)
-            yv = _fmt_surface_axis(scene.y_scaling, scene.y_vals, er)
+            xv = format_axis_tick(scene.x_vals, ec, scene.x_scaling)
+            yv = format_axis_tick(scene.y_vals, er, scene.y_scaling)
             cur_v = scene.mat[er][ec]
             n_cells = len(self._edit_start_vals)
             suffix = f" ({n_cells} cells)" if n_cells > 1 else ""
@@ -401,11 +420,11 @@ class _Rom3DSurfaceCanvas(_Rom3DSurfaceCanvasBase):
         info_rows: list[tuple[QColor, str]] = [
             (
                 QColor(t.trace_orange),
-                f"{scene.y_axis_name}: {_fmt_surface_axis(scene.y_scaling, scene.y_vals, fr)}",
+                f"{scene.y_axis_name}: {format_axis_tick(scene.y_vals, fr, scene.y_scaling)}",
             ),
             (
                 QColor(t.cyan),
-                f"{scene.x_axis_name}: {_fmt_surface_axis(scene.x_scaling, scene.x_vals, fc)}",
+                f"{scene.x_axis_name}: {format_axis_tick(scene.x_vals, fc, scene.x_scaling)}",
             ),
             (QColor(t.text), val_label),
         ]
@@ -472,6 +491,13 @@ class _Rom3DSurfaceCanvas(_Rom3DSurfaceCanvasBase):
             painter.setPen(QColor(t.muted))
             painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "Table not in loaded ROM")
             return
+        if self._view_mode != "current" and session.has_compare:
+            avail, reason = compare_table_availability(session, tbl.id)
+            if not avail and reason:
+                painter.setPen(QColor(t.amber))
+                painter.setFont(rom_mono_font(10, bold=True))
+                painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, reason)
+                return
         try:
             scene = self._prepare_scene(session, tbl)
         except (ValueError, IndexError) as exc:

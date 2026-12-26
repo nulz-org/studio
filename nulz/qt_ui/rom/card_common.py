@@ -19,6 +19,14 @@ from PySide6.QtWidgets import (
 )
 
 from nulz.qt_ui.grid import WidgetCardBase, WidgetRenderContext
+from nulz.qt_ui.rom.compare_ui import (
+    COMPARE_VIEW_PILL,
+    open_view_mode_popup,
+    parse_view_mode,
+    session_allows_compare_view,
+    session_has_stock_diff,
+    sync_view_mode_button,
+)
 from nulz.qt_ui.rom.dialogs import (
     AxisSetupDialog,
     PclinkMathDialog,
@@ -26,9 +34,10 @@ from nulz.qt_ui.rom.dialogs import (
 )
 from nulz.qt_ui.rom.help_popover import show_help_popover
 from nulz.qt_ui.rom.table_canvas import _RomTableCanvas, live_badge_presentation
-from nulz.qt_ui.rom.ui_helpers import safe_table_live_state
+from nulz.qt_ui.rom.ui_helpers import push_window_toast, safe_table_live_state
 from nulz.qt_ui.theme import MONO_CSS, ThemeTokens, current_ui_scale, scaled_px
 from nulz.rom.live_tuning import LiveSyncState, LiveTuningManagerProtocol
+from nulz.rom.ops import compare_table_availability
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -36,6 +45,7 @@ if TYPE_CHECKING:
     from nulz.channels import ChannelCatalog
     from nulz.rom.defs import AxisDef, TableDef
     from nulz.rom.engine import RomSession
+    from nulz.rom.ops import TableViewMode
     from nulz.rom.tracker import RomLiveTracker
     from nulz.workspace import WidgetSpec
 
@@ -65,6 +75,8 @@ class _RomTableCardBase(WidgetCardBase):
     live_sync_badge: QLabel
     mirror_badge: QPushButton
     unit_label: QPushButton
+    view_mode_btn: QPushButton
+    cmp_pill: QLabel
 
     def __init__(  # noqa: PLR0913
         self,
@@ -74,6 +86,7 @@ class _RomTableCardBase(WidgetCardBase):
         get_tracker: Callable[[], RomLiveTracker],
         get_catalog: Callable[[], ChannelCatalog | None],
         on_rom_edited: Callable[[], None],
+        on_view_mode_changed: Callable[[TableViewMode], None] | None = None,
         get_live_tuning: Callable[[], LiveTuningManagerProtocol | None] | None = None,
         parent: QWidget | None = None,
     ) -> None:
@@ -82,6 +95,7 @@ class _RomTableCardBase(WidgetCardBase):
         self._get_tracker = get_tracker
         self._get_catalog = get_catalog
         self._on_rom_edited = on_rom_edited
+        self._on_view_mode_changed = on_view_mode_changed
         self._get_live_tuning = get_live_tuning
         self._table_id = str(spec.options.get("table_id", ""))
         self._fit_to_card: bool = bool(spec.options.get("fit_to_card", False))
@@ -125,6 +139,73 @@ class _RomTableCardBase(WidgetCardBase):
     def _update_canvases(self) -> None:
         raise NotImplementedError
 
+    def set_view_mode(self, mode: TableViewMode) -> None:
+        raise NotImplementedError
+
+    def _allow_compare_modes(self) -> bool:
+        return session_allows_compare_view(self._get_session())
+
+    def _request_view_mode(self, mode: TableViewMode) -> None:
+        if self._on_view_mode_changed is not None:
+            self._on_view_mode_changed(mode)
+        else:
+            self.set_view_mode(mode)
+
+    def _on_view_mode_signal(self, raw_mode: str) -> None:
+        self._request_view_mode(parse_view_mode(raw_mode))
+
+    def _open_view_mode_menu(self) -> None:
+        open_view_mode_popup(
+            self.view_mode_btn,
+            self.table_canvas.view_mode,
+            self._request_view_mode,
+            allow_compare_modes=self._allow_compare_modes(),
+        )
+
+    def _sync_compare_controls(self, session: RomSession | None, tbl: TableDef | None) -> None:
+        if session is None or tbl is None:
+            sync_view_mode_button(
+                self.view_mode_btn,
+                "current",
+                has_rom=False,
+                has_compare=False,
+                has_mods=False,
+            )
+            self.cmp_pill.hide()
+            self.cmp_pill.setToolTip("")
+            return
+        vm = self.table_canvas.view_mode
+        sync_view_mode_button(
+            self.view_mode_btn,
+            vm,
+            has_rom=True,
+            has_compare=session.has_compare,
+            has_mods=session_has_stock_diff(session),
+        )
+        if vm == "current":
+            self.cmp_pill.hide()
+            self.cmp_pill.setToolTip("")
+            return
+        self.cmp_pill.setText(COMPARE_VIEW_PILL.get(vm, vm.upper()))
+        if session.has_compare:
+            avail, reason = compare_table_availability(session, tbl.id)
+            if not avail and reason:
+                tip = reason
+            else:
+                lbl = session.compare_label or "Compare ROM"
+                tip = f"Comparing against {lbl}"
+        else:
+            tip = "Comparing against original Stock image"
+        self.cmp_pill.setToolTip(tip)
+        self.cmp_pill.show()
+
+    def _apply_cmp_pill_style(self, theme: ThemeTokens) -> None:
+        fs9 = scaled_px(9)
+        self.cmp_pill.setStyleSheet(
+            f"color: {theme.amber}; border: 1px solid {theme.amber}; border-radius: 2px; "
+            f"padding: 0 4px; font-family: {MONO_CSS}; font-size: {fs9}px; font-weight: 700;"
+        )
+
     def _show_table_help(self) -> None:
         if self._table_help_text:
             show_help_popover(self._title_help_btn, self._table_help_text, theme=self._theme)
@@ -147,6 +228,9 @@ class _RomTableCardBase(WidgetCardBase):
         self._update_canvases()
 
     def _revert_table(self) -> None:
+        if self.table_canvas.view_mode != "current":
+            push_window_toast(self, "Switch to Current view to edit cells")
+            return
         session = self._get_session()
         if session is None or not self._table_id:
             return
@@ -307,6 +391,9 @@ class _RomTableCardBase(WidgetCardBase):
         self.mirror_badge.show()
 
     def open_math_dialog(self, initial_text: str = "") -> None:
+        if self.table_canvas.view_mode != "current":
+            push_window_toast(self, "Switch to Current view to edit cells")
+            return
         session = self._get_session()
         if session is None or not self._table_id:
             return
@@ -332,7 +419,12 @@ class _RomTableCardBase(WidgetCardBase):
         try:
             session.table(self._table_id)
             dlg = AxisSetupDialog(
-                session, self._get_tracker(), self._table_id, self._get_catalog(), parent=self
+                session,
+                self._get_tracker(),
+                self._table_id,
+                self._get_catalog(),
+                parent=self,
+                allow_rom_edits=self.table_canvas.view_mode == "current",
             )
         except (KeyError, IndexError, ValueError):
             return
@@ -421,9 +513,7 @@ class _RomTableCardBase(WidgetCardBase):
             session.set_table_scaling(self._table_id, selector)
         except (KeyError, IndexError, ValueError):
             return
-        self._last_meta_sig = None
-        self._update_meta()
-        self._update_canvases()
+        self._handle_edited()
 
     def _select_axis_scaling(self, axis: AxisKey, selector: int | str) -> None:
         session = self._get_session()
@@ -433,6 +523,4 @@ class _RomTableCardBase(WidgetCardBase):
             session.set_axis_scaling(self._table_id, axis, selector)
         except (KeyError, IndexError, ValueError):
             return
-        self._last_meta_sig = None
-        self._update_meta()
-        self._update_canvases()
+        self._handle_edited()

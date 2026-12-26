@@ -129,6 +129,7 @@ class _RomTableCanvasBase(QWidget):
     math_requested = Signal(str)
     axis_setup_requested = Signal()
     view_toggle_requested = Signal()
+    view_mode_requested = Signal(str)
     projection_requested = Signal(str)
     overlay_changed = Signal()
 
@@ -490,19 +491,32 @@ class _RomTableCanvasBase(QWidget):
         self.edited.emit()
         self.update()
 
+    def _ensure_editable_view(self) -> bool:
+        if self._view_mode != "current":
+            push_window_toast(self, "Switch to Current view to edit cells")
+            return False
+        return True
+
     def _copy_tsv(self) -> None:
         session = self._get_session()
         tbl = self._table_def()
         if session is None or tbl is None:
             return
         try:
-            text = copy_selection_tsv(session, tbl.id, self._clamp_selection(tbl))
+            text = copy_selection_tsv(
+                session,
+                tbl.id,
+                self._clamp_selection(tbl),
+                mode=self._view_mode,
+            )
         except (KeyError, ValueError, IndexError):
             return
         if text:
             QApplication.clipboard().setText(text)
 
     def _paste_tsv(self) -> None:
+        if not self._ensure_editable_view():
+            return
         session = self._get_session()
         tbl = self._table_def()
         if session is None or tbl is None:
@@ -549,6 +563,8 @@ class _RomTableCanvasBase(QWidget):
                 push_window_toast(self, f"CSV export failed: {exc}")
 
     def _run_op(self, fn: Callable[[RomSession, str, set[tuple[int, int]]], object]) -> None:
+        if not self._ensure_editable_view():
+            return
         session = self._get_session()
         tbl = self._table_def()
         if session is None or tbl is None:
@@ -560,6 +576,8 @@ class _RomTableCanvasBase(QWidget):
             push_window_toast(self, f"Edit failed: {exc}")
 
     def _run_session_bool(self, fn: Callable[[], bool]) -> None:
+        if not self._ensure_editable_view():
+            return
         with contextlib.suppress(KeyError, ValueError, IndexError):
             if fn():
                 self._after_edit()

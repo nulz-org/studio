@@ -27,6 +27,19 @@ from PySide6.QtWidgets import (
 
 from nulz.qt_ui.grid import WidgetCardBase
 from nulz.qt_ui.icons import render_icon
+from nulz.qt_ui.rom.card_params_compare import (
+    ScalarRowContext,
+    apply_cmp_badge,
+    apply_switch_combo_state,
+    format_bitwise_checkbox_presentation,
+    format_inspector_compare_parts,
+    resolve_bitwise_display_states,
+    resolve_non_scalar_badge,
+    resolve_param_compare_info,
+    resolve_raw_hex_display,
+    resolve_scalar_presentation,
+    resolve_switch_display_state,
+)
 from nulz.qt_ui.rom.table_canvas import live_badge_presentation
 from nulz.qt_ui.rom.ui_helpers import safe_table_live_state
 from nulz.qt_ui.theme import MONO_CSS, format_axis_value, scaled_px
@@ -37,6 +50,8 @@ if TYPE_CHECKING:
 
     from nulz.rom.engine import RomSession
     from nulz.rom.live_tuning import LiveSyncState, LiveTuningManagerProtocol
+    from nulz.rom.ops import TableViewMode
+    from nulz.rom.ops_compare import ParamCompareInfo
     from nulz.workspace import WidgetSpec
 
 _RowKind = Literal["bitwise", "switch_seg", "switch_combo", "raw_hex", "scalar"]
@@ -48,7 +63,9 @@ class _ParamRowRef(TypedDict, total=False):
     help_btn: QPushButton
     rev_btn: QToolButton
     live_badge: QLabel
+    cmp_badge: QLabel
     modified: bool
+    cmp_differs: bool
     kind: _RowKind
     checks: list[tuple[str, QCheckBox]]
     buttons: list[tuple[str, bool, QPushButton]]
@@ -68,6 +85,7 @@ class _RowBuildCtx:
     row_ref: _ParamRowRef
     focus_idx: int
     is_modified: bool
+    cmp_info: ParamCompareInfo | None
 
 
 class _ScalarParamEdit(QLineEdit):
@@ -139,24 +157,28 @@ class _ParamRowEventFilter(QObject):
 class _RomParamsCardBase(WidgetCardBase):
     """Row building, inspector, and live-badge foundation for ``RomParamsWidgetCard``."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         spec: WidgetSpec,
         *,
         get_session: Callable[[], RomSession | None],
         on_rom_edited: Callable[[], None],
+        on_view_mode_changed: Callable[[TableViewMode], None] | None = None,
         get_live_tuning: Callable[[], LiveTuningManagerProtocol | None] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(spec, parent)
         self._get_session = get_session
         self._on_rom_edited = on_rom_edited
+        self._on_view_mode_changed = on_view_mode_changed
         self._get_live_tuning = get_live_tuning
+        self._view_mode: TableViewMode = "current"
         self._category_filter: str = str(spec.options.get("category", "")).strip()
         self._collapsed: set[str] = set()
         self._defaults_collapsed_session: int | None = None
         self._last_session_id: int | None = None
         self._last_revision: int = -1
+        self._last_compare_sig: tuple[object, ...] | None = None
         self._param_controls: list[tuple[str, QWidget]] = []
         self._row_frames: dict[str, QFrame] = {}
         self._row_refs: dict[str, _ParamRowRef] = {}
@@ -167,24 +189,7 @@ class _RomParamsCardBase(WidgetCardBase):
         vbox = QVBoxLayout(self.body)
         vbox.setContentsMargins(0, 0, 0, 0)
         vbox.setSpacing(0)
-
-        self._search_wrap = QWidget(self.body)
-        self._search_wrap.setObjectName("ParamSearchWrap")
-        search_row = QHBoxLayout(self._search_wrap)
-        search_row.setContentsMargins(6, 5, 6, 5)
-        search_row.setSpacing(4)
-        self.search_input = QLineEdit(self._search_wrap)
-        self.search_input.setFixedHeight(24)
-        self.search_input.setPlaceholderText("Filter params...")
-        self.search_input.setClearButtonEnabled(True)
-        search_row.addWidget(self.search_input, 1)
-
-        self.mod_only_btn = QPushButton("Mod", self._search_wrap)
-        self.mod_only_btn.setCheckable(True)
-        self.mod_only_btn.setFixedHeight(24)
-        self.mod_only_btn.setToolTip("Show modified parameters only")
-        search_row.addWidget(self.mod_only_btn)
-        vbox.addWidget(self._search_wrap)
+        vbox.addWidget(self._build_search_bar())
 
         self._scroll_area = QScrollArea(self.body)
         self._scroll_area.setWidgetResizable(True)
@@ -203,6 +208,41 @@ class _RomParamsCardBase(WidgetCardBase):
             f"padding: 4px 8px; font-family: {MONO_CSS}; font-size: 10px;"
         )
         vbox.addWidget(self.inspector_label)
+
+    def _build_search_bar(self) -> QWidget:
+        self._search_wrap = QWidget(self.body)
+        self._search_wrap.setObjectName("ParamSearchWrap")
+        search_row = QHBoxLayout(self._search_wrap)
+        search_row.setContentsMargins(6, 5, 6, 5)
+        search_row.setSpacing(4)
+        self.search_input = QLineEdit(self._search_wrap)
+        self.search_input.setFixedHeight(24)
+        self.search_input.setPlaceholderText("Filter params...")
+        self.search_input.setClearButtonEnabled(True)
+        search_row.addWidget(self.search_input, 1)
+
+        self.mod_only_btn = QPushButton("Mod", self._search_wrap)
+        self.mod_only_btn.setCheckable(True)
+        self.mod_only_btn.setFixedHeight(24)
+        self.mod_only_btn.setToolTip("Show modified parameters only")
+        search_row.addWidget(self.mod_only_btn)
+
+        self.cmp_diff_only_btn = QPushButton("Cmp", self._search_wrap)
+        self.cmp_diff_only_btn.setCheckable(True)
+        self.cmp_diff_only_btn.setFixedHeight(24)
+        self.cmp_diff_only_btn.setToolTip("Show parameters differing from Compare ROM only")
+        self.cmp_diff_only_btn.hide()
+        search_row.addWidget(self.cmp_diff_only_btn)
+
+        self.view_mode_btn = QPushButton("Cur", self._search_wrap)
+        self.view_mode_btn.setObjectName("RomTbBtn")
+        self.view_mode_btn.setFixedHeight(24)
+        search_row.addWidget(self.view_mode_btn)
+        return self._search_wrap
+
+    @property
+    def view_mode(self) -> TableViewMode:
+        return self._view_mode
 
     def _jump_focus(self, current_idx: int, delta: int) -> None:
         raise NotImplementedError
@@ -250,7 +290,7 @@ class _RomParamsCardBase(WidgetCardBase):
         self._update_active_row_styles()
         session = self._get_session()
         parts: list[str] = []
-        if tbl.is_1d:
+        if tbl.is_1d and tbl.storage_type != "bloblist":
             scaling = (
                 session.active_scaling(tbl.id)
                 if session is not None
@@ -266,6 +306,8 @@ class _RomParamsCardBase(WidgetCardBase):
                     stock_val = None
                 if stock_val is not None:
                     parts.append(f"Stock {scaling.format_value(stock_val)}{unit_sfx}")
+                if session.has_compare:
+                    parts.extend(format_inspector_compare_parts(session, tbl, unit_sfx=unit_sfx))
             if tbl.mirrors:
                 parts.append(f"{tbl.copy_count}x synced")
             parts.append("\u2191/\u2193 step \u00b7 math: = + - * / %")
@@ -275,6 +317,8 @@ class _RomParamsCardBase(WidgetCardBase):
                 parts.append(tbl.storage_type)
             if tbl.mirrors:
                 parts.append(f"{tbl.copy_count}x synced")
+            if session is not None and session.has_compare:
+                parts.extend(format_inspector_compare_parts(session, tbl))
         self.inspector_label.setText("  \u00b7  ".join(parts))
         self.inspector_label.setToolTip(self._param_help_text(tbl))
 
@@ -301,23 +345,29 @@ class _RomParamsCardBase(WidgetCardBase):
             btn,
         )
 
-    def _scalar_edit_style(self, *, is_modified: bool) -> str:
+    def _scalar_edit_style(self, *, is_modified: bool, color_override: str | None = None) -> str:
         t = self._theme
+        col = color_override if color_override is not None else (t.amber if is_modified else t.text)
         return (
             "QLineEdit { "
             "border: 1px solid transparent; border-radius: 3px; background: transparent; "
-            f"color: {t.amber if is_modified else t.text}; "
+            f"color: {col}; "
             f"font-family: {MONO_CSS}; font-size: 12px; font-weight: 700; "
             "padding: 0 4px; min-height: 0px; } "
             f"QLineEdit:hover {{ border-color: {t.line}; }} "
             f"QLineEdit:focus {{ border-color: {t.cyan}; background-color: {t.bg}; }}"
         )
 
-    def _name_lbl_style(self, *, is_modified: bool) -> str:
+    def _name_lbl_style(self, *, is_modified: bool, is_cmp_diff: bool = False) -> str:
         t = self._theme
-        weight = "600" if is_modified else "400"
+        if is_modified:
+            col, weight = t.amber, "600"
+        elif is_cmp_diff:
+            col, weight = t.cyan, "600"
+        else:
+            col, weight = t.soft, "400"
         return (
-            f"color: {t.amber if is_modified else t.soft}; font-size: 11px; "
+            f"color: {col}; font-size: 11px; "
             f"font-weight: {weight}; border: none; background: transparent;"
         )
 
@@ -365,6 +415,7 @@ class _RomParamsCardBase(WidgetCardBase):
         tbl: TableDef,
         *,
         is_modified: bool,
+        is_cmp_diff: bool = False,
     ) -> tuple[QWidget, _ParamRowRef]:
         t = self._theme
         rev_btn = QToolButton(row_widget)
@@ -380,7 +431,7 @@ class _RomParamsCardBase(WidgetCardBase):
             f"QToolButton:hover {{ background-color: {t.raised}; }}"
         )
         rev_btn.clicked.connect(lambda _c=False, tid=tbl.id: self._revert_single_param(tid))
-        rev_btn.setVisible(is_modified)
+        rev_btn.setVisible(is_modified and self._view_mode == "current")
 
         name_wrap = QWidget(row_widget)
         name_wrap.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
@@ -390,7 +441,9 @@ class _RomParamsCardBase(WidgetCardBase):
         name_lbl = QLabel(tbl.name, name_wrap)
         name_lbl.setWordWrap(False)
         name_lbl.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
-        name_lbl.setStyleSheet(self._name_lbl_style(is_modified=is_modified))
+        name_lbl.setStyleSheet(
+            self._name_lbl_style(is_modified=is_modified, is_cmp_diff=is_cmp_diff)
+        )
         name_lbl.setToolTip(self._param_help_text(tbl))
         nrow.addWidget(name_lbl, 0)
 
@@ -409,6 +462,12 @@ class _RomParamsCardBase(WidgetCardBase):
         live_badge.setFixedHeight(16)
         self._apply_live_badge(live_badge, tbl, session)
         nrow.addWidget(live_badge, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        cmp_badge = QLabel("", name_wrap)
+        cmp_badge.setObjectName("ParamCmpBadge")
+        cmp_badge.setFixedHeight(16)
+        cmp_badge.hide()
+        nrow.addWidget(cmp_badge, 0, Qt.AlignmentFlag.AlignVCenter)
         nrow.addStretch(1)
 
         row_ref: _ParamRowRef = {
@@ -417,7 +476,9 @@ class _RomParamsCardBase(WidgetCardBase):
             "help_btn": help_btn,
             "rev_btn": rev_btn,
             "live_badge": live_badge,
+            "cmp_badge": cmp_badge,
             "modified": is_modified,
+            "cmp_differs": is_cmp_diff,
         }
         return name_wrap, row_ref
 
@@ -432,17 +493,24 @@ class _RomParamsCardBase(WidgetCardBase):
         top_line.addWidget(name_wrap, 1)
         vbox_row.addLayout(top_line)
 
-        try:
-            state_map = ctx.session.read_bitwise_state(ctx.tbl.id)
-        except (ValueError, IndexError, KeyError):
-            state_map = {}
+        state_map = resolve_bitwise_display_states(
+            ctx.session, ctx.tbl.id, self._view_mode, ctx.cmp_info
+        )
+        cmp_only = ctx.cmp_info if ctx.session.has_compare else None
+        apply_cmp_badge(
+            ctx.row_ref["cmp_badge"],
+            resolve_non_scalar_badge("bitwise", self._view_mode, cmp_only, t),
+        )
+        editable = self._view_mode == "current"
         primary_ctrl: QWidget | None = None
         bit_checks: list[tuple[str, QCheckBox]] = []
         for bit in ctx.tbl.bits or ():
-            chk = QCheckBox(bit.name, ctx.row_widget)
+            label, style = format_bitwise_checkbox_presentation(bit.name, cmp_only, t)
+            chk = QCheckBox(label, ctx.row_widget)
             chk.setMinimumHeight(20)
             chk.setChecked(state_map.get(bit.name, False))
-            chk.setStyleSheet(f"font-size: 11px; color: {t.text}; padding-left: 6px;")
+            chk.setStyleSheet(style)
+            chk.setEnabled(editable)
             chk.installEventFilter(ctx.row_filter)
             chk.toggled.connect(
                 lambda val, tid=ctx.tbl.id, bname=bit.name, tb=ctx.tbl: (
@@ -459,16 +527,21 @@ class _RomParamsCardBase(WidgetCardBase):
         return primary_ctrl
 
     def _populate_switch_seg_control(self, ctx: _RowBuildCtx, hbox: QHBoxLayout) -> QWidget | None:
-        try:
-            cur_name, _raw = ctx.session.read_switch_state(ctx.tbl.id)
-        except (ValueError, IndexError, KeyError):
-            cur_name = None
+        disp_name, _unk = resolve_switch_display_state(
+            ctx.session, ctx.tbl.id, self._view_mode, ctx.cmp_info
+        )
+        cmp_only = ctx.cmp_info if ctx.session.has_compare else None
+        apply_cmp_badge(
+            ctx.row_ref["cmp_badge"],
+            resolve_non_scalar_badge("switch_seg", self._view_mode, cmp_only, self._theme),
+        )
+        editable = self._view_mode == "current"
         seg_box = QHBoxLayout()
         seg_box.setSpacing(2)
         seg_btns: list[tuple[str, bool, QPushButton]] = []
         primary_ctrl: QWidget | None = None
         for idx, st in enumerate(ctx.tbl.states or ()):
-            active = st.name == cur_name
+            active = disp_name is not None and st.name.casefold() == disp_name.casefold()
             low = st.name.lower()
             short_txt = (
                 "ON"
@@ -479,6 +552,7 @@ class _RomParamsCardBase(WidgetCardBase):
             b.setFixedHeight(21)
             is_on = short_txt == "ON" or (short_txt != "OFF" and idx == 0)
             b.setStyleSheet(self._switch_btn_style(active=active, is_on=is_on))
+            b.setEnabled(editable)
             b.installEventFilter(ctx.row_filter)
             b.clicked.connect(
                 lambda _c=False, tid=ctx.tbl.id, sname=st.name, tb=ctx.tbl: (
@@ -501,18 +575,22 @@ class _RomParamsCardBase(WidgetCardBase):
         combo.setMinimumWidth(118)
         combo.setMaximumWidth(165)
         combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContentsOnFirstShow)
-        try:
-            cur_name, cur_raw = ctx.session.read_switch_state(ctx.tbl.id)
-        except (ValueError, IndexError, KeyError):
-            cur_name, cur_raw = None, b""
-        if cur_name is None:
-            combo.addItem(f"(unknown: {cur_raw.hex(' ').upper()})", None)
         for st in ctx.tbl.states or ():
             combo.addItem(st.name, st.name)
-        if cur_name is not None:
-            idx = combo.findData(cur_name)
-            if idx >= 0:
-                combo.setCurrentIndex(idx)
+        disp_name, unk_lbl = resolve_switch_display_state(
+            ctx.session, ctx.tbl.id, self._view_mode, ctx.cmp_info
+        )
+        apply_switch_combo_state(
+            combo,
+            state_name=disp_name,
+            unknown_label=unk_lbl,
+            enabled=self._view_mode == "current",
+        )
+        cmp_only = ctx.cmp_info if ctx.session.has_compare else None
+        apply_cmp_badge(
+            ctx.row_ref["cmp_badge"],
+            resolve_non_scalar_badge("switch_combo", self._view_mode, cmp_only, self._theme),
+        )
         combo.installEventFilter(ctx.row_filter)
         combo.currentIndexChanged.connect(
             lambda _i, tid=ctx.tbl.id, cb=combo, tb=ctx.tbl: (
@@ -531,16 +609,30 @@ class _RomParamsCardBase(WidgetCardBase):
             val = ctx.session.read_cell(ctx.tbl.id, 0, 0)
         except (ValueError, IndexError, KeyError):
             val = math.nan
-        edit = _ScalarParamEdit(scaling.format_value(val), ctx.row_widget)
+        cur_txt = scaling.format_value(val)
+        pres = resolve_scalar_presentation(
+            ScalarRowContext(
+                cur_txt=cur_txt,
+                scaling_writable=scaling.is_writable,
+                is_modified=ctx.is_modified,
+                has_compare=ctx.session.has_compare,
+                view_mode=self._view_mode,
+            ),
+            ctx.cmp_info,
+            self._theme,
+        )
+        edit = _ScalarParamEdit(pres.display_text, ctx.row_widget)
         edit.setAlignment(Qt.AlignmentFlag.AlignRight)
         edit.setFixedSize(84, 22)
-        edit.setReadOnly(not scaling.is_writable)
-        edit.setToolTip(
-            "Read-only scaling (no inverse expression)"
-            if not scaling.is_writable
-            else "Enter value (-10, 42) or math (=V, +V, - V, *V, /V, +V%, -V%)"
+        edit.setReadOnly(pres.read_only)
+        edit.setToolTip(pres.tooltip)
+        edit.setStyleSheet(
+            self._scalar_edit_style(
+                is_modified=ctx.is_modified,
+                color_override=pres.value_color,
+            )
         )
-        edit.setStyleSheet(self._scalar_edit_style(is_modified=ctx.is_modified))
+        apply_cmp_badge(ctx.row_ref["cmp_badge"], pres.badge)
         edit.focused.connect(lambda tb=ctx.tbl: self._set_inspector(tb))
         edit.step_requested.connect(
             lambda direction, coarse, tid=ctx.tbl.id, tb=ctx.tbl: self._step_scalar(
@@ -565,7 +657,7 @@ class _RomParamsCardBase(WidgetCardBase):
             f"color: {self._theme.muted}; font-family: {MONO_CSS}; "
             "font-size: 10px; border: none; background: transparent;"
         )
-        unit_lbl.setVisible(bool(scaling.units))
+        unit_lbl.setVisible(bool(scaling.units) and pres.show_units)
         hbox.addWidget(unit_lbl)
         ctx.row_ref["kind"] = "scalar"
         ctx.row_ref["edit"] = edit
@@ -586,8 +678,10 @@ class _RomParamsCardBase(WidgetCardBase):
             parent=row_widget,
         )
         row_widget.installEventFilter(row_filter)
+        cmp_info = resolve_param_compare_info(session, tbl.id, self._view_mode)
+        is_cmp_diff = bool(session.has_compare and cmp_info is not None and cmp_info.differs)
         name_wrap, row_ref = self._build_row_name_header(
-            row_widget, session, tbl, is_modified=is_modified
+            row_widget, session, tbl, is_modified=is_modified, is_cmp_diff=is_cmp_diff
         )
         ctx = _RowBuildCtx(
             row_widget=row_widget,
@@ -597,6 +691,7 @@ class _RomParamsCardBase(WidgetCardBase):
             row_ref=row_ref,
             focus_idx=focus_idx,
             is_modified=is_modified,
+            cmp_info=cmp_info,
         )
 
         primary_ctrl: QWidget | None = None
@@ -620,17 +715,23 @@ class _RomParamsCardBase(WidgetCardBase):
             elif tbl.is_switch and states is not None and len(states) > 0:
                 primary_ctrl = self._populate_switch_combo_control(ctx, hbox)
             elif tbl.is_switch or tbl.is_bitwise or tbl.storage_type == "bloblist":
-                try:
-                    raw_hex = session.read_table_raw_bytes(tbl.id).hex(" ").upper()
-                except (ValueError, IndexError, KeyError):
-                    raw_hex = ""
-                raw_lbl = QLabel(raw_hex or "--", row_widget)
+                raw_txt = resolve_raw_hex_display(session, tbl.id, self._view_mode, cmp_info)
+                raw_lbl = QLabel(raw_txt, row_widget)
                 raw_lbl.setStyleSheet(
                     f"color: {self._theme.muted}; font-family: {MONO_CSS}; "
                     "font-size: 10px; border: none; background: transparent;"
                 )
                 raw_lbl.setToolTip("Read-only raw bytes (no states/bits declared)")
                 hbox.addWidget(raw_lbl)
+                apply_cmp_badge(
+                    row_ref["cmp_badge"],
+                    resolve_non_scalar_badge(
+                        "raw_hex",
+                        self._view_mode,
+                        cmp_info if session.has_compare else None,
+                        self._theme,
+                    ),
+                )
                 row_ref["kind"] = "raw_hex"
                 row_ref["raw_lbl"] = raw_lbl
             else:

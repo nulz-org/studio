@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QPoint, QSignalBlocker, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QIcon
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -22,20 +21,26 @@ from PySide6.QtWidgets import (
 )
 
 from nulz.qt_ui.icons import render_icon
+from nulz.qt_ui.rom.compare_ui import stock_diff_badge_count
 from nulz.qt_ui.rom.tree_widgets import (
     CAT_META_ROLE,
     CAT_PATH_ROLE,
     LIVE_BADGE_ROLE,
     ROM_TABLE_MIME_TYPE,
+    _apply_tree_item_visuals,
+    _build_category_hierarchy,
+    _build_icon_palette,
     _CategoryTreeNode,
     _DraggableRomTree,
     _ElidedPushButton,
+    _format_cat_label,
     _rank_category_name,
     _RomTreeItemDelegate,
     _subtree_meta,
     _tree_item_label,
     _tree_item_tooltip,
     _tree_live_badge_kind,
+    _TreeBuildContext,
 )
 from nulz.qt_ui.rom.ui_helpers import (
     attach_rom_table_to_chat,
@@ -46,37 +51,13 @@ from nulz.qt_ui.theme import DARK_THEME, MONO_CSS, ThemeTokens, scaled_px
 from nulz.qt_ui.ui_ids import set_ui_ids
 from nulz.rom.live_tuning import LiveSyncState, LiveTuningManagerProtocol
 from nulz.rom.manager import ManagedRomSession, find_matching_table
+from nulz.rom.ops import compare_table_availability, compute_compare_counts
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from nulz.rom.defs import TableDef
     from nulz.rom.engine import RomSession
-
-
-@dataclass(frozen=True)
-class _TreeIconPalette:
-    c_3d: QColor
-    c_2d: QColor
-    c_cfg: QColor
-    c_mod: QColor
-    ico_3d: QIcon
-    ico_2d: QIcon
-    ico_cfg: QIcon
-    ico_3d_mod: QIcon
-    ico_2d_mod: QIcon
-    ico_cfg_mod: QIcon
-
-
-@dataclass(frozen=True)
-class _TreeBuildContext:
-    palette: _TreeIconPalette
-    query: str
-    mod_only: bool
-    preserve_state: bool
-    prev_expanded: set[str]
-    rom_has_lt: bool
-    live_armed: bool
 
 
 class RomCalibrationTreeDock(QFrame):
@@ -86,6 +67,7 @@ class RomCalibrationTreeDock(QFrame):
     table_revert_requested = Signal(str)
     table_properties_requested = Signal(str)
     table_copy_from_requested = Signal(str, str)  # (source_session_id, target_table_id)
+    table_copy_from_compare_requested = Signal(str)  # (target_table_id,)
     session_selected = Signal(str)
     session_close_requested = Signal(str)
     load_defs_requested = Signal()
@@ -138,6 +120,7 @@ class RomCalibrationTreeDock(QFrame):
                 (self.search_input, "dock.rom_tree.search"),
                 (self.user_level_combo, "dock.rom_tree.user_level"),
                 (self.modified_only_btn, "dock.rom_tree.modified_only_btn"),
+                (self.compare_diff_only_btn, "dock.rom_tree.compare_diff_only_btn"),
                 (self.tree, "dock.rom_tree.tree"),
                 (self.diff_btn, "dock.rom_tree.diff_btn"),
                 (self.defs_btn, "dock.rom_tree.defs_btn"),
@@ -269,6 +252,17 @@ class RomCalibrationTreeDock(QFrame):
             lambda checked: self._on_mod_toggled(checked=checked)
         )
         search_row.addWidget(self.modified_only_btn)
+
+        self.compare_diff_only_btn = QPushButton("Cmp", parent)
+        self.compare_diff_only_btn.setCheckable(True)
+        self.compare_diff_only_btn.setFixedHeight(26)
+        self.compare_diff_only_btn.setFixedWidth(scaled_px(44))
+        self.compare_diff_only_btn.setToolTip("Show tables differing from Compare ROM only")
+        self.compare_diff_only_btn.toggled.connect(
+            lambda checked: self._on_cmp_filter_toggled(checked=checked)
+        )
+        self.compare_diff_only_btn.hide()
+        search_row.addWidget(self.compare_diff_only_btn)
         return search_row
 
     def _build_footer_bar(self) -> QWidget:
@@ -309,6 +303,15 @@ class RomCalibrationTreeDock(QFrame):
         )
         self.rebuild_tree()
 
+    def _on_cmp_filter_toggled(self, *, checked: bool) -> None:
+        t = self._theme
+        self.compare_diff_only_btn.setFixedHeight(scaled_px(26))
+        self.compare_diff_only_btn.setFixedWidth(scaled_px(44))
+        self.compare_diff_only_btn.setStyleSheet(
+            f"color: {t.cyan}; font-weight: 600;" if checked else ""
+        )
+        self.rebuild_tree()
+
     def set_theme(self, theme: ThemeTokens) -> None:
         self._theme = theme
         ico11 = scaled_px(11)
@@ -336,6 +339,7 @@ class RomCalibrationTreeDock(QFrame):
         self.user_level_combo.setFixedWidth(scaled_px(60))
         self._tree_delegate.set_theme(theme)
         self._on_mod_toggled(checked=self.modified_only_btn.isChecked())
+        self._on_cmp_filter_toggled(checked=self.compare_diff_only_btn.isChecked())
         self.tree.viewport().update()
 
     def _update_id_badge_style(self) -> None:
@@ -439,7 +443,16 @@ class RomCalibrationTreeDock(QFrame):
         scroll_val = self.tree.verticalScrollBar().value()
         return expanded, (sel_tid if isinstance(sel_tid, str) else None), scroll_val
 
-    def _sync_session_info(self) -> None:
+    def _sync_compare_filter_visibility(self) -> None:
+        has_cmp = bool(self._session is not None and self._session.has_compare)
+        if not has_cmp and self.compare_diff_only_btn.isChecked():
+            with QSignalBlocker(self.compare_diff_only_btn):
+                self.compare_diff_only_btn.setChecked(False)
+            self.compare_diff_only_btn.setStyleSheet("")
+        self.compare_diff_only_btn.setVisible(has_cmp)
+
+    def _sync_session_info(self, cmp_counts: dict[str, int] | None = None) -> None:
+        self._sync_compare_filter_visibility()
         if self._session is None:
             self.rom_id_badge.setText("NONE")
             self.rom_id_badge.setToolTip("")
@@ -458,7 +471,8 @@ class RomCalibrationTreeDock(QFrame):
             cmp_lbl = self._session.compare_label or (
                 self._session.compare_path.name if self._session.compare_path else "Compare ROM"
             )
-            info_lines.append(f"Compare: {cmp_lbl}")
+            diff_n = len(cmp_counts) if cmp_counts is not None else 0
+            info_lines.append(f"Compare: {cmp_lbl} ({diff_n} diff)")
         if info_lines:
             self.info_label.setText("\n".join(info_lines))
             self.info_label.setToolTip(src_tip)
@@ -466,51 +480,40 @@ class RomCalibrationTreeDock(QFrame):
         else:
             self.info_label.hide()
 
-    def _icon_palette(self) -> _TreeIconPalette:
-        t = self._theme
-        return _TreeIconPalette(
-            c_3d=QColor(t.cyan),
-            c_2d=QColor(t.green),
-            c_cfg=QColor(t.soft),
-            c_mod=QColor(t.amber),
-            ico_3d=render_icon("grid3d", t.cyan, 13),
-            ico_2d=render_icon("curve2d", t.green, 13),
-            ico_cfg=render_icon("param", t.soft, 13),
-            ico_3d_mod=render_icon("grid3d", t.amber, 13),
-            ico_2d_mod=render_icon("curve2d", t.amber, 13),
-            ico_cfg_mod=render_icon("param", t.amber, 13),
-        )
-
-    @staticmethod
-    def _apply_item_visuals(
-        child: QTreeWidgetItem,
-        tbl: TableDef,
-        mod_n: int,
-        pal: _TreeIconPalette,
-    ) -> None:
-        if tbl.is_3d:
-            child.setIcon(0, pal.ico_3d_mod if mod_n else pal.ico_3d)
-            child.setForeground(0, pal.c_mod if mod_n else pal.c_3d)
-        elif tbl.is_2d:
-            child.setIcon(0, pal.ico_2d_mod if mod_n else pal.ico_2d)
-            child.setForeground(0, pal.c_mod if mod_n else pal.c_2d)
+    def _sync_diff_button(self, mod_counts: dict[str, int], cmp_counts: dict[str, int]) -> None:
+        has_cmp = bool(self._session is not None and self._session.has_compare)
+        mod_cells = sum(mod_counts.values())
+        if has_cmp:
+            self.diff_btn.setText(f"Diff ({len(cmp_counts)})")
+            self.diff_btn.setToolTip(
+                f"Open ROM Diff Summary ({len(cmp_counts)} differing table(s) vs Compare ROM, "
+                f"{mod_cells} locally modified cell(s))"
+            )
         else:
-            child.setIcon(0, pal.ico_cfg_mod if mod_n else pal.ico_cfg)
-            child.setForeground(0, pal.c_mod if mod_n else pal.c_cfg)
+            stock_n = stock_diff_badge_count(self._session, mod_cells)
+            self.diff_btn.setText(f"Diff ({stock_n})")
+            self.diff_btn.setToolTip("Open ROM Diff Summary")
 
     def refresh_modified_state(self) -> None:
-        """Update modified badges, icons, and Diff count in-place without collapsing the tree."""
-        if self._session is None or self.modified_only_btn.isChecked() or not self._table_items:
+        """Update modified/compare badges, icons, and Diff count without collapsing the tree."""
+        if (
+            self._session is None
+            or self.modified_only_btn.isChecked()
+            or self.compare_diff_only_btn.isChecked()
+            or not self._table_items
+        ):
             self.rebuild_tree()
             return
-        self._sync_session_info()
         mod_counts = self._session.modified_table_counts()
-        self.diff_btn.setText(f"Diff ({sum(mod_counts.values())})")
-        pal = self._icon_palette()
+        cmp_counts = compute_compare_counts(self._session)
+        self._sync_session_info(cmp_counts)
+        self._sync_diff_button(mod_counts, cmp_counts)
+        pal = _build_icon_palette(self._theme)
 
         for cat_item, cat_name, cnt, tids in self._cat_items:
             mod_sum = sum(mod_counts.get(tid, 0) for tid in tids)
-            label = f"{cat_name} ({cnt})" + (f"  *{mod_sum}" if mod_sum else "")
+            cmp_sum = sum(1 for tid in tids if cmp_counts.get(tid, 0) > 0)
+            label = _format_cat_label(cat_name, cnt, mod_sum, cmp_sum)
             if cat_item.text(0) != label:
                 cat_item.setText(0, label)
                 cat_item.setToolTip(0, label)
@@ -524,10 +527,12 @@ class RomCalibrationTreeDock(QFrame):
             except KeyError:
                 continue
             mod_n = mod_counts.get(tbl_id, 0)
+            cmp_n = cmp_counts.get(tbl_id, 0)
             lt_state = self._table_live_state(tbl) if rom_has_lt else LiveSyncState.IDLE
             want_txt = _tree_item_label(
                 tbl,
                 mod_n,
+                cmp_n=cmp_n,
                 rom_has_live_tuning=rom_has_lt,
                 live_state=lt_state,
                 live_armed=live_armed,
@@ -537,6 +542,7 @@ class RomCalibrationTreeDock(QFrame):
                 rom_has_live_tuning=rom_has_lt,
                 live_state=lt_state,
                 mod_n=mod_n,
+                cmp_n=cmp_n,
                 live_armed=live_armed,
             )
             want_badge = _tree_live_badge_kind(
@@ -549,37 +555,9 @@ class RomCalibrationTreeDock(QFrame):
                 child.setToolTip(0, want_tip)
             if child.text(0) != want_txt:
                 child.setText(0, want_txt)
-                self._apply_item_visuals(child, tbl, mod_n, pal)
+                _apply_tree_item_visuals(child, tbl, mod_n, cmp_n, pal)
         if badge_changed:
             self.tree.viewport().update()
-
-    def _build_category_hierarchy(
-        self,
-        mod_counts: dict[str, int],
-        query: str,
-        *,
-        mod_only: bool,
-        max_lvl: int,
-    ) -> _CategoryTreeNode:
-        root_node = _CategoryTreeNode()
-        if self._session is None:
-            return root_node
-        for tbl in self._session.definition.tables:
-            mod_n = mod_counts.get(tbl.id, 0)
-            if tbl.userlevel > max_lvl:
-                continue
-            if mod_only and mod_n == 0:
-                continue
-            if query and query not in tbl.name.lower() and query not in tbl.category.lower():
-                continue
-            raw_cat = tbl.category or "General"
-            sep = "//" if "//" in raw_cat else " / "
-            parts = [p.strip() for p in raw_cat.split(sep) if p.strip()] or ["General"]
-            node = root_node
-            for part in parts:
-                node = node.children.setdefault(part, _CategoryTreeNode())
-            node.tables.append((tbl, mod_n))
-        return root_node
 
     def _populate_category_node(
         self,
@@ -594,11 +572,11 @@ class RomCalibrationTreeDock(QFrame):
             key=lambda kv: _rank_category_name(kv[0], kv[1]),
         )
         for idx, (cat_name, child_node) in enumerate(ordered_children):
-            cnt, mod_sum, _hm, tids = _subtree_meta(child_node)
+            cnt, mod_sum, cmp_sum, _hm, tids = _subtree_meta(child_node)
             if cnt == 0:
                 continue
             cat_path = f"{path_prefix}/{cat_name}" if path_prefix else cat_name
-            label = f"{cat_name} ({cnt})" + (f"  *{mod_sum}" if mod_sum else "")
+            label = _format_cat_label(cat_name, cnt, mod_sum, cmp_sum)
             cat_item = QTreeWidgetItem([label])
             cat_item.setData(0, CAT_PATH_ROLE, cat_path)
             cat_item.setForeground(0, QColor(self._theme.text if depth == 0 else self._theme.soft))
@@ -611,20 +589,21 @@ class RomCalibrationTreeDock(QFrame):
             self._cat_items.append((cat_item, cat_name, cnt, tids))
             self._populate_category_node(cat_item, child_node, depth + 1, cat_path, ctx)
             is_dtc = "dtc" in cat_name.lower() or "diagnostic" in cat_name.lower()
-            if ctx.query or ctx.mod_only:
+            if ctx.query or ctx.mod_only or ctx.cmp_only:
                 cat_item.setExpanded(True)
             elif ctx.preserve_state:
                 cat_item.setExpanded(cat_path in ctx.prev_expanded)
             elif depth == 0 and not is_dtc and idx < 3:
                 cat_item.setExpanded(True)
 
-        for tbl, mod_n in node.tables:
+        for tbl, mod_n, cmp_n in node.tables:
             lt_state = self._table_live_state(tbl) if ctx.rom_has_lt else LiveSyncState.IDLE
             child = QTreeWidgetItem(
                 [
                     _tree_item_label(
                         tbl,
                         mod_n,
+                        cmp_n=cmp_n,
                         rom_has_live_tuning=ctx.rom_has_lt,
                         live_state=lt_state,
                         live_armed=ctx.live_armed,
@@ -637,7 +616,7 @@ class RomCalibrationTreeDock(QFrame):
                 LIVE_BADGE_ROLE,
                 _tree_live_badge_kind(tbl, rom_has_live_tuning=ctx.rom_has_lt, live_state=lt_state),
             )
-            self._apply_item_visuals(child, tbl, mod_n, ctx.palette)
+            _apply_tree_item_visuals(child, tbl, mod_n, cmp_n, ctx.palette)
             child.setToolTip(
                 0,
                 _tree_item_tooltip(
@@ -645,6 +624,7 @@ class RomCalibrationTreeDock(QFrame):
                     rom_has_live_tuning=ctx.rom_has_lt,
                     live_state=lt_state,
                     mod_n=mod_n,
+                    cmp_n=cmp_n,
                     live_armed=ctx.live_armed,
                 ),
             )
@@ -668,20 +648,29 @@ class RomCalibrationTreeDock(QFrame):
             self.diff_btn.setText("Diff (0)")
             self._sync_session_info()
             return
-        self._sync_session_info()
         mod_counts = self._session.modified_table_counts()
-        self.diff_btn.setText(f"Diff ({sum(mod_counts.values())})")
+        cmp_counts = compute_compare_counts(self._session)
+        self._sync_session_info(cmp_counts)
+        self._sync_diff_button(mod_counts, cmp_counts)
 
         query = self.search_input.text().strip().lower()
         mod_only = self.modified_only_btn.isChecked()
-        root_node = self._build_category_hierarchy(
-            mod_counts, query, mod_only=mod_only, max_lvl=self.max_user_level()
+        cmp_only = self.compare_diff_only_btn.isChecked() and self._session.has_compare
+        root_node = _build_category_hierarchy(
+            self._session,
+            mod_counts,
+            cmp_counts,
+            query,
+            mod_only=mod_only,
+            cmp_only=cmp_only,
+            max_lvl=self.max_user_level(),
         )
         rom_has_lt = self._session.definition.live_tuning is not None
         ctx = _TreeBuildContext(
-            palette=self._icon_palette(),
+            palette=_build_icon_palette(self._theme),
             query=query,
             mod_only=mod_only,
+            cmp_only=cmp_only,
             preserve_state=preserve_state,
             prev_expanded=prev_expanded,
             rom_has_lt=rom_has_lt,
@@ -694,14 +683,16 @@ class RomCalibrationTreeDock(QFrame):
         if preserve_state and prev_scroll > 0:
             self.tree.verticalScrollBar().setValue(prev_scroll)
 
-    def _find_copy_sources(self, tbl: TableDef) -> list[ManagedRomSession]:
+    def _can_copy_into_target(self, tbl: TableDef) -> bool:
         if self._session is None:
-            return []
-        can_copy_target = tbl.is_switch or (
+            return False
+        return tbl.is_switch or (
             tbl.storage_type != "bloblist"
             and (tbl.is_bitwise or self._session.active_scaling(tbl.id).is_writable)
         )
-        if not can_copy_target:
+
+    def _find_copy_sources(self, tbl: TableDef) -> list[ManagedRomSession]:
+        if self._session is None or not self._can_copy_into_target(tbl):
             return []
         matches: list[ManagedRomSession] = []
         for entry in self._open_sessions:
@@ -739,6 +730,15 @@ class RomCalibrationTreeDock(QFrame):
             "Table Properties & Raw Hex...",
             lambda tid=table_id: self.table_properties_requested.emit(tid),
         )
+        if (
+            self._session.has_compare
+            and self._can_copy_into_target(tbl)
+            and compare_table_availability(self._session, table_id)[0]
+        ):
+            menu.addAction(
+                "Copy Table From Compare ROM",
+                lambda tid=table_id: self.table_copy_from_compare_requested.emit(tid),
+            )
         other_matches = self._find_copy_sources(tbl)
         if other_matches:
             copy_menu = menu.addMenu("Copy Table From Open ROM")

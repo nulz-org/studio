@@ -42,11 +42,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from nulz.qt_ui.icons import render_icon
 from nulz.qt_ui.theme import DARK_THEME, ThemeTokens, scaled_px
 from nulz.rom.live_tuning import LiveSyncState
 
 if TYPE_CHECKING:
     from nulz.rom.defs import TableDef
+    from nulz.rom.engine import RomSession
 
 ROM_TABLE_MIME_TYPE = "application/x-nulz-rom-table-id"
 CAT_PATH_ROLE = Qt.ItemDataRole.UserRole + 2
@@ -69,31 +71,60 @@ _CATEGORY_PRIORITY_KEYWORDS: tuple[str, ...] = (
 )
 
 
+@dataclass(frozen=True)
+class _TreeIconPalette:
+    c_3d: QColor
+    c_2d: QColor
+    c_cfg: QColor
+    c_mod: QColor
+    c_cmp: QColor
+    ico_3d: QIcon
+    ico_2d: QIcon
+    ico_cfg: QIcon
+    ico_3d_mod: QIcon
+    ico_2d_mod: QIcon
+    ico_cfg_mod: QIcon
+
+
+@dataclass(frozen=True)
+class _TreeBuildContext:
+    palette: _TreeIconPalette
+    query: str
+    mod_only: bool
+    cmp_only: bool
+    preserve_state: bool
+    prev_expanded: set[str]
+    rom_has_lt: bool
+    live_armed: bool
+
+
 @dataclass
 class _CategoryTreeNode:
     children: dict[str, _CategoryTreeNode] = field(default_factory=dict)
-    tables: list[tuple[TableDef, int]] = field(default_factory=list)
+    tables: list[tuple[TableDef, int, int]] = field(default_factory=list)
 
 
-def _subtree_meta(node: _CategoryTreeNode) -> tuple[int, int, bool, list[str]]:
+def _subtree_meta(node: _CategoryTreeNode) -> tuple[int, int, int, bool, list[str]]:
     total = len(node.tables)
-    mods = sum(m for _tbl, m in node.tables)
-    has_maps = any(tbl.is_3d or tbl.is_2d for tbl, _m in node.tables)
-    tids = [tbl.id for tbl, _m in node.tables]
+    mods = sum(m for _tbl, m, _c in node.tables)
+    cmps = sum(1 for _tbl, _m, c in node.tables if c > 0)
+    has_maps = any(tbl.is_3d or tbl.is_2d for tbl, _m, _c in node.tables)
+    tids = [tbl.id for tbl, _m, _c in node.tables]
     for child_node in node.children.values():
-        ct, cm, chm, ctids = _subtree_meta(child_node)
+        ct, cm, cc, chm, ctids = _subtree_meta(child_node)
         total += ct
         mods += cm
+        cmps += cc
         has_maps = has_maps or chm
         tids.extend(ctids)
-    return total, mods, has_maps, tids
+    return total, mods, cmps, has_maps, tids
 
 
 def _rank_category_name(name: str, node: _CategoryTreeNode) -> tuple[int, str]:
     low = name.lower()
     if "dtc" in low or "diagnostic" in low:
         return (3, name)
-    _ct, _cm, has_maps, _tids = _subtree_meta(node)
+    _ct, _cm, _cc, has_maps, _tids = _subtree_meta(node)
     if has_maps:
         for prio, kw in enumerate(_CATEGORY_PRIORITY_KEYWORDS):
             if kw in low:
@@ -122,10 +153,11 @@ def _tree_live_badge_kind(
     return "live"
 
 
-def _tree_item_label(
+def _tree_item_label(  # noqa: PLR0913
     tbl: TableDef,
     mod_n: int,
     *,
+    cmp_n: int = 0,
     rom_has_live_tuning: bool = False,
     live_state: LiveSyncState = LiveSyncState.IDLE,
     live_armed: bool = False,
@@ -144,18 +176,22 @@ def _tree_item_label(
         elif (live_armed and mod_n > 0) or live_state == LiveSyncState.FAILED:
             lt_tag = " [LOCAL]"
     star = f"  *{mod_n}" if mod_n else ""
-    return f"{tbl.name}{sync_tag}{lt_tag}{star}"
+    cmp_tag = f"  \u0394{cmp_n}" if cmp_n else ""
+    return f"{tbl.name}{sync_tag}{lt_tag}{star}{cmp_tag}"
 
 
-def _tree_item_tooltip(
+def _tree_item_tooltip(  # noqa: PLR0913
     tbl: TableDef,
     *,
     rom_has_live_tuning: bool = False,
     live_state: LiveSyncState = LiveSyncState.IDLE,
     mod_n: int = 0,
+    cmp_n: int = 0,
     live_armed: bool = False,
 ) -> str:
     tip_parts = [f"{tbl.name} ({tbl.type})"]
+    if cmp_n > 0:
+        tip_parts.append(f"Compare ROM: {cmp_n} differing cell(s)/axis(es)")
     if rom_has_live_tuning:
         if tbl.live_tuning is not None and tbl.live_tuning.is_live_tunable:
             st_sfx = (
@@ -174,6 +210,85 @@ def _tree_item_tooltip(
     if tbl.description:
         tip_parts.append(textwrap.fill(tbl.description, width=68))
     return "\n".join(tip_parts)
+
+
+def _build_icon_palette(theme: ThemeTokens) -> _TreeIconPalette:
+    return _TreeIconPalette(
+        c_3d=QColor(theme.cyan),
+        c_2d=QColor(theme.green),
+        c_cfg=QColor(theme.soft),
+        c_mod=QColor(theme.amber),
+        c_cmp=QColor(theme.cyan),
+        ico_3d=render_icon("grid3d", theme.cyan, 13),
+        ico_2d=render_icon("curve2d", theme.green, 13),
+        ico_cfg=render_icon("param", theme.soft, 13),
+        ico_3d_mod=render_icon("grid3d", theme.amber, 13),
+        ico_2d_mod=render_icon("curve2d", theme.amber, 13),
+        ico_cfg_mod=render_icon("param", theme.amber, 13),
+    )
+
+
+def _apply_tree_item_visuals(
+    child: QTreeWidgetItem,
+    tbl: TableDef,
+    mod_n: int,
+    cmp_n: int,
+    pal: _TreeIconPalette,
+) -> None:
+    if tbl.is_3d:
+        child.setIcon(0, pal.ico_3d_mod if mod_n else pal.ico_3d)
+        child.setForeground(0, pal.c_mod if mod_n else pal.c_3d)
+    elif tbl.is_2d:
+        child.setIcon(0, pal.ico_2d_mod if mod_n else pal.ico_2d)
+        child.setForeground(0, pal.c_mod if mod_n else (pal.c_cmp if cmp_n else pal.c_2d))
+    else:
+        child.setIcon(0, pal.ico_cfg_mod if mod_n else pal.ico_cfg)
+        child.setForeground(0, pal.c_mod if mod_n else (pal.c_cmp if cmp_n else pal.c_cfg))
+    font = child.font(0)
+    want_bold = bool(mod_n or cmp_n)
+    if font.bold() != want_bold:
+        font.setBold(want_bold)
+        child.setFont(0, font)
+
+
+def _format_cat_label(cat_name: str, cnt: int, mod_sum: int, cmp_sum: int) -> str:
+    mod_tag = f"  *{mod_sum}" if mod_sum else ""
+    cmp_tag = f"  \u0394{cmp_sum}" if cmp_sum else ""
+    return f"{cat_name} ({cnt}){mod_tag}{cmp_tag}"
+
+
+def _build_category_hierarchy(  # noqa: PLR0913
+    session: RomSession | None,
+    mod_counts: dict[str, int],
+    cmp_counts: dict[str, int],
+    query: str,
+    *,
+    mod_only: bool,
+    cmp_only: bool,
+    max_lvl: int,
+) -> _CategoryTreeNode:
+    root_node = _CategoryTreeNode()
+    if session is None:
+        return root_node
+    for tbl in session.definition.tables:
+        mod_n = mod_counts.get(tbl.id, 0)
+        cmp_n = cmp_counts.get(tbl.id, 0)
+        if tbl.userlevel > max_lvl:
+            continue
+        if mod_only and mod_n == 0:
+            continue
+        if cmp_only and cmp_n == 0:
+            continue
+        if query and query not in tbl.name.lower() and query not in tbl.category.lower():
+            continue
+        raw_cat = tbl.category or "General"
+        sep = "//" if "//" in raw_cat else " / "
+        parts = [p.strip() for p in raw_cat.split(sep) if p.strip()] or ["General"]
+        node = root_node
+        for part in parts:
+            node = node.children.setdefault(part, _CategoryTreeNode())
+        node.tables.append((tbl, mod_n, cmp_n))
+    return root_node
 
 
 class _RomTreeItemDelegate(QStyledItemDelegate):

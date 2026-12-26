@@ -8,15 +8,15 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from PySide6.QtWidgets import QInputDialog, QMessageBox
+from PySide6.QtWidgets import QMessageBox
 
 from nulz import settings as dashboard_settings
+from nulz.qt_ui.rom.compare_ui import session_allows_compare_view
 from nulz.qt_ui.rom.dialogs import DefinitionManagerDialog
+from nulz.qt_ui.rom.plugin_compare import _RomPluginCompareBase
 from nulz.qt_ui.rom.plugin_core import ROM_DOCK_ID
-from nulz.qt_ui.rom.plugin_live import _RomPluginLiveBase
 from nulz.rom.def_manager import DefinitionManager, DefinitionSourceEntry
 from nulz.rom.defs import RomDefinitionPack, default_definition_pack_path
-from nulz.rom.manager import CrossRomCopyResult, find_matching_table
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -25,7 +25,7 @@ if TYPE_CHECKING:
     from nulz.rom.engine import RomSession
 
 
-class _RomPluginSessionsBase(_RomPluginLiveBase):
+class _RomPluginSessionsBase(_RomPluginCompareBase):
     """Definition sources, multi-ROM session lifecycle, compare, and save/export flows."""
 
     def _format_pack_summary(self) -> str:
@@ -269,7 +269,7 @@ class _RomPluginSessionsBase(_RomPluginLiveBase):
             resolved, self.pack, activate=True, reuse_existing=reuse_existing
         )
         reused_same_active = reuse_existing and sid == prev_active_id
-        can_keep_view = reused_same_active and (sess.has_compare or sess.total_modified_cells() > 0)
+        can_keep_view = reused_same_active and session_allows_compare_view(sess)
         if not can_keep_view:
             self.set_compare_view("current")
         if persist:
@@ -408,162 +408,6 @@ class _RomPluginSessionsBase(_RomPluginLiveBase):
                 self.save_rom(entry.session_id, interactive=True) is not None for entry in dirty
             )
         return clicked is discard_btn and clicked is not cancel_btn
-
-    def load_compare(self, path: Path | str) -> list[str]:
-        if self.session is None:
-            raise ValueError("Open a primary ROM (.bin) first.")
-        notes = self.session.load_compare(path)
-        entry = self.session_manager.active_entry
-        if entry is not None:
-            entry.compare_session_id = None
-        self._refresh_open_cards()
-        self._refresh_chrome()
-        return notes
-
-    def compare_with_open_rom(self, compare_session_id: str) -> None:
-        active_sid = self.session_manager.active_session_id
-        session = self.session
-        if active_sid is None or session is None:
-            raise ValueError("Open a primary ROM (.bin) first.")
-        self.session_manager.set_compare_session(active_sid, compare_session_id)
-        cmp_entry = self.session_manager.entry(compare_session_id)
-        self._refresh_open_cards()
-        self._refresh_chrome()
-        self.window.toasts.push(
-            f"Comparing {session.definition.rom_id.xmlid} against {cmp_entry.display_title()}"
-        )
-
-    def _apply_compare_session_choice(self, session_id: str) -> None:
-        try:
-            self.compare_with_open_rom(session_id)
-        except Exception as exc:  # noqa: BLE001
-            QMessageBox.warning(self.window, "Compare Error", str(exc))
-
-    def prompt_compare_rom(self) -> None:
-        """Smart Compare: auto-compare single other ROM, choose among 2+, or browse .bin."""
-        if self.session is None:
-            QMessageBox.information(self.window, "Compare ROM", "Open a primary ROM (.bin) first.")
-            return
-        others = self.session_manager.other_sessions()
-        if not others:
-            self.prompt_load_compare()
-            return
-        active_entry = self.session_manager.active_entry
-        if len(others) == 1 and (
-            active_entry is None or active_entry.compare_session_id != others[0].session_id
-        ):
-            self._apply_compare_session_choice(others[0].session_id)
-            return
-        browse_label = "Browse .bin..."
-        clear_label = "Clear Compare"
-        labels = [f"[{idx + 1}] {e.display_title()}" for idx, e in enumerate(others)]
-        label_map = dict(zip(labels, others, strict=True))
-        choices = [*labels, browse_label]
-        if self.session.has_compare:
-            choices.append(clear_label)
-        editable = False
-        chosen_label, ok = QInputDialog.getItem(
-            self.window,
-            "Compare ROM",
-            "Select an open ROM to compare against, or browse for a .bin file:",
-            choices,
-            0,
-            editable,
-        )
-        if not ok or not chosen_label:
-            return
-        if chosen_label == browse_label:
-            self.prompt_load_compare()
-        elif chosen_label == clear_label:
-            self.clear_compare()
-        elif chosen_label in label_map:
-            self._apply_compare_session_choice(label_map[chosen_label].session_id)
-
-    def prompt_compare_open_rom(self) -> None:
-        if self.session is None:
-            QMessageBox.information(self.window, "Compare ROM", "Open a primary ROM (.bin) first.")
-            return
-        others = self.session_manager.other_sessions()
-        if not others:
-            QMessageBox.information(
-                self.window,
-                "Compare Against Open ROM",
-                "Open a second ROM image first to compare two open ROMs side by side.",
-            )
-            return
-        labels = [f"[{idx + 1}] {e.display_title()}" for idx, e in enumerate(others)]
-        label_map = dict(zip(labels, others, strict=True))
-        editable = False
-        chosen_label, ok = QInputDialog.getItem(
-            self.window,
-            "Compare Against Open ROM",
-            "Select open ROM to compare against active ROM:",
-            labels,
-            0,
-            editable,
-        )
-        if not ok or not chosen_label:
-            return
-        match = label_map.get(chosen_label)
-        if match is not None:
-            try:
-                self.compare_with_open_rom(match.session_id)
-            except Exception as exc:  # noqa: BLE001
-                QMessageBox.warning(self.window, "Compare Error", str(exc))
-
-    def _on_copy_table_from_open_rom(self, source_session_id: str, target_table_id: str) -> None:
-        try:
-            self.copy_table_from_open_rom(source_session_id, target_table_id)
-        except Exception as exc:  # noqa: BLE001
-            QMessageBox.warning(self.window, "Copy Table Failed", str(exc))
-
-    def copy_table_from_open_rom(
-        self,
-        source_session_id: str,
-        target_table_id: str,
-        *,
-        copy_axes: bool = True,
-    ) -> CrossRomCopyResult:
-        active_sid = self.session_manager.active_session_id
-        if active_sid is None or self.session is None:
-            raise ValueError("No active ROM is loaded.")
-        src_sess = self.session_manager.get(source_session_id)
-        dst_tbl = self.session.table(target_table_id)
-        src_tbl = find_matching_table(dst_tbl, src_sess.definition)
-        if src_tbl is None:
-            raise KeyError(
-                f"Table {dst_tbl.name!r} not found in source ROM {src_sess.definition.rom_id.xmlid}"
-            )
-        result = self.session_manager.copy_table(
-            source_session_id,
-            active_sid,
-            src_tbl.id,
-            target_table_id=target_table_id,
-            copy_axes=copy_axes,
-        )
-        self._on_rom_edited()
-        self._refresh_open_cards()
-        ax_note = (
-            f" + {'/'.join(a.upper() for a in result.axes_copied)} axis"
-            if result.axes_copied
-            else ""
-        )
-        warn_note = f" ({result.warnings[0]})" if result.warnings else ""
-        self.window.toasts.push(
-            f"Copied {result.table_name} ({result.cells_copied} cell(s){ax_note}) "
-            f"from {result.source_rom_id}{warn_note}"
-        )
-        return result
-
-    def clear_compare(self) -> None:
-        if self.session is not None:
-            entry = self.session_manager.active_entry
-            if entry is not None:
-                entry.compare_session_id = None
-            self.session.clear_compare()
-            self.set_compare_view("current")
-            self._refresh_open_cards()
-            self._refresh_chrome()
 
     def _preflight_save_checks(
         self, target: RomSession, *, interactive: bool, action_verb: str = "Save"
