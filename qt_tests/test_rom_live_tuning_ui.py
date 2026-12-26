@@ -916,3 +916,81 @@ def test_multi_segment_table_properties_diff_jump_provider_tokens_and_2d_key_gua
         window.shutdown()
         window.close()
         qt_app.processEvents()
+
+
+def test_prompt_disable_live_tuning_revert_disarms_via_disarm_api(qt_app, tmp_path) -> None:
+    """'Revert ECU back to Flash' must call disarm(revert=True), not revert_all() alone."""
+    window, plugin, _session, _provider, mgr, _rom2 = make_window_with_syn_live(tmp_path)
+    try:
+        plugin.arm_live_tuning()
+        assert mgr.armed
+
+        disarm_calls: list[tuple[bool, bool]] = []
+        orig_disarm = mgr.disarm
+        orig_revert_all = mgr.revert_all
+
+        def _revert_only_no_disarm():
+            was_armed = mgr._armed
+            st = orig_revert_all()
+            mgr._armed = was_armed
+            mgr._emit()
+            return mgr.status if was_armed else st
+
+        def _spy_disarm(*, revert: bool = False, lock_keep_ram: bool = False, session_key=None):
+            disarm_calls.append((bool(revert), bool(lock_keep_ram)))
+            orig_disarm(revert=revert, lock_keep_ram=lock_keep_ram, session_key=session_key)
+            if revert:
+                mgr._armed = False
+                mgr._emit()
+            return mgr.status
+
+        chosen_revert: list[QAbstractButton] = []
+
+        def _pick_revert(box_self: QMessageBox) -> int:
+            for btn in box_self.buttons():
+                if "Revert ECU back to Flash" in btn.text():
+                    chosen_revert.append(btn)
+                    return 0
+            raise AssertionError("Revert to Flash choice button missing")
+
+        def _clicked_revert(_self: QMessageBox) -> QAbstractButton | None:
+            return chosen_revert[0] if chosen_revert else None
+
+        toasts: list[str] = []
+        orig_push = window.toasts.push
+
+        def _record_toast(msg: str, *args, **kwargs):
+            toasts.append(str(msg))
+            return orig_push(msg, *args, **kwargs)
+
+        with (
+            mock.patch.object(mgr, "revert_all", side_effect=_revert_only_no_disarm),
+            mock.patch.object(mgr, "disarm", side_effect=_spy_disarm),
+            mock.patch.object(window.toasts, "push", side_effect=_record_toast),
+            mock.patch.object(QMessageBox, "exec", _pick_revert),
+            mock.patch.object(QMessageBox, "clickedButton", _clicked_revert),
+        ):
+            res = plugin.prompt_disable_live_tuning()
+        qt_app.processEvents()
+
+        assert disarm_calls == [(True, False)]
+        assert res is not None and not res.armed and not res.locked_keep_ram
+        assert not mgr.armed
+        assert any("Live Edit disabled and ECU RAM reverted to Flash" in t for t in toasts)
+
+        # Repeated identical transport errors during interactive disarm(revert=True)
+        # must still surface a toast rather than being suppressed by _last_live_error_toasted.
+        plugin.arm_live_tuning()
+        toasts.clear()
+        plugin._last_live_error_toasted = "revert bus timeout"
+        with (
+            mock.patch.object(window.toasts, "push", side_effect=_record_toast),
+            mock.patch.object(mgr, "disarm", side_effect=TimeoutError("revert bus timeout")),
+        ):
+            plugin.disarm_live_tuning(revert=True, interactive=True)
+        qt_app.processEvents()
+        assert any("revert bus timeout" in t for t in toasts)
+    finally:
+        window.shutdown()
+        window.close()
+        qt_app.processEvents()
