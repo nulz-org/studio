@@ -456,9 +456,7 @@ class _RomPluginLiveBase(_RomPluginCore):
         if mgr is None:
             _win_sync_menu_states(self.window, force=True)
             return None
-        prev_error = self._live_error_text(mgr)
-        if prev_error == self._last_live_error_toasted and "LOCK_KEEP_RAM" in prev_error:
-            self._last_live_error_toasted = ""
+        self._last_live_error_toasted = ""
         try:
             status = self._call_manager_disarm(mgr, revert=revert)
         except Exception as exc:
@@ -532,7 +530,7 @@ class _RomPluginLiveBase(_RomPluginCore):
         if clicked is keep_btn:
             return self.disarm_live_tuning(revert=False, interactive=True)
         if clicked is revert_btn:
-            return self.live_revert_all(interactive=True)
+            return self.disarm_live_tuning(revert=True, interactive=True)
         _win_sync_menu_states(self.window, force=True)
         return None
 
