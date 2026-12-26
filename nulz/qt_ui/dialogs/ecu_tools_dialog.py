@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from nulz import analytics as dashboard_analytics
 from nulz.diagnostics import (
     EcuToolsProvider,
     LearningTableSnapshot,
@@ -284,8 +285,12 @@ class EcuToolsDialog(QDialog):
             with self._busy():
                 info = prov.read_ecu_info()
         except Exception as exc:  # noqa: BLE001
+            dashboard_analytics.track(
+                "ecu_tools_action", {"action": "read_id", "outcome": "failed"}
+            )
             self.status_label.setText(f"Read ECU Info failed: {exc}")
             return
+        dashboard_analytics.track("ecu_tools_action", {"action": "read_id", "outcome": "ok"})
         self.vin_label.setText(info.vin or "--")
         cal_txt = info.cal_id or "--"
         if info.cvn:
@@ -304,8 +309,12 @@ class EcuToolsDialog(QDialog):
                     model=getattr(self.controller, "model", None),
                 )
         except Exception as exc:  # noqa: BLE001
+            dashboard_analytics.track(
+                "ecu_tools_action", {"action": "read_ltv", "outcome": "failed"}
+            )
             self.status_label.setText(f"Refresh LTV failed: {exc}")
             return None
+        dashboard_analytics.track("ecu_tools_action", {"action": "read_ltv", "outcome": "ok"})
         self._last_ltv = snap
         self._populate_trims_table(snap)
         self._populate_knock_grid(snap)
@@ -374,11 +383,16 @@ class EcuToolsDialog(QDialog):
         if not ok:
             self.status_label.setText("ECU Reset cancelled by operator.")
             return False
+        reset_action = "learned_reset" if mode == "learned" else "ecu_reset"
         try:
             with self._busy():
                 detail = prov.reset_ecu(mode=mode, confirmed=True)
         except Exception as exc:  # noqa: BLE001
+            dashboard_analytics.track(
+                "ecu_tools_action", {"action": reset_action, "outcome": "failed"}
+            )
             self.status_label.setText(f"ECU Reset failed: {exc}")
             return False
+        dashboard_analytics.track("ecu_tools_action", {"action": reset_action, "outcome": "ok"})
         self.status_label.setText(detail)
         return True

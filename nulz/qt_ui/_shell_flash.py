@@ -7,6 +7,7 @@ import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from nulz import analytics as dashboard_analytics
 from nulz import logfile as dashboard_log
 
 if TYPE_CHECKING:
@@ -217,6 +218,7 @@ class _ShellFlashMixin:
                 return
         if self._flashing_active:
             return
+        dashboard_analytics.track("flash_dialog_opened", {})
 
         from nulz.qt_ui.dialogs.flash_dialog import FlashDialog  # noqa: PLC0415
 

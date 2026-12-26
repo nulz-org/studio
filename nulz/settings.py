@@ -262,6 +262,20 @@ def normalize_skipped_plugin_releases(raw: object) -> dict[str, str]:
     return out
 
 
+def normalize_telemetry_id(raw: object) -> str:
+    """Normalize persisted anonymous telemetry installation UUID."""
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        if (
+            cleaned
+            and len(cleaned) <= 64
+            and cleaned.isascii()
+            and all(0x20 < ord(ch) < 0x7F for ch in cleaned)
+        ):
+            return cleaned
+    return ""
+
+
 def normalize(  # noqa: PLR0913
     document: object,
     *,
@@ -323,6 +337,8 @@ def normalize(  # noqa: PLR0913
         window_geometry=normalize_dock_layout_state(doc.get("window_geometry")),
         dock_hover_open=doc.get("dock_hover_open") is True,
         log_level=normalize_log_level(doc.get("log_level")),
+        telemetry_enabled=doc.get("telemetry_enabled") is not False,
+        telemetry_id=normalize_telemetry_id(doc.get("telemetry_id")),
     )
 
 
@@ -449,6 +465,8 @@ def to_document(settings: Settings) -> dict[str, Any]:
         "window_geometry": normalize_dock_layout_state(settings.window_geometry),
         "dock_hover_open": bool(settings.dock_hover_open),
         "log_level": normalize_log_level(settings.log_level),
+        "telemetry_enabled": bool(settings.telemetry_enabled),
+        "telemetry_id": normalize_telemetry_id(settings.telemetry_id),
     }
 
 
@@ -538,6 +556,7 @@ __all__ = [
     "normalize_skipped_version",
     "normalize_sound_overrides",
     "normalize_sound_scheme",
+    "normalize_telemetry_id",
     "normalize_theme",
     "normalize_toolbar_button_style",
     "normalize_ui_rate",

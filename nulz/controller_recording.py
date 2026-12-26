@@ -6,6 +6,7 @@ import math
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from nulz import analytics as dashboard_analytics
 from nulz import csv_log as dashboard_csv
 from nulz import events as dashboard_events
 from nulz import units as dashboard_units
@@ -197,6 +198,7 @@ class _ControllerRecordingMixin(_ControllerHost):
             self._set_raw_record_status("TRC: off")
         self._notify_record_state()
         self._set_record_status(f"MLG: recording {target.name}")
+        dashboard_analytics.track("recording_started", {"format": "mlg", "paired_trc": record_trc})
         self.log.info("recording to %s", target)
         return True
 
@@ -210,6 +212,9 @@ class _ControllerRecordingMixin(_ControllerHost):
         self._active_recording_id = None
         self._deferred_mlg_row = None
         self._notify_record_state()
+        dashboard_analytics.track(
+            "recording_stopped", {"marker_count": len(self._live_manual_markers)}
+        )
         if isinstance(recorder, AsyncMlgWriter):
             recorder.request_finish()
             return

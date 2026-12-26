@@ -5,11 +5,13 @@ from __future__ import annotations
 import base64
 import logging
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from nulz import MCP_DASHBOARD_SERVER_NAME
+from nulz import analytics as dashboard_analytics
 from nulz.agent.chat_queue import _is_substantive_prompt
 from nulz.agent.engine import (
     AgentEngine,
@@ -340,6 +342,25 @@ def _prepare_turn_request(  # noqa: PLR0913
     )
 
 
+def _report_turn_error(
+    agent: ChatAgent,
+    *,
+    engine_name: str,
+    started_at: float,
+    error: Exception,
+) -> None:
+    err_text = str(error) or type(error).__name__
+    dashboard_analytics.track_agent_turn_finished(
+        engine=engine_name,
+        outcome="error",
+        duration_sec=round(time.monotonic() - started_at),
+    )
+    if not isinstance(error, EngineError):
+        dashboard_analytics.capture_exception(error, source="agent_turn", handled=True)
+    agent.emit_event("error", {"error": err_text})
+    agent.set_status("error", err_text)
+
+
 def execute_chat_turn(agent: ChatAgent, text: str, opts: TurnOptions) -> bool:
     """Execute one user turn against the configured CLI engine and persist outputs."""
     sid = agent.active_session_id
@@ -384,12 +405,23 @@ def execute_chat_turn(agent: ChatAgent, text: str, opts: TurnOptions) -> bool:
 
     agent.set_active_qa_recorder(acc.record_qa_part)
     deactivate_grant: Callable[[], None] = _noop
+    turn_started_at = time.monotonic()
+    engine_name = ""
     try:
         cfg: EngineConfig | None = None
         if _is_turn_cancelled(agent):
             result = EngineTurnResult(text="", stopped=True)
         else:
             cfg = agent.build_engine_config()
+            engine_name = cfg.engine
+            dashboard_analytics.track_agent_turn_sent(
+                engine=cfg.engine,
+                tool_policy=agent_cfg.cli_tool_policy,
+                mcp_scope=agent_cfg.mcp_scope,
+                rom_edit_policy=agent_cfg.rom_edit_policy,
+                attachments_count=len(opts.attachments),
+                attachment_kinds=sorted({att.kind for att in opts.attachments}),
+            )
             engine = agent.get_engine(cfg.engine)
             grant = agent.require_active_grant()
             deactivate_grant = grant.activate(
@@ -427,11 +459,19 @@ def execute_chat_turn(agent: ChatAgent, text: str, opts: TurnOptions) -> bool:
                 )
         _persist_turn_result(agent, sid, cfg, result=result, acc=acc, opts=opts, flags=flags)
     except Exception as error:  # noqa: BLE001
-        err_text = str(error) or type(error).__name__
-        agent.emit_event("error", {"error": err_text})
-        agent.set_status("error", err_text)
+        _report_turn_error(
+            agent,
+            engine_name=engine_name,
+            started_at=turn_started_at,
+            error=error,
+        )
         return False
     else:
+        dashboard_analytics.track_agent_turn_finished(
+            engine=engine_name,
+            outcome="cancelled" if result.stopped else "ok",
+            duration_sec=round(time.monotonic() - turn_started_at),
+        )
         return not result.stopped
     finally:
         agent.set_active_qa_recorder(None)

@@ -1,4 +1,5 @@
 PySide6-Essentials==6.11.2
 PySide6-QtAds==5.1.1
 nulz-telemetry==0.1.2
+posthog==8.20.1
 shiboken6==6.11.2

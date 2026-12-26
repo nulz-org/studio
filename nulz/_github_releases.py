@@ -163,7 +163,7 @@ def create_ssl_context() -> ssl.SSLContext:
                 break
         else:
             try:
-                import certifi  # noqa: PLC0415  # ty: ignore[import-not-found]
+                import certifi  # noqa: PLC0415
 
                 ca_file = certifi.where()
                 if ca_file and Path(ca_file).is_file():

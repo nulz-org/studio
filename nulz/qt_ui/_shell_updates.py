@@ -13,6 +13,7 @@ from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtWidgets import QApplication, QDialog, QMessageBox, QWidget
 
 from nulz import PRODUCT_NAME, __version__
+from nulz import analytics as dashboard_analytics
 from nulz import logfile as dashboard_log
 from nulz import settings as dashboard_settings
 from nulz.plugins.catalog import (
@@ -410,6 +411,15 @@ class _ShellUpdatesMixin:
         else:
             return
         self._reconcile_available_update()
+        dashboard_analytics.track(
+            "update_check_completed",
+            {
+                "trigger": "auto",
+                "channel": self.controller.settings.update_channel,
+                "app_update_available": self._available_update is not None,
+                "plugin_updates_count": len(self._available_plugin_updates),
+            },
+        )
         self._maybe_push_unified_update_notification()
 
     def _reconcile_available_update(self: DashboardMainWindow) -> None:

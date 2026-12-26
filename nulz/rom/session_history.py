@@ -7,6 +7,7 @@ import struct
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from nulz import analytics as dashboard_analytics
 from nulz.rom.checksums import (
     ChecksumProvider,
     ChecksumRegistry,
@@ -634,6 +635,11 @@ class _RomSessionBase:
         self._sync_checksum_diff_to_working(payload)
         self.source_path = dest.resolve()
         self._saved_bytes = payload
+        dashboard_analytics.track_rom_saved(
+            def_format=str(getattr(self.definition, "format_id", "") or "rom"),
+            checksum_recalculated=bool(recalculate_checksums and self.has_checksum_provider),
+            tables_modified_count=len(self.modified_table_counts()),
+        )
         return dest
 
     def export_file(

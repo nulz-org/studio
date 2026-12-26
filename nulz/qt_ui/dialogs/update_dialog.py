@@ -14,6 +14,7 @@ from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QDialog, QWidget
 
 from nulz import PRODUCT_NAME
+from nulz import analytics as dashboard_analytics
 from nulz.plugins.api import PLUGIN_API_VERSION
 from nulz.plugins.catalog import (
     CatalogEntry,
@@ -560,6 +561,15 @@ class UpdateDialog(QDialog):
         self.progress_bar.hide()
         self.progress_bar.setRange(0, 100)
         if isinstance(result, UpdateCheckResult):
+            dashboard_analytics.track(
+                "update_check_completed",
+                {
+                    "trigger": "manual",
+                    "channel": result.channel,
+                    "app_update_available": bool(result.should_notify),
+                    "plugin_updates_count": len(self._plugin_updates),
+                },
+            )
             self._render_result(result)
         else:
             refresh_updates_table(self)
@@ -604,6 +614,10 @@ class UpdateDialog(QDialog):
         if rel is None:
             return
         self._skipped_version = normalize_skipped_version(rel.version)
+        dashboard_analytics.track(
+            "app_update_action",
+            {"action": "skip", "target_version": self._skipped_version, "outcome": "ok"},
+        )
         if self._result is not None:
             self._result = dataclasses.replace(self._result, skipped=True)
         self._persist_preferences()
@@ -691,6 +705,11 @@ class UpdateDialog(QDialog):
         on_app_download_cancelled(self, seq)
 
     def _launch_verified_download(self) -> None:
+        ver = self._verified_download.release.version if self._verified_download else ""
+        dashboard_analytics.track(
+            "app_update_action",
+            {"action": "install", "target_version": ver, "outcome": "ok"},
+        )
         launch_verified_app_download(
             self,
             prepare_fn=prepare_verified_update,

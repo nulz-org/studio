@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
 
+from nulz import analytics as dashboard_analytics
 from nulz import settings as dashboard_settings
 from nulz._controller_host import _ControllerHost
 from nulz.controller_types import (
@@ -194,6 +195,14 @@ class _ControllerReplayMixin(_ControllerHost):
             "connected",
             f"replay {timeline.path.name}, {timeline.kind}, "
             f"{format_replay_time(timeline.duration)}{tail_note}",
+        )
+        dashboard_analytics.track(
+            "replay_opened",
+            {
+                "format": str(timeline.kind),
+                "channel_count": len(extra_defs),
+                "duration_sec": round(timeline.duration),
+            },
         )
         if self._on_replay_bar is not None:
             self._on_replay_bar()

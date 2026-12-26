@@ -50,6 +50,7 @@ class GeneralSettingsValues:
     update_channel: str
     skipped_version: str
     log_level: str
+    telemetry_enabled: bool = True
 
 
 @dataclass(frozen=True)
@@ -89,6 +90,7 @@ def general_settings_from_result(res: SettingsDialogResult) -> GeneralSettingsVa
         update_channel=res.update_channel,
         skipped_version=res.skipped_version,
         log_level=res.log_level,
+        telemetry_enabled=bool(res.telemetry_enabled),
     )
 
 
@@ -150,6 +152,7 @@ def collect_general_settings(dlg: SettingsDialog) -> GeneralSettingsValues:
         update_channel=normalize_update_channel(dlg.update_channel_combo.currentData()),
         skipped_version=dlg._skipped_version,  # noqa: SLF001
         log_level=normalize_log_level(dlg.log_level_combo.currentData()),
+        telemetry_enabled=dlg.telemetry_check.isChecked(),
     )
 
 
@@ -305,6 +308,7 @@ def apply_settings_dialog(dlg: SettingsDialog) -> None:
         channel_label=conn_values.channel_label,
         transport_options=dict(conn_values.transport_options),
         log_level=general.log_level,
+        telemetry_enabled=general.telemetry_enabled,
         demo_source=conn_values.demo_source,
         connection_updated=connection_updated,
     )

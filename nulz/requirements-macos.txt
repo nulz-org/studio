@@ -4,6 +4,7 @@ libusb-package==1.0.26.3
 nulz-gsusb==0.1.1
 nulz-sm2==0.1.2
 nulz-telemetry==0.1.2
+posthog==8.20.1
 pyserial==3.5
 python-can[pcan]==4.6.1
 pyusb==1.3.1

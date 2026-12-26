@@ -191,6 +191,7 @@ hiddenimports = [
     "nulz_sm2",
     "nulz_studio_sdk",
     "nulz_telemetry",
+    "posthog",
     "serial",
     "sqlite3",
     "tomllib",
@@ -205,6 +206,7 @@ hiddenimports = [
     *collect_submodules("nulz.agent"),
     *collect_submodules("nulz.qt_ui.agent"),
     *collect_submodules("nulz_telemetry"),
+    *collect_submodules("posthog"),
     *collect_submodules("nulz.telemetry"),
     *collect_submodules("nulz.protocols"),
     *collect_submodules("nulz.transport", filter=lambda name: "j2534_bridge" not in name),
@@ -220,7 +222,7 @@ hiddenimports = [
     *collect_submodules("nulz.plugins.flashers"),
 ]
 binaries = collect_dynamic_libs("libusb_package")
-datas = {datas!r} + collect_data_files("tzdata")
+datas = {datas!r} + collect_data_files("tzdata") + collect_data_files("certifi")
 
 a = Analysis(
     [{str(ENTRY_POINT)!r}],

@@ -8,6 +8,7 @@ from collections import deque
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
+from nulz import analytics as dashboard_analytics
 from nulz._controller_host import _ControllerHost
 from nulz.controller_types import (
     HERO_HISTORY_LIMIT,
@@ -509,7 +510,24 @@ class _ControllerPumpMixin(_ControllerHost):
                 self._disconnect_emitted_gen = -1
             open_at = event.at if event.at is not None else current
             self.model.clock = FrameClock(open_at)
+            dashboard_analytics.track(
+                "source_connected",
+                {
+                    "transport": "demo" if self.demo_source else self.transport_provider,
+                    "protocol": "demo" if self.demo_source else self.transport_interface,
+                    "listen_only": bool(self.pcan_listen_only),
+                    "channel_count": len(self.catalog) if self.catalog is not None else 0,
+                },
+            )
         if event.state == "error" and event.detail:
+            dashboard_analytics.track(
+                "source_connect_failed",
+                {
+                    "transport": "demo" if self.demo_source else self.transport_provider,
+                    "protocol": "demo" if self.demo_source else self.transport_interface,
+                    "error_kind": "source_error",
+                },
+            )
             self._emit_notice(
                 kind="source",
                 severity="error",

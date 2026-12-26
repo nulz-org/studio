@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from nulz import PRODUCT_SLUG
+from nulz import analytics as dashboard_analytics
 from nulz import settings as dashboard_settings
 
 if TYPE_CHECKING:
@@ -244,11 +245,18 @@ def install_hooks(log: logging.Logger, root: object | None = None) -> UnhandledE
         kind: type[BaseException],
         value: BaseException | None,
         trace: TracebackType | None,
+        *,
+        source: str = "sys",
     ) -> None:
         errors.failed = True
         try:
             if value is not None:
                 log.error(message, exc_info=(kind, value, trace))
+                dashboard_analytics.capture_exception(
+                    (kind, value, trace),
+                    source=source,
+                    handled=False,
+                )
             else:
                 log.error(message)
         finally:
@@ -260,7 +268,7 @@ def install_hooks(log: logging.Logger, root: object | None = None) -> UnhandledE
         value: BaseException,
         trace: TracebackType | None,
     ) -> None:
-        report("unhandled exception", kind, value, trace)
+        report("unhandled exception", kind, value, trace, source="sys")
 
     sys.excepthook = on_exception
 
@@ -273,6 +281,7 @@ def install_hooks(log: logging.Logger, root: object | None = None) -> UnhandledE
             args.exc_type,
             args.exc_value,
             args.exc_traceback,
+            source="thread",
         )
 
     threading.excepthook = on_thread_exception

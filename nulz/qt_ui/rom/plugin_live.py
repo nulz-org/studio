@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, cast
 from PySide6.QtCore import QPoint, QSize
 from PySide6.QtWidgets import QApplication, QMessageBox
 
+from nulz import analytics as dashboard_analytics
 from nulz.qt_ui.icons import render_icon
 from nulz.qt_ui.rom.plugin_core import _RomPluginCore, _win_sync_menu_states
 from nulz.qt_ui.rom.plugin_live_popover import (
@@ -586,6 +587,10 @@ class _RomPluginLiveBase(_RomPluginCore):
                 return self._live_status(mgr)
             raise
         self.window.toasts.push("Reverted all live edits in ECU RAM")
+        dashboard_analytics.track(
+            "live_tuning_action",
+            {"action": "revert_ram", "outcome": "ok"},
+        )
         return status
 
     def live_verify_readback(self, *, interactive: bool = False) -> bool:
@@ -616,6 +621,10 @@ class _RomPluginLiveBase(_RomPluginCore):
             err_text = "; ".join(verify_errors) if verify_errors else self._live_error_text(mgr)
             if err_text:
                 self._push_live_error_toast(err_text)
+        dashboard_analytics.track(
+            "live_tuning_action",
+            {"action": "verify_readback", "outcome": "ok" if ok else "failed"},
+        )
         return ok
 
     def live_reconnect_sync(self, *, interactive: bool = False) -> tuple[LiveAllocationItem, ...]:

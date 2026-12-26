@@ -13,6 +13,7 @@ from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QInputDialog, QMessageBox
 
 from nulz import PRODUCT_NAME, __version__
+from nulz import analytics as dashboard_analytics
 from nulz import settings as dashboard_settings
 from nulz.controller import default_recording_name, format_replay_time
 from nulz.qt_ui.icons import render_icon
@@ -512,6 +513,10 @@ class _ShellSessionsMixin:
             return
         marker = self.controller.mark_now()
         if marker is not None:
+            dashboard_analytics.track(
+                "manual_marker_added",
+                {"context": "replay" if self.controller.player is not None else "live"},
+            )
             self.audio.play("marker")
             self.toasts.push(f"{marker.label} set · {format_replay_time(marker.time)}")
             self._flash_mark_button()
