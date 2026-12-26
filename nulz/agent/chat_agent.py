@@ -7,6 +7,11 @@ import threading
 from typing import TYPE_CHECKING, Any
 
 from nulz.agent.acp_engine import create_engine
+from nulz.agent.chat_config import (
+    build_agent_engine_config,
+    build_agent_mcp_endpoints,
+    resolve_attachment_images,
+)
 from nulz.agent.chat_permissions import (
     AgreementPatch,
     ToolPermissionGate,
@@ -28,11 +33,8 @@ from nulz.agent.chat_queue import (
 )
 from nulz.agent.chat_turn import (
     TurnOptions,
-    build_agent_engine_config,
-    build_agent_mcp_endpoints,
     dispatch_slash_command,
     execute_chat_turn,
-    resolve_attachment_images,
     run_compact_turn,
     run_selfcheck_turn,
 )
