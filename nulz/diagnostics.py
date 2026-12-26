@@ -13,10 +13,14 @@ Provides:
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from nulz_studio_sdk.diagnostics import DiagnosticTargetSpec
+from nulz_studio_sdk.diagnostics import (
+    DiagnosticsProviderProtocol,
+    DiagnosticTargetSpec,
+    FreezeFrameField,
+    FreezeFrameSnapshot,
+)
 
 from nulz._diagnostics_ltv import (
     ConfirmationRequiredError,
@@ -30,6 +34,7 @@ from nulz._diagnostics_ltv import (
     _session_is_listen_only,
     _session_is_open,
 )
+from nulz.model import DEFAULT_BITRATE, is_valid_live_can_bitrate
 from nulz.protocols.base import (
     DtcEntry,
     NegativeResponseError,
@@ -38,9 +43,12 @@ from nulz.protocols.base import (
 )
 from nulz.protocols.obd2 import Obd2Session
 from nulz.protocols.uds import UdsSession
+from nulz.transport.base import TransportConfig
 from nulz.transport.isotp import IsoTpTimeoutError
 
 if TYPE_CHECKING:
+    from nulz_studio_sdk.api_providers import DiagnosticsRegistry
+
     from nulz.protocols.logger_xml import LoggerXmlDefinition
 
 __all__ = [
@@ -85,6 +93,7 @@ _NRC_USER_REASONS: Mapping[int, str] = {
     0x13: "request was rejected (invalid format or length)",
     0x21: "module is busy - wait a moment and try again",
     0x22: "conditions not met (check ignition ON, engine OFF, immobilizer/session state)",
+    0x23: "routine is not complete yet - wait and retry",
     0x24: "request sequence error",
     0x31: "requested parameter or group is out of range",
     0x33: "security access required",
@@ -257,6 +266,9 @@ class DtcDescriptionCatalog:
         providers: Sequence[object] | None = None,
     ) -> None:
         self._table: dict[str, str] = dict(BUILTIN_DTC_DESCRIPTIONS)
+        self._target_overrides: dict[str, dict[str, str]] = {}
+        self._target_providers: list[object] = []
+        self._provider_target_cache: dict[str, dict[str, str]] = {}
         if logger_def is not None:
             self._load_logger_def(logger_def)
         if rom_session is not None:
@@ -299,9 +311,39 @@ class DtcDescriptionCatalog:
                 if rest and first not in self._table:
                     self._table[first] = rest
 
-    def descriptions(self) -> Mapping[str, str]:
-        """Return a read-only view of registered DTC descriptions."""
-        return dict(self._table)
+    def _resolve_provider_target_table(self, target_id: str) -> Mapping[str, str]:
+        tid_raw = str(target_id or "").strip()
+        tid_key = tid_raw.lower()
+        if not tid_key:
+            return dict[str, str]()
+        cached = self._provider_target_cache.get(tid_key)
+        if cached is not None:
+            return cached
+        merged: dict[str, str] = {}
+        for provider in self._target_providers:
+            fn = getattr(provider, "dtc_descriptions_for_target", None)
+            if not callable(fn):
+                continue
+            mapping = fn(tid_raw)
+            if (not mapping) and tid_raw != tid_key:
+                mapping = fn(tid_key)
+            if isinstance(mapping, Mapping):
+                for code, text in mapping.items():
+                    norm = str(code or "").strip().upper()
+                    desc = str(text or "").strip()
+                    if norm and desc:
+                        merged[norm] = desc
+        self._provider_target_cache[tid_key] = merged
+        return merged
+
+    def descriptions(self, *, target_id: str | None = None) -> Mapping[str, str]:
+        """Return a read-only view of registered DTC descriptions (optionally target-scoped)."""
+        out = dict(self._table)
+        if target_id is not None and target_id.strip():
+            tid_key = target_id.strip().lower()
+            out.update(self._resolve_provider_target_table(target_id))
+            out.update(self._target_overrides.get(tid_key, {}))
+        return out
 
     def register(self, code: str, description: str) -> None:
         """Register or override a single DTC description."""
@@ -315,6 +357,39 @@ class DtcDescriptionCatalog:
         for k, v in descriptions.items():
             self.register(k, v)
 
+    def register_for_target(self, target_id: str, code: str, description: str) -> None:
+        """Register or override one target-scoped DTC description."""
+        tid_key = str(target_id or "").strip().lower()
+        norm = str(code or "").strip().upper()
+        text = str(description or "").strip()
+        if tid_key and norm and text:
+            self._target_overrides.setdefault(tid_key, {})[norm] = text
+
+    def register_many_for_target(
+        self,
+        target_id: str,
+        descriptions: Mapping[str, str],
+    ) -> None:
+        """Register multiple target-scoped DTC descriptions for ``target_id``."""
+        for code, text in descriptions.items():
+            self.register_for_target(target_id, code, text)
+
+    def _add_target_provider(self, provider: object) -> None:
+        if (
+            callable(getattr(provider, "dtc_descriptions_for_target", None))
+            and provider not in self._target_providers
+        ):
+            self._target_providers.append(provider)
+            self._provider_target_cache.clear()
+
+    def target_overrides(self) -> Mapping[str, Mapping[str, str]]:
+        """Return a shallow snapshot of explicit per-target DTC override tables."""
+        return {tid: dict(tbl) for tid, tbl in self._target_overrides.items()}
+
+    def target_providers(self) -> tuple[object, ...]:
+        """Return providers attached to this catalog for target-scoped DTC lookup."""
+        return tuple(self._target_providers)
+
     def _merge_callable_map(self, source: object, attr: str) -> bool:
         fn = getattr(source, attr, None)
         if not callable(fn):
@@ -324,19 +399,22 @@ class DtcDescriptionCatalog:
             self.register_many(mapping)
         return True
 
+    def _merge_catalog(self, other: DtcDescriptionCatalog) -> None:
+        self.register_many(other.descriptions())
+        for prov in other.target_providers():
+            self._add_target_provider(prov)
+        for tid, tbl in other.target_overrides().items():
+            self.register_many_for_target(tid, tbl)
+
     def merge(self, source: object) -> None:
         """Merge another ``DtcDescriptionCatalog``, mapping, or ``DiagnosticsExtensionProvider``."""
         if source is None:
             return
         if isinstance(source, DtcDescriptionCatalog):
-            self.register_many(source.descriptions())
+            self._merge_catalog(source)
             return
         if isinstance(source, Mapping):
             self.register_many(source)
-            return
-        if self._merge_callable_map(source, "merged_dtc_descriptions"):
-            return
-        if self._merge_callable_map(source, "dtc_descriptions"):
             return
         providers_fn = getattr(source, "providers", None)
         if callable(providers_fn):
@@ -344,6 +422,11 @@ class DtcDescriptionCatalog:
             if isinstance(provs, Sequence):
                 for prov in provs:
                     self.merge(prov)
+                return
+        if self._merge_callable_map(source, "merged_dtc_descriptions"):
+            return
+        self._merge_callable_map(source, "dtc_descriptions")
+        self._add_target_provider(source)
 
     @staticmethod
     def _fallback_j2012_description(base: str, ftb_suffix: str) -> str:
@@ -363,41 +446,50 @@ class DtcDescriptionCatalog:
             return f"{sys_name} ({scope}){ftb_suffix}"
         return "Diagnostic Trouble Code"
 
-    def describe(self, code: str, fallback: str = "") -> str:
+    def _lookup_target(
+        self,
+        target_id: str,
+        norm: str,
+        base: str,
+        ftb_suffix: str,
+    ) -> str | None:
+        tid_key = str(target_id).strip().lower()
+        if not tid_key:
+            return None
+        overrides = self._target_overrides.get(tid_key, {})
+        prov_map = self._resolve_provider_target_table(target_id)
+        for table in (overrides, prov_map):
+            if norm in table:
+                return table[norm]
+            if base in table:
+                return f"{table[base]}{ftb_suffix}"
+        return None
+
+    def describe(
+        self,
+        code: str,
+        fallback: str = "",
+        *,
+        target_id: str | None = None,
+    ) -> str:
         """Return a human-readable description for a J2012 or UDS ``P0300-12`` DTC."""
         norm = (code or "").strip().upper()
         if not norm:
             return fallback
-        if norm in self._table:
-            return self._table[norm]
         base, sep, raw_ftb = norm.partition("-")
         valid_ftb = sep and len(raw_ftb) == 2 and all(c in "0123456789ABCDEF" for c in raw_ftb)
         ftb_suffix = f" (FTB 0x{raw_ftb})" if valid_ftb else ""
+        if target_id is not None and target_id.strip():
+            scoped = self._lookup_target(target_id, norm, base, ftb_suffix)
+            if scoped is not None:
+                return scoped
+        if norm in self._table:
+            return self._table[norm]
         if base in self._table:
             return f"{self._table[base]}{ftb_suffix}"
         if fallback.strip():
             return f"{fallback.strip()}{ftb_suffix}"
         return self._fallback_j2012_description(base, ftb_suffix)
-
-
-@dataclass(frozen=True)
-class FreezeFrameField:
-    """One parameter captured in an ECU freeze-frame snapshot."""
-
-    name: str
-    value: float | str
-    unit: str = ""
-
-
-@dataclass(frozen=True)
-class FreezeFrameSnapshot:
-    """Freeze-frame snapshot returned by ``DiagnosticsProvider.read_freeze_frame``."""
-
-    protocol_id: str
-    dtc_code: str | None = None
-    fields: tuple[FreezeFrameField, ...] = ()
-    raw_hex: str = ""
-    note: str = ""
 
 
 class DiagnosticsProvider:
@@ -408,14 +500,44 @@ class DiagnosticsProvider:
         session: ProtocolSession,
         *,
         catalog: DtcDescriptionCatalog | None = None,
+        target_id: str | None = None,
+        delegate: DiagnosticsProviderProtocol | None = None,
     ) -> None:
         self.session = session
         self.catalog = catalog or DtcDescriptionCatalog(
             logger_def=getattr(session, "logger_def", None)
         )
+        self.target_id = target_id.strip() if target_id is not None and target_id.strip() else None
+        self._delegate = delegate
+
+    @classmethod
+    def for_session(
+        cls,
+        session: ProtocolSession,
+        *,
+        catalog: DtcDescriptionCatalog | None = None,
+        target_id: str | None = None,
+        diagnostics_registry: DiagnosticsRegistry | None = None,
+    ) -> DiagnosticsProvider:
+        """Build a ``DiagnosticsProvider``, honoring plugin ``create_provider(session)`` hooks."""
+        delegate = (
+            diagnostics_registry.create_provider(session)
+            if diagnostics_registry is not None
+            else None
+        )
+        return cls(
+            session,
+            catalog=catalog,
+            target_id=target_id,
+            delegate=delegate,
+        )
 
     @property
     def protocol_id(self) -> str:
+        if self._delegate is not None:
+            proto = str(getattr(self._delegate, "protocol_id", "") or "").strip()
+            if proto:
+                return proto
         return self.session.protocol_id
 
     @property
@@ -431,7 +553,13 @@ class DiagnosticsProvider:
     ) -> list[DtcEntry]:
         """Read DTCs from the active session and enrich each entry with descriptions."""
         _require_open_tx_session(self.session, "read DTCs")
-        if isinstance(self.session, Obd2Session):
+        if self._delegate is not None:
+            raw_list = self._delegate.read_dtcs(
+                include_pending=include_pending,
+                include_permanent=include_permanent,
+                timeout_s=timeout_s,
+            )
+        elif isinstance(self.session, Obd2Session):
             raw_list = self.session.read_dtcs(
                 timeout_s=timeout_s,
                 include_pending=include_pending,
@@ -441,7 +569,11 @@ class DiagnosticsProvider:
             raw_list = self.session.read_dtcs(timeout_s=timeout_s)
         enriched: list[DtcEntry] = []
         for entry in raw_list:
-            desc = self.catalog.describe(entry.code, fallback=entry.description)
+            desc = self.catalog.describe(
+                entry.code,
+                fallback=entry.description,
+                target_id=self.target_id,
+            )
             enriched.append(
                 DtcEntry(
                     code=entry.code,
@@ -462,6 +594,19 @@ class DiagnosticsProvider:
     ) -> FreezeFrameSnapshot:
         """Read Freeze Frame data for supported protocols (OBD-II Mode 02 / UDS 0x19 0x04)."""
         _require_open_tx_session(self.session, "read freeze frame")
+        delegate_ff = (
+            getattr(self._delegate, "read_freeze_frame", None)
+            if self._delegate is not None
+            else None
+        )
+        if callable(delegate_ff):
+            result = delegate_ff(
+                dtc_entry=dtc_entry,
+                frame_number=frame_number,
+                timeout_s=timeout_s,
+            )
+            if isinstance(result, FreezeFrameSnapshot):
+                return result
         if isinstance(self.session, Obd2Session):
             eff_frame = 0 if frame_number is None else int(frame_number)
             ff_dtc, data = self.session.read_freeze_frame(
@@ -530,4 +675,72 @@ class DiagnosticsProvider:
                 "Clearing DTCs requires explicit operator confirmation (confirmed=True)"
             )
         _require_open_tx_session(self.session, "clear DTCs")
+        if self._delegate is not None:
+            return bool(self._delegate.clear_dtcs(confirmed=True, timeout_s=timeout_s))
         return self.session.clear_dtcs(timeout_s=timeout_s)
+
+
+def _opt_int_value(options: Mapping[str, object] | None, key: str) -> int:
+    if options is None or not options:
+        return -1
+    raw = options.get(key)
+    if isinstance(raw, bool) or raw is None:
+        return -1
+    if isinstance(raw, int):
+        return raw
+    try:
+        return int(str(raw), 0)
+    except ValueError:
+        return -1
+
+
+def build_target_transport_config(  # noqa: PLR0913
+    target: DiagnosticTargetSpec,
+    *,
+    provider_id: str,
+    interface: str,
+    channel: str,
+    bitrate: int,
+    reset_channel: bool = False,
+    transport_options: Mapping[str, object] | None = None,
+) -> TransportConfig:
+    """Build an active-TX ``TransportConfig`` tailored to ``target`` (CAN/ISO-TP/K-Line)."""
+    hint = (target.transport_hint or "").strip().lower()
+    eff_iface = str(interface or "").strip().lower()
+    eff_bitrate = int(bitrate or 0)
+    options: dict[str, object] = dict(transport_options or {})
+    if hint == "kline":
+        if provider_id in {"j2534", "sm2"} and eff_iface not in {"iso14230", "iso9141"}:
+            eff_iface = "iso14230"
+        elif provider_id == "serial-kline" and not eff_iface:
+            eff_iface = "kline"
+        if eff_bitrate <= 0 or is_valid_live_can_bitrate(eff_bitrate):
+            eff_bitrate = 10_400
+        protocol = eff_iface if eff_iface in {"iso14230", "iso9141"} else "kline"
+    elif hint == "can":
+        if provider_id in {"j2534", "sm2"} and eff_iface in {"iso14230", "iso9141"}:
+            eff_iface = "can"
+        if not is_valid_live_can_bitrate(eff_bitrate):
+            eff_bitrate = DEFAULT_BITRATE
+        protocol = (
+            "iso15765" if (provider_id in {"j2534", "sm2"} and eff_iface == "iso15765") else "can"
+        )
+        if protocol == "iso15765":
+            tx_id = _opt_int_value(target.protocol_options, "tx_id")
+            rx_id = _opt_int_value(target.protocol_options, "rx_id")
+            if tx_id >= 0 and rx_id >= 0:
+                options["isotp_tx_id"] = tx_id
+                options["isotp_rx_id"] = rx_id
+    else:
+        protocol = eff_iface or "can"
+
+    return TransportConfig(
+        provider_id=provider_id,
+        interface=eff_iface,
+        channel=channel,
+        bitrate=eff_bitrate,
+        listen_only=False,
+        reset_channel=reset_channel,
+        protocol=protocol,
+        options=options,
+    )

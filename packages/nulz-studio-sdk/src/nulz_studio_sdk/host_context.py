@@ -26,9 +26,11 @@ if TYPE_CHECKING:
         PresetProvider,
         ProtocolProvider,
         RomFormatProvider,
+        ServiceActionProvider,
         TransportProvider,
         VehicleDynoProfile,
     )
+    from nulz_studio_sdk.data_pack import DataPackManifest
     from nulz_studio_sdk.extensions import (
         DockSpec,
         MenuContribution,
@@ -181,11 +183,22 @@ class PluginContext:
         host: PluginHost,
         plugin_id: str,
         ownership: _ScopedOwnership,
+        *,
+        source_path: str = "",
     ) -> None:
         self._host = host
         self.plugin_id = plugin_id
         self.api_version = host.api_version
         self._own = ownership
+        self.source_path = str(source_path or "")
+
+    def data_pack(self) -> DataPackManifest | None:
+        """Load this plugin's ``data/pack.toml`` manifest (with ``[pack.assets]``), if present."""
+        if not self.source_path:
+            return None
+        from nulz_studio_sdk.data_pack import load_data_pack_manifest  # noqa: PLC0415
+
+        return load_data_pack_manifest(self.source_path, strict_assets=True)
 
     def register_transport(self, provider: TransportProvider) -> None:
         pid = provider.provider_id.strip().lower()
@@ -255,6 +268,15 @@ class PluginContext:
         pid = provider.provider_id.strip().lower()
         self._host.diagnostics.register(provider, replace=False)
         self._own.track("diagnostics", pid, lambda: self._host.diagnostics.unregister(pid))
+
+    def register_service_action(self, provider: ServiceActionProvider) -> None:
+        pid = provider.provider_id.strip().lower()
+        self._host.service_actions.register(provider, replace=False)
+        self._own.track(
+            "service_action",
+            pid,
+            lambda p=pid: self._host.service_actions.unregister(p),
+        )
 
     def register_preset(self, provider: PresetProvider) -> None:
         pid = provider.provider_id.strip().lower()

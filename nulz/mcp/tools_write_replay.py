@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 from nulz.controller_types import default_recording_name
 from nulz.excerpt import ExcerptError, save_excerpt
+from nulz.mcp.bridge import bus_exclusive_block_reason
 from nulz.mcp.errors import McpToolError, SafetyDeniedError, ValidationError
 from nulz.mcp.protocol import ToolRegistry, ToolSpec
 from nulz.mcp.tools_write_common import _safe_filename, _unique_timestamped_path
@@ -73,8 +74,9 @@ def _install_replay_timeline(
     replay_path: Path,
     args: dict[str, Any],
 ) -> dict[str, Any]:
-    if bridge.is_flashing_active():
-        raise McpToolError("Blocked while ECU flashing is active.")
+    block_reason = bus_exclusive_block_reason(bridge)
+    if block_reason is not None:
+        raise McpToolError(block_reason)
     ctrl = bridge.controller()
     ctrl.stop_source()
     ctrl.stop_all_protocol_sessions()
@@ -122,8 +124,9 @@ def _open_replay_file(bridge: WorkbenchBridge, args: dict[str, Any]) -> dict[str
         raise McpToolError(f"Replay file not found: {replay_path}")
 
     def _get_load_params() -> tuple[ChannelCatalog, object, EventRuleRegistry | None]:
-        if bridge.is_flashing_active():
-            raise McpToolError("Blocked while ECU flashing is active.")
+        block_reason = bus_exclusive_block_reason(bridge)
+        if block_reason is not None:
+            raise McpToolError(block_reason)
         ctrl = bridge.controller()
         raw_rules: object = getattr(ctrl.plugin_host, "event_rules", None)
         rules = raw_rules if isinstance(raw_rules, EventRuleRegistry) else None
@@ -303,8 +306,9 @@ def _handle_control_recording(bridge: WorkbenchBridge, args: dict[str, Any]) -> 
                 "trc_path": str(live_trc) if live_trc is not None else None,
                 "elapsed_s": round(float(elapsed), 3),
             }
-        if bridge.is_flashing_active():
-            raise McpToolError("Blocked while ECU flashing is active.")
+        block_reason = bus_exclusive_block_reason(bridge)
+        if block_reason is not None:
+            raise McpToolError(block_reason)
         if action == "stop":
             was_recording = ctrl.recorder is not None
             ctrl.stop_recording()

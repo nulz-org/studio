@@ -30,7 +30,9 @@ from nulz.plugins import (
     compute_file_sha256,
     fetch_remote_catalog,
     install_from_catalog,
+    is_api_compatible,
     load_bundled_catalog,
+    parse_api_version,
     parse_semver,
     parse_sha256sums,
     read_install_meta,
@@ -193,7 +195,8 @@ def test_load_bundled_catalog_schema_and_entries() -> None:
         assert entry.name
         assert entry.github_repo and "/" in entry.github_repo
         assert entry.asset_suffix.endswith(".zip")
-        assert entry.api_version == PLUGIN_API_VERSION
+        assert parse_api_version(entry.api_version) >= (1, 0)
+        assert is_api_compatible(entry.api_version, PLUGIN_API_VERSION)
         assert len(entry.capabilities) >= 1
         assert len(set(entry.capabilities)) == len(entry.capabilities)
         assert set(entry.capabilities) <= valid_capabilities

@@ -111,11 +111,7 @@ def _produce_list_rom_tables(bridge: WorkbenchBridge, filters: dict[str, Any]) -
                 continue
             if kind and tbl.type.lower() != kind:
                 continue
-            if search and not (
-                search in tbl.id.lower()
-                or search in tbl.name.lower()
-                or search in tbl.category.lower()
-            ):
+            if search and not tbl.matches_query(search):
                 continue
             rows.append(
                 {

@@ -1,6 +1,6 @@
 # nulz-studio-sdk
 
-Standalone, toolkit-free Plugin API v1.0 SDK for building, type-checking, and verifying external **nulz studio** plugins without installing `nulz studio` or PySide6.
+Standalone, toolkit-free Plugin API v1.1 SDK for building, type-checking, and verifying external **nulz studio** plugins without installing `nulz studio` or PySide6 (backwards-compatible with Plugin API v1.0 plugins).
 
 ## Installation
 
@@ -44,7 +44,7 @@ assert report.passed, report.issues
 
 ## What Is Included
 
-- **Plugin API v1.0 contracts & registries**: `PluginManifest`, `PluginContext`, `UiPluginContext`, `PluginHost`, `WorkbenchPlugin`, and all core/UI extension registries.
+- **Plugin API v1.1 contracts & registries**: `PluginManifest`, `PluginContext`, `UiPluginContext`, `PluginHost`, `WorkbenchPlugin`, and all core/UI extension registries (including `ServiceActionProvider`, `ServiceActionRunner`, target-scoped `DiagnosticsExtensionProvider.dtc_descriptions_for_target()`, and `[pack.assets]` via `DataPackManifest` / `ctx.data_pack()`).
 - **Transport, ISO-TP, and UDS base**: `TransportProvider`, `TransportConnection`, `IsoTpChannel`, `IsoTpRequestClient`, `IsoTpError`, `IsoTpTimeoutError`, `UdsSession`, `UdsProtocol`, `UdsDidSpec`.
 - **Flashing, ROM & Live Tuning contracts**: `FlashProvider`, `FlashCapabilities`, `FlashResult`, `ChecksumProvider`, `ChecksumReport`, `RomSupersession`, `LiveTuningManagerProtocol`, `LiveTuningStatus`, `Transaction`, `RomSession`, `TableDef`.
 - **Workspace & MCP extension contracts**: `Workspace`, `TabSpec`, `WidgetSpec`, `SessionPreset`, `McpExtensionProvider`, `McpProtocolHandler`, `ToolRegistry`, `ToolSpec`, `McpToolError`, `ValidationError`.

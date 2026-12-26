@@ -5,7 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from nulz.diagnostics import BUILTIN_OBD2_TARGET, DiagnosticsProvider, DiagnosticTargetSpec
+from nulz.diagnostics import BUILTIN_OBD2_TARGET, DiagnosticTargetSpec
+from nulz.mcp.bridge import bus_exclusive_block_reason
 from nulz.mcp.errors import McpToolError
 from nulz.mcp.protocol import ToolRegistry, ToolSpec
 from nulz.mcp.tools_diagnostics_runtime import (
@@ -17,6 +18,7 @@ from nulz.mcp.tools_diagnostics_runtime import (
     _DiagnosticsSnapshot,
     _find_matching_session,
     _format_diag_tool_error,
+    _make_diag_provider,
     _open_target_connection,
     _parse_frame_number,
     _parse_timeout,
@@ -38,6 +40,12 @@ from nulz.transport.isotp import IsoTpError
 
 if TYPE_CHECKING:
     from nulz.mcp.bridge import WorkbenchBridge
+
+
+def _require_bus_free(bridge: WorkbenchBridge) -> None:
+    reason = bridge.invoke(lambda: bus_exclusive_block_reason(bridge))
+    if reason is not None:
+        raise McpToolError(reason)
 
 
 @dataclass(frozen=True)
@@ -134,7 +142,7 @@ def _scan_one_target(
         proto_prov = snap.proto_reg.get(tgt.protocol_id)
         sess = proto_prov.create_session(conn, **dict(tgt.protocol_options or {}))
         with sess:
-            dprov = DiagnosticsProvider(sess, catalog=snap.catalog)
+            dprov = _make_diag_provider(sess, snap, target_id=tgt.target_id)
             entries = dprov.read_dtcs(
                 include_pending=params.include_pending,
                 include_permanent=params.include_permanent,
@@ -245,8 +253,7 @@ def _scan_all_dtcs(
             "count": 0,
             "dtcs": [],
         }
-    if bridge.invoke(bridge.is_flashing_active):
-        raise McpToolError("Blocked while ECU flashing is active.")
+    _require_bus_free(bridge)
 
     dtcs_out, responded, no_response = _run_scan_loop(compat, snap, params)
     return {
@@ -288,9 +295,8 @@ def _read_dtcs_from_session(
             "count": 0,
             "dtcs": [],
         }
-    if bridge.invoke(bridge.is_flashing_active):
-        raise McpToolError("Blocked while ECU flashing is active.")
-    dprov = DiagnosticsProvider(sess, catalog=snap.catalog)
+    _require_bus_free(bridge)
+    dprov = _make_diag_provider(sess, snap, target_id=sid)
     try:
         entries = dprov.read_dtcs(
             include_pending=params.include_pending,
@@ -336,8 +342,7 @@ def _read_dtcs_from_target(
             "count": 0,
             "dtcs": [],
         }
-    if bridge.invoke(bridge.is_flashing_active):
-        raise McpToolError("Blocked while ECU flashing is active.")
+    _require_bus_free(bridge)
     try:
         entries = _run_on_target(
             tgt,
@@ -366,8 +371,7 @@ def _read_dtcs_from_target(
 
 
 def _handle_read_dtcs(bridge: WorkbenchBridge, args: dict[str, Any]) -> dict[str, Any]:
-    if bridge.invoke(bridge.is_flashing_active):
-        raise McpToolError("Blocked while ECU flashing is active.")
+    _require_bus_free(bridge)
     scan_all = bool(args.get("scan_all", False))
     target_id = str(args.get("target_id") or "").strip()
     if scan_all and target_id:
@@ -435,9 +439,8 @@ def _read_freeze_frame_from_session(
     )
     if not approved:
         return {"target_id": sid, "approved": False, "reason": detail, "fields": []}
-    if bridge.invoke(bridge.is_flashing_active):
-        raise McpToolError("Blocked while ECU flashing is active.")
-    dprov = DiagnosticsProvider(sess, catalog=snap.catalog)
+    _require_bus_free(bridge)
+    dprov = _make_diag_provider(sess, snap, target_id=sid)
     try:
         ff = dprov.read_freeze_frame(
             dtc_entry=params.dtc_entry,
@@ -482,8 +485,7 @@ def _read_freeze_frame_from_target(
             "reason": detail,
             "fields": [],
         }
-    if bridge.invoke(bridge.is_flashing_active):
-        raise McpToolError("Blocked while ECU flashing is active.")
+    _require_bus_free(bridge)
     try:
         ff = _run_on_target(
             tgt,
@@ -513,8 +515,7 @@ def _read_freeze_frame_from_target(
 
 
 def _handle_read_freeze_frame(bridge: WorkbenchBridge, args: dict[str, Any]) -> dict[str, Any]:
-    if bridge.invoke(bridge.is_flashing_active):
-        raise McpToolError("Blocked while ECU flashing is active.")
+    _require_bus_free(bridge)
     target_id = str(args.get("target_id") or "").strip()
     dtc_code = str(args.get("dtc_code") or "").strip().upper()
     dtc_entry: DtcEntry | None = None
@@ -574,8 +575,7 @@ def _resolve_clear_target(
 
 
 def _handle_clear_dtcs(bridge: WorkbenchBridge, args: dict[str, Any]) -> dict[str, Any]:
-    if bridge.invoke(bridge.is_flashing_active):
-        raise McpToolError("Blocked while ECU flashing is active.")
+    _require_bus_free(bridge)
     target_id = str(args.get("target_id") or "").strip()
     if not target_id:
         raise McpToolError(
@@ -605,12 +605,11 @@ def _handle_clear_dtcs(bridge: WorkbenchBridge, args: dict[str, Any]) -> dict[st
             "cleared": False,
             "reason": detail,
         }
-    if bridge.invoke(bridge.is_flashing_active):
-        raise McpToolError("Blocked while ECU flashing is active.")
+    _require_bus_free(bridge)
 
     try:
         if tgt is None and matched_sess is not None:
-            dprov = DiagnosticsProvider(matched_sess[1], catalog=snap.catalog)
+            dprov = _make_diag_provider(matched_sess[1], snap, target_id=matched_sess[0])
             dprov.clear_dtcs(confirmed=True, timeout_s=timeout_s)
         elif tgt is not None:
             _run_on_target(

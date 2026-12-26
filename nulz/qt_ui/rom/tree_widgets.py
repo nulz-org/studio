@@ -208,6 +208,11 @@ def _tree_item_tooltip(  # noqa: PLR0913
             tip_parts.append(f"Live Tuning: FLASH-ONLY (requires ROM flash){st_sfx}")
     if tbl.has_mirrors:
         tip_parts.extend(tbl.mirror_summary_lines())
+    if tbl.is_bitwise and tbl.bits is not None and bool(tbl.bits):
+        bit_preview = ", ".join(bit.name for bit in tbl.bits[:6])
+        if len(tbl.bits) > 6:
+            bit_preview += f", ... (+{len(tbl.bits) - 6} more)"
+        tip_parts.append(textwrap.fill(f"Bits: {bit_preview}", width=68))
     if tbl.description:
         tip_parts.append(textwrap.fill(tbl.description, width=68))
     return "\n".join(tip_parts)
@@ -280,7 +285,7 @@ def _build_category_hierarchy(  # noqa: PLR0913
             continue
         if cmp_only and cmp_n == 0:
             continue
-        if query and query not in tbl.name.lower() and query not in tbl.category.lower():
+        if query and not tbl.matches_query(query):
             continue
         raw_cat = tbl.category or "General"
         sep = "//" if "//" in raw_cat else " / "

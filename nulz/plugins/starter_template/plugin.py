@@ -6,7 +6,6 @@ import math
 from typing import Any
 
 from nulz_studio_sdk import (
-    PLUGIN_API_VERSION,
     EventRecord,
     EventRule,
     EventRuleProvider,
@@ -88,7 +87,7 @@ class StarterPlugin:
         plugin_id="example.starter",
         name="Starter Example Plugin",
         version="1.0.0",
-        api_version=PLUGIN_API_VERSION,
+        api_version="1.0",
         description=(
             "Minimal reference plugin demonstrating nulz Plugin API v1.0 "
             "event rules, presets, and UI cleanup."

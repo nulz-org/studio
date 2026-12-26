@@ -15,7 +15,6 @@ from types import ModuleType
 from typing import TYPE_CHECKING, Any
 
 from nulz_studio_sdk.api import (
-    PLUGIN_API_VERSION,
     PluginManifest,
     validate_plugin_id,
 )
@@ -109,7 +108,7 @@ def _validate_manifest_toml(raw: dict[str, Any], *, source: str) -> tuple[Plugin
     plugin_id = validate_plugin_id(str(table.get("id") or ""))
     name = str(table.get("name") or "").strip()
     version = str(table.get("version") or "").strip()
-    api_version = str(table.get("api_version") or PLUGIN_API_VERSION).strip()
+    api_version = str(table.get("api_version") or "1.0").strip()
     entrypoint = str(table.get("entrypoint") or "").strip()
     if not entrypoint:
         raise ValueError(f"plugin {plugin_id!r}: plugin.toml requires [plugin].entrypoint")

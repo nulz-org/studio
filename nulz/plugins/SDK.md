@@ -1,7 +1,8 @@
-# nulz Plugin SDK (Plugin API v1.0)
+# nulz Plugin SDK (Plugin API v1.1)
 
-This document defines the frozen **Plugin API v1.0** (`PLUGIN_API_VERSION = "1.0"`)
-for extending the `nulz` universal ECU workbench without modifying core modules.
+This document defines **Plugin API v1.1** (`PLUGIN_API_VERSION = "1.1"`, backwards-compatible
+with `"1.0"` plugins) for extending the `nulz` universal ECU workbench without modifying
+core modules.
 
 Plugin authors should install **`nulz-studio-sdk`** (`uv add --dev nulz-studio-sdk`)
 and import all public contracts, specs, and verification helpers from the
@@ -10,7 +11,7 @@ standalone toolkit-free package **`nulz_studio_sdk`**.
 ## 1. Compatibility & Versioning
 
 - Every plugin declares `api_version` in `PluginManifest` and `plugin.toml`
-  using strict `major.minor` format (current host: `"1.0"`).
+  using strict `major.minor` format (current host: `"1.1"`; `"1.0"` plugins remain fully compatible).
 - Compatibility rule (`is_api_compatible(required, host)`):
   - `required.major == host.major`
   - `required.minor <= host.minor`
@@ -115,7 +116,9 @@ class MyPlugin:
 | `register_checksum(provider)` | `checksum` | ECU checksum verification and recalculation |
 | `register_log_format(provider)` | `log_format` | Replay/export log reader/writer |
 | `register_logparam_aliases(mapping)` | `logparam_alias` | External logger parameter ID -> canonical channel key map |
-| `register_diagnostics(provider)` | `diagnostics` | DTC catalog and diagnostic routines |
+| `register_diagnostics(provider)` | `diagnostics` | Target-scoped DTC catalogs (`dtc_descriptions_for_target`), diagnostic targets, and `create_provider(session)` hooks |
+| `register_service_action(provider)` | `service_action` | Active Tests, Work Support, and Routine Control procedures with host-managed keepalive, confirmation gates, and cleanup (`ServiceActionRunner`) |
+| `data_pack()` | - | Validated plugin `data/pack.toml` manifest with `[pack.assets]` support across directory and `.zip` packages |
 | `register_preset(provider)` | `preset` | Starter workspaces, virtuals, descriptions, aliases |
 | `register_dyno_preset(id, profile)` | `dyno_preset` / `preset` | Vehicle Road Dyno profile (`VehicleDynoProfile`) |
 | `register_event_rule(provider)` | `event_rule` | Automatic timeline event detectors |

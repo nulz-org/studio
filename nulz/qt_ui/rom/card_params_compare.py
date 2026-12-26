@@ -458,31 +458,41 @@ def format_bitwise_checkbox_presentation(
     bname: str,
     cmp_info: ParamCompareInfo | None,
     theme: ThemeTokens,
+    *,
+    matched: bool = False,
 ) -> tuple[str, str]:
     """Return ``(checkbox_text, stylesheet)`` for one BitwiseSwitch bit."""
+    is_cmp_diff = False
+    label = bname
     if cmp_info is not None and cmp_info.available and bname in cmp_info.differing_bits:
+        is_cmp_diff = True
         cmp_val = bool((cmp_info.compare_bits or {}).get(bname, False))
         label = f"{bname}  [Cmp: {'ON' if cmp_val else 'OFF'}]"
-        style = f"font-size: 11px; color: {theme.cyan}; font-weight: 600; padding-left: 6px;"
-        return label, style
-    return bname, f"font-size: 11px; color: {theme.text}; padding-left: 6px;"
+    if matched:
+        return label, f"font-size: 11px; color: {theme.cyan}; font-weight: 700; padding-left: 6px;"
+    if is_cmp_diff:
+        return label, f"font-size: 11px; color: {theme.cyan}; font-weight: 600; padding-left: 6px;"
+    return label, f"font-size: 11px; color: {theme.text}; padding-left: 6px;"
 
 
-def sync_bitwise_checkboxes(
+def sync_bitwise_checkboxes(  # noqa: PLR0913
     checks: list[tuple[str, QCheckBox]],
     state_map: dict[str, bool],
     cmp_only: ParamCompareInfo | None,
     theme: ThemeTokens,
     *,
     editable: bool,
+    query: str = "",
 ) -> None:
     """Update BitwiseSwitch checkbox checked states, compare labels, styles, and enablement."""
+    norm_q = query.strip().lower()
     for bname, chk in checks:
         want = state_map.get(bname, False)
         if chk.isChecked() != want:
             with QSignalBlocker(chk):
                 chk.setChecked(want)
-        label, style = format_bitwise_checkbox_presentation(bname, cmp_only, theme)
+        matched = bool(norm_q and norm_q in bname.lower())
+        label, style = format_bitwise_checkbox_presentation(bname, cmp_only, theme, matched=matched)
         if chk.text() != label:
             chk.setText(label)
         chk.setStyleSheet(style)

@@ -378,15 +378,15 @@ class _ShellRuntimeMixin:
             if connected is None
             else bool(connected)
         )
-        flashing = bool(self._flashing_active)
-        self.act_connect.setEnabled(not eff_in_replay and not flashing)
+        bus_busy = bool(self.bus_exclusive_active)
+        self.act_connect.setEnabled(not eff_in_replay and not bus_busy)
         self.act_record.setEnabled(
-            not eff_in_replay and not flashing and (eff_recording or eff_connected)
+            not eff_in_replay and not bus_busy and (eff_recording or eff_connected)
         )
-        self.act_mark.setEnabled(eff_recording and not eff_in_replay and not flashing)
-        self.act_replay.setEnabled(not flashing)
-        self.act_flasher.setEnabled(not flashing)
-        self.act_settings.setEnabled(not flashing)
+        self.act_mark.setEnabled(eff_recording and not eff_in_replay and not bus_busy)
+        self.act_replay.setEnabled(not bus_busy)
+        self.act_flasher.setEnabled(not bus_busy)
+        self.act_settings.setEnabled(not bus_busy)
 
     def _sync_audio_cues(self: DashboardMainWindow, *, connected: bool) -> None:
         streaming = connected and getattr(self.controller, "stream_command", "") == "stop"

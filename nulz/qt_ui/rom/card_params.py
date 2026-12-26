@@ -411,7 +411,7 @@ class RomParamsWidgetCard(_RomParamsCardBase):
                 continue
             if cmp_counts is not None and cmp_counts.get(tbl.id, 0) == 0:
                 continue
-            if query and query not in tbl.name.lower() and query not in tbl.category.lower():
+            if query and not tbl.matches_query(query):
                 continue
             grouped.setdefault(tbl.category, []).append(tbl)
         if (
@@ -607,6 +607,7 @@ class RomParamsWidgetCard(_RomParamsCardBase):
                 cmp_only,
                 self._theme,
                 editable=self._view_mode == "current",
+                query=self.search_input.text(),
             )
         elif kind in ("switch_seg", "switch_combo"):
             self._sync_switch_row(session, tid, ref, cmp_info)

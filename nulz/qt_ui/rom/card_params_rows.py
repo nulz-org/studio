@@ -521,10 +521,15 @@ class _RomParamsCardBase(WidgetCardBase):
             resolve_non_scalar_badge("bitwise", self._view_mode, cmp_only, t),
         )
         editable = self._view_mode == "current"
+        search_input = getattr(self, "search_input", None)
+        query = search_input.text().strip().lower() if isinstance(search_input, QLineEdit) else ""
         primary_ctrl: QWidget | None = None
         bit_checks: list[tuple[str, QCheckBox]] = []
         for bit in ctx.tbl.bits or ():
-            label, style = format_bitwise_checkbox_presentation(bit.name, cmp_only, t)
+            matched = bool(query and query in bit.name.lower())
+            label, style = format_bitwise_checkbox_presentation(
+                bit.name, cmp_only, t, matched=matched
+            )
             chk = QCheckBox(label, ctx.row_widget)
             chk.setMinimumHeight(20)
             chk.setChecked(state_map.get(bit.name, False))

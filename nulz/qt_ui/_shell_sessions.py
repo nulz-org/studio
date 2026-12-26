@@ -402,7 +402,7 @@ class _ShellSessionsMixin:
         return ok
 
     def toggle_connect(self: DashboardMainWindow) -> None:
-        if self._flashing_active or self.controller.player is not None:
+        if self.bus_exclusive_active or self.controller.player is not None:
             return
         if self._demo:
             if self.controller.source_is_active():
@@ -416,7 +416,7 @@ class _ShellSessionsMixin:
             self._start_live_transport()
 
     def toggle_ack(self: DashboardMainWindow) -> None:
-        if self._flashing_active or not self.live_can_mode_selected:
+        if self.bus_exclusive_active or not self.live_can_mode_selected:
             return
         self._ack = not self._ack
         self.controller.store_settings(
@@ -430,7 +430,7 @@ class _ShellSessionsMixin:
         self._sync_menu_states(force=True)
 
     def toggle_demo(self: DashboardMainWindow) -> None:
-        if self._flashing_active:
+        if self.bus_exclusive_active:
             return
         self._demo = not self._demo
         if self._demo:
@@ -440,7 +440,7 @@ class _ShellSessionsMixin:
 
     def select_demo_source(self: DashboardMainWindow, source_id: str) -> None:
         """Select a session-only demo source ('auto', 'universal', or plugin source_id)."""
-        if self._flashing_active:
+        if self.bus_exclusive_active:
             return
         self._demo_source = self.controller.set_demo_source_selection(source_id)
         if self._demo and self.controller.player is None:
@@ -448,12 +448,12 @@ class _ShellSessionsMixin:
         self._sync_menu_states(force=True)
 
     def toggle_record_trc(self: DashboardMainWindow) -> None:
-        if self._flashing_active:
+        if self.bus_exclusive_active:
             return
         self.controller.toggle_record_trc()
 
     def toggle_record(self: DashboardMainWindow) -> None:
-        if self._flashing_active or self.controller.player is not None:
+        if self.bus_exclusive_active or self.controller.player is not None:
             return
         if self.controller.recorder is not None:
             self.controller.stop_recording()
@@ -509,7 +509,7 @@ class _ShellSessionsMixin:
         self.toasts.push(f"Saved recording \u00b7 {dst.name}")
 
     def mark_now(self: DashboardMainWindow) -> None:
-        if self._flashing_active:
+        if self.bus_exclusive_active:
             return
         marker = self.controller.mark_now()
         if marker is not None:
@@ -537,7 +537,7 @@ class _ShellSessionsMixin:
         QTimer.singleShot(350, _clear)
 
     def toggle_replay_mode(self: DashboardMainWindow) -> None:
-        if self._flashing_active:
+        if self.bus_exclusive_active:
             return
         if self.controller.replay_loading is not None:
             self.controller.cancel_replay_load()
@@ -565,7 +565,7 @@ class _ShellSessionsMixin:
         self._sync_menu_states(force=True)
 
     def start_csv_recording_dialog(self: DashboardMainWindow) -> None:
-        if self._flashing_active:
+        if self.bus_exclusive_active:
             return
         if self.controller.player is not None:
             self.toasts.push("Stop replay before starting CSV recording")
@@ -609,7 +609,7 @@ class _ShellSessionsMixin:
             )
 
     def open_replay_file_dialog(self: DashboardMainWindow) -> None:
-        if self._flashing_active:
+        if self.bus_exclusive_active:
             return
         chosen, _ = self.services.dialogs.open_file(
             self,
@@ -624,7 +624,7 @@ class _ShellSessionsMixin:
             self.controller.start_replay(path)
 
     def open_last_recording(self: DashboardMainWindow) -> None:
-        if self._flashing_active:
+        if self.bus_exclusive_active:
             return
         if self._last_recording_path is not None and self._last_recording_path.exists():
             self.controller.start_replay(self._last_recording_path)

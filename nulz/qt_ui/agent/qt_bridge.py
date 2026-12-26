@@ -207,9 +207,14 @@ class QtWorkbenchBridge(QObject):
     def is_flashing_active(self) -> bool:
         return bool(getattr(self.window, "_flashing_active", False))
 
+    def is_service_action_active(self) -> bool:
+        return bool(getattr(self.window, "_service_action_active", False))
+
     def confirm_can_tx(self, request: CanTxConfirmationRequest) -> CanTxApprovalDecision:
         if self.is_flashing_active():
             return CanTxApprovalDecision("deny", "Blocked while ECU flashing is active.")
+        if self.is_service_action_active():
+            return CanTxApprovalDecision("deny", "Blocked while a service function is active.")
         if self._can_tx_confirmer_override is not None:
             return self._can_tx_confirmer_override(request)
         dlg = CanTxConfirmDialog(request, parent=self.window)
