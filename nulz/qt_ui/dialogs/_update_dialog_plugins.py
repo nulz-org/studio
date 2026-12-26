@@ -194,19 +194,14 @@ def refresh_updates_table(
     dlg.updates_section.show()
 
 
-def _set_notes_content(dlg: UpdateDialog, text: str, *, markdown: bool = True) -> None:
-    if not text:
-        dlg.notes_browser.clear()
-        dlg.notes_browser.hide()
-        return
-    if markdown:
-        try:
-            dlg.notes_browser.setMarkdown(text)
-        except Exception:  # noqa: BLE001
-            dlg.notes_browser.setPlainText(text)
-    else:
-        dlg.notes_browser.setPlainText(text)
-    dlg.notes_browser.show()
+def _set_notes_content(
+    dlg: UpdateDialog,
+    text: str,
+    *,
+    markdown: bool = True,
+    context_key: tuple[str, str] = APP_ROW_KEY,
+) -> None:
+    dlg.notes_browser.set_notes_content(text, markdown=markdown, context_key=context_key)
 
 
 def _render_app_asset_label(dlg: UpdateDialog, release: ReleaseInfo | None) -> None:
@@ -284,6 +279,7 @@ def _render_plugin_details(
     busy: bool,
 ) -> None:
     name = info.display_name or info.plugin_id
+    plugin_key = ("plugin", info.plugin_id.strip().lower())
     is_updatable = info.status == "update_available"
     applying_any = dlg._installing or dlg._plugin_applying  # noqa: SLF001
     _render_app_asset_label(dlg, None)
@@ -295,18 +291,29 @@ def _render_plugin_details(
             extract_changelog_markdown(info.release.notes) if info.release is not None else ""
         )
         if changelog:
-            _set_notes_content(dlg, changelog)
+            _set_notes_content(dlg, changelog, context_key=plugin_key)
         else:
-            _set_notes_content(dlg, f"{name} {avail_lbl} is ready to update.", markdown=False)
+            _set_notes_content(
+                dlg,
+                f"{name} {avail_lbl} is ready to update.",
+                markdown=False,
+                context_key=plugin_key,
+            )
     elif info.status in {"error", "incompatible"}:
         dlg.details_header_label.setText(f"Details \u00b7 {name}")
-        _set_notes_content(dlg, info.error or f"{name}: {info.status}", markdown=False)
+        _set_notes_content(
+            dlg,
+            info.error or f"{name}: {info.status}",
+            markdown=False,
+            context_key=plugin_key,
+        )
     else:
         dlg.details_header_label.setText(f"{name} v{info.installed_version}")
         _set_notes_content(
             dlg,
             f"{name} v{info.installed_version} is up to date.",
             markdown=False,
+            context_key=plugin_key,
         )
 
     show_page = bool(is_updatable and info.release is not None and info.release.html_url)
