@@ -447,7 +447,16 @@ def run_plan(
     active_services = DefaultCliServices() if services is None else services
     active_log = LOG if log is None else log
     if isinstance(plan, DriverCheck):
-        active_services.check_pcan_driver()
+        try:
+            active_services.check_pcan_driver()
+        except Exception as error:
+            detail = str(error).strip()
+            message = (
+                f"PCAN-Basic driver check failed: {detail}"
+                if detail
+                else f"PCAN-Basic driver check failed: {type(error).__name__}"
+            )
+            raise SystemExit(message) from error
         return 0
     if isinstance(plan, McpStdioProxy):
         try:
