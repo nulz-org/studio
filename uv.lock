@@ -201,6 +201,7 @@ dependencies = [
     { name = "nulz-studio-sdk" },
     { name = "nulz-telemetry" },
     { name = "posthog" },
+    { name = "requests" },
 ]
 
 [package.dev-dependencies]
@@ -224,6 +225,7 @@ requires-dist = [
     { name = "nulz-studio-sdk", editable = "packages/nulz-studio-sdk" },
     { name = "nulz-telemetry", specifier = ">=0.1.2,<1" },
     { name = "posthog", specifier = ">=8.20.1,<9" },
+    { name = "requests", specifier = ">=2.32,<3" },
 ]
 
 [package.metadata.requires-dev]

@@ -9,6 +9,7 @@ dependencies = [
   "nulz-studio-sdk",
   "nulz-telemetry>=0.1.2,<1",
   "posthog>=8.20.1,<9",
+  "requests>=2.32,<3",
 ]
 
 [project.scripts]

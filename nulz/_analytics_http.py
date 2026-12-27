@@ -4,14 +4,11 @@ from __future__ import annotations
 
 import contextlib
 import gzip
-import http.client
 import json
 import re
 import ssl
 import threading
-import urllib.error
 import urllib.parse
-import urllib.request
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -19,6 +16,11 @@ from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
+
+import requests
+from posthog.request import DatetimeSerializer
+from requests.adapters import HTTPAdapter
+from requests.exceptions import RequestException
 
 CAPTURE_V1_PATH = "/i/v1/analytics/events"
 DEFAULT_REQUEST_TIMEOUT_SECONDS = 3.0
@@ -28,7 +30,7 @@ _MAX_REDIRECTS = 5
 _HTTP_OK_MIN = 200
 _HTTP_OK_MAX = 299
 _REDIRECT_STATUSES = frozenset({307, 308})
-_SPLITTABLE_CLIENT_STATUSES = frozenset({400, 413, 415, 422})
+_SPLITTABLE_CLIENT_STATUSES = frozenset({400, 413, 422})
 _LEGACY_OPTION_PROPERTIES: tuple[tuple[str, str], ...] = (
     ("$cookieless_mode", "cookieless_mode"),
     ("$ignore_sent_at", "disable_skew_correction"),
@@ -44,6 +46,7 @@ _LONE_SURROGATE_ESCAPE = re.compile(
 )
 _SSL_CONTEXT_LOCK = threading.Lock()
 _CACHED_SSL_CONTEXT: ssl.SSLContext | None = None
+_THREAD_LOCAL = threading.local()
 
 
 def _posthog_sdk_info() -> str:
@@ -108,6 +111,17 @@ def repair_lone_surrogate_escapes(data: str) -> str:
         lambda match: match[0] if len(match[0]) != 6 else "\\ufffd",
         data,
     )
+
+
+def serialize_v1_json(obj: object) -> str:
+    """Serialize ``obj`` to Capture v1 JSON using PostHog's DatetimeSerializer."""
+    raw = json.dumps(
+        obj,
+        cls=DatetimeSerializer,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+    return repair_lone_surrogate_escapes(raw)
 
 
 def _merge_person_properties(msg: Mapping[str, Any], properties: dict[str, Any]) -> None:
@@ -217,6 +231,71 @@ def _create_ssl_context() -> ssl.SSLContext:
         return ctx
 
 
+class _SystemTrustHTTPAdapter(HTTPAdapter):
+    """HTTPAdapter using the OS trust store (with certifi fallback) by default.
+
+    Preserves explicit ``REQUESTS_CA_BUNDLE`` / ``CURL_CA_BUNDLE`` path overrides
+    when ``verify`` is passed as a string path.
+    """
+
+    def build_connection_pool_key_attributes(
+        self,
+        request: requests.PreparedRequest,
+        verify: bool | str,  # noqa: FBT001
+        cert: str | tuple[str, str] | None = None,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        host_params, pool_kwargs = super().build_connection_pool_key_attributes(
+            request,
+            verify,
+            cert,
+        )
+        if host_params.get("scheme") == "https" and verify is True:
+            pool_kwargs["ssl_context"] = _create_ssl_context()
+        return host_params, pool_kwargs
+
+    def cert_verify(
+        self,
+        conn: Any,  # noqa: ANN401
+        url: str,
+        verify: bool | str,  # noqa: FBT001
+        cert: str | tuple[str, str] | None,
+    ) -> None:
+        if url.lower().startswith("https") and verify is True:
+            if cert is not None:
+                super().cert_verify(conn, url, verify=False, cert=cert)
+            conn.cert_reqs = "CERT_REQUIRED"
+            conn.ca_certs = None
+            conn.ca_cert_dir = None
+            return
+        super().cert_verify(conn, url, verify, cert)
+
+    def proxy_manager_for(
+        self,
+        proxy: str,
+        **proxy_kwargs: Any,  # noqa: ANN401
+    ) -> Any:  # noqa: ANN401
+        if proxy.lower().startswith("https://") and "proxy_ssl_context" not in proxy_kwargs:
+            proxy_kwargs["proxy_ssl_context"] = _create_ssl_context()
+        return super().proxy_manager_for(proxy, **proxy_kwargs)
+
+
+def create_capture_session() -> requests.Session:
+    """Create a reusable keep-alive ``requests.Session`` honoring proxies and OS CA trust."""
+    session = requests.Session()
+    adapter = _SystemTrustHTTPAdapter(pool_connections=4, pool_maxsize=4, max_retries=0)
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+    return session
+
+
+def _thread_capture_session() -> requests.Session:
+    session = getattr(_THREAD_LOCAL, "session", None)
+    if not isinstance(session, requests.Session):
+        session = create_capture_session()
+        _THREAD_LOCAL.session = session
+    return session
+
+
 def _url_origin(url: str) -> tuple[str, str, int] | None:
     parsed = urllib.parse.urlsplit(url)
     scheme = parsed.scheme.lower()
@@ -225,30 +304,6 @@ def _url_origin(url: str) -> tuple[str, str, int] | None:
         return None
     port = parsed.port or (443 if scheme == "https" else 80)
     return scheme, hostname.lower(), port
-
-
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    def redirect_request(  # noqa: PLR0913, PLR0917
-        self,
-        req: urllib.request.Request,
-        fp: object,
-        code: int,
-        msg: str,
-        headers: http.client.HTTPMessage,
-        newurl: str,
-    ) -> urllib.request.Request | None:
-        del req, fp, code, msg, headers, newurl
-        return None
-
-
-def _build_opener() -> urllib.request.OpenerDirector:
-    opener = urllib.request.OpenerDirector()
-    opener.add_handler(urllib.request.HTTPHandler())
-    opener.add_handler(urllib.request.HTTPSHandler(context=_create_ssl_context()))
-    opener.add_handler(_NoRedirectHandler())
-    opener.add_handler(urllib.request.HTTPDefaultErrorHandler())
-    opener.add_handler(urllib.request.UnknownHandler())
-    return opener
 
 
 def _parse_retry_after(header_value: str | None) -> float | None:
@@ -275,6 +330,7 @@ class BatchSendOutcome:
     retryable_failure: bool
     retry_after_seconds: float | None = None
     split_batch: bool = False
+    dropped_uuids: frozenset[str] = frozenset()
 
 
 def _classify_v1_success(body_bytes: bytes, batch_uuids: list[str]) -> BatchSendOutcome:
@@ -288,7 +344,9 @@ def _classify_v1_success(body_bytes: bytes, batch_uuids: list[str]) -> BatchSend
 
     results = payload.get("results")
     if not isinstance(results, dict):
-        return BatchSendOutcome(acked_uuids=frozenset(batch_uuids), retryable_failure=False)
+        # Missing or non-dict "results" is malformed Capture v1 (for example a JSON 200
+        # from a captive portal or WAF): treat as retryable and retain events on disk.
+        return BatchSendOutcome(acked_uuids=frozenset(), retryable_failure=True)
 
     acked: set[str] = set()
     has_retry = False
@@ -298,47 +356,66 @@ def _classify_v1_success(body_bytes: bytes, batch_uuids: list[str]) -> BatchSend
         if verdict == "retry":
             has_retry = True
         else:
-            # ok / warning / drop / unknown / absent are terminal for this spool entry.
+            # ok / warning / drop / unknown / absent within a valid results map are terminal.
             acked.add(uid)
     return BatchSendOutcome(acked_uuids=frozenset(acked), retryable_failure=has_retry)
 
 
-def _post_compressed_v1(
+def _read_bounded_body(resp: requests.Response) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    for chunk in resp.iter_content(chunk_size=16 * 1024):
+        if not chunk:
+            continue
+        remaining = _MAX_RESPONSE_BYTES - total
+        if remaining <= 0:
+            break
+        if len(chunk) > remaining:
+            chunks.append(chunk[:remaining])
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+    return b"".join(chunks)
+
+
+def _post_compressed_v1(  # noqa: PLR0913
     *,
+    session: requests.Session,
     url: str,
     base_origin: tuple[str, str, int],
     compressed: bytes,
     headers: dict[str, str],
     timeout_seconds: float,
 ) -> tuple[int, bytes, float | None] | None:
-    opener = _build_opener()
     target_url = url
     status = 0
     resp_body = b""
     retry_after: float | None = None
+    timeout = (timeout_seconds, timeout_seconds)
 
     for _ in range(_MAX_REDIRECTS + 1):
-        req = urllib.request.Request(target_url, data=compressed, headers=headers, method="POST")  # noqa: S310
         try:
-            with opener.open(req, timeout=timeout_seconds) as resp:
-                status = int(getattr(resp, "status", 0) or resp.getcode() or 0)
-                resp_body = bytes(resp.read(_MAX_RESPONSE_BYTES))
+            with session.post(
+                target_url,
+                data=compressed,
+                headers=headers,
+                timeout=timeout,
+                allow_redirects=False,
+                stream=True,
+            ) as resp:
+                status = int(resp.status_code)
                 retry_after = _parse_retry_after(resp.headers.get("Retry-After"))
-                break
-        except urllib.error.HTTPError as exc:
-            status = int(exc.code)
-            location = exc.headers.get("Location")
-            retry_after = _parse_retry_after(exc.headers.get("Retry-After"))
-            with contextlib.suppress(Exception):
-                resp_body = bytes(exc.read(_MAX_RESPONSE_BYTES))
-            if status in _REDIRECT_STATUSES and location is not None and location != "":
-                resolved = urllib.parse.urljoin(target_url, location)
-                if _url_origin(resolved) == base_origin:
-                    target_url = resolved
-                    continue
-            break
-        except (urllib.error.URLError, OSError, TimeoutError, http.client.HTTPException):
+                location = resp.headers.get("Location")
+                resp_body = _read_bounded_body(resp)
+        except (RequestException, OSError, TimeoutError):
             return None
+
+        if status in _REDIRECT_STATUSES and location is not None and location != "":
+            resolved = urllib.parse.urljoin(target_url, location)
+            if _url_origin(resolved) == base_origin:
+                target_url = resolved
+                continue
+        break
     return status, resp_body, retry_after
 
 
@@ -349,7 +426,11 @@ def _classify_client_error(batch_size: int, batch_uuids: list[str]) -> BatchSend
             retryable_failure=False,
             split_batch=True,
         )
-    return BatchSendOutcome(acked_uuids=frozenset(batch_uuids), retryable_failure=False)
+    return BatchSendOutcome(
+        acked_uuids=frozenset(),
+        retryable_failure=False,
+        dropped_uuids=frozenset(batch_uuids),
+    )
 
 
 def _interpret_v1_response(
@@ -372,13 +453,14 @@ def _interpret_v1_response(
     )
 
 
-def send_v1_batch(
+def send_v1_batch(  # noqa: PLR0913
     host: str,
     api_key: str,
     batch: list[dict[str, Any]],
     *,
     timeout_seconds: float = DEFAULT_REQUEST_TIMEOUT_SECONDS,
     path: str = CAPTURE_V1_PATH,
+    session: requests.Session | None = None,
 ) -> BatchSendOutcome:
     """POST ``batch`` gzip-compressed to PostHog Capture v1 and classify per-event results."""
     if not batch:
@@ -391,9 +473,7 @@ def send_v1_batch(
     batch_uuids = [uid for item in batch if (uid := canonical_uuid(item.get("uuid"))) is not None]
     created_at = rfc3339_utc()
     try:
-        json_text = repair_lone_surrogate_escapes(
-            json.dumps({"created_at": created_at, "batch": batch}, allow_nan=False)
-        )
+        json_text = serialize_v1_json({"created_at": created_at, "batch": batch})
     except (TypeError, ValueError):
         return _classify_client_error(len(batch), batch_uuids)
 
@@ -408,7 +488,9 @@ def send_v1_batch(
         "PostHog-Request-Id": str(uuid.uuid4()),
         "PostHog-Request-Timestamp": created_at,
     }
+    active_session = _thread_capture_session() if session is None else session
     response = _post_compressed_v1(
+        session=active_session,
         url=trimmed_host + path,
         base_origin=base_origin,
         compressed=gzip.compress(json_text.encode("utf-8")),
