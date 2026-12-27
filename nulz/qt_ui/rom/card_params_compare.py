@@ -5,10 +5,17 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from PySide6.QtCore import QSignalBlocker
 
+from nulz.qt_ui.rom.card_params_bitwise import (
+    ClickableBitLabel,
+    build_bitwise_bit_row,
+    format_bitwise_checkbox_presentation,
+    sync_bitwise_checkboxes,
+)
+from nulz.qt_ui.rom.card_params_bitwise import sync_bitwise_row as _sync_bitwise_row_impl
 from nulz.qt_ui.rom.compare_ui import (
     COMPARE_VIEW_LABELS,
     session_allows_compare_view,
@@ -25,9 +32,9 @@ from nulz.rom.ops_compare import (
 from nulz.rom.ops_view import same_rom_bitwise_bytes_differ
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
 
-    from PySide6.QtWidgets import QCheckBox, QComboBox, QLabel, QMenu, QPushButton
+    from PySide6.QtWidgets import QComboBox, QLabel, QMenu, QPushButton
 
     from nulz.rom.defs import ScalingDef, TableDef
     from nulz.rom.engine import RomSession
@@ -73,6 +80,8 @@ def table_byte_ranges(tbl: TableDef) -> list[tuple[int, int]]:
     """Return ``[(start, end), ...]`` byte ranges covered by a parameter table."""
     if tbl.is_multi_segment_switch:
         return [(addr, addr + max(1, seg_len)) for addr, seg_len in tbl.switch_regions]
+    if tbl.is_multi_address_bitwise:
+        return [(addr, addr + max(1, seg_len)) for addr, seg_len in tbl.bitwise_regions]
     return [(addr, addr + max(1, tbl.byte_length)) for addr in tbl.all_addresses]
 
 
@@ -454,51 +463,6 @@ def resolve_non_scalar_badge(
     )
 
 
-def format_bitwise_checkbox_presentation(
-    bname: str,
-    cmp_info: ParamCompareInfo | None,
-    theme: ThemeTokens,
-    *,
-    matched: bool = False,
-) -> tuple[str, str]:
-    """Return ``(checkbox_text, stylesheet)`` for one BitwiseSwitch bit."""
-    is_cmp_diff = False
-    label = bname
-    if cmp_info is not None and cmp_info.available and bname in cmp_info.differing_bits:
-        is_cmp_diff = True
-        cmp_val = bool((cmp_info.compare_bits or {}).get(bname, False))
-        label = f"{bname}  [Cmp: {'ON' if cmp_val else 'OFF'}]"
-    if matched:
-        return label, f"font-size: 11px; color: {theme.cyan}; font-weight: 700; padding-left: 6px;"
-    if is_cmp_diff:
-        return label, f"font-size: 11px; color: {theme.cyan}; font-weight: 600; padding-left: 6px;"
-    return label, f"font-size: 11px; color: {theme.text}; padding-left: 6px;"
-
-
-def sync_bitwise_checkboxes(  # noqa: PLR0913
-    checks: list[tuple[str, QCheckBox]],
-    state_map: dict[str, bool],
-    cmp_only: ParamCompareInfo | None,
-    theme: ThemeTokens,
-    *,
-    editable: bool,
-    query: str = "",
-) -> None:
-    """Update BitwiseSwitch checkbox checked states, compare labels, styles, and enablement."""
-    norm_q = query.strip().lower()
-    for bname, chk in checks:
-        want = state_map.get(bname, False)
-        if chk.isChecked() != want:
-            with QSignalBlocker(chk):
-                chk.setChecked(want)
-        matched = bool(norm_q and norm_q in bname.lower())
-        label, style = format_bitwise_checkbox_presentation(bname, cmp_only, theme, matched=matched)
-        if chk.text() != label:
-            chk.setText(label)
-        chk.setStyleSheet(style)
-        chk.setEnabled(editable)
-
-
 def _resolve_compare_switch_display(
     session: RomSession,
     table_id: str,
@@ -554,6 +518,31 @@ def resolve_bitwise_display_states(
         return session.read_bitwise_state(table_id, source="stock")
     except (ValueError, IndexError, KeyError):
         return cur_bits
+
+
+def sync_bitwise_row(  # noqa: PLR0913
+    session: RomSession,
+    tid: str,
+    *,
+    ref: Mapping[str, Any],
+    view_mode: TableViewMode,
+    cmp_info: ParamCompareInfo | None,
+    theme: ThemeTokens,
+    query: str = "",
+) -> None:
+    """Sync one BitwiseSwitch row in place using current, stock, and compare states."""
+    _sync_bitwise_row_impl(
+        session,
+        tid,
+        checks=ref.get("checks", []),
+        check_labels=ref.get("check_labels"),
+        tbl=ref["tbl"],
+        view_mode=view_mode,
+        cmp_info=cmp_info,
+        theme=theme,
+        display_states=resolve_bitwise_display_states(session, tid, view_mode, cmp_info),
+        query=query,
+    )
 
 
 def resolve_raw_hex_display(
@@ -636,12 +625,14 @@ def populate_param_unit_menu(
 
 __all__ = [
     "BadgePresentation",
+    "ClickableBitLabel",
     "ScalarPresentation",
     "ScalarRowContext",
     "allow_compare_modes",
     "apply_cmp_badge",
     "apply_scalar_expression",
     "apply_switch_combo_state",
+    "build_bitwise_bit_row",
     "compare_session_signature",
     "filter_toggle_btn_style",
     "format_bitwise_checkbox_presentation",
@@ -655,6 +646,7 @@ __all__ = [
     "resolve_scalar_presentation",
     "resolve_switch_display_state",
     "sync_bitwise_checkboxes",
+    "sync_bitwise_row",
     "sync_compare_bar_controls",
     "table_byte_ranges",
 ]

@@ -166,6 +166,18 @@ def _resolve_blob_compare_table(
     return cmp_sess, cmp_tbl
 
 
+def _serialize_available_bits(tbl: TableDef) -> list[dict[str, Any]]:
+    avail_bits: list[dict[str, Any]] = []
+    for b in tbl.bits or ():
+        entry: dict[str, Any] = {"name": b.name, "position": b.position}
+        if b.address is not None:
+            entry["address"] = f"0x{b.address:06X}"
+        if b.description:
+            entry["description"] = b.description
+        avail_bits.append(entry)
+    return avail_bits
+
+
 def _read_non_numeric_table(
     session: RomSession,
     tbl: TableDef,
@@ -233,9 +245,7 @@ def _read_non_numeric_table(
         out["available_states"] = [st.name for st in (meta_tbl.states or ())]
     if meta_tbl.is_bitwise:
         out["bits"] = bits_map or {}
-        out["available_bits"] = [
-            {"name": b.name, "position": b.position} for b in (meta_tbl.bits or ())
-        ]
+        out["available_bits"] = _serialize_available_bits(meta_tbl)
     return out
 
 

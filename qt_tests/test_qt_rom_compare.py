@@ -300,7 +300,8 @@ def test_qt_rom_compare_tree_dialogs_cards_and_edit_locks(qt_app, tmp_path):
         cp.focus_parameter(rev_tbl.id)
         assert "Compare 7200" in cp.inspector_label.text()
         assert "-400" in cp.inspector_label.text()
-        assert "[Cmp:" in cp._row_refs[bw_tbl.id]["checks"][1][1].text()
+        bw_bit_name = cp._row_refs[bw_tbl.id]["checks"][1][0]
+        assert "[Cmp:" in cp._row_refs[bw_tbl.id]["check_labels"][bw_bit_name].text()
         assert cp._row_refs[sw_tbl.id]["cmp_badge"].text() == "Cmp: On"
 
         cp.cmp_diff_only_btn.setChecked(True)

@@ -66,6 +66,59 @@ _UNSIGNED_SPEC: dict[tuple[int, str], str] = {
 
 ImageSource = Literal["current", "stock", "compare"]
 
+_BIT_ADVISORY_TAG_RE = re.compile(r"(?:\s+\[(?:CAUTION|NOTE):[^\]]*\])+$", re.IGNORECASE)
+
+
+def normalize_bitwise_bit_name(name: str) -> str:
+    """Casefold ``name`` after stripping trailing ``[CAUTION: ...]`` / ``[NOTE: ...]`` tags."""
+    return _BIT_ADVISORY_TAG_RE.sub("", name.strip()).casefold()
+
+
+def match_bitwise_bit_names(
+    source_names: Iterable[str],
+    target_names: Iterable[str],
+) -> dict[str, str]:
+    """Match source bit names to target bit names for cross-ROM diff and copy.
+
+    Prioritizes exact casefolded matches, then falls back to advisory-tag-stripped
+    base names only when the stripped key is unique on both sides.
+    """
+    src_list = list(source_names)
+    dst_list = list(target_names)
+    dst_exact = {name.casefold(): name for name in dst_list}
+    matched: dict[str, str] = {}
+    used_dst: set[str] = set()
+    unmatched_src: list[str] = []
+    for sname in src_list:
+        hit = dst_exact.get(sname.casefold())
+        if hit is not None:
+            matched[sname] = hit
+            used_dst.add(hit)
+        else:
+            unmatched_src.append(sname)
+    if not unmatched_src:
+        return matched
+
+    src_norm_counts: dict[str, int] = {}
+    for sname in src_list:
+        key = normalize_bitwise_bit_name(sname)
+        src_norm_counts[key] = src_norm_counts.get(key, 0) + 1
+
+    dst_by_norm: dict[str, str | None] = {}
+    for dname in dst_list:
+        key = normalize_bitwise_bit_name(dname)
+        dst_by_norm[key] = None if key in dst_by_norm else dname
+
+    for sname in unmatched_src:
+        key = normalize_bitwise_bit_name(sname)
+        if src_norm_counts.get(key) != 1:
+            continue
+        hit = dst_by_norm.get(key)
+        if hit is not None and hit not in used_dst:
+            matched[sname] = hit
+            used_dst.add(hit)
+    return matched
+
 
 _UNIT_QUALIFIER_RE = re.compile(
     r"\s*\[(?:cand|candidate|est|estimated|draft|approx|unverified|beta)\]\s*$",
@@ -309,8 +362,10 @@ def _pack_scalar(  # noqa: PLR0913, PLR0917
 
 
 def _table_effective_bit_mask(tbl: TableDef) -> int | None:
-    """Return the bit mask owned by ``tbl`` for masked tables or BitwiseSwitch tables."""
+    """Return the bit mask owned by ``tbl`` for masked tables or single-address BitwiseSwitch."""
     if tbl.is_bitwise and tbl.storage_type not in ("float", "bloblist"):
+        if tbl.is_multi_address_bitwise:
+            return None
         width = tbl.element_width
         word_mask = (1 << (width * 8)) - 1
         owned = 0

@@ -8,7 +8,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 from nulz import analytics as dashboard_analytics
-from nulz.rom.codec import match_compatible_scaling, match_table_in_definition
+from nulz.rom.codec import (
+    match_bitwise_bit_names,
+    match_compatible_scaling,
+    match_table_in_definition,
+)
 from nulz.rom.engine import RomSession
 
 if TYPE_CHECKING:
@@ -119,11 +123,12 @@ def _copy_bitwise_table(
             f"Cannot copy between incompatible table types {src_tbl.type!r} and {dst_tbl.type!r}"
         )
     src_bits = source_session.read_bitwise_state(src_tbl.id)
-    dst_bit_names = {b.name.casefold(): b.name for b in (dst_tbl.bits or ())}
+    dst_names = [b.name for b in (dst_tbl.bits or ())]
+    matched = match_bitwise_bit_names(src_bits, dst_names)
     bit_updates: dict[str, bool] = {}
     warnings: list[str] = []
     for bname, enabled in src_bits.items():
-        dst_name = dst_bit_names.get(bname.casefold())
+        dst_name = matched.get(bname)
         if dst_name is None:
             warnings.append(f"Skipped unmatched bit {bname!r}")
             continue

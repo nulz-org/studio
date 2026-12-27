@@ -366,8 +366,9 @@ def test_qt_bitwise_switch_bit_level_search_in_params_and_tree() -> None:
     assert "dtc_grp_06" in card._row_refs
     assert "rev_lim" not in card._row_refs
     checks = card._row_refs["dtc_grp_06"]["checks"]
-    cat_chk = next(chk for name, chk in checks if "P0420" in name)
-    assert "font-weight: 700" in cat_chk.styleSheet()
+    check_labels = card._row_refs["dtc_grp_06"]["check_labels"]
+    cat_name = next(name for name, _chk in checks if "P0420" in name)
+    assert "font-weight: 700" in check_labels[cat_name].styleSheet()
     card.deleteLater()
 
     dock = RomCalibrationTreeDock()
@@ -657,8 +658,9 @@ def test_qt_service_functions_review_hardening_and_bitwise_sync_highlight() -> N
     card.search_input.setText("P0420")
     card.sync_values_in_place()
     checks = card._row_refs["dtc_grp_06"]["checks"]
-    p0420_chk = next(chk for name, chk in checks if "P0420" in name)
-    assert "font-weight: 700" in p0420_chk.styleSheet()
+    check_labels = card._row_refs["dtc_grp_06"]["check_labels"]
+    p0420_name = next(name for name, _chk in checks if "P0420" in name)
+    assert "font-weight: 700" in check_labels[p0420_name].styleSheet()
     card.deleteLater()
 
 

@@ -53,6 +53,16 @@ def _capture_table_baseline(working: bytearray, tbl: TableDef) -> dict[int, byte
                 )
             snap[addr] = bytes(working[addr : addr + seg_len])
         return snap
+    if tbl.is_multi_address_bitwise:
+        snap = {}
+        for addr, seg_len in tbl.bitwise_regions:
+            if addr < 0 or addr + seg_len > buf_len:
+                raise IndexError(
+                    f"bitwise switch {tbl.name!r} range [0x{addr:X}, 0x{addr + seg_len:X}) "
+                    f"out of bounds for ROM image ({buf_len} bytes)"
+                )
+            snap[addr] = bytes(working[addr : addr + seg_len])
+        return snap
     byte_len = tbl.byte_length
     snap = {}
     for addr in tbl.all_addresses:
@@ -68,10 +78,20 @@ def _capture_table_baseline(working: bytearray, tbl: TableDef) -> dict[int, byte
 def _build_undo_short_term_edits(
     working: bytearray, tbl: TableDef, baseline: dict[int, bytes]
 ) -> dict[int, bytes]:
+    if tbl.is_multi_address_bitwise:
+        edits: dict[int, bytes] = {}
+        width = tbl.element_width
+        for addr, mask in tbl.bitwise_address_masks:
+            snap = baseline.get(addr)
+            if snap is not None and len(snap) >= width:
+                edits[addr] = _pack_masked_from_source(
+                    working, addr, snap, 0, width, tbl.endian, mask
+                )
+        return edits
     eff_mask = _table_effective_bit_mask(tbl)
     if eff_mask is None:
         return dict(baseline)
-    edits: dict[int, bytes] = {}
+    edits = {}
     total = tbl.rows * tbl.cols
     width = tbl.element_width
     for base_addr, snap in baseline.items():
@@ -122,6 +142,17 @@ def _build_revert_switch_or_whole_edits(
                 )
             edits[addr] = stock_bytes[addr : addr + seg_len]
         return edits
+    if tbl.is_multi_address_bitwise:
+        width = tbl.element_width
+        for addr, mask in tbl.bitwise_address_masks:
+            if addr < 0 or addr + width > len(stock_bytes):
+                raise IndexError(
+                    f"bitwise range [0x{addr:X}, 0x{addr + width:X}) out of bounds for stock image"
+                )
+            edits[addr] = _pack_masked_from_source(
+                working, addr, stock_bytes, addr, width, tbl.endian, mask
+            )
+        return edits
     byte_len = tbl.byte_length
     for addr in tbl.all_addresses:
         if addr < 0 or addr + byte_len > len(stock_bytes):
@@ -170,6 +201,29 @@ def _build_revert_cells_edits(
     return edits
 
 
+def _is_multi_segment_or_bitwise_modified(
+    working: bytearray, stock_bytes: bytes, tbl: TableDef, max_len: int
+) -> bool | None:
+    if tbl.is_multi_segment_switch:
+        mv_work = memoryview(working)
+        mv_stock = memoryview(stock_bytes)
+        return any(
+            mv_work[addr : addr + seg_len] != mv_stock[addr : addr + seg_len]
+            for addr, seg_len in tbl.switch_regions
+            if addr >= 0 and addr + seg_len <= max_len
+        )
+    if tbl.is_multi_address_bitwise:
+        width = tbl.element_width
+        u_fmt = _UNSIGNED_SPEC[(width, tbl.endian)]
+        return any(
+            (int(struct.unpack_from(u_fmt, working, addr)[0]) & mask)
+            != (int(struct.unpack_from(u_fmt, stock_bytes, addr)[0]) & mask)
+            for addr, mask in tbl.bitwise_address_masks
+            if addr >= 0 and addr + width <= max_len
+        )
+    return None
+
+
 def _compute_modified_cells(
     working: bytearray, stock_bytes: bytes, tbl: TableDef
 ) -> frozenset[tuple[int, int]]:
@@ -179,17 +233,9 @@ def _compute_modified_cells(
     empty: frozenset[tuple[int, int]] = frozenset()
     single: frozenset[tuple[int, int]] = frozenset({(0, 0)})
 
-    if tbl.is_multi_segment_switch:
-        valid_regions = [
-            (addr, seg_len)
-            for addr, seg_len in tbl.switch_regions
-            if addr >= 0 and addr + seg_len <= max_len
-        ]
-        is_diff = any(
-            mv_work[addr : addr + seg_len] != mv_stock[addr : addr + seg_len]
-            for addr, seg_len in valid_regions
-        )
-        return single if is_diff else empty
+    multi_mod = _is_multi_segment_or_bitwise_modified(working, stock_bytes, tbl, max_len)
+    if multi_mod is not None:
+        return single if multi_mod else empty
 
     byte_len = tbl.byte_length
     valid_addrs = [addr for addr in tbl.all_addresses if addr >= 0 and addr + byte_len <= max_len]

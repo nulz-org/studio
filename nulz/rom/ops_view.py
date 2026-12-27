@@ -11,6 +11,7 @@ from nulz.rom.codec import (
     _UNSIGNED_SPEC,
     _table_effective_bit_mask,
     _unpack_scalar,
+    match_bitwise_bit_names,
     match_compatible_scaling,
 )
 from nulz.rom.session_rw import _read_bitwise_state_from_buf
@@ -282,13 +283,13 @@ def _cross_rom_bitwise_diff(
         oth_bits = other_sess.read_bitwise_state(other_tbl.id)
     except (IndexError, ValueError):
         return None
-    cur_cf = {k.casefold(): v for k, v in cur_bits.items()}
-    oth_cf = {k.casefold(): v for k, v in oth_bits.items()}
-    common_keys = set(cur_cf) & set(oth_cf)
-    changed_n = sum(1 for k in common_keys if cur_cf[k] != oth_cf[k])
+    matched = match_bitwise_bit_names(cur_bits, oth_bits)
+    changed_n = sum(
+        1 for cur_name, oth_name in matched.items() if cur_bits[cur_name] != oth_bits[oth_name]
+    )
     if not changed_n:
         return None
-    return _binary_summary(tbl, changed=changed_n, total=max(1, len(common_keys)))
+    return _binary_summary(tbl, changed=changed_n, total=max(1, len(matched)))
 
 
 def _cross_rom_bloblist_diff(
@@ -489,12 +490,35 @@ def _same_rom_masked_bytes_differ(
     )
 
 
+def _multi_address_bitwise_diff_count(
+    working: bytearray,
+    base_buf: bytes,
+    tbl: TableDef,
+) -> int:
+    cur_len = len(working)
+    base_len = len(base_buf)
+    width = tbl.element_width
+    u_fmt = _UNSIGNED_SPEC[(width, tbl.endian)]
+    changed_bits = 0
+    for addr, mask in tbl.bitwise_address_masks:
+        if addr < 0 or addr + width > cur_len or addr + width > base_len:
+            continue
+        diff_mask = (
+            int(struct.unpack_from(u_fmt, working, addr)[0])
+            ^ int(struct.unpack_from(u_fmt, base_buf, addr)[0])
+        ) & mask
+        changed_bits += diff_mask.bit_count()
+    return changed_bits
+
+
 def same_rom_bitwise_bytes_differ(
     session: RomSession,
     base_buf: bytes,
     tbl: TableDef,
 ) -> bool:
     """Return True when any valid primary/mirror copy differs under ``tbl``'s effective mask."""
+    if tbl.is_multi_address_bitwise:
+        return _multi_address_bitwise_diff_count(session.working, base_buf, tbl) > 0
     cur_len = len(session.working)
     base_len = len(base_buf)
     byte_len = tbl.byte_length
@@ -546,12 +570,19 @@ def _same_rom_table_diff(
             for addr, seg_len in tbl.switch_regions
             if addr >= 0 and addr + seg_len <= cur_len and addr + seg_len <= base_len
         ]
-        if valid_regions and any(
+        differs = bool(valid_regions) and any(
             session.working[addr : addr + seg_len] != base_buf[addr : addr + seg_len]
             for addr, seg_len in valid_regions
-        ):
-            return _binary_summary(tbl)
-        return None
+        )
+        return _binary_summary(tbl) if differs else None
+
+    if tbl.is_multi_address_bitwise:
+        changed_bits = _multi_address_bitwise_diff_count(session.working, base_buf, tbl)
+        return (
+            _binary_summary(tbl, changed=changed_bits, total=max(1, len(tbl.bits or ())))
+            if changed_bits > 0
+            else None
+        )
 
     changed_axes = _same_rom_changed_axes(session, base_buf, tbl)
     byte_len = tbl.byte_length

@@ -400,16 +400,25 @@ def _parse_table_bits(
 ) -> tuple[BitDef, ...] | None:
     if bits_raw is None:
         return None
-    bits = tuple(
-        BitDef(name=str(item["name"]), position=int(item["position"])) for item in bits_raw
-    )
     max_bits = STORAGE_WIDTHS[storage_type] * 8
-    for bit in bits:
-        if not (0 <= bit.position < max_bits):
+    parsed: list[BitDef] = []
+    for item in bits_raw:
+        pos = int(item["position"])
+        if not (0 <= pos < max_bits):
             raise ValueError(
-                f"bit position {bit.position} out of range 0..{max_bits - 1} for {storage_type!r}"
+                f"bit position {pos} out of range 0..{max_bits - 1} for {storage_type!r}"
             )
-    return bits
+        raw_addr = item.get("address")
+        bit_addr: int | None = None
+        if raw_addr is not None:
+            bit_addr = _parse_int_or_hex(raw_addr, "bit.address")
+            if bit_addr < 0:
+                raise ValueError(f"bit address must be non-negative, got {bit_addr!r}")
+        desc = str(item.get("description") or "").strip()
+        parsed.append(
+            BitDef(name=str(item["name"]), position=pos, address=bit_addr, description=desc)
+        )
+    return tuple(parsed)
 
 
 def _parse_table_dict(raw: Mapping[str, Any]) -> TableDef:
@@ -422,6 +431,15 @@ def _parse_table_dict(raw: Mapping[str, Any]) -> TableDef:
     raw_address = raw.get("address")
     if raw_address is None and states is not None and states and states[0].is_multi_segment:
         address = states[0].segments[0][0]
+    elif (
+        raw_address is None
+        and table_type == "BitwiseSwitch"
+        and bits is not None
+        and bits
+        and bits[0].address is not None
+        and all(b.address is not None for b in bits)
+    ):
+        address = bits[0].address
     elif raw_address is None:
         raise TypeError("table address is required")
     else:
@@ -442,6 +460,15 @@ def _parse_table_dict(raw: Mapping[str, Any]) -> TableDef:
     mirrors = _parse_mirrors(raw.get("mirrors"), address)
     if states is not None and any(st.is_multi_segment for st in states) and raw.get("mirrors"):
         raise ValueError(f"multi-segment switch table {raw.get('name')!r} cannot define mirrors")
+    if (
+        table_type == "BitwiseSwitch"
+        and bits is not None
+        and any(b.address is not None and b.address != address for b in bits)
+        and raw.get("mirrors")
+    ):
+        raise ValueError(
+            f"multi-address bitwise switch table {raw.get('name')!r} cannot define mirrors"
+        )
     return TableDef(
         id=str(raw["id"]),
         type=table_type,
