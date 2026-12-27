@@ -203,19 +203,21 @@ def _configure_early_analytics(
     preloaded = dashboard_settings.load(plan.settings)
     generated_id = not bool(preloaded.telemetry_id)
     telemetry_id = preloaded.telemetry_id or str(uuid.uuid4())
+    log_dir = (
+        None
+        if plan.smoke_test
+        else dashboard_log.log_directory(PRODUCT_NAME, PRODUCT_SLUG, log_file=plan.log_file)
+    )
     client = dashboard_analytics.configure(
         distinct_id=telemetry_id,
         enabled=bool(preloaded.telemetry_enabled),
         theme=preloaded.theme,
         unit_system=preloaded.unit_system,
         smoke_test=plan.smoke_test,
+        spool_path=(None if log_dir is None else log_dir / dashboard_analytics.SPOOL_FILE_NAME),
     )
-    if not plan.smoke_test:
-        crash_log_path = (
-            dashboard_log.log_directory(PRODUCT_NAME, PRODUCT_SLUG, log_file=plan.log_file)
-            / dashboard_analytics.CRASH_LOG_NAME
-        )
-        client.enable_faulthandler(crash_log_path)
+    if log_dir is not None:
+        client.enable_faulthandler(log_dir / dashboard_analytics.CRASH_LOG_NAME)
     return client, telemetry_id, generated_id
 
 

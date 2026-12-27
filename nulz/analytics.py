@@ -25,6 +25,15 @@ from nulz._analytics_scrub import (
     read_and_clear_crash_log,
     scrub_event,
 )
+from nulz._analytics_spool import (
+    SPOOL_FILE_NAME as _SPOOL_FILE_NAME,
+)
+from nulz._analytics_spool import (
+    BatchSendOutcome,
+    DiskEventSpool,
+    SpoolWorker,
+    send_v1_batch,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -32,6 +41,7 @@ if TYPE_CHECKING:
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 CRASH_LOG_NAME = "crash.log"
+SPOOL_FILE_NAME = _SPOOL_FILE_NAME
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 _FALSY = frozenset({"0", "false", "no", "off"})
 _IN_APP_MODULES = ["nulz", "nulz_studio_sdk", "nulz_telemetry"]
@@ -277,6 +287,8 @@ class AnalyticsClient:
         environ: Mapping[str, str] | None = None,
         project_root: Path = PACKAGE_ROOT,
         client_factory: Callable[..., Any] | None = None,
+        spool_path: Path | None = None,
+        spool_sender: Callable[[list[dict[str, Any]]], BatchSendOutcome] | None = None,
     ) -> None:
         self._lock = threading.Lock()
         self._distinct_id = distinct_id.strip() or str(uuid.uuid4())
@@ -287,6 +299,13 @@ class AnalyticsClient:
         self._user_enabled = bool(enabled)
         self._project_root = project_root
         self._client_factory = client_factory or Posthog
+        self._spool: DiskEventSpool | None = (
+            DiskEventSpool(spool_path)
+            if spool_path is not None and client_factory is None
+            else None
+        )
+        self._spool_sender = spool_sender
+        self._spool_worker: SpoolWorker | None = None
         self._limiter = ExceptionRateLimiter()
         self._super_props = build_super_properties(theme=theme, unit_system=unit_system)
         self._client: Any | None = None
@@ -300,6 +319,13 @@ class AnalyticsClient:
 
         if self.is_active:
             self._init_posthog_locked()
+        elif (
+            not self._user_enabled
+            and not self._smoke_test
+            and not self._env_disabled
+            and self._spool is not None
+        ):
+            self._spool.clear()
 
     @property
     def is_active(self) -> bool:
@@ -324,16 +350,26 @@ class AnalyticsClient:
         return max(0, round(time.monotonic() - self._started_at))
 
     def _before_send(self, event: dict[str, Any]) -> dict[str, Any] | None:
-        return scrub_event(event, project_root=self._project_root, limiter=self._limiter)
+        scrubbed = scrub_event(event, project_root=self._project_root, limiter=self._limiter)
+        if scrubbed is None:
+            return None
+        with self._lock:
+            spool = self._spool if self.is_active else None
+            worker = self._spool_worker if self.is_active else None
+        if spool is not None and spool.append(scrubbed) and worker is not None:
+            worker.notify_enqueued()
+        return scrubbed
 
     def _init_posthog_locked(self) -> None:
         if self._client is not None:
             return
         _silence_posthog_logger()
+        use_spool = self._spool is not None
         try:
             self._client = self._client_factory(
                 self._api_key,
                 host=self._host,
+                send=not use_spool,
                 disable_geoip=True,
                 is_server=False,
                 enable_exception_autocapture=False,
@@ -352,19 +388,39 @@ class AnalyticsClient:
             )
         except Exception:  # noqa: BLE001
             self._client = None
+            return
+        if self._spool is not None and self._spool_worker is None:
+            sender = self._spool_sender or (
+                lambda batch: send_v1_batch(self._host, self._api_key, batch)
+            )
+            worker = SpoolWorker(self._spool, sender)
+            worker.start()
+            self._spool_worker = worker
 
     def set_enabled(self, enabled: bool) -> None:  # noqa: FBT001
         client_to_close: Any | None = None
+        worker_to_close: SpoolWorker | None = None
+        spool_to_clear: DiskEventSpool | None = None
         with self._lock:
             self._user_enabled = bool(enabled)
             if self.is_active:
                 self._init_posthog_locked()
-            elif self._client is not None:
-                client_to_close = self._client
-                self._client = None
+            else:
+                if self._client is not None:
+                    client_to_close = self._client
+                    self._client = None
+                if self._spool_worker is not None:
+                    worker_to_close = self._spool_worker
+                    self._spool_worker = None
+                if not enabled and self._spool is not None:
+                    spool_to_clear = self._spool
         if not enabled:
             with self._edit_lock:
                 self._pending_edits.clear()
+        if worker_to_close is not None:
+            worker_to_close.stop(drain=False)
+        if spool_to_clear is not None:
+            spool_to_clear.clear()
         if client_to_close is not None:
             _stop_posthog_client(client_to_close, drain=False)
 
@@ -483,7 +539,11 @@ class AnalyticsClient:
     def flush(self, timeout_seconds: float = 1.5) -> None:
         self.flush_rom_table_edits()
         with self._lock:
+            worker = self._spool_worker
             client = self._client
+        if worker is not None:
+            worker.flush(timeout_seconds=timeout_seconds)
+            return
         if client is None:
             return
         with contextlib.suppress(Exception):
@@ -494,6 +554,8 @@ class AnalyticsClient:
         with self._lock:
             client = self._client
             self._client = None
+            worker = self._spool_worker
+            self._spool_worker = None
             crash_file = self._crash_file
             crash_path = self._crash_log_path
             self._crash_file = None
@@ -509,7 +571,11 @@ class AnalyticsClient:
                     if crash_path.is_file() and crash_path.stat().st_size == 0:
                         crash_path.unlink()
 
-        if client is not None:
+        if worker is not None:
+            worker.stop(drain=True, timeout_seconds=1.5)
+            if client is not None:
+                _stop_posthog_client(client, drain=False)
+        elif client is not None:
             _stop_posthog_client(client, drain=True, timeout_seconds=1.5)
 
 
@@ -525,6 +591,7 @@ def configure(  # noqa: PLR0913
     unit_system: str = "metric",
     smoke_test: bool = False,
     environ: Mapping[str, str] | None = None,
+    spool_path: Path | None = None,
 ) -> AnalyticsClient:
     """Initialize and install the process-wide analytics client."""
     host, api_key = resolve_endpoint(environ)
@@ -537,6 +604,7 @@ def configure(  # noqa: PLR0913
         unit_system=unit_system,
         smoke_test=smoke_test,
         environ=environ,
+        spool_path=spool_path,
     )
     previous: AnalyticsClient | None = None
     with _GLOBAL_LOCK:
