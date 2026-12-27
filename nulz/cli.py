@@ -441,16 +441,21 @@ def format_recovery_message(recovered: RecoverySummary) -> str:
 
 
 @contextlib.contextmanager
-def _cli_analytics_session() -> Generator[None, None, None]:
+def _cli_analytics_session(log_file: Path | None = None) -> Generator[None, None, None]:
     configured = False
     if dashboard_analytics.get_client() is None:
         s = dashboard_settings.load(None)
         if s.telemetry_enabled:
+            spool_path = (
+                dashboard_log.log_directory(PRODUCT_NAME, PRODUCT_SLUG, log_file=log_file)
+                / dashboard_analytics.SPOOL_FILE_NAME
+            )
             dashboard_analytics.configure(
                 distinct_id=s.telemetry_id or str(uuid.uuid4()),
                 enabled=True,
                 theme=s.theme,
                 unit_system=s.unit_system,
+                spool_path=spool_path,
             )
             configured = True
     try:
@@ -497,7 +502,7 @@ def run_plan(
         else:
             active_services.configure_log(plan.log_file)
     if isinstance(plan, RecoverRecording):
-        with _cli_analytics_session():
+        with _cli_analytics_session(plan.log_file):
             try:
                 recovered = active_services.recover(plan.source, plan.output)
             except (OSError, ValueError) as error:
