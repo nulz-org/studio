@@ -5,7 +5,6 @@ from __future__ import annotations
 import contextlib
 import faulthandler
 import locale
-import logging
 import os
 import platform as py_platform
 import sys
@@ -19,20 +18,20 @@ from typing import TYPE_CHECKING, Any, TextIO
 from posthog import Posthog
 
 from nulz import TELEMETRY_HOST, TELEMETRY_PUBLIC_API_KEY, __version__
+from nulz._analytics_http import BatchSendOutcome, create_capture_session, send_v1_batch
 from nulz._analytics_scrub import (
     ExceptionRateLimiter,
     FatalNativeCrashError,
     read_and_clear_crash_log,
     scrub_event,
 )
-from nulz._analytics_spool import (
-    SPOOL_FILE_NAME as _SPOOL_FILE_NAME,
-)
-from nulz._analytics_spool import (
-    BatchSendOutcome,
-    DiskEventSpool,
+from nulz._analytics_spool import SPOOL_FILE_NAME as _SPOOL_FILE_NAME
+from nulz._analytics_spool import DiskEventSpool
+from nulz._analytics_worker import (
     SpoolWorker,
-    send_v1_batch,
+    ignore_posthog_error,
+    silence_posthog_logger,
+    stop_posthog_client,
 )
 
 if TYPE_CHECKING:
@@ -45,92 +44,6 @@ SPOOL_FILE_NAME = _SPOOL_FILE_NAME
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 _FALSY = frozenset({"0", "false", "no", "off"})
 _IN_APP_MODULES = ["nulz", "nulz_studio_sdk", "nulz_telemetry"]
-
-
-def _ignore_posthog_error(*_args: object, **_kwargs: object) -> None:
-    return
-
-
-def _discard_lane_queue(lane: object) -> None:
-    queue = getattr(lane, "queue", None)
-    if queue is None:
-        return
-    get_nowait = getattr(queue, "get_nowait", None)
-    task_done = getattr(queue, "task_done", None)
-    if not callable(get_nowait):
-        return
-    while True:
-        try:
-            get_nowait()
-        except Exception:  # noqa: BLE001
-            break
-        if callable(task_done):
-            with contextlib.suppress(Exception):
-                task_done()
-
-
-def _pause_and_discard_lanes(client: object) -> None:
-    lanes = getattr(client, "_lanes", ())
-    if not isinstance(lanes, (list, tuple)):
-        return
-    for lane in lanes:
-        close_fn = getattr(lane, "close", None)
-        if callable(close_fn):
-            with contextlib.suppress(Exception):
-                close_fn()
-        consumers = getattr(lane, "consumers", ())
-        if isinstance(consumers, (list, tuple)):
-            for consumer in consumers:
-                pause_fn = getattr(consumer, "pause", None)
-                if callable(pause_fn):
-                    with contextlib.suppress(Exception):
-                        pause_fn()
-        _discard_lane_queue(lane)
-
-
-def _quiet_shutdown(client: object) -> None:
-    shutdown_fn = getattr(client, "shutdown", None)
-    if callable(shutdown_fn):
-        with contextlib.suppress(Exception):
-            shutdown_fn()
-
-
-def _stop_posthog_client(
-    client: object,
-    *,
-    drain: bool,
-    timeout_seconds: float = 1.5,
-) -> None:
-    if not drain:
-        with contextlib.suppress(Exception):
-            setattr(client, "disabled", True)  # noqa: B010
-        _pause_and_discard_lanes(client)
-        threading.Thread(
-            target=_quiet_shutdown,
-            args=(client,),
-            name="nulz-analytics-optout",
-            daemon=True,
-        ).start()
-        return
-
-    worker = threading.Thread(
-        target=_quiet_shutdown,
-        args=(client,),
-        name="nulz-analytics-shutdown",
-        daemon=True,
-    )
-    worker.start()
-    worker.join(timeout=max(0.0, float(timeout_seconds)))
-    if worker.is_alive():
-        _pause_and_discard_lanes(client)
-
-
-def _silence_posthog_logger() -> None:
-    ph_log = logging.getLogger("posthog")
-    ph_log.propagate = False
-    ph_log.setLevel(logging.CRITICAL + 1)
-    if not ph_log.handlers:
-        ph_log.addHandler(logging.NullHandler())
 
 
 def is_env_disabled(environ: Mapping[str, str] | None = None) -> bool:
@@ -354,16 +267,26 @@ class AnalyticsClient:
         if scrubbed is None:
             return None
         with self._lock:
-            spool = self._spool if self.is_active else None
-            worker = self._spool_worker if self.is_active else None
-        if spool is not None and spool.append(scrubbed) and worker is not None:
+            if self.is_active and self._spool is not None:
+                spool = self._spool
+                worker = self._spool_worker
+                epoch = spool.epoch
+            else:
+                spool = None
+                worker = None
+                epoch = -1
+        if (
+            spool is not None
+            and spool.append(scrubbed, expected_epoch=epoch)
+            and worker is not None
+        ):
             worker.notify_enqueued()
         return scrubbed
 
     def _init_posthog_locked(self) -> None:
         if self._client is not None:
             return
-        _silence_posthog_logger()
+        silence_posthog_logger()
         use_spool = self._spool is not None
         try:
             self._client = self._client_factory(
@@ -384,16 +307,24 @@ class AnalyticsClient:
                 flush_interval=10.0,
                 timeout=3.0,
                 max_retries=1,
-                on_error=_ignore_posthog_error,
+                on_error=ignore_posthog_error,
             )
         except Exception:  # noqa: BLE001
             self._client = None
             return
         if self._spool is not None and self._spool_worker is None:
-            sender = self._spool_sender or (
-                lambda batch: send_v1_batch(self._host, self._api_key, batch)
-            )
-            worker = SpoolWorker(self._spool, sender)
+            on_exit: Callable[[], None] | None = None
+            if self._spool_sender is not None:
+                sender = self._spool_sender
+            else:
+                session = create_capture_session()
+
+                def _send_with_session(batch: list[dict[str, Any]]) -> BatchSendOutcome:
+                    return send_v1_batch(self._host, self._api_key, batch, session=session)
+
+                sender = _send_with_session
+                on_exit = session.close
+            worker = SpoolWorker(self._spool, sender, on_exit=on_exit)
             worker.start()
             self._spool_worker = worker
 
@@ -413,6 +344,7 @@ class AnalyticsClient:
                     worker_to_close = self._spool_worker
                     self._spool_worker = None
                 if not enabled and self._spool is not None:
+                    self._spool.invalidate()
                     spool_to_clear = self._spool
         if not enabled:
             with self._edit_lock:
@@ -422,7 +354,7 @@ class AnalyticsClient:
         if spool_to_clear is not None:
             spool_to_clear.clear()
         if client_to_close is not None:
-            _stop_posthog_client(client_to_close, drain=False)
+            stop_posthog_client(client_to_close, drain=False)
 
     def update_context(
         self,
@@ -556,6 +488,7 @@ class AnalyticsClient:
             self._client = None
             worker = self._spool_worker
             self._spool_worker = None
+            spool = self._spool
             crash_file = self._crash_file
             crash_path = self._crash_log_path
             self._crash_file = None
@@ -573,10 +506,15 @@ class AnalyticsClient:
 
         if worker is not None:
             worker.stop(drain=True, timeout_seconds=1.5)
+            if spool is not None and not worker.is_alive():
+                spool.close()
             if client is not None:
-                _stop_posthog_client(client, drain=False)
-        elif client is not None:
-            _stop_posthog_client(client, drain=True, timeout_seconds=1.5)
+                stop_posthog_client(client, drain=False)
+        else:
+            if spool is not None:
+                spool.close()
+            if client is not None:
+                stop_posthog_client(client, drain=True, timeout_seconds=1.5)
 
 
 _GLOBAL_LOCK = threading.Lock()
