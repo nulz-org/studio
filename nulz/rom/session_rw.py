@@ -295,19 +295,31 @@ def _read_bitwise_state_from_buf(buf: bytes | bytearray, tbl: TableDef) -> dict[
         )
     width = tbl.element_width
     max_bits = width * 8
-    if tbl.address < 0 or tbl.address + width > len(buf):
-        raise IndexError(
-            f"BitwiseSwitch {tbl.name!r} at 0x{tbl.address:X} out of bounds "
-            f"for buffer ({len(buf)} bytes)"
-        )
     u_fmt = _UNSIGNED_SPEC[(width, tbl.endian)]
-    raw_u = int(struct.unpack_from(u_fmt, buf, tbl.address)[0])
+    unpacked: dict[int, int] = {}
+    if not tbl.is_multi_address_bitwise:
+        if tbl.address < 0 or tbl.address + width > len(buf):
+            raise IndexError(
+                f"BitwiseSwitch {tbl.name!r} at 0x{tbl.address:X} out of bounds "
+                f"for buffer ({len(buf)} bytes)"
+            )
+        unpacked[tbl.address] = int(struct.unpack_from(u_fmt, buf, tbl.address)[0])
     result: dict[str, bool] = {}
     for bit in tbl.bits or ():
         if not (0 <= bit.position < max_bits):
             raise ValueError(
                 f"bit {bit.name!r} position {bit.position} out of range 0..{max_bits - 1}"
             )
+        addr = bit.address if bit.address is not None else tbl.address
+        raw_u = unpacked.get(addr)
+        if raw_u is None:
+            if addr < 0 or addr + width > len(buf):
+                raise IndexError(
+                    f"BitwiseSwitch {tbl.name!r} bit {bit.name!r} at 0x{addr:X} out of bounds "
+                    f"for buffer ({len(buf)} bytes)"
+                )
+            raw_u = int(struct.unpack_from(u_fmt, buf, addr)[0])
+            unpacked[addr] = raw_u
         result[bit.name] = bool((raw_u >> bit.position) & 1)
     return result
 
@@ -350,13 +362,11 @@ def _build_switch_edits(working: bytearray, tbl: TableDef, state_name: str) -> d
     return edits
 
 
-def _collect_bitwise_masks(
+def _collect_bitwise_addr_updates(
     tbl: TableDef, bit_updates: dict[str, bool], max_bits: int
-) -> tuple[int, int, list[tuple[int, bool]]]:
+) -> dict[int, tuple[int, int, list[tuple[int, bool]]]]:
     bit_map = {b.name: b for b in (tbl.bits or ())}
-    set_mask = 0
-    clear_mask = 0
-    positions: list[tuple[int, bool]] = []
+    by_addr: dict[int, tuple[int, int, list[tuple[int, bool]]]] = {}
     for bit_name, enabled in bit_updates.items():
         target = bit_map.get(bit_name)
         if target is None:
@@ -365,13 +375,16 @@ def _collect_bitwise_masks(
             raise ValueError(
                 f"bit {bit_name!r} position {target.position} out of range 0..{max_bits - 1}"
             )
+        addr = target.address if target.address is not None else tbl.address
+        set_mask, clear_mask, positions = by_addr.get(addr, (0, 0, []))
         bit_mask = 1 << target.position
         if enabled:
             set_mask |= bit_mask
         else:
             clear_mask |= bit_mask
         positions.append((target.position, enabled))
-    return set_mask, clear_mask, positions
+        by_addr[addr] = (set_mask, clear_mask, positions)
+    return by_addr
 
 
 def _build_bitwise_bits_edits(
@@ -389,25 +402,28 @@ def _build_bitwise_bits_edits(
         return {}, 0
     width = tbl.element_width
     max_bits = width * 8
-    set_mask, clear_mask, positions = _collect_bitwise_masks(tbl, bit_updates, max_bits)
+    by_addr = _collect_bitwise_addr_updates(tbl, bit_updates, max_bits)
 
     word_mask = (1 << max_bits) - 1
     u_fmt = _UNSIGNED_SPEC[(width, tbl.endian)]
     edits: dict[int, bytes] = {}
-    changed_positions: set[int] = set()
-    for addr in tbl.all_addresses:
-        if addr < 0 or addr + width > len(working):
-            raise IndexError(
-                f"BitwiseSwitch {tbl.name!r} at 0x{addr:X} out of bounds "
-                f"for ROM ({len(working)} bytes)"
-            )
-        cur_u = int(struct.unpack_from(u_fmt, working, addr)[0])
-        for pos, en in positions:
-            if bool((cur_u >> pos) & 1) != bool(en):
-                changed_positions.add(pos)
-        updated_u = ((cur_u | set_mask) & ~clear_mask) & word_mask
-        edits[addr] = struct.pack(u_fmt, updated_u)
-    return edits, len(changed_positions)
+    changed_coords: set[tuple[int, int]] = set()
+    multi_addr = tbl.is_multi_address_bitwise
+    for base_addr, (set_mask, clear_mask, positions) in by_addr.items():
+        target_addrs = (base_addr,) if multi_addr else tbl.all_addresses
+        for addr in target_addrs:
+            if addr < 0 or addr + width > len(working):
+                raise IndexError(
+                    f"BitwiseSwitch {tbl.name!r} at 0x{addr:X} out of bounds "
+                    f"for ROM ({len(working)} bytes)"
+                )
+            cur_u = int(struct.unpack_from(u_fmt, working, addr)[0])
+            for pos, en in positions:
+                if bool((cur_u >> pos) & 1) != bool(en):
+                    changed_coords.add((base_addr, pos))
+            updated_u = ((cur_u | set_mask) & ~clear_mask) & word_mask
+            edits[addr] = struct.pack(u_fmt, updated_u)
+    return edits, len(changed_coords)
 
 
 def _pack_axis_updates(

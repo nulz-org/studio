@@ -109,6 +109,15 @@ class SwitchStateDef:
 class BitDef:
     name: str
     position: int
+    address: int | None = None
+    description: str = ""
+
+    def matches_query(self, query_lower: str) -> bool:
+        if not query_lower:
+            return True
+        if query_lower in self.name.lower():
+            return True
+        return bool(self.description and query_lower in self.description.lower())
 
 
 @dataclass(frozen=True)
@@ -156,6 +165,40 @@ class TableDef:
         )
 
     @property
+    def is_multi_address_bitwise(self) -> bool:
+        return bool(
+            self.is_bitwise
+            and self.bits is not None
+            and any(b.address is not None and b.address != self.address for b in self.bits)
+        )
+
+    @property
+    def bitwise_address_masks(self) -> tuple[tuple[int, int], ...]:
+        """Return distinct ``(address, bit_mask)`` pairs owned by a BitwiseSwitch table."""
+        if (
+            not self.is_bitwise
+            or self.bits is None
+            or len(self.bits) == 0
+            or self.storage_type in ("float", "bloblist")
+        ):
+            return ()
+        width = self.element_width
+        max_bits = width * 8
+        word_mask = (1 << max_bits) - 1
+        masks: dict[int, int] = {}
+        for bit in self.bits:
+            if 0 <= bit.position < max_bits:
+                addr = bit.address if bit.address is not None else self.address
+                masks[addr] = (masks.get(addr, 0) | (1 << bit.position)) & word_mask
+        return tuple(masks.items())
+
+    @property
+    def bitwise_regions(self) -> tuple[tuple[int, int], ...]:
+        """Return ``((address, element_width), ...)`` storage regions owned by a BitwiseSwitch."""
+        width = self.element_width
+        return tuple((addr, width) for addr, _mask in self.bitwise_address_masks)
+
+    @property
     def switch_regions(self) -> tuple[tuple[int, int], ...]:
         """Return ``((address, length), ...)`` regions owned by a Switch table."""
         if self.is_multi_segment_switch and self.states is not None and self.states:
@@ -166,6 +209,8 @@ class TableDef:
     def byte_length(self) -> int:
         if self.is_multi_segment_switch and self.states is not None and self.states:
             return sum(len(seg_data) for _addr, seg_data in self.states[0].segments)
+        if self.is_multi_address_bitwise:
+            return len(self.bitwise_address_masks) * self.element_width
         if self.storage_type == "bloblist" and self.states is not None and self.states:
             return len(self.states[0].data)
         return self.element_width * self.size_x * self.size_y
@@ -264,7 +309,7 @@ class TableDef:
         if q in self.id.lower() or q in self.name.lower() or q in self.category.lower():
             return True
         if self.is_bitwise and self.bits is not None and bool(self.bits):
-            return any(q in bit.name.lower() for bit in self.bits)
+            return any(bit.matches_query(q) for bit in self.bits)
         return False
 
     @property

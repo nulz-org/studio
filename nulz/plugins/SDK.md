@@ -12,6 +12,11 @@ standalone toolkit-free package **`nulz_studio_sdk`**.
 
 - Every plugin declares `api_version` in `PluginManifest` and `plugin.toml`
   using strict `major.minor` format (current host: `"1.1"`; `"1.0"` plugins remain fully compatible).
+- Plugins whose ROM definitions rely on Plugin API v1.1 multi-address
+  `BitwiseSwitch` controls (per-bit `address` and `description`, plus
+  `TableDefProtocol.is_multi_address_bitwise` / `bitwise_regions` /
+  `bitwise_address_masks`) must declare `api_version = "1.1"` so older API v1.0
+  hosts reject installation fail-closed.
 - Compatibility rule (`is_api_compatible(required, host)`):
   - `required.major == host.major`
   - `required.minor <= host.minor`

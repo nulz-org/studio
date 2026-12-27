@@ -6,7 +6,7 @@ import math
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
-from nulz.rom.codec import match_compatible_scaling
+from nulz.rom.codec import match_bitwise_bit_names, match_compatible_scaling
 from nulz.rom.ops_view import (
     TableDiffSummary,
     compute_diff_summary,
@@ -113,6 +113,10 @@ def _same_rom_compare_availability(session: RomSession, tbl: TableDef) -> tuple[
     if tbl.is_multi_segment_switch:
         out_of_bounds = any(
             addr < 0 or addr + seg_len > cmp_len for addr, seg_len in tbl.switch_regions
+        )
+    elif tbl.is_multi_address_bitwise:
+        out_of_bounds = any(
+            addr < 0 or addr + seg_len > cmp_len for addr, seg_len in tbl.bitwise_regions
         )
     else:
         out_of_bounds = tbl.address < 0 or tbl.address + tbl.byte_length > cmp_len
@@ -277,13 +281,13 @@ def _read_param_bitwise_compare(
     except (IndexError, ValueError) as exc:
         return ParamCompareInfo(available=False, differs=False, unavailable_reason=str(exc))
 
-    cmp_by_cf = {k.casefold(): v for k, v in cmp_bits_raw.items()}
+    matched_names = match_bitwise_bit_names(cur_bits, cmp_bits_raw)
     mapped_cmp: dict[str, bool] = {}
     diff_names: set[str] = set()
     for bname, cur_en in cur_bits.items():
-        cf = bname.casefold()
-        if cf in cmp_by_cf:
-            cmp_en = cmp_by_cf[cf]
+        cmp_name = matched_names.get(bname)
+        if cmp_name is not None:
+            cmp_en = cmp_bits_raw[cmp_name]
             mapped_cmp[bname] = cmp_en
             if cmp_en != cur_en:
                 diff_names.add(bname)

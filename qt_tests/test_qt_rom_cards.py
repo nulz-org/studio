@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import struct
 from dataclasses import replace as dc_replace
 from typing import TYPE_CHECKING
 
 import pytest
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QCloseEvent
-from PySide6.QtWidgets import QLabel, QMessageBox, QPushButton
+from PySide6.QtCore import QEvent, QPointF, Qt
+from PySide6.QtGui import QCloseEvent, QMouseEvent
+from PySide6.QtWidgets import QApplication, QLabel, QMessageBox, QPushButton
 
 from nulz import cli
 from nulz.qt_ui.agent.qt_bridge import QtWorkbenchBridge
@@ -708,5 +709,213 @@ def test_qt_step0a2_multi_rom_ux_parity(qt_app, tmp_path, monkeypatch):
         assert ev_discard.isAccepted()
         assert window.closed
         assert bin_b.read_bytes()[0x40] == 26
+    finally:
+        window.shutdown()
+
+
+def test_qt_multi_address_bitwise_switch_search_and_isolation(qt_app, tmp_path):
+    """Verify multi-address BitwiseSwitch UI rendering, wrapping, search, and isolation."""
+    pack_json = tmp_path / "semantic_dtc.json"
+    misfire_desc = "Master misfire bit also gating P0301-P0306."
+    p0420_name = (
+        "P0420 - Catalyst System Efficiency Below Threshold "
+        "Bank 1 [CAUTION: disables rear-O2 A/F trim]"
+    )
+    pack_json.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "roms": [
+                    {
+                        "rom_id": {
+                            "xmlid": "QTBM",
+                            "internal_id_address": 0,
+                            "internal_id_string": "QTBM",
+                            "file_size": 64,
+                        },
+                        "tables": [
+                            {
+                                "id": "dtc:cat",
+                                "type": "BitwiseSwitch",
+                                "name": "Catalyst & Rear O2",
+                                "category": "Diagnostics / DTC",
+                                "description": "Catalyst monitor controls.",
+                                "address": None,
+                                "storage_type": "uint8",
+                                "endian": "big",
+                                "size_x": 1,
+                                "size_y": 1,
+                                "bits": [
+                                    {
+                                        "name": p0420_name,
+                                        "position": 6,
+                                        "address": 0x20,
+                                        "description": "Disables Bank 1 catalyst monitor.",
+                                    },
+                                    {
+                                        "name": "P0138 - Rear O2 High Voltage Bank 1",
+                                        "position": 1,
+                                        "address": 0x22,
+                                        "description": "Monitors downstream O2 high voltage.",
+                                    },
+                                ],
+                            },
+                            {
+                                "id": "scalar:rev",
+                                "type": "1D",
+                                "name": "Rev Limit",
+                                "category": "Engine Limits",
+                                "description": "Fuel cut engine speed limit.",
+                                "address": 0x24,
+                                "storage_type": "uint8",
+                                "endian": "big",
+                                "size_x": 1,
+                                "size_y": 1,
+                                "scaling": {
+                                    "units": "rpm",
+                                    "expression": "x*50",
+                                    "to_raw": "x/50",
+                                    "format": "0",
+                                },
+                            },
+                            {
+                                "id": "dtc:mis",
+                                "type": "BitwiseSwitch",
+                                "name": "Misfire & Ignition",
+                                "category": "Diagnostics / DTC",
+                                "description": "Misfire monitor controls.",
+                                "address": 0x20,
+                                "storage_type": "uint8",
+                                "endian": "big",
+                                "size_x": 1,
+                                "size_y": 1,
+                                "bits": [
+                                    {
+                                        "name": "P0300 - Multiple Cylinder Misfire",
+                                        "position": 7,
+                                        "address": 0x20,
+                                        "description": misfire_desc,
+                                    }
+                                ],
+                            },
+                        ],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    rom_bin = tmp_path / "qtbm.bin"
+    buf = bytearray(64)
+    buf[0:4] = b"QTBM"
+    buf[0x20] = 0b1100_0001
+    buf[0x22] = 0b0000_0010
+    rom_bin.write_bytes(bytes(buf))
+
+    plan = cli.parse_cli(
+        [
+            "--demo",
+            "--no-auto-connect",
+            "--no-log-file",
+            "--settings",
+            str(tmp_path / "settings_bw.json"),
+        ]
+    )
+    assert isinstance(plan, cli.LaunchDashboard)
+    window = DashboardMainWindow(plan)
+    try:
+        window.resize(1280, 800)
+        window.show()
+        plugin: RomWorkbenchPlugin = install_rom_plugin(window)
+        plugin.load_definition_pack(pack_json, persist=False, replace_sources=True)
+        sess = plugin.open_rom(rom_bin, persist=False, interactive=False)
+        pspec = plugin.open_params_widget(force_new=True)
+        assert pspec is not None
+        qt_app.processEvents()
+        pcard = window.workspace_area.canvas._cards[pspec.id]
+        assert isinstance(pcard, RomParamsWidgetCard)
+        pcard.setGeometry(0, 0, 431, 600)
+        if "Diagnostics / DTC" in pcard._collapsed:
+            pcard._toggle_section("Diagnostics / DTC")
+        qt_app.processEvents()
+
+        # Long DTC labels must word-wrap instead of overflowing the scroll viewport.
+        vp_w = pcard._scroll_area.viewport().width()
+        assert vp_w >= 380
+        assert pcard._container.minimumSizeHint().width() <= vp_w
+        rev_edit = pcard._row_refs["scalar:rev"]["edit"]
+        rev_right = rev_edit.mapTo(pcard._container, rev_edit.rect().topRight()).x()
+        assert rev_right <= vp_w
+
+        # Search by bit name filters checkboxes inside the matched multi-address group.
+        pcard.search_input.setText("P0420")
+        qt_app.processEvents()
+        assert "dtc:cat" in pcard._row_refs
+        assert "dtc:mis" not in pcard._row_refs
+        checks = pcard._row_refs["dtc:cat"]["checks"]
+        assert [bname for bname, _ in checks] == [p0420_name]
+        assert checks[0][1].accessibleName() == p0420_name
+        assert "Disables Bank 1 catalyst monitor." in checks[0][1].toolTip()
+        bit_lbl = pcard._row_refs["dtc:cat"]["check_labels"][p0420_name]
+        assert bit_lbl.wordWrap() is True
+        assert bit_lbl.height() >= bit_lbl.heightForWidth(bit_lbl.width())
+
+        # Clicking the wrapped label toggles the checkbox without touching P0300 or bit 0.
+        center = QPointF(bit_lbl.rect().center())
+        release_ev = QMouseEvent(
+            QEvent.Type.MouseButtonRelease,
+            center,
+            bit_lbl.mapToGlobal(center),
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        QApplication.sendEvent(bit_lbl, release_ev)
+        qt_app.processEvents()
+        assert sess.working[0x20] == 0b1000_0001
+        assert sess.is_table_modified("dtc:cat")
+        assert not sess.is_table_modified("dtc:mis")
+        assert p0420_name in pcard.inspector_label.text()
+        assert "0x000020.6" in pcard.inspector_label.text()
+        assert "Disables Bank 1 catalyst monitor." in pcard.inspector_label.text()
+        assert pcard._active_bit_name == p0420_name
+        pcard.sync_values_in_place()
+        assert p0420_name in pcard.inspector_label.text()
+        assert "0x000020.6" in pcard.inspector_label.text()
+        assert pcard._theme.cyan in bit_lbl.styleSheet()
+        pcard.search_input.setText("")
+        qt_app.processEvents()
+        bit_lbl_unfiltered = pcard._row_refs["dtc:cat"]["check_labels"][p0420_name]
+        assert pcard._theme.amber in bit_lbl_unfiltered.styleSheet()
+
+        # Toggling another bit directly and invoking its '?' button both preserve bit inspector
+        # across sync_values_in_place(), while focusing another table resets _active_bit_name.
+        mis_name, mis_chk = pcard._row_refs["dtc:mis"]["checks"][0]
+        mis_chk.toggle()
+        qt_app.processEvents()
+        assert mis_name in pcard.inspector_label.text()
+        assert "0x000020.7" in pcard.inspector_label.text()
+        assert misfire_desc in pcard.inspector_label.text()
+        pcard.sync_values_in_place()
+        assert mis_name in pcard.inspector_label.text()
+        assert misfire_desc in pcard.inspector_label.text()
+        mis_tbl = pcard._row_refs["dtc:mis"]["tbl"]
+        assert mis_tbl.bits is not None
+        mis_bit = mis_tbl.bits[0]
+        pcard._show_bit_help_popup(pcard._row_refs["dtc:mis"]["help_btn"], mis_tbl, mis_bit)
+        pcard.sync_values_in_place()
+        assert mis_name in pcard.inspector_label.text()
+        assert "0x000020.7" in pcard.inspector_label.text()
+        pcard._show_help_popup(pcard._row_refs["dtc:mis"]["help_btn"], mis_tbl)
+        assert pcard._active_bit_name is None
+        assert "0x000020.7" not in pcard.inspector_label.text()
+        pcard.focus_parameter("scalar:rev")
+        assert pcard._active_bit_name is None
+
+        # Search by bit description finds Misfire group via P0301-P0306 in ROM tree dock.
+        plugin.tree_dock.search_input.setText("P0301-P0306")
+        qt_app.processEvents()
+        assert "dtc:mis" in plugin.tree_dock._table_items
+        assert "dtc:cat" not in plugin.tree_dock._table_items
     finally:
         window.shutdown()

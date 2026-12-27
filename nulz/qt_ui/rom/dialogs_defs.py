@@ -529,6 +529,19 @@ class TablePropertiesDialog(QDialog):
                     f"{len(tbl.switch_regions)} segments, {tbl.byte_length} bytes total)"
                 ),
             )
+        elif tbl.is_multi_address_bitwise:
+            regions = tbl.bitwise_regions
+            addrs = ", ".join(f"0x{addr:06X}" for addr, _seg_len in regions)
+            self.addresses_label = QLabel(addrs)
+            self.addresses_label.setWordWrap(True)
+            meta_form.addRow("ROM Address(es):", self.addresses_label)
+            meta_form.addRow(
+                "Storage:",
+                QLabel(
+                    f"{tbl.storage_type} ({tbl.endian}-endian, "
+                    f"{len(regions)} addresses, {len(tbl.bits or ())} flags)"
+                ),
+            )
         else:
             addrs = ", ".join(f"0x{a:06X}" for a in tbl.all_addresses)
             self.addresses_label = QLabel(addrs)
@@ -636,6 +649,12 @@ class TablePropertiesDialog(QDialog):
                             f"Segment {idx_seg + 1} @ 0x{seg_addr:06X} ({seg_len}B)",
                             f"segment:{idx_seg}",
                         )
+                elif tbl.is_multi_address_bitwise:
+                    for idx_seg, (seg_addr, seg_len) in enumerate(tbl.bitwise_regions):
+                        self.region_combo.addItem(
+                            f"Byte {idx_seg + 1} @ 0x{seg_addr:06X} ({seg_len}B)",
+                            f"bitseg:{idx_seg}",
+                        )
                 else:
                     self.region_combo.addItem(
                         f"Table @ 0x{tbl.address:06X} ({tbl.byte_length}B)", "table"
@@ -667,18 +686,24 @@ class TablePropertiesDialog(QDialog):
 
     @staticmethod
     def _resolve_region_bounds(tbl: TableDef, region: object) -> tuple[int, int]:
-        if isinstance(region, str) and region.startswith("segment:"):
-            seg_idx = int(region.split(":", 1)[1])
-            regions = tbl.switch_regions
-            if 0 <= seg_idx < len(regions):
-                return regions[seg_idx]
-            return tbl.address, tbl.byte_length
+        if isinstance(region, str) and region.startswith(("segment:", "bitseg:")):
+            prefix, idx_str = region.split(":", 1)
+            seg_idx = int(idx_str)
+            regions = tbl.switch_regions if prefix == "segment" else tbl.bitwise_regions
+            return (
+                regions[seg_idx] if 0 <= seg_idx < len(regions) else (tbl.address, tbl.byte_length)
+            )
         if region == "x_axis" and tbl.x_axis is not None and tbl.x_axis.address is not None:
             return tbl.x_axis.address, tbl.x_axis.byte_length
         if region == "y_axis" and tbl.y_axis is not None and tbl.y_axis.address is not None:
             return tbl.y_axis.address, tbl.y_axis.byte_length
-        if tbl.is_multi_segment_switch and tbl.switch_regions:
-            return tbl.switch_regions[0]
+        default_regions = (
+            tbl.switch_regions
+            if tbl.is_multi_segment_switch
+            else (tbl.bitwise_regions if tbl.is_multi_address_bitwise else ())
+        )
+        if default_regions:
+            return default_regions[0]
         return tbl.address, tbl.byte_length
 
     def _refresh_hex(self) -> None:

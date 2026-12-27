@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-import textwrap
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, TypedDict
 
@@ -27,11 +26,17 @@ from PySide6.QtWidgets import (
 
 from nulz.qt_ui.grid import WidgetCardBase
 from nulz.qt_ui.icons import render_icon
+from nulz.qt_ui.rom.card_params_bitwise import (
+    bit_help_text,
+    bit_inspector_text,
+    param_help_text,
+    populate_bitwise_controls,
+    resolve_active_bit,
+)
 from nulz.qt_ui.rom.card_params_compare import (
     ScalarRowContext,
     apply_cmp_badge,
     apply_switch_combo_state,
-    format_bitwise_checkbox_presentation,
     format_inspector_compare_parts,
     resolve_bitwise_display_states,
     resolve_non_scalar_badge,
@@ -43,7 +48,7 @@ from nulz.qt_ui.rom.card_params_compare import (
 from nulz.qt_ui.rom.table_canvas import live_badge_presentation
 from nulz.qt_ui.rom.ui_helpers import is_live_tuning_active, safe_table_live_state
 from nulz.qt_ui.theme import MONO_CSS, format_axis_value, scaled_px
-from nulz.rom.defs import ScalingDef, TableDef
+from nulz.rom.defs import BitDef, ScalingDef, TableDef
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -68,6 +73,7 @@ class _ParamRowRef(TypedDict, total=False):
     cmp_differs: bool
     kind: _RowKind
     checks: list[tuple[str, QCheckBox]]
+    check_labels: dict[str, QLabel]
     buttons: list[tuple[str, bool, QPushButton]]
     combo: QComboBox
     raw_lbl: QLabel
@@ -191,6 +197,7 @@ class _RomParamsCardBase(WidgetCardBase):
         self._row_frames: dict[str, QFrame] = {}
         self._row_refs: dict[str, _ParamRowRef] = {}
         self._active_tid: str | None = str(spec.options.get("focus_table_id", "")).strip() or None
+        self._active_bit_name: str | None = None
         self._pending_focus_tid: str | None = self._active_tid
         self._rebuilding: bool = False
 
@@ -278,26 +285,12 @@ class _RomParamsCardBase(WidgetCardBase):
         raise NotImplementedError
 
     def _param_help_text(self, tbl: TableDef) -> str:
-        parts = [tbl.name]
-        meta = [f"0x{tbl.address:06X}"]
-        if tbl.storage_type:
-            meta.append(tbl.storage_type)
         session = self._get_session()
         active_sc = session.active_scaling(tbl.id) if session is not None else tbl.scaling
-        if active_sc and active_sc.units:
-            meta.append(active_sc.units)
-        parts.append(" \u00b7 ".join(meta))
-        if tbl.has_mirrors:
-            parts.extend(tbl.mirror_summary_lines())
-        if tbl.description:
-            parts.append(textwrap.fill(tbl.description, width=68))
-        return "\n".join(parts)
+        return param_help_text(tbl, active_sc)
 
-    def _set_inspector(self, tbl: TableDef) -> None:
-        self._active_tid = tbl.id
-        self._update_active_row_styles()
+    def _inspector_parts_for_table(self, tbl: TableDef) -> list[str]:
         session = self._get_session()
-        parts: list[str] = []
         if tbl.is_1d and tbl.storage_type != "bloblist":
             scaling = (
                 session.active_scaling(tbl.id)
@@ -306,7 +299,7 @@ class _RomParamsCardBase(WidgetCardBase):
             )
             step = scaling.fine_step()
             unit_sfx = f" {scaling.units}" if scaling.units else ""
-            parts.append(f"Step {format_axis_value(step, step)}{unit_sfx}")
+            parts = [f"Step {format_axis_value(step, step)}{unit_sfx}"]
             if session is not None:
                 try:
                     stock_val = session.read_cell(tbl.id, 0, 0, source="stock")
@@ -319,31 +312,54 @@ class _RomParamsCardBase(WidgetCardBase):
             if tbl.mirrors:
                 parts.append(f"{tbl.copy_count}x synced")
             parts.append("\u2191/\u2193 step \u00b7 math: = + - * / %")
-        else:
-            parts.extend([tbl.name, f"0x{tbl.address:06X}"])
-            if tbl.storage_type:
-                parts.append(tbl.storage_type)
-            if tbl.mirrors:
-                parts.append(f"{tbl.copy_count}x synced")
-            if session is not None and session.has_compare:
-                parts.extend(format_inspector_compare_parts(session, tbl))
-        self.inspector_label.setText("  \u00b7  ".join(parts))
+            return parts
+        parts = (
+            [tbl.name, f"{len(tbl.bits or ())} flags"]
+            if tbl.is_multi_address_bitwise
+            else [
+                tbl.name,
+                f"0x{tbl.address:06X}",
+                *([tbl.storage_type] if tbl.storage_type else []),
+            ]
+        )
+        if tbl.mirrors:
+            parts.append(f"{tbl.copy_count}x synced")
+        if session is not None and session.has_compare:
+            parts.extend(format_inspector_compare_parts(session, tbl))
+        return parts
+
+    def _set_inspector(
+        self, tbl: TableDef, *, active_bit: BitDef | None = None, preserve_bit: bool = False
+    ) -> None:
+        if active_bit is None and preserve_bit and self._active_tid == tbl.id:
+            active_bit = resolve_active_bit(tbl, self._active_bit_name)
+        self._active_tid = tbl.id
+        self._active_bit_name = active_bit.name if active_bit is not None else None
+        self._update_active_row_styles()
+        if active_bit is not None:
+            self.inspector_label.setText(bit_inspector_text(tbl, active_bit))
+            self.inspector_label.setToolTip(bit_help_text(tbl, active_bit))
+            return
+        self.inspector_label.setText("  \u00b7  ".join(self._inspector_parts_for_table(tbl)))
         self.inspector_label.setToolTip(self._param_help_text(tbl))
+
+    def _clear_inspector(self) -> None:
+        self._active_tid = None
+        self._active_bit_name = None
+        self.inspector_label.setText("")
+        self.inspector_label.setToolTip("")
 
     def _update_active_row_styles(self) -> None:
         t = self._theme
+        active_bg = "#141820" if t.is_dark else "#edf3fb"
         for tid, frame in self._row_frames.items():
-            if tid == self._active_tid:
-                bg = "#141820" if t.is_dark else "#edf3fb"
-                frame.setStyleSheet(
-                    f"QFrame#ParamRow {{ background-color: {bg}; "
-                    f"border-left: 2px solid {t.cyan}; border-bottom: 1px solid {t.thin}; }}"
-                )
-            else:
-                frame.setStyleSheet(
-                    f"QFrame#ParamRow {{ background: transparent; "
-                    f"border-left: 2px solid transparent; border-bottom: 1px solid {t.thin}; }}"
-                )
+            is_act = tid == self._active_tid
+            bg = active_bg if is_act else "transparent"
+            border = t.cyan if is_act else "transparent"
+            frame.setStyleSheet(
+                f"QFrame#ParamRow {{ background-color: {bg}; "
+                f"border-left: 2px solid {border}; border-bottom: 1px solid {t.thin}; }}"
+            )
 
     def _show_help_popup(self, btn: QPushButton, tbl: TableDef) -> None:
         self._set_inspector(tbl)
@@ -501,6 +517,12 @@ class _RomParamsCardBase(WidgetCardBase):
         }
         return name_wrap, row_ref
 
+    def _show_bit_help_popup(self, btn: QPushButton, tbl: TableDef, bit: BitDef) -> None:
+        self._set_inspector(tbl, active_bit=bit)
+        QToolTip.showText(
+            btn.mapToGlobal(QPoint(0, btn.height() + 2)), bit_help_text(tbl, bit), btn
+        )
+
     def _populate_bitwise_row(self, ctx: _RowBuildCtx, name_wrap: QWidget) -> QWidget | None:
         t = self._theme
         vbox_row = QVBoxLayout(ctx.row_widget)
@@ -515,39 +537,36 @@ class _RomParamsCardBase(WidgetCardBase):
         state_map = resolve_bitwise_display_states(
             ctx.session, ctx.tbl.id, self._view_mode, ctx.cmp_info
         )
+        try:
+            stock_map = ctx.session.read_bitwise_state(ctx.tbl.id, source="stock")
+        except (ValueError, IndexError, KeyError):
+            stock_map = {}
         cmp_only = ctx.cmp_info if ctx.session.has_compare else None
         apply_cmp_badge(
             ctx.row_ref["cmp_badge"],
             resolve_non_scalar_badge("bitwise", self._view_mode, cmp_only, t),
         )
-        editable = self._view_mode == "current"
-        search_input = getattr(self, "search_input", None)
-        query = search_input.text().strip().lower() if isinstance(search_input, QLineEdit) else ""
-        primary_ctrl: QWidget | None = None
-        bit_checks: list[tuple[str, QCheckBox]] = []
-        for bit in ctx.tbl.bits or ():
-            matched = bool(query and query in bit.name.lower())
-            label, style = format_bitwise_checkbox_presentation(
-                bit.name, cmp_only, t, matched=matched
-            )
-            chk = QCheckBox(label, ctx.row_widget)
-            chk.setMinimumHeight(20)
-            chk.setChecked(state_map.get(bit.name, False))
-            chk.setStyleSheet(style)
-            chk.setEnabled(editable)
-            chk.installEventFilter(ctx.row_filter)
-            chk.toggled.connect(
-                lambda val, tid=ctx.tbl.id, bname=bit.name, tb=ctx.tbl: (
-                    self._set_inspector(tb),
-                    self._commit_bit(tid, bname, enabled=val),
-                )
-            )
-            if primary_ctrl is None:
-                primary_ctrl = chk
-            bit_checks.append((bit.name, chk))
-            vbox_row.addWidget(chk)
+        query = self.search_input.text().strip().lower()
+        primary_ctrl, bit_checks, bit_labels = populate_bitwise_controls(
+            ctx.row_widget,
+            vbox_row,
+            ctx.tbl,
+            state_map=state_map,
+            stock_map=stock_map,
+            cmp_only=cmp_only,
+            theme=t,
+            editable=self._view_mode == "current",
+            query=query,
+            row_filter=ctx.row_filter,
+            on_toggle_bit=lambda b, val, tid=ctx.tbl.id, tb=ctx.tbl: (
+                self._set_inspector(tb, active_bit=b),
+                self._commit_bit(tid, b.name, enabled=val),
+            ),
+            on_help_bit=lambda btn, b, tb=ctx.tbl: self._show_bit_help_popup(btn, tb, b),
+        )
         ctx.row_ref["kind"] = "bitwise"
         ctx.row_ref["checks"] = bit_checks
+        ctx.row_ref["check_labels"] = bit_labels
         return primary_ctrl
 
     def _populate_switch_seg_control(self, ctx: _RowBuildCtx, hbox: QHBoxLayout) -> QWidget | None:

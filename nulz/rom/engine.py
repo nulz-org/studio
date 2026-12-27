@@ -342,6 +342,16 @@ class RomSession(_RomSessionBase):
                     )
                 chunks.append(bytes(buf[addr : addr + seg_len]))
             return b"".join(chunks)
+        if tbl.is_multi_address_bitwise:
+            chunks = []
+            for addr, seg_len in tbl.bitwise_regions:
+                if addr < 0 or addr + seg_len > len(buf):
+                    raise IndexError(
+                        f"bitwise range [0x{addr:X}, 0x{addr + seg_len:X}) "
+                        f"out of bounds for buffer of length {len(buf)}"
+                    )
+                chunks.append(bytes(buf[addr : addr + seg_len]))
+            return b"".join(chunks)
         byte_len = tbl.byte_length
         if tbl.address < 0 or tbl.address + byte_len > len(buf):
             raise IndexError(

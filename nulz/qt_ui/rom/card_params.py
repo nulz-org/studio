@@ -29,13 +29,12 @@ from nulz.qt_ui.rom.card_params_compare import (
     compare_session_signature,
     filter_toggle_btn_style,
     populate_param_unit_menu,
-    resolve_bitwise_display_states,
     resolve_non_scalar_badge,
     resolve_param_compare_info,
     resolve_raw_hex_display,
     resolve_scalar_presentation,
     resolve_switch_display_state,
-    sync_bitwise_checkboxes,
+    sync_bitwise_row,
     sync_compare_bar_controls,
     table_byte_ranges,
 )
@@ -452,14 +451,13 @@ class RomParamsWidgetCard(_RomParamsCardBase):
             self._container_layout.addWidget(lbl)
             self._container_layout.addStretch(1)
             self._scroll_area.setWidget(self._container)
-            self._active_tid = None
-            self.inspector_label.setText("")
-            self.inspector_label.setToolTip("")
+            self._clear_inspector()
             self._last_session_id = None
             self._last_revision = -1
             self._last_compare_sig = compare_session_signature(None, self._view_mode)
             return
 
+        same_session = self._last_session_id == id(session)
         self._last_session_id = id(session)
         self._last_revision = session.revision
         self._last_compare_sig = compare_session_signature(session, self._view_mode)
@@ -487,11 +485,9 @@ class RomParamsWidgetCard(_RomParamsCardBase):
                 (tb for tlist in grouped.values() for tb in tlist if tb.id == self._active_tid),
                 first_tbl,
             )
-            self._set_inspector(chosen)
+            self._set_inspector(chosen, preserve_bit=same_session)
         else:
-            self._active_tid = None
-            self.inspector_label.setText("")
-            self.inspector_label.setToolTip("")
+            self._clear_inspector()
         self._container_layout.addStretch(1)
         self._scroll_area.setWidget(self._container)
         self._update_active_row_styles()
@@ -601,12 +597,13 @@ class RomParamsWidgetCard(_RomParamsCardBase):
                 resolve_non_scalar_badge(kind, self._view_mode, cmp_only, self._theme),
             )
         if kind == "bitwise":
-            sync_bitwise_checkboxes(
-                ref.get("checks", []),
-                resolve_bitwise_display_states(session, tid, self._view_mode, cmp_info),
-                cmp_only,
-                self._theme,
-                editable=self._view_mode == "current",
+            sync_bitwise_row(
+                session,
+                tid,
+                ref=ref,
+                view_mode=self._view_mode,
+                cmp_info=cmp_info,
+                theme=self._theme,
                 query=self.search_input.text(),
             )
         elif kind in ("switch_seg", "switch_combo"):
@@ -649,7 +646,7 @@ class RomParamsWidgetCard(_RomParamsCardBase):
             with contextlib.suppress(KeyError, ValueError, IndexError):
                 self._sync_row_value(session, tid, ref, cmp_info)
         if self._active_tid is not None and self._active_tid in self._row_refs:
-            self._set_inspector(self._row_refs[self._active_tid]["tbl"])
+            self._set_inspector(self._row_refs[self._active_tid]["tbl"], preserve_bit=True)
 
     def _jump_focus(self, current_idx: int, delta: int) -> None:
         if not self._param_controls:
