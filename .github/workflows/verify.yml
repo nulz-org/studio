@@ -102,7 +102,7 @@ jobs:
       - name: Typecheck Qt UI and Qt tests against locked PySide6 stubs
         run: |
           uv run --frozen ty check --python tmp/qt-test-env \
-            nulz/qt_ui qt_tests nulz/plugins/dbc_can/plugin.py nulz/plugins/starter_template/plugin.py
+            nulz/qt_ui qt_tests nulz/plugins/dbc_can/plugin.py nulz/plugins/starter_template/plugin.py scripts/_demo_gif/capture.py
       - name: Run offscreen Qt tests and startup smoke check
         env:
           QT_QPA_PLATFORM: offscreen

@@ -9,7 +9,7 @@ Edit multi-ROM calibrations side by side, tune live in ECU RAM, stream and repla
 
 <br>
 
-<img src="docs/assets/demo.gif" alt="nulz studio showing multi-ROM calibration with 3D surface viewer and live cell tracker, WOT log replay analysis, virtual road dyno, and embedded AI assistant" width="100%" />
+<img src="docs/assets/demo.gif" alt="nulz studio showing multi-ROM calibration with live RAM tuning, bitwise feature switches, 3D surface viewer and live cell tracker, WOT log replay analysis, virtual road dyno, and embedded AI assistant" width="100%" />
 
 </div>
 
@@ -97,6 +97,7 @@ uv pip install --python .venv/bin/python --no-deps -e ./packages/nulz-studio-sdk
 make check        # Hygiene, version/brand parity, toolkit-free boundary, and lock checks
 make test         # Fast toolkit-free unit test suite
 make test-qt      # Isolated offscreen Qt UI tests + --smoke-test
+make demo-gif     # Deterministically rebuild docs/assets/demo.gif offscreen (requires ffmpeg)
 make locks-check  # Verify all nulz/requirements-*.lock files
 ```
 

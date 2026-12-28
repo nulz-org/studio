@@ -6,7 +6,7 @@ QT_ENV_STAMP := $(QT_ENV)/.nulz-qt-env.stamp
 MACOS_BUILD_ENV ?= tmp/macos-build
 WINDOWS_BUILD_ENV ?= tmp/windows-build
 
-.PHONY: help check static-check hygiene lint format-check typecheck typecheck-qt check-deps check-deadcode check-file-limits check-shell check-workflows check-toml hooks-install test test-qt locks-check locks-write package-macos package-windows release-complete-macos _qt-env
+.PHONY: help check static-check hygiene lint format-check typecheck typecheck-qt check-deps check-deadcode check-file-limits check-shell check-workflows check-toml hooks-install test test-qt demo-gif locks-check locks-write package-macos package-windows release-complete-macos _qt-env
 
 help:
 	@echo "nulz workbench targets:"
@@ -26,6 +26,7 @@ help:
 	@echo "  make hooks-install      Install local pre-commit hooks from .pre-commit-config.yaml"
 	@echo "  make test               Run toolkit-free unit tests"
 	@echo "  make test-qt            Run offscreen Qt UI tests, Qt ty check, and --smoke-test in an isolated venv"
+	@echo "  make demo-gif           Rebuild docs/assets/demo.gif deterministically offscreen (requires ffmpeg)"
 	@echo "  make locks-check        Verify all nulz/requirements-*.lock files"
 	@echo "  make locks-write        Regenerate all nulz/requirements-*.lock files via uv"
 	@echo "  make package-macos      Build and verify the macOS arm64 .app archive"
@@ -46,12 +47,14 @@ typecheck:
 		--exclude nulz/qt_ui \
 		--exclude qt_tests \
 		--exclude nulz/plugins/dbc_can/plugin.py \
-		--exclude nulz/plugins/starter_template/plugin.py
+		--exclude nulz/plugins/starter_template/plugin.py \
+		--exclude scripts/_demo_gif/capture.py
 	$(UV_RUN) ty check --python-platform win32 \
 		--exclude nulz/qt_ui \
 		--exclude qt_tests \
 		--exclude nulz/plugins/dbc_can/plugin.py \
-		--exclude nulz/plugins/starter_template/plugin.py
+		--exclude nulz/plugins/starter_template/plugin.py \
+		--exclude scripts/_demo_gif/capture.py
 
 _qt-env:
 	@set -euo pipefail; \
@@ -80,7 +83,7 @@ _qt-env:
 
 typecheck-qt: _qt-env
 	$(UV_RUN) ty check --python "$(QT_ENV)" \
-		nulz/qt_ui qt_tests nulz/plugins/dbc_can/plugin.py nulz/plugins/starter_template/plugin.py
+		nulz/qt_ui qt_tests nulz/plugins/dbc_can/plugin.py nulz/plugins/starter_template/plugin.py scripts/_demo_gif/capture.py
 
 check-deps:
 	$(UV_RUN) deptry .
@@ -129,6 +132,17 @@ test-qt: typecheck-qt
 	case "$$(uname -s)" in MINGW*|MSYS*|CYGWIN*) qt_py="$(QT_ENV)/Scripts/python.exe" ;; *) qt_py="$(QT_ENV)/bin/python" ;; esac; \
 	QT_QPA_PLATFORM=offscreen "$$qt_py" -m pytest -q qt_tests; \
 	QT_QPA_PLATFORM=offscreen "$$qt_py" -m nulz --smoke-test --expect-qpa offscreen
+
+demo-gif: _qt-env
+	@set -euo pipefail; \
+	case "$$(uname -s)" in MINGW*|MSYS*|CYGWIN*) qt_py="$(QT_ENV)/Scripts/python.exe" ;; *) qt_py="$(QT_ENV)/bin/python" ;; esac; \
+	QT_QPA_PLATFORM=offscreen QT_SCALE_FACTOR=1 QT_AUTO_SCREEN_SCALE_FACTOR=0 QT_ENABLE_HIGHDPI_SCALING=0 TZ=UTC LC_ALL=C.UTF-8 \
+		"$$qt_py" scripts/build_demo_gif.py \
+		$(if $(strip $(OUTPUT)),--output "$(OUTPUT)",) \
+		$(if $(strip $(SCENES)),--scenes "$(SCENES)",) \
+		$(if $(strip $(FPS)),--fps "$(FPS)",) \
+		$(if $(strip $(FRAMES_PER_SCENE)),--frames-per-scene "$(FRAMES_PER_SCENE)",) \
+		$(if $(filter 1 true TRUE yes YES on ON,$(strip $(VERIFY_DETERMINISM))),--verify-determinism,)
 
 locks-check:
 	$(UV_RUN) python nulz/package_locks.py --check
