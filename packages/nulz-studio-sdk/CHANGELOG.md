@@ -5,6 +5,17 @@ All notable changes to `nulz-studio-sdk` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - 2026-12-29
+
+### Added
+- Scoped `UiPluginContext` GUI-thread bus and audio hooks (`controller`, `register_can_rx_listener(..., live_only=True)`, `register_bus_lifecycle_listener()`, `play_audio_cue()`) with automatic `_ScopedOwnership` rollback on unload.
+
+## [1.2.0] - 2026-12-28
+
+### Added
+- Plugin API v1.2 live protocol polling contracts on `ProtocolSession` and `ProtocolProvider`: `default_poll_keys()`, `request_stop()` / `clear_stop()`, `probe_capabilities()`, `supported_reset_modes()` / `perform_ecu_reset()`, `read_learning_table_values()`, `set_dynamic_watch_provider()`, `ProtocolSample.values: dict[str, Any]`, and `DiagnosticTargetSpec.supports_live_polling`.
+- Dynamic Watch integration contracts (`StudioDynamicWatchProvider`, `CanWatchConnection`, `DynamicWatchProfileOption`, `DynamicWatchTransportMode`, `canonical_watch_key`, and `PluginContext.register_dynamic_watch()`).
+
 ## [1.1.0] - 2026-12-27
 
 ### Added
@@ -19,5 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - Hardened contract import auditing for thread safety, clean scope teardown, strict PEP 440 version parity, and fail-closed oversized zip archive handling.
 
-[1.1.0]: https://github.com/nulz-org/studio/compare/sdk-v1.0.0...HEAD
+[1.3.0]: https://github.com/nulz-org/studio/compare/sdk-v1.2.0...sdk-v1.3.0
+[1.2.0]: https://github.com/nulz-org/studio/compare/sdk-v1.1.0...sdk-v1.2.0
+[1.1.0]: https://github.com/nulz-org/studio/compare/sdk-v1.0.0...sdk-v1.1.0
 [1.0.0]: https://github.com/nulz-org/studio/releases/tag/sdk-v1.0.0

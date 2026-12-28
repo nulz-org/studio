@@ -379,9 +379,15 @@ def format_catalog_details(entry: CatalogEntry, host_api_version: str) -> tuple[
         lines.append(f"Tags: {', '.join(entry.tags)}")
     if entry.description:
         lines.append(f"Description: {entry.description}")
-    compatible = is_api_compatible(entry.api_version, host_api_version)
+    compatible = entry.has_compatible_api_version(host_api_version)
     if not compatible:
         lines.append(
-            f"Incompatible: requires Plugin API {entry.api_version}, host is {host_api_version}"
+            f"Incompatible: requires Plugin API {entry.min_api_version()}, "
+            f"host is {host_api_version}"
+        )
+    elif not is_api_compatible(entry.api_version, host_api_version):
+        lines.append(
+            f"Note: latest releases target Plugin API {entry.api_version}; "
+            f"will select the newest release compatible with host API {host_api_version}"
         )
     return "\n".join(lines), compatible

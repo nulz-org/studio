@@ -402,6 +402,11 @@ class UiPluginContext:
         self._own = ownership
 
     @property
+    def controller(self) -> Any:  # noqa: ANN401
+        """Return the active workbench controller exposed by the window, if available."""
+        return getattr(self.window, "controller", None)
+
+    @property
     def dialogs(self) -> Any:  # noqa: ANN401
         """Return the active DialogService exposed by the workbench window, if available."""
         services = getattr(self.window, "services", None)
@@ -574,6 +579,65 @@ class UiPluginContext:
             unreg_attr="unregister_menu_state_listener",
             fn=fn,
         )
+
+    def register_can_rx_listener(
+        self,
+        arb_id: int | None,
+        fn: Callable[[int, bytes], None],
+        *,
+        live_only: bool = True,
+    ) -> None:
+        """Subscribe to incoming CAN frames on the GUI thread with automatic cleanup on unload.
+
+        When ``live_only`` is True (default), synthetic Demo and Replay frames are ignored.
+        """
+        if arb_id is not None and (isinstance(arb_id, bool) or not isinstance(arb_id, int)):
+            raise TypeError(f"arb_id must be int or None, got {type(arb_id).__name__}")
+        if not callable(fn):
+            raise TypeError("CAN RX listener must be callable")
+        win_reg = getattr(self.window, "register_can_rx_listener", None)
+        win_unreg = getattr(self.window, "unregister_can_rx_listener", None)
+        if callable(win_reg):
+
+            def _win_cleanup(
+                cb: Callable[[int, bytes], None] = fn, rem: object = win_unreg
+            ) -> None:
+                if callable(rem):
+                    rem(cb)
+
+            self._own.track("_can_rx_listener", (arb_id, id(fn)), _win_cleanup)
+            win_reg(arb_id, fn, live_only=bool(live_only))
+            return
+
+        ctrl = self.controller
+        add_fn = getattr(ctrl, "add_pump_can_rx_listener", None)
+        rem_fn = getattr(ctrl, "remove_pump_can_rx_listener", None)
+
+        def _cleanup(cb: Callable[[int, bytes], None] = fn, rem: object = rem_fn) -> None:
+            if callable(rem):
+                rem(cb)
+
+        self._own.track("_can_rx_listener", (arb_id, id(fn)), _cleanup)
+        if callable(add_fn):
+            add_fn(arb_id, fn, live_only=bool(live_only))
+
+    def register_bus_lifecycle_listener(self, fn: Callable[[str], None]) -> None:
+        """Subscribe to bus lifecycle events on the GUI thread with automatic cleanup on unload."""
+        if not callable(fn):
+            raise TypeError("bus lifecycle listener must be callable")
+        self._register_window_callback(
+            kind="_bus_lifecycle_listener",
+            key=id(fn),
+            reg_attr="register_bus_lifecycle_listener",
+            unreg_attr="unregister_bus_lifecycle_listener",
+            fn=fn,
+        )
+
+    def play_audio_cue(self, cue_id: str) -> None:
+        """Play a standard workbench audio cue (for example ``stream_start`` / ``stream_stop``)."""
+        play_fn = getattr(self.window, "play_audio_cue", None)
+        if callable(play_fn):
+            play_fn(str(cue_id or "").strip())
 
     def register_shutdown_listener(self, fn: Callable[[], None]) -> None:
         if not callable(fn):

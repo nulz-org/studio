@@ -52,6 +52,54 @@ _TRAILING_SEMVER_RE = re.compile(
 
 
 @dataclass(frozen=True)
+class ReleaseApiVersionRule:
+    """Minimum plugin SemVer -> required Plugin API version mapping rule."""
+
+    min_version: str
+    api_version: str
+
+    def __post_init__(self) -> None:
+        sv = parse_semver(str(self.min_version or "").strip())
+        api = str(self.api_version or "").strip()
+        parse_api_version(api)
+        object.__setattr__(self, "min_version", sv.canonical)
+        object.__setattr__(self, "api_version", api)
+
+    @property
+    def semver(self) -> SemVer:
+        return parse_semver(self.min_version)
+
+    def to_dict(self) -> dict[str, str]:
+        return {"min_version": self.min_version, "api_version": self.api_version}
+
+
+def _normalize_release_api_rules(
+    raw_rules: object,
+    *,
+    entry_label: str,
+) -> tuple[ReleaseApiVersionRule, ...]:
+    if raw_rules is None:
+        return ()
+    if isinstance(raw_rules, (str, bytes)) or not isinstance(raw_rules, Sequence):
+        raise ValueError(f"catalog entry {entry_label!r}: 'release_api_versions' must be a list")
+    deduped: dict[SemVer, ReleaseApiVersionRule] = {}
+    for raw_rule in raw_rules:
+        if isinstance(raw_rule, ReleaseApiVersionRule):
+            rule = raw_rule
+        elif isinstance(raw_rule, Mapping):
+            rule = ReleaseApiVersionRule(
+                min_version=str(raw_rule.get("min_version") or ""),
+                api_version=str(raw_rule.get("api_version") or ""),
+            )
+        else:
+            raise TypeError(
+                f"catalog entry {entry_label!r}: release_api_versions items must be objects"
+            )
+        deduped[rule.semver] = rule
+    return tuple(deduped[sv] for sv in sorted(deduped))
+
+
+@dataclass(frozen=True)
 class CatalogEntry:
     """Declarative entry describing a downloadable external plugin."""
 
@@ -66,6 +114,7 @@ class CatalogEntry:
     capabilities: tuple[str, ...] = ()
     homepage: str = ""
     tags: tuple[str, ...] = ()
+    release_api_versions: tuple[ReleaseApiVersionRule, ...] = ()
 
     def __post_init__(self) -> None:
         norm_id = validate_plugin_id(self.plugin_id)
@@ -82,18 +131,48 @@ class CatalogEntry:
         object.__setattr__(self, "author", str(self.author or "").strip())
         object.__setattr__(self, "homepage", str(self.homepage or "").strip())
         object.__setattr__(
-            self,
-            "capabilities",
-            tuple(str(c).strip() for c in self.capabilities if str(c).strip()),
+            self, "capabilities", tuple(str(c).strip() for c in self.capabilities if str(c).strip())
         )
+        object.__setattr__(self, "tags", tuple(str(t).strip() for t in self.tags if str(t).strip()))
         object.__setattr__(
             self,
-            "tags",
-            tuple(str(t).strip() for t in self.tags if str(t).strip()),
+            "release_api_versions",
+            _normalize_release_api_rules(self.release_api_versions, entry_label=norm_id),
         )
 
+    def api_version_for_release(self, version: str | SemVer) -> str:
+        """Resolve effective required Plugin API version for ``version``."""
+        sv = version if isinstance(version, SemVer) else parse_semver(version)
+        sv_core = (sv.major, sv.minor, sv.patch)
+        has_pre_for_core = bool(sv.prerelease) and any(
+            r.semver.prerelease and (r.semver.major, r.semver.minor, r.semver.patch) == sv_core
+            for r in self.release_api_versions
+        )
+        matched: str | None = None
+        for rule in self.release_api_versions:
+            rsv = rule.semver
+            r_core = (rsv.major, rsv.minor, rsv.patch)
+            if r_core > sv_core:
+                break
+            if rsv <= sv or (
+                sv.prerelease and not has_pre_for_core and not rsv.prerelease and r_core == sv_core
+            ):
+                matched = rule.api_version
+        return matched if matched is not None else self.api_version
+
+    def has_compatible_api_version(self, host_api_version: str = PLUGIN_API_VERSION) -> bool:
+        """Return True if the base entry or any release rule is compatible with the host API."""
+        return is_api_compatible(self.api_version, host_api_version) or any(
+            is_api_compatible(r.api_version, host_api_version) for r in self.release_api_versions
+        )
+
+    def min_api_version(self) -> str:
+        """Return the lowest Plugin API version referenced by this catalog entry."""
+        candidates = [self.api_version, *(r.api_version for r in self.release_api_versions)]
+        return min(candidates, key=parse_api_version)
+
     def to_dict(self) -> dict[str, Any]:
-        return {
+        doc: dict[str, Any] = {
             "plugin_id": self.plugin_id,
             "name": self.name,
             "description": self.description,
@@ -106,6 +185,9 @@ class CatalogEntry:
             "homepage": self.homepage,
             "tags": list(self.tags),
         }
+        if self.release_api_versions:
+            doc["release_api_versions"] = [r.to_dict() for r in self.release_api_versions]
+        return doc
 
 
 @dataclass(frozen=True)
@@ -342,6 +424,13 @@ def _parse_catalog_payload(raw: object) -> tuple[CatalogEntry, ...]:
     for item in raw_plugins:
         if not isinstance(item, Mapping):
             continue
+        raw_rules = item.get("release_api_versions")
+        try:
+            rules = _normalize_release_api_rules(
+                raw_rules, entry_label=str(item.get("plugin_id") or "")
+            )
+        except (TypeError, ValueError) as exc:
+            raise PluginCatalogError(f"invalid release_api_versions: {exc}") from exc
         entry = CatalogEntry(
             plugin_id=str(item.get("plugin_id") or ""),
             name=str(item.get("name") or ""),
@@ -354,6 +443,7 @@ def _parse_catalog_payload(raw: object) -> tuple[CatalogEntry, ...]:
             capabilities=tuple(item.get("capabilities") or ()),
             homepage=str(item.get("homepage") or ""),
             tags=tuple(item.get("tags") or ()),
+            release_api_versions=rules,
         )
         if entry.plugin_id not in seen_ids:
             seen_ids.add(entry.plugin_id)
@@ -463,15 +553,14 @@ def _candidate_from_release(
     repo: str,
     *,
     include_prereleases: bool,
+    host_api_version: str | None = None,
 ) -> tuple[SemVer, PluginReleaseInfo] | None:
     if not isinstance(rel, Mapping) or rel.get("draft"):
         return None
     is_pre = bool(rel.get("prerelease", False))
-    if is_pre and not include_prereleases:
-        return None
     tag_name = str(rel.get("tag_name") or "").strip()
     raw_assets = rel.get("assets")
-    if not isinstance(raw_assets, list):
+    if (is_pre and not include_prereleases) or not isinstance(raw_assets, list):
         return None
 
     matched_plugin_asset, checksum_asset = _select_release_assets(
@@ -484,6 +573,9 @@ def _candidate_from_release(
         tag_name, matched_plugin_asset[0], entry.asset_prefix, entry.asset_suffix
     )
     if sv is None or (sv.prerelease and not include_prereleases):
+        return None
+    rel_api = entry.api_version_for_release(sv)
+    if host_api_version is not None and not is_api_compatible(rel_api, host_api_version):
         return None
 
     html_url = str(rel.get("html_url") or "").strip()
@@ -507,7 +599,7 @@ def _candidate_from_release(
         asset_size=matched_plugin_asset[2],
         checksums_name=checksum_asset[0],
         checksums_url=checksum_asset[1],
-        api_version=entry.api_version,
+        api_version=rel_api,
         published_at=str(rel.get("published_at") or "").strip(),
         html_url=html_url,
         notes=str(rel.get("body") or "").strip(),
@@ -523,6 +615,7 @@ def _parse_plugin_releases(
     repo: str,
     *,
     include_prereleases: bool,
+    host_api_version: str | None = None,
 ) -> list[PluginReleaseInfo]:
     candidates: list[tuple[SemVer, float, PluginReleaseInfo]] = []
     for rel in raw_items:
@@ -531,6 +624,7 @@ def _parse_plugin_releases(
             entry,
             repo,
             include_prereleases=include_prereleases,
+            host_api_version=host_api_version,
         )
         if cand is not None:
             sv, info = cand
@@ -560,9 +654,9 @@ def resolve_plugin_releases(  # noqa: PLR0913
     """
     if not entry.github_repo:
         raise PluginCatalogError(f"catalog entry {entry.plugin_id!r} does not define a github_repo")
-    if not is_api_compatible(entry.api_version, host_api_version):
+    if not entry.has_compatible_api_version(host_api_version):
         raise PluginCatalogError(
-            f"plugin {entry.plugin_id!r} requires API {entry.api_version}, "
+            f"plugin {entry.plugin_id!r} requires API {entry.min_api_version()}, "
             f"incompatible with host API {host_api_version}"
         )
     repo = _validate_github_repo(entry.github_repo)
@@ -574,13 +668,15 @@ def resolve_plugin_releases(  # noqa: PLR0913
 
     def _should_stop(raw_items: list[object], page_next: str | None) -> bool:
         parsed = _parse_plugin_releases(
-            raw_items, entry, repo, include_prereleases=include_prereleases
+            raw_items,
+            entry,
+            repo,
+            include_prereleases=include_prereleases,
+            host_api_version=host_api_version,
         )
         if not parsed:
             return page_next is None
-        if cur_sv is None:
-            return True
-        if page_next is None:
+        if cur_sv is None or page_next is None:
             return True
         covered_tag = bool(norm_cur_tag) and any(r.tag_name == norm_cur_tag for r in parsed)
         covered_ver = min(r.semver for r in parsed) < cur_sv or (
@@ -606,11 +702,13 @@ def resolve_plugin_releases(  # noqa: PLR0913
         entry,
         repo,
         include_prereleases=include_prereleases,
+        host_api_version=host_api_version,
     )
     if not releases:
         pat = f"{entry.asset_prefix}*{entry.asset_suffix}"
         raise PluginCatalogError(
-            f"no compatible release with matching asset ({pat}) and SHA256SUMS.txt found in {repo}"
+            f"no compatible release for host API {host_api_version} with matching asset "
+            f"({pat}) and SHA256SUMS.txt found in {repo}"
         )
     return releases, not_modified
 
@@ -685,6 +783,7 @@ __all__ = [
     "PluginReleaseIdentity",
     "PluginReleaseInfo",
     "PluginUpdateInfo",
+    "ReleaseApiVersionRule",
     "default_catalog_cache_path",
     "fetch_remote_catalog",
     "is_plugin_release_skipped",

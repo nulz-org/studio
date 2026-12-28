@@ -119,7 +119,8 @@ class _ControllerHost:
         _request_id_lock: threading.Lock
         _next_request_id: int
         _can_rx_lock: threading.Lock
-        _can_rx_listeners: list[tuple[int | None, Callable[[int, bytes], None]]]
+        _can_rx_listeners: list[tuple[int | None, Callable[[int, bytes], None], bool]]
+        _pump_can_rx_listeners: list[tuple[int | None, Callable[[int, bytes], None], bool]]
         _can_rx_capture_seen: dict[int, FrameRecord]
         _bus_lifecycle_lock: threading.Lock
         _bus_lifecycle_listeners: list[Callable[[str], None]]
@@ -390,6 +391,7 @@ class _ControllerHost:
         def _rebuild_protocol_channel_defs(self) -> None: ...
         def _rebuild_external_runtime(self) -> None: ...
         def _dispatch_can_rx(self, frame: FrameRecord, *, from_capture: bool) -> None: ...
+        def _dispatch_pump_can_rx(self, frame: FrameRecord) -> None: ...
         def emit_bus_lifecycle(self, event: str) -> None: ...
         def ingest_external_sample(
             self,

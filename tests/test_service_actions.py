@@ -26,6 +26,7 @@ from nulz_studio_sdk import (
     ServiceActionRunner,
     ServiceActionSafetyError,
     ServiceActionSpec,
+    parse_api_version,
     verify_plugin_contract,
 )
 
@@ -389,7 +390,10 @@ def test_can_tx_gate_adapter_forbids_session_grant_on_confirmed_or_nvm_actions()
         runner_deny.start(sess, "acme.nvm_learn", {}, confirmed=True)
 
 
-def test_plugin_host_and_verify_contract_api_10_and_11_and_12() -> None:
+def test_plugin_host_and_verify_contract_api_compat() -> None:
+    major, minor = parse_api_version(PLUGIN_API_VERSION)
+    future_api = f"{major}.{minor + 1}"
+
     class _V10Plugin:
         manifest = PluginManifest(
             plugin_id="acme.v10.compat",
@@ -414,12 +418,12 @@ def test_plugin_host_and_verify_contract_api_10_and_11_and_12() -> None:
         def register_core(self, ctx: PluginContext) -> None:
             ctx.register_service_action(_MockServiceActionProvider())
 
-    class _V13Plugin:
+    class _FuturePlugin:
         manifest = PluginManifest(
-            plugin_id="acme.v13.future",
-            name="Acme V13 Future",
-            version="1.3.0",
-            api_version="1.3",
+            plugin_id="acme.future.compat",
+            name="Acme Future Compat",
+            version=f"{future_api}.0",
+            api_version=future_api,
             capabilities=(),
         )
 
@@ -431,9 +435,9 @@ def test_plugin_host_and_verify_contract_api_10_and_11_and_12() -> None:
     rep11 = verify_plugin_contract(_V11Plugin())
     assert rep11.passed, rep11.issues
     assert "service_action" in rep11.owned_capabilities
-    rep13 = verify_plugin_contract(_V13Plugin())
-    assert not rep13.passed
-    assert any(issue.code == "api_incompatible" for issue in rep13.issues)
+    rep_future = verify_plugin_contract(_FuturePlugin())
+    assert not rep_future.passed
+    assert any(issue.code == "api_incompatible" for issue in rep_future.issues)
 
     # Install safety state blocks updates while service action is active.
     reasons = check_install_safety(InstallSafetyState(service_action_active=True))

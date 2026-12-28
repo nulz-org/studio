@@ -4,12 +4,17 @@
     {
       "plugin_id": "nulz.vq",
       "name": "Nissan VQ HR / Hitachi Platform",
-      "description": "Hitachi SH7058/SH7059 ECU support for Nissan/Infiniti VQ25HR, VQ35HR, and VQ37VHR engines: CAN Telemetry v3 (0x6F0..0x6F9 + stock CAN), Nissan NCS/KWP2000 diagnostics, SH705x & XML checksums, Hitachi CAN & RE5R05A MPC555 TCM flashers, Dynamic RamTune (vq_ramtune_v1) Live Tuning, VQ workspace and Road Dyno presets, event rules, QH0 axis bindings, and optional local KB/CONSULT MCP proxies.",
+      "description": "Hitachi SH7058/SH7059 ECU support for Nissan/Infiniti VQ25HR, VQ35HR, and VQ37VHR engines: CAN Telemetry v3 (0x6F0..0x6F9 + stock CAN), in-band stream and autostart controls, Dynamic Watch, Nissan NCS/KWP2000 diagnostics and service functions, SH705x & XML checksums, Hitachi CAN & RE5R05A MPC555 TCM flashers, Dynamic RamTune (vq_ramtune_v1) Live Tuning, VQ workspace and Road Dyno presets, event rules, QH0 axis bindings, and optional local KB/CONSULT MCP proxies.",
       "author": "nulz-org",
       "github_repo": "nulz-org/vq",
       "asset_prefix": "nulz-plugin-vq-",
       "asset_suffix": ".zip",
-      "api_version": "1.1",
+      "api_version": "1.3",
+      "release_api_versions": [
+        {"min_version": "1.0.0", "api_version": "1.0"},
+        {"min_version": "1.8.0", "api_version": "1.1"},
+        {"min_version": "1.10.0", "api_version": "1.3"}
+      ],
       "capabilities": [
         "protocol",
         "checksum",
@@ -19,6 +24,7 @@
         "event_rule",
         "axis_binding",
         "diagnostics",
+        "service_action",
         "mcp_extension",
         "can_decoder",
         "demo_source",

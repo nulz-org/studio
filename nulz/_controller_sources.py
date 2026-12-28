@@ -155,18 +155,74 @@ class _ControllerSourcesMixin(_ControllerHost):
         self,
         arb_id: int | None,
         cb: Callable[[int, bytes], None],
+        *,
+        live_only: bool = False,
     ) -> None:
-        """Subscribe to incoming CAN frames matching ``arb_id`` (or all frames when ``None``)."""
+        """Subscribe to incoming CAN frames matching ``arb_id`` (or all frames when ``None``).
+
+        When ``live_only`` is True, frames produced by Demo or Replay sources are ignored.
+        """
         target_id = None if arb_id is None else int(arb_id)
+        eff_live_only = bool(live_only)
         with self._can_rx_lock:
-            entry = (target_id, cb)
-            if entry not in self._can_rx_listeners:
-                self._can_rx_listeners.append(entry)
+            for idx, (existing_id, existing_cb, _existing_live) in enumerate(
+                self._can_rx_listeners
+            ):
+                if existing_id == target_id and existing_cb == cb:
+                    self._can_rx_listeners[idx] = (target_id, cb, eff_live_only)
+                    return
+            self._can_rx_listeners.append((target_id, cb, eff_live_only))
 
     def remove_can_rx_listener(self, cb: Callable[[int, bytes], None]) -> None:
         """Unsubscribe a previously registered CAN RX callback."""
         with self._can_rx_lock:
             self._can_rx_listeners = [entry for entry in self._can_rx_listeners if entry[1] != cb]
+
+    def add_pump_can_rx_listener(
+        self,
+        arb_id: int | None,
+        cb: Callable[[int, bytes], None],
+        *,
+        live_only: bool = True,
+    ) -> None:
+        """Subscribe to CAN frames delivered strictly on the pump (GUI) thread."""
+        target_id = None if arb_id is None else int(arb_id)
+        eff_live_only = bool(live_only)
+        with self._can_rx_lock:
+            for idx, (existing_id, existing_cb, _existing_live) in enumerate(
+                self._pump_can_rx_listeners
+            ):
+                if existing_id == target_id and existing_cb == cb:
+                    self._pump_can_rx_listeners[idx] = (target_id, cb, eff_live_only)
+                    return
+            self._pump_can_rx_listeners.append((target_id, cb, eff_live_only))
+
+    def remove_pump_can_rx_listener(self, cb: Callable[[int, bytes], None]) -> None:
+        """Unsubscribe a previously registered pump-thread CAN RX callback."""
+        with self._can_rx_lock:
+            self._pump_can_rx_listeners = [
+                entry for entry in self._pump_can_rx_listeners if entry[1] != cb
+            ]
+
+    def _dispatch_pump_can_rx(self, frame: FrameRecord) -> None:
+        if frame.is_remote_frame or frame.is_error_frame or not self._pump_can_rx_listeners:
+            return
+        arb_id = frame.arbitration_id
+        is_live_bus = not self.demo_source and self.player is None
+        with self._can_rx_lock:
+            matching = tuple(
+                cb
+                for target_id, cb, live_only in self._pump_can_rx_listeners
+                if (target_id is None or target_id == arb_id) and (is_live_bus or not live_only)
+            )
+        if not matching:
+            return
+        payload = frame.data if type(frame.data) is bytes else bytes(frame.data)
+        for cb in matching:
+            try:
+                cb(arb_id, payload)
+            except Exception:
+                self.log.exception("Pump CAN RX listener failed for 0x%X", arb_id)
 
     def _dispatch_can_rx(self, frame: FrameRecord, *, from_capture: bool) -> None:
         if frame.is_remote_frame or frame.is_error_frame:
@@ -178,14 +234,15 @@ class _ControllerSourcesMixin(_ControllerHost):
                         del self._can_rx_capture_seen[id(frame)]
             return
         arb_id = frame.arbitration_id
+        is_live_bus = not self.demo_source and self.player is None
         with self._can_rx_lock:
             if not from_capture and self._can_rx_capture_seen.get(id(frame)) is frame:
                 del self._can_rx_capture_seen[id(frame)]
                 return
             matching = tuple(
                 cb
-                for target_id, cb in self._can_rx_listeners
-                if target_id is None or target_id == arb_id
+                for target_id, cb, live_only in self._can_rx_listeners
+                if (target_id is None or target_id == arb_id) and (is_live_bus or not live_only)
             )
             if not matching:
                 return

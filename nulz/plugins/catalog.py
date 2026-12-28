@@ -27,7 +27,6 @@ from nulz._updater_types import _published_sort_key
 from nulz.plugins.api import (
     PLUGIN_API_VERSION,
     PluginManifest,
-    is_api_compatible,
     validate_plugin_id,
 )
 from nulz.plugins.catalog_apply import (
@@ -49,6 +48,7 @@ from nulz.plugins.catalog_models import (
     PluginReleaseIdentity,
     PluginReleaseInfo,
     PluginUpdateInfo,
+    ReleaseApiVersionRule,
     _extract_release_semver,
     _parse_catalog_payload,
     _safe_asset_name,
@@ -348,14 +348,14 @@ def _check_single_plugin_update(  # noqa: PLR0913
 ) -> PluginUpdateInfo:
     installed_tag = meta.release_tag if meta is not None else ""
     installed_sha = meta.sha256 if meta is not None else ""
-    if not is_api_compatible(entry.api_version, host_api_version):
+    if not entry.has_compatible_api_version(host_api_version):
         return PluginUpdateInfo(
             plugin_id=pid,
             installed_version=installed_version,
             status="incompatible",
             github_repo=entry.github_repo,
             error=(
-                f"Requires newer application (Plugin API {entry.api_version}, "
+                f"Requires newer application (Plugin API {entry.min_api_version()}, "
                 f"host supports {host_api_version})"
             ),
             installed_tag=installed_tag,
@@ -636,6 +636,7 @@ __all__ = [
     "PluginReleaseIdentity",
     "PluginReleaseInfo",
     "PluginUpdateInfo",
+    "ReleaseApiVersionRule",
     "ReleaseETagCache",
     "SemVer",
     "UpdateStatus",

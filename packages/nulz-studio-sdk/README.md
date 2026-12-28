@@ -1,6 +1,6 @@
 # nulz-studio-sdk
 
-Standalone, toolkit-free Plugin API v1.1 SDK for building, type-checking, and verifying external **nulz studio** plugins without installing `nulz studio` or PySide6 (backwards-compatible with Plugin API v1.0 plugins).
+Standalone, toolkit-free Plugin API v1.3 SDK for building, type-checking, and verifying external **nulz studio** plugins without installing `nulz studio` or PySide6 (backwards-compatible with Plugin API v1.0, v1.1, and v1.2 plugins).
 
 ## Installation
 
@@ -44,7 +44,7 @@ assert report.passed, report.issues
 
 ## What Is Included
 
-- **Plugin API v1.1 contracts & registries**: `PluginManifest`, `PluginContext`, `UiPluginContext`, `PluginHost`, `WorkbenchPlugin`, and all core/UI extension registries (including `ServiceActionProvider`, `ServiceActionRunner`, target-scoped `DiagnosticsExtensionProvider.dtc_descriptions_for_target()`, and `[pack.assets]` via `DataPackManifest` / `ctx.data_pack()`).
+- **Plugin API v1.3 contracts & registries**: `PluginManifest`, `PluginContext`, `UiPluginContext`, `PluginHost`, `WorkbenchPlugin`, and all core/UI extension registries (including `ServiceActionProvider`, `ServiceActionRunner`, target-scoped `DiagnosticsExtensionProvider.dtc_descriptions_for_target()`, `[pack.assets]` via `DataPackManifest` / `ctx.data_pack()`, live `ProtocolSession` polling hooks, `StudioDynamicWatchProvider`, and scoped `UiPluginContext` GUI-thread CAN RX / bus lifecycle / audio cue hooks).
 - **Transport, ISO-TP, and UDS base**: `TransportProvider`, `TransportConnection`, `IsoTpChannel`, `IsoTpRequestClient`, `IsoTpError`, `IsoTpTimeoutError`, `UdsSession`, `UdsProtocol`, `UdsDidSpec`.
 - **Flashing, ROM & Live Tuning contracts**: `FlashProvider`, `FlashCapabilities`, `FlashResult`, `ChecksumProvider`, `ChecksumReport`, `RomSupersession`, `LiveTuningManagerProtocol`, `LiveTuningStatus`, `Transaction`, `RomSession`, `TableDef`.
 - **Workspace & MCP extension contracts**: `Workspace`, `TabSpec`, `WidgetSpec`, `SessionPreset`, `McpExtensionProvider`, `McpProtocolHandler`, `ToolRegistry`, `ToolSpec`, `McpToolError`, `ValidationError`.
