@@ -11,3 +11,4 @@ build/
 .coverage
 htmlcov/
 nulz/_version.txt
+/AGENTS.local.md
