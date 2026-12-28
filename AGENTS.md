@@ -34,6 +34,10 @@ Product: **`nulz studio`** (universal multi-ECU telemetry, ROM calibration, flas
   - **MINOR**: Backward-compatible workbench features, new widgets, core protocol additions, or additive Plugin API extensions.
   - **PATCH**: Bug fixes, performance improvements, and lock/build maintenance.
 - Independent plugins manage their own SemVer versions and declare `api_version = "1.0"` compatibility. Any behavior, contract, or bundled-data change in a plugin should bump its SemVer (`plugin.toml` `version` and manifest `version`); `check_plugin_updates()` also detects rolling build updates with identical SemVer via `release_tag` and `SHA256SUMS.txt` digest comparison.
+- **`nulz-studio-sdk` (`packages/nulz-studio-sdk/`)**:
+  - Follows strict SemVer 2.0.0 with parity enforced across `packages/nulz-studio-sdk/pyproject.toml` (`version`), `packages/nulz-studio-sdk/src/nulz_studio_sdk/__init__.py` (`__version__`), `PLUGIN_API_VERSION` (`MAJOR.MINOR`), and `uv.lock`, and is published to PyPI by `sdk-vX.Y.Z` tags via `.github/workflows/release-sdk.yml`.
+  - Maintain `packages/nulz-studio-sdk/CHANGELOG.md` in Keep a Changelog format: every PR changing the SDK public API, contracts, or version must update `packages/nulz-studio-sdk/CHANGELOG.md` in the same PR, and release PRs must move entries under `## [X.Y.Z] - YYYY-MM-DD` with updated comparison links before tagging `sdk-vX.Y.Z`.
+  - Companion `nulz` Python libraries (`nulz-sm2`, `nulz-gsusb`, `nulz-telemetry`) enforce the same SemVer and `CHANGELOG.md` policy in their respective repositories.
 
 ---
 
