@@ -35,6 +35,10 @@ from nulz.qt_ui.dialogs._settings_dialog_apply import (
     snapshot_connection_ui,
     validate_connection_inputs_quiet,
 )
+from nulz.qt_ui.dialogs._settings_dialog_conn import (
+    handle_interface_changed,
+    handle_provider_changed,
+)
 from nulz.qt_ui.dialogs._settings_dialog_pages import (
     BITRATE_OPTIONS,
     LOG_LEVEL_OPTIONS,
@@ -51,7 +55,6 @@ from nulz.qt_ui.dialogs._settings_dialog_pages import (
     build_connection_page,
     build_recording_page,
     build_updates_page,
-    make_sm2_channel_device,
     open_directory_in_file_manager,
     parse_can_bitrate,
     populate_interfaces_for_provider,
@@ -59,7 +62,6 @@ from nulz.qt_ui.dialogs._settings_dialog_pages import (
     provider_shows_backend_selector,
     repopulate_discovered_channels,
     resolve_app_logs_dir,
-    sync_bitrate_options_ui,
     sync_connection_mode_ui,
     sync_provider_options_ui,
 )
@@ -82,14 +84,21 @@ from nulz.transport import (
     TransportRegistry,
     default_transport_registry,
 )
-from nulz.transport.python_can import _INTERFACE_DEFAULT_CHANNELS
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
 
-    from PySide6.QtWidgets import QCheckBox, QComboBox, QFormLayout, QLineEdit, QRadioButton
+    from PySide6.QtWidgets import (
+        QButtonGroup,
+        QCheckBox,
+        QComboBox,
+        QFormLayout,
+        QLineEdit,
+        QRadioButton,
+    )
 
     from nulz.audio import AudioCuePlayer
+    from nulz.diagnostics import DiagnosticTargetSpec
     from nulz.qt_ui.services import DialogService
 
 logger = logging.getLogger(__name__)
@@ -129,15 +138,23 @@ class SettingsDialog(QDialog):
     browse_dll_btn: QPushButton
     scan_status_label: QLabel
     bitrate_combo: QComboBox
-    _live_can_header: QLabel
     _conn_tab: QWidget
     _conn_form: QFormLayout
     _provider_option_widgets: dict[str, QWidget]
     _provider_option_rows: list[QWidget]
     passive_can_check: QCheckBox
-    demo_check: QCheckBox
-    demo_source_combo: QComboBox
     auto_connect_check: QCheckBox
+    _telemetry_source_group: QButtonGroup
+    source_can_radio: QRadioButton
+    source_protocol_radio: QRadioButton
+    source_demo_radio: QRadioButton
+    _can_stream_hint_label: QLabel
+    _protocol_target_box: QWidget
+    protocol_target_combo: QComboBox
+    protocol_target_hint_label: QLabel
+    demo_check: QRadioButton
+    _demo_source_box: QWidget
+    demo_source_combo: QComboBox
     logs_dir_edit: QLineEdit
     browse_logs_btn: QPushButton
     open_recordings_dir_btn: QPushButton
@@ -154,6 +171,14 @@ class SettingsDialog(QDialog):
     clear_skipped_btn: QPushButton
     _initial_provider: str
     _initial_bitrate: int
+    _initial_connect_mode: str
+    _initial_connect_target_id: str
+    _preferred_telemetry_mode: str
+    _preferred_connect_target_id: str
+    _live_polling_targets: tuple[DiagnosticTargetSpec, ...]
+    _validate_protocol_target: (
+        Callable[[DiagnosticTargetSpec, str, str], tuple[bool, str, str]] | None
+    )
 
     def __init__(  # noqa: PLR0913
         self,
@@ -177,6 +202,12 @@ class SettingsDialog(QDialog):
         bitrate: int = DEFAULT_BITRATE,
         transport_options: Mapping[str, Any] | None = None,
         auto_connect: bool = False,
+        connect_mode: str = "can",
+        connect_target_id: str = "",
+        live_polling_targets: Sequence[DiagnosticTargetSpec] = (),
+        validate_protocol_target: (
+            Callable[[DiagnosticTargetSpec, str, str], tuple[bool, str, str]] | None
+        ) = None,
         transport_registry: TransportRegistry | None = None,
         ui_rate: int = DEFAULT_UI_RATE,
         ui_scale: float = 1.0,
@@ -222,6 +253,12 @@ class SettingsDialog(QDialog):
         self._app_logs_dir: Path = resolve_app_logs_dir(app_logs_dir)
         self._on_check_updates = on_check_updates
         self._transport_registry = transport_registry or default_transport_registry()
+        self._init_protocol_connection_options(
+            connect_mode=connect_mode,
+            connect_target_id=connect_target_id,
+            live_polling_targets=live_polling_targets,
+            validate_protocol_target=validate_protocol_target,
+        )
         self._discovered_devices: list[DiscoveredDevice] = []
         self._committed = False
         self.result_value: SettingsDialogResult | None = None
@@ -230,18 +267,7 @@ class SettingsDialog(QDialog):
         root = QVBoxLayout(self)
         root.setContentsMargins(14, 14, 14, 14)
         root.setSpacing(10)
-
-        body = QHBoxLayout()
-        body.setSpacing(14)
-        self.nav_list = QListWidget(self)
-        self.nav_list.setObjectName("SettingsNavList")
-        self.nav_list.setSpacing(1)
-        self.nav_list.setFixedWidth(148)
-        self.pages_stack = QStackedWidget(self)
-        self.nav_list.currentRowChanged.connect(self.pages_stack.setCurrentIndex)
-        body.addWidget(self.nav_list)
-        body.addWidget(self.pages_stack, 1)
-        root.addLayout(body, 1)
+        self._build_nav_and_stack(root)
 
         self._add_page(
             build_appearance_page(
@@ -265,13 +291,25 @@ class SettingsDialog(QDialog):
                 channel_label=channel_label,
                 bitrate=bitrate,
                 ack=ack,
-                demo=demo,
-                demo_source=demo_source,
-                demo_source_options=demo_source_options,
                 auto_connect=auto_connect,
             ),
             "Connection",
             "connection",
+        )
+        from nulz.qt_ui.dialogs._settings_dialog_telemetry import (  # noqa: PLC0415
+            build_telemetry_page,
+        )
+
+        self._telemetry_tab_index = self._add_page(
+            build_telemetry_page(
+                self,
+                connect_mode=self._initial_connect_mode,
+                demo=demo,
+                demo_source=demo_source,
+                demo_source_options=demo_source_options,
+            ),
+            "Telemetry",
+            "telemetry",
         )
         self._sync_connection_mode_ui()
         sync_provider_options_ui(self, initial_options=transport_options)
@@ -318,6 +356,36 @@ class SettingsDialog(QDialog):
 
         self._build_footer(root)
 
+    def _init_protocol_connection_options(
+        self,
+        *,
+        connect_mode: str,
+        connect_target_id: str,
+        live_polling_targets: Sequence[DiagnosticTargetSpec],
+        validate_protocol_target: (
+            Callable[[DiagnosticTargetSpec, str, str], tuple[bool, str, str]] | None
+        ),
+    ) -> None:
+        self._initial_connect_mode = (
+            "protocol" if str(connect_mode or "").strip().lower() == "protocol" else "can"
+        )
+        self._initial_connect_target_id = str(connect_target_id or "").strip()
+        self._live_polling_targets = tuple(live_polling_targets)
+        self._validate_protocol_target = validate_protocol_target
+
+    def _build_nav_and_stack(self, root: QVBoxLayout) -> None:
+        body = QHBoxLayout()
+        body.setSpacing(14)
+        self.nav_list = QListWidget(self)
+        self.nav_list.setObjectName("SettingsNavList")
+        self.nav_list.setSpacing(1)
+        self.nav_list.setFixedWidth(148)
+        self.pages_stack = QStackedWidget(self)
+        self.nav_list.currentRowChanged.connect(self.pages_stack.setCurrentIndex)
+        body.addWidget(self.nav_list)
+        body.addWidget(self.pages_stack, 1)
+        root.addLayout(body, 1)
+
     def _build_footer(self, root: QVBoxLayout) -> None:
         self.error_label = QLabel("")
         self.error_label.setProperty("role", "error")
@@ -351,6 +419,8 @@ class SettingsDialog(QDialog):
             demo_source=str(demo_source or "auto").strip().lower() or "auto",
             auto_connect=bool(auto_connect),
             transport_options=dict(transport_options or {}),
+            connect_mode=self._initial_connect_mode,
+            connect_target_id=self._initial_connect_target_id,
         )
         self._initial_conn_ui_snapshot = snapshot_connection_ui(self)
         self._initial_general_values = collect_general_settings(self)
@@ -572,55 +642,10 @@ class SettingsDialog(QDialog):
         populate_interfaces_for_provider(self, preferred_interface=preferred_interface)
 
     def _on_interface_changed(self, _text: str = "") -> None:
-        self._sync_connection_mode_ui()
-        pid = self._selected_provider_id()
-        iface = self._selected_interface_id()
-        if pid != "python-can":
-            return
-        default_ch = _INTERFACE_DEFAULT_CHANNELS.get(iface)
-        if default_ch is None or not default_ch:
-            return
-        cur = self.channel_combo.currentText().strip()
-        cur_data = self._current_channel_item_data()
-        stale_discovered = (
-            isinstance(cur_data, DiscoveredDevice)
-            and bool(cur_data.interface)
-            and cur_data.interface.strip().lower() != iface
-        )
-        known_defaults = {
-            "PCAN_USBBUS1",
-            "PCAN_USBBUS2",
-            "PCAN_USBBUS3",
-            "PCAN_USBBUS4",
-            *set(_INTERFACE_DEFAULT_CHANNELS.values()),
-        }
-        if not cur or cur in known_defaults or stale_discovered:
-            with QSignalBlocker(self.channel_combo):
-                self.channel_combo.setCurrentIndex(-1)
-                self.channel_combo.setCurrentText(default_ch)
+        handle_interface_changed(self)
 
     def _on_provider_changed(self) -> None:
-        pid = self._selected_provider_id()
-        self._discovered_devices = []
-        self._populate_interfaces_for_provider()
-        with QSignalBlocker(self.channel_combo):
-            self.channel_combo.clear()
-            if pid == "sm2":
-                friendly, sm2_dev = make_sm2_channel_device(
-                    "0", interface=self._selected_interface_id()
-                )
-                self.channel_combo.addItem(friendly, sm2_dev)
-                self.channel_combo.setItemData(0, "0", role=3)
-                self.channel_combo.setCurrentIndex(0)
-            elif pid == "gs_usb":
-                self.channel_combo.setCurrentText("0")
-            else:
-                self.channel_combo.setCurrentText("")
-        sync_bitrate_options_ui(self)
-        self.scan_status_label.hide()
-        self._sync_connection_mode_ui()
-        sync_provider_options_ui(self)
-        self._auto_scan_selected_provider()
+        handle_provider_changed(self)
 
     def _auto_scan_selected_provider(self) -> None:
         pid = self._selected_provider_id()

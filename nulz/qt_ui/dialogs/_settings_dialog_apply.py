@@ -11,6 +11,7 @@ from nulz.qt_ui.dialogs._settings_dialog_pages import (
     collect_provider_options,
     resolve_connection_bitrate,
 )
+from nulz.qt_ui.dialogs._settings_dialog_telemetry import selected_connect_mode
 from nulz.settings import (
     DEFAULT_UI_RATE,
     normalize_log_level,
@@ -67,6 +68,8 @@ class ConnectionSettingsValues:
     demo_source: str
     auto_connect: bool
     transport_options: dict[str, Any] = field(default_factory=dict)
+    connect_mode: str = "can"
+    connect_target_id: str = ""
 
 
 InitialConnectionState = ConnectionSettingsValues
@@ -107,6 +110,8 @@ def connection_settings_from_result(res: SettingsDialogResult) -> ConnectionSett
         demo_source=res.demo_source,
         auto_connect=res.auto_connect,
         transport_options=dict(res.transport_options),
+        connect_mode=res.connect_mode,
+        connect_target_id=res.connect_target_id,
     )
 
 
@@ -120,6 +125,7 @@ def snapshot_connection_ui(dlg: SettingsDialog) -> tuple[object, ...]:
     ch_key: tuple[str, str, str] | None = None
     if isinstance(cur_data, DiscoveredDevice):
         ch_key = (cur_data.provider_id, cur_data.interface, cur_data.channel)
+    conn_mode, conn_tid = selected_connect_mode(dlg)
     return (
         dlg._selected_provider_id(),  # noqa: SLF001
         dlg._selected_interface_id(),  # noqa: SLF001
@@ -130,6 +136,8 @@ def snapshot_connection_ui(dlg: SettingsDialog) -> tuple[object, ...]:
         dlg.demo_check.isChecked(),
         str(dlg.demo_source_combo.currentData() or "auto"),
         dlg.auto_connect_check.isChecked(),
+        conn_mode,
+        conn_tid,
         _canonical_options_key(collect_provider_options(dlg)),
     )
 
@@ -212,6 +220,13 @@ def validate_connection_inputs_quiet(
                 f"Channel / DLL path is required for {provider_id}/{interface}",
                 dlg.channel_combo,
             )
+    conn_mode, conn_tid = selected_connect_mode(dlg)
+    if conn_mode == "protocol" and not conn_tid and not dlg.demo_check.isChecked():
+        return (
+            None,
+            f"No compatible ECU polling target is available for {provider_id}/{interface}",
+            dlg.protocol_target_combo,
+        )
     return (provider_id, interface, channel, channel_label, bitrate), "", None
 
 
@@ -248,10 +263,14 @@ def apply_settings_dialog(dlg: SettingsDialog) -> None:
     general = collect_general_settings(dlg)
     conn, conn_err, conn_focus = validate_connection_inputs_quiet(dlg)
     conn_modified = snapshot_connection_ui(dlg) != dlg._initial_conn_ui_snapshot  # noqa: SLF001
-    conn_tab_active = dlg.nav_list.currentRow() == dlg._conn_tab_index  # noqa: SLF001
+    conn_tab_active = dlg.nav_list.currentRow() in {
+        dlg._conn_tab_index,  # noqa: SLF001
+        dlg._telemetry_tab_index,  # noqa: SLF001
+    }
 
     if conn is not None:
         provider_id, interface, channel, channel_label, bitrate = conn
+        conn_mode, conn_tid = selected_connect_mode(dlg)
         conn_values = ConnectionSettingsValues(
             provider_id=provider_id,
             interface=interface,
@@ -263,12 +282,19 @@ def apply_settings_dialog(dlg: SettingsDialog) -> None:
             demo_source=str(dlg.demo_source_combo.currentData() or "auto"),
             auto_connect=dlg.auto_connect_check.isChecked(),
             transport_options=collect_provider_options(dlg),
+            connect_mode=conn_mode,
+            connect_target_id=conn_tid,
         )
         connection_updated = True
     elif conn_modified or conn_tab_active:
         _persist_dirty_general_settings(dlg, general)
         dlg._apply_plugin_sections(show_error=False)  # noqa: SLF001
-        dlg._show_section_error(dlg._conn_tab_index, conn_err, conn_focus)  # noqa: SLF001
+        err_section = (
+            dlg._telemetry_tab_index  # noqa: SLF001
+            if conn_focus is getattr(dlg, "protocol_target_combo", None)
+            else dlg._conn_tab_index  # noqa: SLF001
+        )
+        dlg._show_section_error(err_section, conn_err, conn_focus)  # noqa: SLF001
         return
     else:
         conn_values = dlg._initial_conn_state  # noqa: SLF001
@@ -310,6 +336,8 @@ def apply_settings_dialog(dlg: SettingsDialog) -> None:
         log_level=general.log_level,
         telemetry_enabled=general.telemetry_enabled,
         demo_source=conn_values.demo_source,
+        connect_mode=conn_values.connect_mode,
+        connect_target_id=conn_values.connect_target_id,
         connection_updated=connection_updated,
     )
     dlg._committed = True  # noqa: SLF001

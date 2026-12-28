@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 
 from nulz import channels as dashboard_channels
 from nulz import csv_log
+from nulz._events_timeseries import adaptive_gap_threshold
 from nulz._replay_series import ReplaySeries, _ProgressReporter
 from nulz._replay_timelines import (
     FLAG_ERROR,
@@ -25,15 +26,17 @@ from nulz.events import EventDetector, EventRecord, detect_gaps
 from nulz.formats import mlvlg
 from nulz.formats import trc as peak_trc_audit
 from nulz.model import TelemetryModel
+from nulz.recording import load_channels_sidecar
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
     from typing import BinaryIO
 
     from nulz.plugins.api import EventRuleRegistry
 
 MLG_HEADER = struct.Struct(">6sHIIIHH")
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
+_NAMESPACED_KEY_RE = re.compile(r"^[a-z][a-z0-9._-]*:[A-Za-z0-9._-]+$")
 _VALID_DLC_BYTES: dict[bytes, int] = {str(d).encode("ascii"): d for d in range(9)}
 _HEX_BYTE_MAP: dict[bytes, int] = {}
 for _v in range(256):
@@ -325,6 +328,8 @@ def load_candump(
 def _resolve_mlg_columns(
     fields: tuple[mlvlg.FieldSpec, ...],
     eff_catalog: dashboard_channels.ChannelCatalog,
+    *,
+    channel_map: Mapping[str, str] | None = None,
 ) -> tuple[
     int | None,
     dict[str, array[float]],
@@ -352,7 +357,14 @@ def _resolve_mlg_columns(
             column_keys.append(None)
             continue
 
-        key = _resolve_single_mlg_field(raw_name, fld, eff_catalog, used_keys, extra_channel_defs)
+        key = _resolve_single_mlg_field(
+            raw_name,
+            fld,
+            eff_catalog,
+            used_keys,
+            extra_channel_defs,
+            channel_map=channel_map,
+        )
         used_keys.add(key)
         column_keys.append(key)
 
@@ -372,39 +384,90 @@ def _resolve_mlg_columns(
     return elapsed_position, columns, kept_appends, extra_channel_defs
 
 
-def _resolve_single_mlg_field(
-    raw_name: str,
-    fld: mlvlg.FieldSpec,
-    eff_catalog: dashboard_channels.ChannelCatalog,
-    used_keys: set[str],
-    extra_channel_defs: list[object],
-) -> str:
-    resolved = eff_catalog.resolve_key(raw_name, prefer_exact=True)
-    if resolved is not None and resolved not in used_keys:
-        return resolved
-    slug = _slugify(raw_name)
-    if slug in eff_catalog and slug not in used_keys:
-        return slug
-    cat_low = (fld.category or "").strip().lower()
-    base_cand = f"ext:{slug}" if "external" in cat_low else slug
+def _dedupe_mlg_key(base_cand: str, used_keys: set[str]) -> str:
     key = base_cand
     suffix = 2
     while key in used_keys:
         key = f"{base_cand}_{suffix}"
         suffix += 1
-    if key not in eff_catalog:
-        extra_channel_defs.append(
-            csv_log.ProtocolParameter(
-                key=key,
-                param_id=slug,
-                label=raw_name,
-                group=fld.category or "MLG Channels",
-                unit=fld.units or "",
-                digits=max(0, int(fld.digits)),
-                numeric=True,
-                description=f"MLG recorded channel {raw_name!r}",
-            )
+    return key
+
+
+def _append_mlg_extra_channel(
+    key: str,
+    label: str,
+    fld: mlvlg.FieldSpec,
+    eff_catalog: dashboard_channels.ChannelCatalog,
+    extra_channel_defs: list[object],
+) -> None:
+    if key in eff_catalog:
+        return
+    extra_channel_defs.append(
+        csv_log.ProtocolParameter(
+            key=key,
+            param_id=key,
+            label=label,
+            group=fld.category or "MLG Channels",
+            unit=fld.units or "",
+            digits=max(0, int(fld.digits)),
+            numeric=True,
+            description=f"MLG recorded channel {label!r}",
         )
+    )
+
+
+def _resolve_mapped_mlg_field(
+    mapped: str,
+    fld: mlvlg.FieldSpec,
+    eff_catalog: dashboard_channels.ChannelCatalog,
+    used_keys: set[str],
+    extra_channel_defs: list[object],
+) -> str:
+    resolved_mapped = eff_catalog.resolve_key(mapped, prefer_exact=True)
+    if resolved_mapped is not None and resolved_mapped not in used_keys:
+        return resolved_mapped
+    key = _dedupe_mlg_key(mapped, used_keys)
+    _append_mlg_extra_channel(key, mapped, fld, eff_catalog, extra_channel_defs)
+    return key
+
+
+def _resolve_single_mlg_field(  # noqa: PLR0913
+    raw_name: str,
+    fld: mlvlg.FieldSpec,
+    eff_catalog: dashboard_channels.ChannelCatalog,
+    used_keys: set[str],
+    extra_channel_defs: list[object],
+    *,
+    channel_map: Mapping[str, str] | None = None,
+) -> str:
+    if channel_map is not None and raw_name in channel_map:
+        mapped = channel_map[raw_name].strip()
+        if mapped:
+            return _resolve_mapped_mlg_field(
+                mapped, fld, eff_catalog, used_keys, extra_channel_defs
+            )
+    resolved = eff_catalog.resolve_key(raw_name, prefer_exact=True)
+    if resolved is not None and resolved not in used_keys:
+        return resolved
+    ns_cand = raw_name.strip()
+    if _NAMESPACED_KEY_RE.fullmatch(ns_cand):
+        resolved_ns = eff_catalog.resolve_key(ns_cand, prefer_exact=True)
+        if resolved_ns is not None and resolved_ns not in used_keys:
+            return resolved_ns
+        key = (
+            ns_cand
+            if ns_cand in eff_catalog and ns_cand not in used_keys
+            else _dedupe_mlg_key(ns_cand, used_keys)
+        )
+        _append_mlg_extra_channel(key, raw_name, fld, eff_catalog, extra_channel_defs)
+        return key
+    slug = _slugify(raw_name)
+    if slug in eff_catalog and slug not in used_keys:
+        return slug
+    cat_low = (fld.category or "").strip().lower()
+    base_cand = f"ext:{slug}" if "external" in cat_low else slug
+    key = _dedupe_mlg_key(base_cand, used_keys)
+    _append_mlg_extra_channel(key, raw_name, fld, eff_catalog, extra_channel_defs)
     return key
 
 
@@ -605,7 +668,10 @@ def load_mlg(
         progress.report("reading", progress_range[0], f"Reading {mlg_path.name}...", force=True)
     data = mlg_path.read_bytes()
     data_begin, record_length, fields = mlvlg.parse_header_and_fields(mlg_path, data)
-    elapsed_pos, columns, kept_appends, extra_defs = _resolve_mlg_columns(fields, eff_catalog)
+    channel_map = load_channels_sidecar(mlg_path)
+    elapsed_pos, columns, kept_appends, extra_defs = _resolve_mlg_columns(
+        fields, eff_catalog, channel_map=channel_map
+    )
     state = _MlgStreamState(elapsed_pos)
     decoder = _MlgBlockDecoder(mlg_path, record_length, fields, kept_appends, state)
     decoder.decode_all(data, data_begin, progress=progress, progress_range=progress_range)
@@ -719,7 +785,10 @@ def build_analysis(
                 auto_events.extend(ev)
             builder.record_row(t, replay_model.numeric_values())
 
-    gaps = detect_gaps(builder.series_times)
+    gaps = detect_gaps(
+        builder.series_times,
+        threshold=adaptive_gap_threshold(builder.series_times),
+    )
     return tuple(auto_events), ReplaySeries(builder.series_times, builder.columns, gaps)
 
 

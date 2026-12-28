@@ -180,6 +180,8 @@ class ConnectionSettings:
     bitrate: int = 0
     listen_only: bool = False
     options: dict[str, Any] = field(default_factory=dict)
+    connect_mode: str = "can"
+    connect_target_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -600,29 +602,24 @@ def normalize_connection_options(raw: object) -> dict[str, Any]:
     return out
 
 
+def _clean_conn_str(raw: object, limit: int, *, lower: bool = False) -> str:
+    if not isinstance(raw, str) or "\x00" in raw:
+        return ""
+    cleaned = raw.strip()
+    return (cleaned.lower() if lower else cleaned)[:limit]
+
+
 def normalize_connection(document: object) -> ConnectionSettings:
     """Build ConnectionSettings from a decoded JSON value (never persisting Vprog or demo)."""
     if not isinstance(document, Mapping):
         return ConnectionSettings()
-    raw_pid = document.get("provider_id")
-    provider_id = (
-        raw_pid.strip().lower()[:64] if isinstance(raw_pid, str) and "\x00" not in raw_pid else ""
-    )
-    raw_iface = document.get("interface")
-    interface = (
-        raw_iface.strip().lower()[:64]
-        if isinstance(raw_iface, str) and "\x00" not in raw_iface
-        else ""
-    )
+    provider_id = _clean_conn_str(document.get("provider_id"), 64, lower=True)
+    interface = _clean_conn_str(document.get("interface"), 64, lower=True)
     # Migrate legacy pre-native gs_usb configs (python-can/gs_usb -> gs_usb/can).
     if provider_id in {"", "python-can"} and interface == "gs_usb":
-        provider_id = "gs_usb"
-        interface = "can"
+        provider_id, interface = "gs_usb", "can"
     channel = normalize_path_str(document.get("channel"))[:512]
-    raw_label = document.get("channel_label")
-    channel_label = (
-        raw_label.strip()[:256] if isinstance(raw_label, str) and "\x00" not in raw_label else ""
-    )
+    channel_label = _clean_conn_str(document.get("channel_label"), 256)
     raw_br = document.get("bitrate")
     bitrate = raw_br if type(raw_br) is int and 1_200 <= raw_br <= 8_000_000 else 0
     # Decouple global adapter settings from target-specific K-Line/ISO-TP protocols.
@@ -639,6 +636,13 @@ def normalize_connection(document: object) -> ConnectionSettings:
         bitrate = 0
     listen_only = document.get("listen_only") is True
     options = normalize_connection_options(document.get("options"))
+    raw_mode = _clean_conn_str(document.get("connect_mode"), 16, lower=True)
+    connect_mode = raw_mode if raw_mode in {"can", "protocol"} else "can"
+    connect_target_id = (
+        _clean_conn_str(document.get("connect_target_id"), 128)
+        if connect_mode == "protocol"
+        else ""
+    )
     return ConnectionSettings(
         provider_id=provider_id,
         interface=interface,
@@ -647,6 +651,8 @@ def normalize_connection(document: object) -> ConnectionSettings:
         bitrate=bitrate,
         listen_only=listen_only,
         options=options,
+        connect_mode=connect_mode,
+        connect_target_id=connect_target_id,
     )
 
 
@@ -701,6 +707,10 @@ def _normalize_engine_profiles(raw_profiles: object) -> dict[str, dict[str, Any]
     return engine_profiles
 
 
+def _choice_or_default(raw: object, allowed: tuple[str, ...] | frozenset[str], default: str) -> str:
+    return raw if isinstance(raw, str) and raw in allowed else default
+
+
 def normalize_agent(document: object) -> AgentSettings:
     """Build non-secret AgentSettings from a decoded JSON value of any shape."""
     defaults = AgentSettings()
@@ -709,27 +719,15 @@ def normalize_agent(document: object) -> AgentSettings:
     port = document.get("mcp_port")
     if type(port) is not int or not 0 <= port <= 0xFFFF:
         port = defaults.mcp_port
-    engine = document.get("engine")
-    engine_str = engine if isinstance(engine, str) and engine in AGENT_ENGINES else ""
-    model = document.get("model")
-    effort = document.get("effort")
-    mcp_scope = document.get("mcp_scope")
-    scope_str = (
-        mcp_scope if isinstance(mcp_scope, str) and mcp_scope in MCP_SCOPES else defaults.mcp_scope
-    )
+    engine_str = _choice_or_default(document.get("engine"), AGENT_ENGINES, "")
+    model, effort = document.get("model"), document.get("effort")
+    scope_str = _choice_or_default(document.get("mcp_scope"), MCP_SCOPES, defaults.mcp_scope)
     raw_policy = document.get("cli_tool_policy")
     if isinstance(raw_policy, str):
         raw_policy = CLI_TOOL_POLICY_ALIASES.get(raw_policy, raw_policy)
-    policy_str = (
-        raw_policy
-        if isinstance(raw_policy, str) and raw_policy in CLI_TOOL_POLICIES
-        else defaults.cli_tool_policy
-    )
-    raw_rom_policy = document.get("rom_edit_policy")
-    rom_policy_str = (
-        raw_rom_policy
-        if isinstance(raw_rom_policy, str) and raw_rom_policy in ROM_EDIT_POLICIES
-        else defaults.rom_edit_policy
+    policy_str = _choice_or_default(raw_policy, CLI_TOOL_POLICIES, defaults.cli_tool_policy)
+    rom_policy_str = _choice_or_default(
+        document.get("rom_edit_policy"), ROM_EDIT_POLICIES, defaults.rom_edit_policy
     )
     return AgentSettings(
         mcp_auto_start=document.get("mcp_auto_start") is not False,

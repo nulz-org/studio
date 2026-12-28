@@ -143,13 +143,16 @@ def _paginated_read(
 
 
 def _connection_section(ctrl: DashboardController) -> dict[str, Any]:
-    mode = "idle"
-    if ctrl.player is not None:
+    if hasattr(ctrl, "connection_mode"):
+        mode: str = ctrl.connection_mode()
+    elif ctrl.player is not None:
         mode = "replay"
     elif ctrl.demo_source:
         mode = "demo"
     elif ctrl.source_is_active():
         mode = "live"
+    else:
+        mode = "idle"
     host = getattr(ctrl, "plugin_host", None)
     loaded_plugins = (
         list(host.loaded_plugin_ids())

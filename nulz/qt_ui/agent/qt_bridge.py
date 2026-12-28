@@ -635,23 +635,39 @@ class QtWorkbenchBridge(QObject):
         interface: str | None = None,
         bitrate: int | None = None,
         transport_options: Mapping[str, object] | None = None,
+        connect_mode: str | None = None,
+        connect_target_id: str | None = None,
     ) -> None:
         del can_id
-        updates: dict[str, object] = {}
-        if provider_id is not None:
-            updates["_transport_provider"] = str(provider_id).strip().lower() or "python-can"
-        if interface is not None:
-            updates["_transport_interface"] = str(interface).strip().lower() or "pcan"
-        if bitrate is not None and int(bitrate) > 0:
-            updates["_bitrate"] = int(bitrate)
-        if channel is not None:
-            updates["_channel"] = channel
-        if ack is not None:
-            updates["_ack"] = bool(ack)
-        if demo is not None:
-            updates["_demo"] = bool(demo)
-        if transport_options is not None:
-            updates["_transport_options"] = dict(transport_options)
-        for attr, value in updates.items():
-            setattr(self.window, attr, value)
+        optional_fields: tuple[tuple[str, object], ...] = (
+            (
+                "_transport_provider",
+                (str(provider_id).strip().lower() or "python-can")
+                if provider_id is not None
+                else None,
+            ),
+            (
+                "_transport_interface",
+                (str(interface).strip().lower() or "pcan") if interface is not None else None,
+            ),
+            ("_bitrate", int(bitrate) if bitrate is not None and int(bitrate) > 0 else None),
+            ("_channel", channel),
+            ("_ack", bool(ack) if ack is not None else None),
+            ("_demo", bool(demo) if demo is not None else None),
+            (
+                "_transport_options",
+                dict(transport_options) if transport_options is not None else None,
+            ),
+            (
+                "_connect_mode",
+                (str(connect_mode).strip().lower() or "can") if connect_mode is not None else None,
+            ),
+            (
+                "_connect_target_id",
+                str(connect_target_id).strip() if connect_target_id is not None else None,
+            ),
+        )
+        for attr, value in optional_fields:
+            if value is not None:
+                setattr(self.window, attr, value)
         self._sync_window_chrome(refresh_icons=True, force_icons=True)

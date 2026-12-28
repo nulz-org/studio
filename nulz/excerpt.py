@@ -34,6 +34,7 @@ The command line cuts one or more files with the region start as the origin:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import csv
 import math
 import os
@@ -54,6 +55,7 @@ from nulz import replay as dashboard_replay
 from nulz import virtuals as dashboard_virtuals
 from nulz.formats import mlvlg
 from nulz.formats import trc as peak_trc_audit
+from nulz.recording import sync_channels_sidecar
 from nulz.replay import ReplayError, parse_candump_line
 
 if TYPE_CHECKING:
@@ -689,6 +691,9 @@ def save_excerpt(  # noqa: PLR0913, PLR0917
             target,
             target_is_csv=is_csv,
         )
+        if not is_csv and timeline.kind == "MLG":
+            with contextlib.suppress(OSError):
+                sync_channels_sidecar(source, target)
     except (
         OSError,
         UnicodeError,

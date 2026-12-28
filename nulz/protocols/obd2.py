@@ -42,9 +42,26 @@ from nulz.protocols.obd2_pids import (
 from nulz.transport.isotp import IsoTpTimeoutError
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     from nulz.transport.base import TransportConnection
+
+_DEFAULT_POLL_KEYS: tuple[str, ...] = (
+    "obd:rpm",
+    "obd:ect",
+    "obd:iat",
+    "obd:calc_load",
+    "obd:tps",
+    "obd:timing",
+    "obd:stft_b1",
+    "obd:ltft_b1",
+    "obd:stft_b2",
+    "obd:ltft_b2",
+    "obd:maf",
+    "obd:map",
+    "obd:vss",
+    "obd:vbat",
+)
 
 _DEFAULT_FREEZE_FRAME_PIDS: tuple[int, ...] = (
     0x0C,
@@ -97,17 +114,17 @@ class Obd2Session(ProtocolSession):
             clock=clock,
             sleep=sleep,
         )
-        self._supported_pids: set[int] | None = None
+        self._supported_pids: frozenset[int] | None = None
         self._params_by_key: dict[str, tuple[Obd2PidSpec, ProtocolParameter]] = {
             f"obd:{spec.key}": (spec, spec.to_parameter()) for spec in OBD2_MODE01_PIDS.values()
         }
 
     def available_parameters(self) -> tuple[ProtocolParameter, ...]:
-        if self._supported_pids is None:
+        with self._state_lock:
+            supported = self._supported_pids
+        if supported is None:
             return tuple(pair[1] for pair in self._params_by_key.values())
-        return tuple(
-            pair[1] for pair in self._params_by_key.values() if pair[0].pid in self._supported_pids
-        )
+        return tuple(pair[1] for pair in self._params_by_key.values() if pair[0].pid in supported)
 
     def _require_active_tx(self, action: str) -> None:
         if not self.is_open:
@@ -165,12 +182,41 @@ class Obd2Session(ProtocolSession):
                 next_base = base_pid + 0x20
                 if next_base not in page_pids:
                     break
-            self._supported_pids = supported
+            with self._state_lock:
+                self._supported_pids = frozenset(supported)
             return set(supported)
 
     def discover_parameters(self) -> tuple[ProtocolParameter, ...]:
         self.discover_supported_pids()
         return self.available_parameters()
+
+    def default_poll_keys(self) -> tuple[str, ...]:
+        avail = self.available_parameters()
+        avail_keys = {p.key for p in avail}
+        preferred = tuple(k for k in _DEFAULT_POLL_KEYS if k in avail_keys)
+        if preferred:
+            return preferred
+        return tuple(p.key for p in avail[:12])
+
+    def probe_capabilities(self, *, timeout_s: float = 2.0) -> Mapping[str, str]:
+        with self._lock:
+            self._require_active_tx("probe OBD-II capabilities")
+            supported = self.discover_supported_pids(timeout_s=timeout_s)
+            known = sorted(p for p in supported if p in OBD2_MODE01_PIDS)
+            out: dict[str, str] = {
+                "Supported Mode 01 PIDs": f"{len(supported)} total ({len(known)} mapped)",
+                "Multi-PID Batching": "enabled" if self.multi_pid else "single-PID fallback",
+            }
+            for base_pid in _SUPPORT_BITMAP_PIDS:
+                page = sorted(
+                    p for p in supported if base_pid < p <= base_pid + 0x20 and p != base_pid + 0x20
+                )
+                if page:
+                    out[f"PID Page 0x{base_pid:02X}"] = ", ".join(f"0x{p:02X}" for p in page)
+            return out
+
+    def supported_reset_modes(self) -> tuple[tuple[str, str], ...]:
+        return (("learned", "OBD-II Learned Fuel Trim & DTC Reset"),)
 
     def read_pid(self, pid: int, *, timeout_s: float = 1.0) -> float:
         """Query a single Mode 01 PID and return its decoded engineering value."""
@@ -196,6 +242,8 @@ class Obd2Session(ProtocolSession):
         recovered_any = False
         last_nrc: NegativeResponseError | None = None
         for sp in fallback_specs:
+            if self._stop_event.is_set():
+                break
             try:
                 single_resp = self._obd_request(bytes([0x01, sp.pid]), timeout_s=timeout_s)
                 single_parsed = parse_mode01_response(single_resp)
@@ -241,7 +289,7 @@ class Obd2Session(ProtocolSession):
             if len(chunk) > 1:
                 batch_nrc = exc.nrc
                 fallback_specs = [sp for _k, sp in chunk]
-            elif total_specs == 1:
+            elif total_specs == 1 and not self._stop_event.is_set():
                 raise
             else:
                 last_nrc = exc
@@ -265,9 +313,10 @@ class Obd2Session(ProtocolSession):
     def poll_once(self, *, timeout_s: float = 1.0) -> ProtocolSample:
         """Poll all selected Mode 01 PIDs (batched up to 6 PIDs/request with fallback)."""
         with self._lock:
+            sel_keys = self.selected_parameters()
             selected = (
-                list(self._selected_keys)
-                if self._selected_keys
+                list(sel_keys)
+                if sel_keys
                 else [p.key for p in self.available_parameters()[:OBD2_MAX_PIDS_PER_REQUEST]]
             )
             specs: list[tuple[str, Obd2PidSpec]] = [
@@ -282,6 +331,8 @@ class Obd2Session(ProtocolSession):
 
             idx = 0
             while idx < len(specs):
+                if self._stop_event.is_set():
+                    break
                 batch_size = OBD2_MAX_PIDS_PER_REQUEST if self.multi_pid else 1
                 chunk = specs[idx : idx + batch_size]
                 idx += len(chunk)
@@ -301,7 +352,7 @@ class Obd2Session(ProtocolSession):
                     if sp.logparam is not None and sp.logparam:
                         logparam_values[sp.logparam] = val
 
-            if not values and last_nrc_error is not None:
+            if not values and last_nrc_error is not None and not self._stop_event.is_set():
                 raise last_nrc_error
 
             return ProtocolSample(
@@ -600,6 +651,9 @@ class Obd2Protocol(ProtocolProvider):
         read_ecu_info=True,
         supported_transports=("can", "iso15765"),
     )
+
+    def supported_reset_modes(self) -> tuple[tuple[str, str], ...]:
+        return (("learned", "OBD-II Learned Fuel Trim & DTC Reset"),)
 
     def create_session(
         self,

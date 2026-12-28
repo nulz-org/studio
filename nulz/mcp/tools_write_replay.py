@@ -264,16 +264,21 @@ def _start_recording(
     saved_dir = ctrl.settings.last_dirs.get("logs", "").strip()
     logs_dir = Path(saved_dir) if saved_dir else (bridge.artifacts_dir() / "logs")
     prefix = str(args.get("filename_prefix", "")).strip()
+    eff_trc = (
+        ctrl.effective_record_trc()
+        if hasattr(ctrl, "effective_record_trc")
+        else bool(ctrl.settings.record_trc)
+    )
     if prefix:
         target = _unique_timestamped_path(logs_dir, prefix, ".mlg")
     else:
         default_name = default_recording_name(ctrl.clock)
         target = logs_dir / default_name
-        if target.exists() or target.with_suffix(".trc").exists():
+        if target.exists() or (eff_trc and target.with_suffix(".trc").exists()):
             target = _unique_timestamped_path(logs_dir, target.stem, ".mlg")
     target.parent.mkdir(parents=True, exist_ok=True)
     # Never overwrite an existing capture file.
-    if target.exists() or (ctrl.settings.record_trc and target.with_suffix(".trc").exists()):
+    if target.exists() or (eff_trc and target.with_suffix(".trc").exists()):
         raise SafetyDeniedError(f"Refusing to overwrite existing recording destination: {target}")
     if not ctrl.start_recording(target, force=False):
         raise McpToolError(ctrl.record_status)
@@ -281,7 +286,7 @@ def _start_recording(
         "action": "start",
         "recording": True,
         "mlg_path": str(target),
-        "trc_path": str(target.with_suffix(".trc")) if ctrl.settings.record_trc else None,
+        "trc_path": str(target.with_suffix(".trc")) if eff_trc else None,
         "record_status": ctrl.record_status,
         "raw_record_status": ctrl.raw_record_status,
     }

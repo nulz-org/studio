@@ -19,7 +19,7 @@ from nulz_studio_sdk.isotp import (
 from nulz_studio_sdk.transport import TransportConnection, TransportError
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator, Sequence
+    from collections.abc import Callable, Generator, Mapping, Sequence
 
 
 NRC_RESPONSE_PENDING = 0x78
@@ -170,7 +170,7 @@ class ProtocolSample:
 
     protocol_id: str
     timestamp: float
-    values: dict[str, float]
+    values: dict[str, Any]
     logparam_values: dict[str, float] = field(default_factory=dict)
 
 
@@ -515,7 +515,22 @@ class ProtocolSession(ABC):
         self._open = False
         self._owns_connection = False
         self._lock = threading.RLock()
+        self._state_lock = threading.RLock()
+        self._stop_event = threading.Event()
+        self._dynamic_watch_provider: Any | None = None
         self._selected_keys: list[str] = []
+
+    def request_stop(self) -> None:
+        """Signal an in-flight multi-request ``poll_once()`` cycle to abort promptly."""
+        self._stop_event.set()
+
+    def clear_stop(self) -> None:
+        """Clear a previously requested stop signal before resuming polling."""
+        self._stop_event.clear()
+
+    def stop_requested(self) -> bool:
+        """Return True when cooperative interruption has been requested."""
+        return self._stop_event.is_set()
 
     @property
     def is_open(self) -> bool:
@@ -551,26 +566,55 @@ class ProtocolSession(ABC):
         """Probe the ECU (when supported) and return supported parameters."""
         return self.available_parameters()
 
+    def default_poll_keys(self) -> tuple[str, ...]:
+        """Return preferred initial parameter keys for live protocol polling."""
+        return ()
+
+    def probe_capabilities(self, *, timeout_s: float = 2.0) -> Mapping[str, str]:
+        """Return read-only capability summary rows for ECU Tools display."""
+        _ = timeout_s
+        empty: dict[str, str] = {}
+        return empty
+
+    def set_dynamic_watch_provider(self, provider: Any | None) -> None:  # noqa: ANN401
+        """Attach or detach an optional protocol-backed DynamicWatchProvider."""
+        with self._state_lock:
+            self._dynamic_watch_provider = provider
+
+    def supported_reset_modes(self) -> tuple[tuple[str, str], ...]:
+        """Return ``((mode_id, display_label), ...)`` supported by ``reset_ecu``."""
+        return (("learned", "Reset Learned Values / Clear DTCs"),)
+
+    def perform_ecu_reset(self, *, mode: str = "learned", timeout_s: float = 2.0) -> str | None:
+        """Optional protocol-specific ECU reset hook returning a status message or ``None``."""
+        _ = (mode, timeout_s)
+        return None
+
+    def read_learning_table_values(self, *, timeout_s: float = 1.0) -> Any | None:  # noqa: ANN401
+        """Optional protocol-specific LTV hook returning a snapshot or structured mapping."""
+        _ = timeout_s
+        return None
+
     def select_parameters(self, keys: Sequence[str]) -> tuple[str, ...]:
         """Choose the active parameter subset polled by ``poll_once()``."""
-        with self._lock:
-            avail = self.available_parameters()
-            known = {p.key for p in avail}
-            logparams = {p.logparam: p.key for p in avail if p.logparam is not None and p.logparam}
-            chosen: list[str] = []
-            seen: set[str] = set()
-            for raw in keys:
-                k = str(raw or "").strip()
-                if k in logparams:
-                    k = logparams[k]
-                if k in known and k not in seen:
-                    chosen.append(k)
-                    seen.add(k)
+        avail = self.available_parameters()
+        known = {p.key for p in avail}
+        logparams = {p.logparam: p.key for p in avail if p.logparam is not None and p.logparam}
+        chosen: list[str] = []
+        seen: set[str] = set()
+        for raw in keys:
+            k = str(raw or "").strip()
+            if k in logparams:
+                k = logparams[k]
+            if k in known and k not in seen:
+                chosen.append(k)
+                seen.add(k)
+        with self._state_lock:
             self._selected_keys = chosen
             return tuple(chosen)
 
     def selected_parameters(self) -> tuple[str, ...]:
-        with self._lock:
+        with self._state_lock:
             return tuple(self._selected_keys)
 
     @abstractmethod
@@ -600,6 +644,10 @@ class ProtocolProvider(ABC):
     protocol_id: str = ""
     display_name: str = ""
     capabilities: ProtocolCapabilities = ProtocolCapabilities()
+
+    def supported_reset_modes(self) -> tuple[tuple[str, str], ...]:
+        """Return ``((mode_id, display_label), ...)`` supported by this protocol."""
+        return (("learned", "Reset Learned Values / Clear DTCs"),)
 
     @abstractmethod
     def create_session(

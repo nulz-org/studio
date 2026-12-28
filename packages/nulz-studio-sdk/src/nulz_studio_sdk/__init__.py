@@ -1,4 +1,4 @@
-"""Standalone toolkit-free Plugin SDK for nulz studio (Plugin API v1.1).
+"""Standalone toolkit-free Plugin SDK for nulz studio (Plugin API v1.2).
 
 External and built-in plugins import public contracts, registries, specs,
 ISO-TP / UDS protocol helpers, MCP extension contracts, workspace specs,
@@ -323,7 +323,7 @@ from nulz_studio_sdk.workspace import (
     neutral_default_workspace,
 )
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 __all__ = [
     "CORE_PLUGIN_ID",

@@ -51,7 +51,10 @@ class _ShellFlashMixin:
             return
         self._flashing_active = new_val
         if new_val:
+            self.controller.acquire_bus_exclusive("flash")
             self._revoke_bridge_can_tx_grants("flash start")
+        else:
+            self.controller.release_bus_exclusive("flash")
         self._sync_topbar_button_states()
         self._sync_menu_states(force=True)
 
@@ -61,7 +64,10 @@ class _ShellFlashMixin:
             return
         self._service_action_active = new_val
         if new_val:
+            self.controller.acquire_bus_exclusive("service_action")
             self._revoke_bridge_can_tx_grants("service action start")
+        else:
+            self.controller.release_bus_exclusive("service_action")
         self._sync_topbar_button_states()
         self._sync_menu_states(force=True)
 
@@ -116,8 +122,6 @@ class _ShellFlashMixin:
             except Exception:
                 LOG.debug("failed to disarm live tuning before flash", exc_info=True)
         worker = getattr(self.controller, "worker", None)
-        self.controller.stop_all_protocol_sessions()
-        self.controller.stop_all_external_sensors()
         bus_rec = getattr(self.controller, "bus_recording", None)
         if bus_rec is not None and bus_rec.is_active():
             try:
@@ -126,12 +130,18 @@ class _ShellFlashMixin:
                 LOG.debug("failed to stop bus recording before flash", exc_info=True)
         if self.controller.source_is_active() or self.controller.recorder is not None:
             self.controller.stop_source()
+        self.controller.stop_all_protocol_sessions()
+        self.controller.stop_all_external_sensors()
         return worker, bus_rec
 
     def _disconnect_live_bus_for_flashing(self: DashboardMainWindow) -> None:
+        proto_connect_worker = getattr(self.controller, "_primary_protocol_connect_worker", None)
         worker, bus_rec = self._stop_live_activities_for_flashing()
-        deadline = time.monotonic() + 2.0
-        workers_to_join: list[object] = [worker] if worker is not None else []
+        deadline = time.monotonic() + 2.5
+        workers_to_join: list[object] = []
+        for candidate in (worker, proto_connect_worker):
+            if candidate is not None and candidate not in workers_to_join:
+                workers_to_join.append(candidate)
         for rw in getattr(self.controller, "active_retiring_live_workers", tuple)():
             if rw not in workers_to_join:
                 workers_to_join.append(rw)

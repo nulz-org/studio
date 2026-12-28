@@ -208,12 +208,20 @@ class _ShellRuntimeMixin:
         elif not self.plan.no_auto_connect and self.controller.settings.auto_connect:
             self._start_live_transport()
         if self.plan.record is not None:
-            self.controller.start_recording(self.plan.record)
+            if self.controller.is_primary_protocol_connecting():
+                self._pending_record_path = self.plan.record
+            else:
+                self.controller.start_recording(self.plan.record)
 
     def _pump_tick(self: DashboardMainWindow) -> None:
         if self.closed:
             return
         result = self.controller.pump_step(PumpBudget())
+        pending_rec = getattr(self, "_pending_record_path", None)
+        if pending_rec is not None and not self.controller.is_primary_protocol_connecting():
+            self._pending_record_path = None
+            if self.controller.primary_protocol_session() is not None:
+                self.controller.start_recording(pending_rec)
         has_error_notice = False
         for notice in result.notices:
             if notice.kind == "source" and notice.severity == "error":
@@ -402,6 +410,52 @@ class _ShellRuntimeMixin:
         self._last_audio_connected = connected
         self._last_audio_streaming = streaming
 
+    def _resolve_source_badge_spec(
+        self: DashboardMainWindow,
+        *,
+        connected: bool,
+        in_replay: bool,
+        loading_replay: ReplayProgress | None,
+    ) -> tuple[str, str, str, str]:
+        t = self._theme
+        tip = ""
+        if loading_replay is not None:
+            spec = ("LOADING", t.amber, t.amber)
+        elif in_replay:
+            spec = ("REPLAY", t.amber, t.amber)
+        elif self._demo and connected:
+            spec = ("DEMO", t.green, t.text)
+        elif not connected:
+            spec = ("DISCONNECTED", t.red, t.text)
+        elif (
+            hasattr(self.controller, "connection_mode")
+            and self.controller.connection_mode() == "protocol"
+        ):
+            meta = self.controller.primary_protocol_meta()
+            tgt_name = (
+                meta.display_name
+                if meta is not None and meta.display_name
+                else getattr(self.controller, "_primary_protocol_target_name", "")
+            )
+            lbl, dot = (
+                ("CONNECTING", t.amber)
+                if self.controller.source_state == "connecting"
+                else ("POLLING", t.green)
+            )
+            spec = (lbl, dot, t.text)
+            tip = f"Protocol Polling (Active TX): {tgt_name}" if tgt_name else "Protocol Polling"
+        elif self._ack:
+            spec = ("CONNECTED", t.green, t.text)
+        elif bool(getattr(self, "hardware_listen_only_supported", True)):
+            spec = ("LISTEN-ONLY", t.amber, t.text)
+        else:
+            spec = ("TX DISABLED", t.amber, t.text)
+            tip = (
+                "Software TX block only: this adapter/interface may still ACK CAN frames on "
+                "the bus."
+            )
+        return (*spec, tip)
+
     def _sync_source_badge(
         self: DashboardMainWindow,
         *,
@@ -409,27 +463,11 @@ class _ShellRuntimeMixin:
         in_replay: bool,
         loading_replay: ReplayProgress | None,
     ) -> None:
-        t = self._theme
-        hw_listen_only = bool(getattr(self, "hardware_listen_only_supported", True))
-        badge_tip = ""
-        if loading_replay is not None:
-            src_label, dot_color, text_color = "LOADING", t.amber, t.amber
-        elif in_replay:
-            src_label, dot_color, text_color = "REPLAY", t.amber, t.amber
-        elif self._demo and connected:
-            src_label, dot_color, text_color = "DEMO", t.green, t.text
-        elif not connected:
-            src_label, dot_color, text_color = "DISCONNECTED", t.red, t.text
-        elif self._ack:
-            src_label, dot_color, text_color = "CONNECTED", t.green, t.text
-        elif hw_listen_only:
-            src_label, dot_color, text_color = "LISTEN-ONLY", t.amber, t.text
-        else:
-            src_label, dot_color, text_color = "TX DISABLED", t.amber, t.text
-            badge_tip = (
-                "Software TX block only: this adapter/interface may still ACK CAN frames on "
-                "the bus."
-            )
+        src_label, dot_color, text_color, badge_tip = self._resolve_source_badge_spec(
+            connected=connected,
+            in_replay=in_replay,
+            loading_replay=loading_replay,
+        )
 
         badge_fs = scaled_px(11)
         src_html = (
@@ -551,15 +589,26 @@ class _ShellRuntimeMixin:
         ):
             self._last_dock_refresh_mono = now
             self.channel_dock.refresh_values(self.controller)
-        source_short = (
-            "Trace"
-            if in_replay
-            else (
-                (self.controller.active_demo_source_name or "Demo")
-                if self._demo
-                else self._format_channel_display()
-            )
+        conn_mode = self.controller.connection_mode()
+        protocol_mode = conn_mode == "protocol"
+        proto_meta = self.controller.primary_protocol_meta() if protocol_mode else None
+        is_kline = self._transport_provider == "serial-kline" or (
+            proto_meta is not None and proto_meta.transport_hint.strip().lower() == "kline"
         )
+        ch_disp = self._format_channel_display()
+        if in_replay:
+            source_short = "Trace"
+        elif self._demo:
+            source_short = self.controller.active_demo_source_name or "Demo"
+        elif protocol_mode:
+            tgt_lbl = (
+                proto_meta.display_name
+                if proto_meta is not None and proto_meta.display_name
+                else getattr(self.controller, "_primary_protocol_target_name", "") or "Protocol"
+            )
+            source_short = f"{tgt_lbl} \u00b7 {ch_disp}" if ch_disp else tgt_lbl
+        else:
+            source_short = ch_disp
         plugin_segments: list[tuple[str, str]] = []
         for contributor in tuple(self._status_bar_contributors):
             try:
@@ -578,6 +627,8 @@ class _ShellRuntimeMixin:
             bitrate=self._bitrate,
             in_replay=in_replay,
             demo=self._demo,
+            protocol_mode=protocol_mode,
+            is_kline=is_kline,
             plugin_segments=plugin_segments,
         )
         self._refresh_top_icons()

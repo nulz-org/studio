@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, Protocol, cast, runtime_checkable
 
 from nulz.model import FrameRecord, SnapshotRecord
-from nulz.protocols.base import ProtocolSample
+from nulz.protocols.base import ProtocolParameter, ProtocolSample
 from nulz.replay import ReplayLoaded, ReplayProgress
 from nulz.sources import ControlStatus, EcuIdentity, SourceStatus
 from nulz.transport.external_sensors import ExternalSensorSample
@@ -49,6 +49,25 @@ class WorkerExited:
 
 
 @dataclass(frozen=True, slots=True)
+class ProtocolTargetReady:
+    generation: int
+    session_id: str
+    target_id: str
+    display_name: str
+    protocol_id: str
+    transport_hint: str
+    connection: object
+    session: object
+    stop_event: threading.Event
+    worker: threading.Thread
+    port: ProducerPort
+    ecu_info: object | None
+    poll_interval_s: float
+    sync: object
+    channel_defs: tuple[ProtocolParameter, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class WriterReady:
     output: Path | None = None
 
@@ -77,6 +96,7 @@ InboxEvent = (
     | SnapshotRecord
     | ExternalSensorSample
     | ProtocolSample
+    | ProtocolTargetReady
     | SourceStatus
     | ControlStatus
     | EcuIdentity

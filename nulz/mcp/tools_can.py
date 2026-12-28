@@ -83,13 +83,16 @@ def _discover_adapters_payload(bridge: WorkbenchBridge) -> dict[str, Any]:
 
 def _can_connection_status(bridge: WorkbenchBridge) -> dict[str, Any]:
     ctrl = bridge.controller()
-    mode = "idle"
-    if ctrl.player is not None:
+    if hasattr(ctrl, "connection_mode"):
+        mode: str = ctrl.connection_mode()
+    elif ctrl.player is not None:
         mode = "replay"
     elif ctrl.demo_source:
         mode = "demo"
     elif ctrl.source_is_active():
         mode = "live"
+    else:
+        mode = "idle"
     model_can_id = getattr(ctrl.model, "can_id", None)
     prov_id = getattr(ctrl, "transport_provider", None)
     iface = getattr(ctrl, "transport_interface", None)
@@ -239,7 +242,9 @@ def _execute_can_connect(
         if params.provider_id == prev_provider
         else {}
     )
-    if params.is_reconnect:
+    if params.is_reconnect or (
+        hasattr(ctrl, "has_primary_protocol_session") and ctrl.has_primary_protocol_session()
+    ):
         ctrl.stop_source()
     ok = ctrl.start_pcan(
         params.channel,
@@ -259,6 +264,8 @@ def _execute_can_connect(
             interface=params.interface,
             bitrate=int(ctrl.bitrate),
             transport_options=preserved_opts,
+            connect_mode="can",
+            connect_target_id="",
         )
     return {
         "action": params.action,

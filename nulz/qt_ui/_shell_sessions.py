@@ -10,14 +10,22 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QTimer
-from PySide6.QtWidgets import QInputDialog, QMessageBox
+from PySide6.QtWidgets import QInputDialog, QMenu, QMessageBox
 
 from nulz import PRODUCT_NAME, __version__
 from nulz import analytics as dashboard_analytics
 from nulz import settings as dashboard_settings
 from nulz.controller import default_recording_name, format_replay_time
+from nulz.qt_ui._shell_protocol_menu import (
+    find_live_polling_target,
+    open_protocol_parameters_dialog,
+    populate_diagnostic_polling_menu,
+    reconnect_primary_protocol_if_active,
+    start_protocol_target_checked,
+)
 from nulz.qt_ui.icons import render_icon
 from nulz.qt_ui.theme import scaled_px
+from nulz.recording import sync_channels_sidecar
 from nulz.workspace import SessionPreset, Workspace
 
 if TYPE_CHECKING:
@@ -387,8 +395,58 @@ class _ShellSessionsMixin:
             return False
         return bool(prov.supports_hardware_listen_only(norm_iface))
 
+    def _reconnect_primary_protocol_if_active(self: DashboardMainWindow) -> bool:
+        return reconnect_primary_protocol_if_active(self)
+
+    def select_raw_can_mode(self: DashboardMainWindow) -> bool:
+        if self.bus_exclusive_active or self.controller.player is not None:
+            return False
+        self._connect_mode = "can"
+        self._connect_target_id = ""
+        self._demo = False
+        return self._start_live_transport()
+
+    def connect_protocol_target(self: DashboardMainWindow, target_id: str) -> bool:
+        if self.bus_exclusive_active or self.controller.player is not None:
+            return False
+        tgt = find_live_polling_target(self, target_id)
+        if tgt is None:
+            self.toasts.push(f"Unknown diagnostic polling target: {target_id}")
+            return False
+        return start_protocol_target_checked(self, tgt)
+
+    def open_protocol_parameters_dialog(self: DashboardMainWindow) -> bool:
+        return open_protocol_parameters_dialog(self)
+
+    def _rebuild_diag_polling_menu(self: DashboardMainWindow) -> None:
+        menu = getattr(self, "_diag_polling_menu", None)
+        if isinstance(menu, QMenu):
+            populate_diagnostic_polling_menu(self, menu)
+
     def _start_live_transport(self: DashboardMainWindow) -> bool:
         self._dismiss_connection_error_toast()
+        if getattr(self, "_connect_mode", "can") == "protocol":
+            tgt = find_live_polling_target(self, getattr(self, "_connect_target_id", ""))
+            if tgt is not None:
+                ok_t, _err_t, _hint = self.controller.validate_protocol_target_transport(
+                    tgt,
+                    self._transport_provider,
+                    self._transport_interface,
+                )
+                if ok_t:
+                    return start_protocol_target_checked(self, tgt)
+            self._connect_mode = "can"
+            self._connect_target_id = ""
+        if (
+            hasattr(self.controller, "validate_live_can_transport")
+            and hasattr(self.controller, "compatible_live_polling_targets")
+            and not self.live_can_mode_selected
+        ):
+            compat = self.controller.compatible_live_polling_targets(
+                self._transport_provider, self._transport_interface
+            )
+            if compat:
+                return start_protocol_target_checked(self, compat[0])
         ok = self.controller.start_pcan(
             self._channel,
             listen_only=not self._ack,
@@ -416,7 +474,11 @@ class _ShellSessionsMixin:
             self._start_live_transport()
 
     def toggle_ack(self: DashboardMainWindow) -> None:
-        if self.bus_exclusive_active or not self.live_can_mode_selected:
+        if (
+            self.bus_exclusive_active
+            or not self.live_can_mode_selected
+            or self.controller.connection_mode() == "protocol"
+        ):
             return
         self._ack = not self._ack
         self.controller.store_settings(
@@ -502,6 +564,9 @@ class _ShellSessionsMixin:
         try:
             if src.resolve() != dst.resolve():
                 shutil.copy2(src, dst)
+                if dst.suffix.lower() == ".mlg":
+                    with contextlib.suppress(OSError):
+                        sync_channels_sidecar(src, dst)
         except OSError as exc:
             QMessageBox.warning(self, "Save Recording Failed", str(exc))
             return

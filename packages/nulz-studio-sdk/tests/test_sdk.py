@@ -83,12 +83,13 @@ def _write_plugin_dir(
 
 class StandaloneSdkSurfaceTest(unittest.TestCase):
     def test_public_surface_exports_and_version_parity(self) -> None:
-        self.assertEqual(PLUGIN_API_VERSION, "1.1")
-        self.assertEqual(parse_api_version(PLUGIN_API_VERSION), (1, 1))
-        self.assertTrue(is_api_compatible("1.0", "1.1"))
-        self.assertTrue(is_api_compatible("1.1", "1.1"))
-        self.assertFalse(is_api_compatible("1.2", "1.1"))
-        self.assertFalse(is_api_compatible("2.0", "1.1"))
+        self.assertEqual(PLUGIN_API_VERSION, "1.2")
+        self.assertEqual(parse_api_version(PLUGIN_API_VERSION), (1, 2))
+        self.assertTrue(is_api_compatible("1.0", "1.2"))
+        self.assertTrue(is_api_compatible("1.1", "1.2"))
+        self.assertTrue(is_api_compatible("1.2", "1.2"))
+        self.assertFalse(is_api_compatible("1.3", "1.2"))
+        self.assertFalse(is_api_compatible("2.0", "1.2"))
         self.assertEqual(DEFAULT_ENTRY_POINT_GROUP, "nulz.plugins")
         major_minor = ".".join(sdk.__version__.split(".", 2)[:2])
         self.assertEqual(major_minor, PLUGIN_API_VERSION)

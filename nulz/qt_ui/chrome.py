@@ -254,6 +254,8 @@ class ProtocolFooter(QStatusBar):
         bitrate: int,
         in_replay: bool,
         demo: bool,
+        protocol_mode: bool,
+        is_kline: bool,
         seg_tuple: tuple[tuple[str, str], ...],
         err_cnt: int,
         record_status: str,
@@ -262,17 +264,21 @@ class ProtocolFooter(QStatusBar):
         t = self._theme
         sep = f'<span style="color:{t.muted};"> \u00b7 </span>'
         parts: list[str] = [f'<span style="color:{t.cyan};">{source_short}</span>']
-        show_bitrate = not demo and not in_replay and bitrate > 0
+        show_bitrate = not demo and not in_replay and not is_kline and bitrate > 0
         if show_bitrate:
             rate_k = f"{bitrate // 1000}k" if bitrate >= 1000 else f"{bitrate}bd"
             parts.append(f'<span style="color:{t.muted};">{rate_k}</span>')
         parts.extend(seg_html for seg_html, _seg_tip in seg_tuple if seg_html)
         if not in_replay:
-            rate_short = (
-                view.rate_text.replace("Groups: ", "")
-                .replace(" | Frames: ", "/")
-                .replace(" Hz/", "/")
-            )
+            if protocol_mode:
+                sample_part = view.rate_text.split("|", 1)[0].replace("Samples:", "").strip()
+                rate_short = sample_part
+            else:
+                rate_short = (
+                    view.rate_text.replace("Groups: ", "")
+                    .replace(" | Frames: ", "/")
+                    .replace(" Hz/", "/")
+                )
             if rate_short and rate_short != "--":
                 parts.append(f'<b style="color:{t.soft};">{rate_short}</b>')
         if err_cnt > 0:
@@ -326,6 +332,8 @@ class ProtocolFooter(QStatusBar):
         schema_crc: int | None = None,
         in_replay: bool = False,
         demo: bool = False,
+        protocol_mode: bool = False,
+        is_kline: bool = False,
         plugin_segments: Sequence[tuple[str, str]] = (),
     ) -> None:
         del can_id, ui_rate, watch_label, protocol_version, schema_crc, raw_record_status
@@ -336,6 +344,8 @@ class ProtocolFooter(QStatusBar):
             short, tone = "DEMO", "amber"
         elif not view.source_active:
             short, tone = "OFF", "red"
+        elif protocol_mode:
+            short, tone = "POLL", view.status.role
         else:
             short, tone = "CAN", view.status.role
         color = t.role_color(tone)
@@ -357,6 +367,8 @@ class ProtocolFooter(QStatusBar):
             int(bitrate),
             in_replay,
             demo,
+            protocol_mode,
+            is_kline,
             view.source_active,
             view.status.label,
             seg_tuple,
@@ -388,6 +400,8 @@ class ProtocolFooter(QStatusBar):
                 bitrate=bitrate,
                 in_replay=in_replay,
                 demo=demo,
+                protocol_mode=protocol_mode,
+                is_kline=is_kline,
                 seg_tuple=seg_tuple,
                 err_cnt=err_cnt,
                 record_status=record_status,

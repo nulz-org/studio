@@ -375,6 +375,8 @@ class WorkbenchBridge(Protocol):
         interface: str | None = None,
         bitrate: int | None = None,
         transport_options: Mapping[str, object] | None = None,
+        connect_mode: str | None = None,
+        connect_target_id: str | None = None,
     ) -> None: ...
 
 
@@ -385,6 +387,9 @@ def bus_exclusive_block_reason(bridge: WorkbenchBridge) -> str | None:
     svc_fn = getattr(bridge, "is_service_action_active", None)
     if callable(svc_fn) and svc_fn():
         return "Blocked while a service function is active."
+    ctrl = bridge.controller()
+    if getattr(ctrl, "bus_exclusive_active", False):
+        return "Blocked while an exclusive bus operation is active."
     return None
 
 
@@ -746,5 +751,18 @@ class HeadlessWorkbenchBridge:
         interface: str | None = None,
         bitrate: int | None = None,
         transport_options: Mapping[str, object] | None = None,
+        connect_mode: str | None = None,
+        connect_target_id: str | None = None,
     ) -> None:
-        del channel, can_id, ack, demo, provider_id, interface, bitrate, transport_options
+        del (
+            channel,
+            can_id,
+            ack,
+            demo,
+            provider_id,
+            interface,
+            bitrate,
+            transport_options,
+            connect_mode,
+            connect_target_id,
+        )

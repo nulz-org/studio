@@ -276,6 +276,10 @@ class _ControllerSourcesMixin(_ControllerHost):
         on_clear_player: Callable[[], None] | None = None,
         on_new_model: Callable[[], None] | None = None,
     ) -> bool:
+        if self.bus_exclusive_active:
+            err = "Cannot start live CAN stream while an exclusive bus operation is active."
+            self._emit_notice(kind="source", severity="warning", detail=err)
+            return False
         ok_transport, err_transport, norm_provider, norm_iface = self.validate_live_can_transport(
             provider_id, interface, protocol=protocol
         )

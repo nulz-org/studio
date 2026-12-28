@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 from nulz.plugins.api import (
     PLUGIN_API_VERSION,
     DiagnosticsExtensionProvider,
+    DiagnosticTargetSpec,
     PluginManifest,
 )
 from nulz.protocols.ssm import SsmProtocol
@@ -101,11 +102,28 @@ SUBARU_DTC_DESCRIPTIONS: Mapping[str, str] = {
 }
 
 
+SUBARU_SSM_ECU_TARGET = DiagnosticTargetSpec(
+    target_id="subaru.ssm.ecu",
+    name="Subaru ECU (SSM2)",
+    protocol_id="ssm",
+    transport_hint="can",
+    protocol_options={"tx_id": 0x7E0, "rx_id": 0x7E8},
+    supports_clear=True,
+    supports_freeze_frame=False,
+    supports_live_polling=True,
+    description="Subaru Select Monitor 2 (SSM2) ECU live polling and diagnostics",
+    order=30,
+)
+
+
 class SubaruDiagnosticsProvider(DiagnosticsExtensionProvider):
-    """Contributes Subaru SSM2 / Denso DTC descriptions."""
+    """Contributes Subaru SSM2 / Denso DTC descriptions and diagnostic targets."""
 
     provider_id = "subaru.diagnostics"
     display_name = "Subaru SSM2 / Denso Diagnostics"
+
+    def diagnostic_targets(self) -> tuple[DiagnosticTargetSpec, ...]:
+        return (SUBARU_SSM_ECU_TARGET,)
 
     def dtc_descriptions(self) -> Mapping[str, str]:
         return SUBARU_DTC_DESCRIPTIONS
@@ -148,6 +166,7 @@ __all__ = [
     "SUBARU_DTC_DESCRIPTIONS",
     "SUBARU_PLUGIN_ID",
     "SUBARU_PLUGIN_VERSION",
+    "SUBARU_SSM_ECU_TARGET",
     "SUBARU_WRX_5MT_DYNO_PRESET",
     "SubaruDiagnosticsProvider",
     "SubaruPlugin",

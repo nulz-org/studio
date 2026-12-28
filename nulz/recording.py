@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import math
 import os
+import tempfile
 import time
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -15,6 +17,7 @@ from nulz.formats import mlvlg
 
 MAX_GAP_SECONDS = 0.3
 SYNC_RECORD_INTERVAL = 500
+CHANNELS_SIDECAR_VERSION = 1
 _MAX_FIELD_NAME_LEN = mlvlg.MLG_FIELD_NAME_SIZE - 1
 _MAX_UNITS_LEN = mlvlg.MLG_FIELD_UNITS_SIZE - 1
 _MAX_CATEGORY_LEN = mlvlg.MLG_FIELD_CATEGORY_SIZE - 1
@@ -357,9 +360,12 @@ class TelemetryMlgRecorder:
             start_ts = max(0, min(0xFFFFFFFF, int(self.start_epoch)))
             self._writer = mlvlg.StreamWriter(self._stream, self.fields, start_ts)
             self._writer.flush()
+            with contextlib.suppress(OSError):
+                save_channels_sidecar(self.temp_path, self.bindings)
         except Exception:
             self._stream.close()
             self._unlink_quiet(self.temp_path)
+            _remove_channels_sidecar_if_regular(self.temp_path)
             raise
 
     @staticmethod
@@ -452,6 +458,7 @@ class TelemetryMlgRecorder:
 
         if self.event_records == 0 and self.marker_records == 0:
             self._unlink_quiet(self.temp_path)
+            _remove_channels_sidecar_if_regular(self.temp_path)
             return RecordingSummary(
                 output=self.output,
                 event_records=0,
@@ -465,6 +472,9 @@ class TelemetryMlgRecorder:
         if existed and not self.force:
             raise FileExistsError(f"recording output already exists: {self.output}")
         self.temp_path.replace(self.output)
+        with contextlib.suppress(OSError):
+            save_channels_sidecar(self.output, self.bindings)
+        _remove_channels_sidecar_if_regular(self.temp_path)
         return RecordingSummary(
             output=self.output,
             event_records=self.event_records,
@@ -487,9 +497,113 @@ class TelemetryMlgRecorder:
                 if self.close_error is None:
                     self.close_error = error
         if self.event_records > 0 and self.temp_path.exists():
+            with contextlib.suppress(OSError):
+                save_channels_sidecar(self.temp_path, self.bindings)
             return self.temp_path
         self._unlink_quiet(self.temp_path)
+        _remove_channels_sidecar_if_regular(self.temp_path)
         return None
+
+
+def channels_sidecar_path(path: Path | str) -> Path:
+    """Return the companion ``<stem>.channels.json`` path for an MLG recording."""
+    return Path(path).with_suffix(".channels.json")
+
+
+def build_channel_name_map(bindings: Sequence[FieldBinding]) -> dict[str, str]:
+    """Return ``{mlg_field_name: canonical_key}`` for fields truncated or deduplicated in MLVLG."""
+    return {
+        b.spec.name: b.key
+        for b in bindings
+        if b.source_kind not in ("date", "elapsed") and b.spec.name != b.key
+    }
+
+
+def _remove_channels_sidecar_if_regular(path: Path | str) -> None:
+    sidecar = channels_sidecar_path(path)
+    if not sidecar.is_symlink():
+        with contextlib.suppress(OSError):
+            sidecar.unlink(missing_ok=True)
+
+
+def _write_channels_sidecar_map(
+    sidecar: Path,
+    name_map: Mapping[str, str],
+) -> Path:
+    sidecar.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "version": CHANNELS_SIDECAR_VERSION,
+        "channels": dict(name_map),
+    }
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{sidecar.name}.",
+        suffix=".tmp",
+        dir=sidecar.parent,
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            json.dump(payload, fh, indent=2, sort_keys=True)
+            fh.write("\n")
+            fh.flush()
+            with contextlib.suppress(OSError):
+                os.fsync(fh.fileno())
+        tmp_path.replace(sidecar)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
+    return sidecar
+
+
+def save_channels_sidecar(
+    path: Path | str,
+    bindings: Sequence[FieldBinding],
+) -> Path | None:
+    """Atomically save ``<stem>.channels.json`` when any MLVLG field name differs from its key."""
+    name_map = build_channel_name_map(bindings)
+    if not name_map:
+        _remove_channels_sidecar_if_regular(path)
+        return None
+    return _write_channels_sidecar_map(channels_sidecar_path(path), name_map)
+
+
+def load_channels_sidecar(path: Path | str) -> dict[str, str]:
+    """Load optional ``<stem>.channels.json`` mapping ``mlg_field_name -> canonical_key``."""
+    sidecar = channels_sidecar_path(path)
+    if sidecar.is_symlink() or not sidecar.is_file():
+        return {}
+    try:
+        raw = json.loads(sidecar.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError):
+        return {}
+    if not isinstance(raw, Mapping):
+        return {}
+    raw_map = raw.get("channels")
+    if not isinstance(raw_map, Mapping):
+        return {}
+    return {
+        str(k).strip(): str(v).strip()
+        for k, v in raw_map.items()
+        if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip()
+    }
+
+
+def sync_channels_sidecar(
+    source: Path | str,
+    destination: Path | str,
+) -> Path | None:
+    """Copy ``<stem>.channels.json`` from ``source`` to ``destination`` or remove stale sidecar."""
+    src_path = Path(source)
+    dst_path = Path(destination)
+    if src_path.resolve() == dst_path.resolve():
+        sidecar = channels_sidecar_path(dst_path)
+        return sidecar if load_channels_sidecar(dst_path) else None
+    src_map = load_channels_sidecar(src_path)
+    if src_map:
+        return _write_channels_sidecar_map(channels_sidecar_path(dst_path), src_map)
+    _remove_channels_sidecar_if_regular(dst_path)
+    return None
 
 
 def recover_recording(
@@ -533,6 +647,9 @@ def recover_recording(
             tmp_path.unlink(missing_ok=True)
         raise
 
+    with contextlib.suppress(OSError):
+        sync_channels_sidecar(src_path, dst_path)
+
     return RecoverySummary(
         source=src_path,
         output=dst_path,
@@ -545,6 +662,7 @@ def recover_recording(
 
 
 __all__ = [
+    "CHANNELS_SIDECAR_VERSION",
     "MAX_GAP_SECONDS",
     "SYNC_RECORD_INTERVAL",
     "FieldBinding",
@@ -552,7 +670,12 @@ __all__ = [
     "RecoverySummary",
     "TelemetryMlgRecorder",
     "build_bindings",
+    "build_channel_name_map",
     "capture_row_values",
+    "channels_sidecar_path",
     "current_channel_name",
+    "load_channels_sidecar",
     "recover_recording",
+    "save_channels_sidecar",
+    "sync_channels_sidecar",
 ]

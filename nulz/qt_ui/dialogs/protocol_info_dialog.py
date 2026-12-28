@@ -94,26 +94,27 @@ class ProtocolInfoDialog(QDialog):
         if self._on_open_settings is not None:
             self._on_open_settings()
 
+    def _format_transport_mode(self, conn_mode: str) -> str:
+        ctrl = self.controller
+        if conn_mode == "replay":
+            return "Replay file"
+        if conn_mode == "demo":
+            return f"Demo ({ctrl.active_demo_source_name or 'Universal Semantic Demo'})"
+        if conn_mode == "protocol":
+            return "Protocol Polling (Active TX)"
+        if self._ack:
+            return "Active ACK"
+        return "Listen-only" if self._hardware_listen_only else "TX disabled (adapter ACKs)"
+
     def refresh(self) -> None:
         ctrl = self.controller
         model = ctrl.model
         stats = model.stats(ctrl.clock.monotonic())
-        demo_label = (
-            f"Demo ({ctrl.active_demo_source_name or 'Universal Semantic Demo'})"
-            if ctrl.demo_source
-            else ""
+        conn_mode = ctrl.connection_mode() if hasattr(ctrl, "connection_mode") else "live"
+        proto_meta = (
+            ctrl.primary_protocol_meta() if hasattr(ctrl, "primary_protocol_meta") else None
         )
-        mode = (
-            "Replay file"
-            if ctrl.player is not None
-            else demo_label
-            if ctrl.demo_source
-            else "Active ACK"
-            if self._ack
-            else "Listen-only"
-            if self._hardware_listen_only
-            else "TX disabled (adapter ACKs)"
-        )
+        mode = self._format_transport_mode(conn_mode)
         plugin_rows: list[tuple[str, str]] = []
         notes: list[str] = []
         for contributor in self._plugin_contributors:
@@ -129,11 +130,21 @@ class ProtocolInfoDialog(QDialog):
         rows: list[tuple[str, str]] = []
         if plugin_rows:
             rows.extend(plugin_rows)
+        elif conn_mode == "protocol" and proto_meta is not None:
+            rows.append(("Protocol", f"{proto_meta.display_name} ({proto_meta.protocol_id})"))
         else:
             rows.append(("Protocol", "Neutral (no active protocol plugin)"))
 
         eff_bitrate = self._bitrate if self._bitrate is not None else ctrl.bitrate
-        bitrate_txt = format_bitrate_label(eff_bitrate, can_unit="kbit/s")
+        proto_hint = str(getattr(proto_meta, "transport_hint", "") or "").strip().lower()
+        is_kline = getattr(ctrl, "transport_provider", "") == "serial-kline" or (
+            conn_mode == "protocol" and proto_hint == "kline"
+        )
+        adapter_txt = (
+            self._channel
+            if is_kline
+            else f"{self._channel} \u00b7 {format_bitrate_label(eff_bitrate, can_unit='kbit/s')}"
+        )
         if ctrl.demo_source:
             rows.append(
                 (
@@ -144,11 +155,17 @@ class ProtocolInfoDialog(QDialog):
                     ),
                 )
             )
+        rate_label = "Sample rate" if conn_mode == "protocol" else "Live frame rate"
+        rate_val = (
+            f"{stats.snapshot_hz:.1f} Hz"
+            if conn_mode == "protocol"
+            else f"{stats.telemetry_frame_hz:.1f} Hz"
+        )
         rows.extend(
             [
-                ("Transport adapter", f"{self._channel} \u00b7 {bitrate_txt}"),
+                ("Transport adapter", adapter_txt),
                 ("Transport mode", f"{mode} ({ctrl.source_state}: {ctrl.source_detail})"),
-                ("Live frame rate", f"{stats.telemetry_frame_hz:.1f} Hz"),
+                (rate_label, rate_val),
                 (
                     "Link diagnostics",
                     (

@@ -267,6 +267,17 @@ def _build_file_menu(
 def _build_ecu_menu(window: DashboardMainWindow) -> QMenu:
     ecu_menu = window.menuBar().addMenu("&ECU")
     _add_shared_action(window, ecu_menu, "conn.connect", window.act_connect)
+    diag_poll_menu = ecu_menu.addMenu("Diagnostic Polling")
+    window._diag_polling_menu = diag_poll_menu  # noqa: SLF001
+    diag_poll_menu.aboutToShow.connect(window._rebuild_diag_polling_menu)  # noqa: SLF001
+    window._rebuild_diag_polling_menu()  # noqa: SLF001
+    _add_action(
+        window,
+        ecu_menu,
+        "conn.poll_params",
+        "Select Poll Parameters...",
+        window.open_protocol_parameters_dialog,
+    )
     adapter_menu = ecu_menu.addMenu("Adapter && Mode")
     _add_action(
         window,

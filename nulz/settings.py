@@ -447,6 +447,16 @@ def to_document(settings: Settings) -> dict[str, Any]:
             "bitrate": int(settings.connection.bitrate),
             "listen_only": bool(settings.connection.listen_only),
             "options": normalize_connection_options(settings.connection.options),
+            "connect_mode": (
+                settings.connection.connect_mode
+                if settings.connection.connect_mode in {"can", "protocol"}
+                else "can"
+            ),
+            "connect_target_id": (
+                settings.connection.connect_target_id
+                if settings.connection.connect_mode == "protocol"
+                else ""
+            ),
         },
         "auto_connect": bool(settings.auto_connect),
         "auto_check_updates": bool(settings.auto_check_updates),

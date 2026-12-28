@@ -6,6 +6,13 @@ import threading
 from typing import TYPE_CHECKING
 
 from nulz._controller_host import _ControllerHost
+from nulz._protocol_live_helpers import (
+    ProtocolSessionMeta,
+    _cleanup_session_and_connection,
+    _ProtocolSessionSync,
+    run_protocol_poll_loop,
+    signal_session_detach,
+)
 from nulz.inbox import Origin, ProducerPort, WorkerExited
 from nulz.protocols import (
     LoggerXmlDefinition,
@@ -30,6 +37,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from nulz.model import FrameRecord
+    from nulz.transport.base import TransportConnection
 
 
 class _ControllerSessionsMixin(_ControllerHost):
@@ -398,29 +406,37 @@ class _ControllerSessionsMixin(_ControllerHost):
         self._rebuild_external_runtime()
         return defn
 
-    def _make_protocol_poll_thread(
+    def _make_protocol_poll_thread(  # noqa: PLR0913
         self,
         sid: str,
         session: ProtocolSession,
+        *,
         stop_ev: threading.Event,
+        sync: _ProtocolSessionSync,
+        owned_conn: TransportConnection | None,
         port: ProducerPort,
         interval: float,
     ) -> threading.Thread:
         def _poll_loop() -> None:
+            exit_detail: str | None = None
             try:
-                while not stop_ev.is_set():
-                    sample = session.poll_once(timeout_s=0.35)
-                    if sample.values:
-                        port.post(sample)
-                    stop_ev.wait(interval)
+                run_protocol_poll_loop(
+                    session=session,
+                    stop_ev=stop_ev,
+                    sync=sync,
+                    port=port,
+                    interval=interval,
+                    clock=self.clock.monotonic,
+                    poll_timeout_s=0.35,
+                )
             except Exception as exc:  # noqa: BLE001
                 if not stop_ev.is_set():
+                    exit_detail = str(exc)
                     self.log.warning("protocol session %s failed: %s", sid, exc)
-                    try:
-                        session.close()
-                    except Exception:
-                        self.log.debug("protocol session %s close failed", sid, exc_info=True)
-                    port.post(WorkerExited(at=self.clock.monotonic(), detail=str(exc)))
+            finally:
+                sync.begin_close(session, wait_for_borrow=True, timeout_s=2.0)
+                _cleanup_session_and_connection(session, owned_conn, clear_watch=True)
+                port.post(WorkerExited(at=self.clock.monotonic(), detail=exit_detail))
 
         return self.thread_factory(
             target=_poll_loop,
@@ -432,47 +448,56 @@ class _ControllerSessionsMixin(_ControllerHost):
         self,
         sid: str,
         session: ProtocolSession,
+        owned_conn: TransportConnection | None,
         stop_ev: threading.Event,
         origin: Origin | None,
     ) -> None:
-        self._protocol_sessions.pop(sid, None)
+        with self._protocol_sessions_lock:
+            self._protocol_sessions.pop(sid, None)
+            self._protocol_session_sync.pop(sid, None)
+        self._protocol_owned_connections.pop(sid, None)
+        self._protocol_session_meta.pop(sid, None)
         stop_ev.set()
         if origin is not None:
             self._protocol_by_origin.pop(origin, None)
+            self._pending_resources.discard(origin)
         self._protocol_keys.pop(sid, None)
         self._protocol_logparams.pop(sid, None)
         self._rebuild_protocol_channel_defs()
         self._rebuild_external_runtime()
-        try:
-            session.close()
-        except Exception:
-            self.log.debug("protocol session cleanup close failed", exc_info=True)
+        _cleanup_session_and_connection(session, owned_conn, clear_watch=False)
 
-    def attach_protocol_session(
+    def _resolve_attach_session_id(self, session_id: str | None) -> str:
+        if session_id is None:
+            return f"proto-{self._protocol_seq + 1}"
+        sid = session_id.strip()
+        if not sid:
+            raise ValueError("session_id cannot be empty")
+        return sid
+
+    def attach_protocol_session(  # noqa: PLR0913
         self,
         session: ProtocolSession,
         *,
         session_id: str | None = None,
         start_thread: bool = True,
         poll_interval_s: float = 0.05,
+        owned_connection: TransportConnection | None = None,
+        meta: ProtocolSessionMeta | None = None,
     ) -> str:
         """Attach an OBD-II / UDS / plugin protocol polling session onto the live timeline."""
-        if session_id is not None:
-            sid = session_id.strip()
-            if not sid:
-                raise ValueError("session_id cannot be empty")
-        else:
-            sid = f"proto-{self._protocol_seq + 1}"
-
-        if sid in self._protocol_sessions:
+        sid = self._resolve_attach_session_id(session_id)
+        with self._protocol_sessions_lock:
+            has_existing = sid in self._protocol_sessions
+        if has_existing:
             self.detach_protocol_session(sid)
-
         if not session.is_open:
             session.open()
 
         self._protocol_seq += 1
         seq = self._protocol_seq
         stop_ev = threading.Event()
+        sync = _ProtocolSessionSync()
         worker: threading.Thread | None = None
         port: ProducerPort | None = None
         origin: Origin | None = None
@@ -480,41 +505,81 @@ class _ControllerSessionsMixin(_ControllerHost):
         try:
             self._protocol_keys[sid] = set()
             self._protocol_logparams[sid] = set()
-            self._register_protocol_channel_defs(session.channel_defs(), session_id=sid)
+            ch_defs = tuple(session.channel_defs())
+            if owned_connection is not None:
+                self._protocol_owned_connections[sid] = owned_connection
+            if meta is not None:
+                if not meta.channel_defs:
+                    meta.channel_defs = ch_defs
+                self._protocol_session_meta[sid] = meta
+            self._register_protocol_channel_defs(ch_defs, session_id=sid)
             if start_thread:
                 origin = Origin("protocol", seq, self.generation)
                 port = self.inbox.producer(origin)
                 self._protocol_by_origin[origin] = sid
-                worker = self._make_protocol_poll_thread(sid, session, stop_ev, port, interval)
-            self._protocol_sessions[sid] = (session, stop_ev, worker, port, origin)
+                if isinstance(self.thread_factory, type) and issubclass(
+                    self.thread_factory, threading.Thread
+                ):
+                    self._pending_resources.add(origin)
+                worker = self._make_protocol_poll_thread(
+                    sid,
+                    session,
+                    stop_ev=stop_ev,
+                    sync=sync,
+                    owned_conn=owned_connection,
+                    port=port,
+                    interval=interval,
+                )
+            with self._protocol_sessions_lock:
+                self._protocol_session_sync[sid] = sync
+                self._protocol_sessions[sid] = (session, stop_ev, worker, port, origin)
             if worker is not None:
                 worker.start()
         except Exception:
-            self._cleanup_failed_protocol_attach(sid, session, stop_ev, origin)
+            self._cleanup_failed_protocol_attach(sid, session, owned_connection, stop_ev, origin)
             raise
 
         return sid
 
     def detach_protocol_session(self, session_id: str) -> bool:
-        entry = self._protocol_sessions.pop(session_id, None)
+        with self._protocol_sessions_lock:
+            present = session_id in self._protocol_sessions
+        if not present:
+            return False
+        if session_id == self._primary_protocol_session_id:
+            self.stop_source()
+            return True
+        return self._detach_protocol_session_internal(session_id)
+
+    def _detach_protocol_session_internal(self, session_id: str) -> bool:
+        with self._protocol_sessions_lock:
+            entry = self._protocol_sessions.pop(session_id, None)
+            sync = self._protocol_session_sync.pop(session_id, None)
         if entry is None:
             return False
         session, stop_ev, worker, port, origin = entry
+        owned_conn = self._protocol_owned_connections.pop(session_id, None)
+        meta = self._protocol_session_meta.pop(session_id, None)
+        if self._primary_protocol_session_id == session_id:
+            self._primary_protocol_session_id = None
         stop_ev.set()
         if port is not None:
             port.seal_frames()
         if origin is not None:
             self._protocol_by_origin.pop(origin, None)
-        try:
-            session.close()
-        except Exception:
-            self.log.debug("protocol session %s close failed", session_id, exc_info=True)
-        if worker is not None and worker.is_alive() and worker is not threading.current_thread():
-            worker.join(timeout=0.5)
+        worker_alive = (
+            worker is not None and worker.is_alive() and worker is not threading.current_thread()
+        )
+        signal_session_detach(sync, session, wait_for_borrow=not worker_alive, timeout_s=2.0)
+        if worker_alive:
+            self._retire_previous_worker(worker, was_demo=False)
+        else:
+            _cleanup_session_and_connection(session, owned_conn, clear_watch=True)
 
         removed_keys = self._protocol_keys.pop(session_id, set())
         removed_lps = self._protocol_logparams.pop(session_id, set())
-        for ch in session.channel_defs():
+        cached_defs = meta.channel_defs if meta is not None else ()
+        for ch in cached_defs:
             removed_keys.add(ch.key)
             if ch.logparam is not None and ch.logparam:
                 removed_lps.add(ch.logparam)
@@ -526,7 +591,9 @@ class _ControllerSessionsMixin(_ControllerHost):
         return True
 
     def stop_all_protocol_sessions(self) -> None:
-        for sid in list(self._protocol_sessions.keys()):
+        with self._protocol_sessions_lock:
+            sids = list(self._protocol_sessions.keys())
+        for sid in sids:
             self.detach_protocol_session(sid)
 
     def ingest_protocol_sample(
@@ -555,7 +622,12 @@ class _ControllerSessionsMixin(_ControllerHost):
         )
         if updated:
             self._record_live_sample(ts)
-            if record and self.recorder is not None and self.source_state != "connected":
+            if (
+                record
+                and self.recorder is not None
+                and not self.demo_source
+                and (self.has_primary_protocol_session() or self.source_state != "connected")
+            ):
                 self.record_snapshot(None, ts)
         return updated
 

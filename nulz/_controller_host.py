@@ -18,9 +18,15 @@ if TYPE_CHECKING:
     from nulz import settings as dashboard_settings
     from nulz import units as dashboard_units
     from nulz import virtuals as dashboard_virtuals
+    from nulz._controller_protocol_live import (
+        ConnectionMode,
+        ProtocolSessionMeta,
+        _ProtocolSessionSync,
+    )
     from nulz.controller_types import Clock, PumpResult, SeekToken, _PendingSeek
+    from nulz.diagnostics import DiagnosticTargetSpec
     from nulz.events import EventDetector, EventRecord, TimeSeriesBuffer
-    from nulz.inbox import Inbox, Notice, NoticeKind, NoticeSeverity, Origin, ProducerPort
+    from nulz.inbox import Envelope, Inbox, Notice, NoticeKind, NoticeSeverity, Origin, ProducerPort
     from nulz.model import FrameClock, FrameRecord, SnapshotRecord, TelemetryModel
     from nulz.plugins.api_runtime import DemoSourceProvider
     from nulz.plugins.host import PluginHost
@@ -41,6 +47,7 @@ if TYPE_CHECKING:
         ExternalChannelDef,
         ExternalSensorConnection,
         ExternalSensorSample,
+        TransportConnection,
         TransportRegistry,
     )
 
@@ -168,6 +175,23 @@ class _ControllerHost:
         _protocol_channel_defs: dict[str, ProtocolParameter]
         _logger_xml_def: LoggerXmlDefinition | None
         _protocol_seq: int
+        _bus_exclusive_lock: threading.Lock
+        _bus_exclusive_owners: set[str]
+        _protocol_sessions_lock: threading.Lock
+        _protocol_owned_connections: dict[str, TransportConnection]
+        _protocol_session_meta: dict[str, ProtocolSessionMeta]
+        _protocol_session_sync: dict[str, _ProtocolSessionSync]
+        _primary_protocol_session_id: str | None
+        _primary_protocol_connecting_gen: int | None
+        _primary_protocol_connect_worker: threading.Thread | None
+        _primary_protocol_connect_stop: threading.Event | None
+        _primary_protocol_connect_origin: Origin | None
+        _primary_protocol_target_id: str
+        _primary_protocol_target_name: str
+        _primary_protocol_protocol_id: str
+        _primary_protocol_transport_hint: str
+        _last_protocol_target_id: str
+        _protocol_watch_mutated_callbacks: list[Callable[[str], None]]
 
         player: ReplayPlayer | None
         replay_loading: ReplayProgress | None
@@ -250,6 +274,36 @@ class _ControllerHost:
             name: str,
         ) -> threading.Thread: ...
         def source_is_active(self, *, has_player: bool | None = None) -> bool: ...
+        def _retire_previous_worker(
+            self,
+            prev_worker: threading.Thread | None,
+            *,
+            was_demo: bool,
+        ) -> None: ...
+        def _init_protocol_live_state(self) -> None: ...
+        @property
+        def bus_exclusive_active(self) -> bool: ...
+        def has_live_can_source(self) -> bool: ...
+        def is_primary_protocol_connecting(self) -> bool: ...
+        def has_primary_protocol_session(self) -> bool: ...
+        def connection_mode(self) -> ConnectionMode: ...
+        def effective_record_trc(self) -> bool: ...
+        def protocol_session_meta(self, session_id: str) -> ProtocolSessionMeta | None: ...
+        def primary_protocol_meta(self) -> ProtocolSessionMeta | None: ...
+        def primary_protocol_session(self) -> ProtocolSession | None: ...
+        def protocol_session_id_for(self, session: ProtocolSession | None) -> str | None: ...
+        def live_polling_targets(self) -> tuple[DiagnosticTargetSpec, ...]: ...
+        def is_protocol_session_borrowed(self, session_id: str | None) -> bool: ...
+        def protocol_stale_threshold_s(self) -> float: ...
+        def protocol_gap_threshold_s(self) -> float: ...
+        def _stop_primary_protocol_session(self) -> bool: ...
+        def _handle_protocol_live_envelope(self, envelope: Envelope) -> bool: ...
+        def _register_protocol_channel_defs(
+            self,
+            channels: tuple[ProtocolParameter, ...] | list[ProtocolParameter],
+            *,
+            session_id: str | None = None,
+        ) -> bool: ...
         def stop_source(
             self,
             *,
@@ -260,6 +314,7 @@ class _ControllerHost:
         def stop_all_protocol_sessions(self) -> None: ...
         def detach_external_sensor(self, sensor_id: str) -> bool: ...
         def detach_protocol_session(self, session_id: str) -> bool: ...
+        def _detach_protocol_session_internal(self, session_id: str) -> bool: ...
         def _rebuild_protocol_channel_defs(self) -> None: ...
         def _rebuild_external_runtime(self) -> None: ...
         def _dispatch_can_rx(self, frame: FrameRecord, *, from_capture: bool) -> None: ...

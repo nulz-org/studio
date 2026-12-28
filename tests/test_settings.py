@@ -268,6 +268,8 @@ class NormalizeTest(unittest.TestCase):
                     "termination_120_ohm": False,
                     "kline_pins": "7",
                 },
+                "connect_mode": "can",
+                "connect_target_id": "",
             },
         )
         self.assertNotIn("ack", doc["connection"])
