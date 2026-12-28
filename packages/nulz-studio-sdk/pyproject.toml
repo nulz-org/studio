@@ -32,6 +32,7 @@ classifiers = [
 Homepage = "https://github.com/nulz-org/studio"
 Repository = "https://github.com/nulz-org/studio"
 Issues = "https://github.com/nulz-org/studio/issues"
+Changelog = "https://github.com/nulz-org/studio/blob/master/packages/nulz-studio-sdk/CHANGELOG.md"
 
 [tool.setuptools.packages.find]
 where = ["src"]
