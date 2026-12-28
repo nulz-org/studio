@@ -264,6 +264,8 @@ class ProtocolAndUnitsHardeningTests(unittest.TestCase):
                     a = int.from_bytes(req[pos : pos + 3], "big")
                     out.append(mem.get(a, 0))
                 return bytes(out)
+            if req[0] == 0xAA:
+                return b"\xea\x12\x34\x56\x4b\x12\x78\x40\x07\x80"
             return b"\xff\x12\x34\x56\x4b\x12\x78\x40\x07\x80"
 
         kline_ser2 = _FakeKlineSsmSerial(block_handler)

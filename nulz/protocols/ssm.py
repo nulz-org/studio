@@ -6,8 +6,9 @@ Implements:
   ``SerialKlineConnection`` or ``J2534Connection``
 - SSM2 over CAN framing: raw SSM2 command payload over ISO-TP ``0x7E0`` / ``0x7E8``
   using the shared ``IsoTpRequestClient``
-- ``0xBF`` ECU Init: parses 3-byte SSM ID, 5-byte ECU ID (10-hex-char string matching
-  RomRaider ``logger_*.xml`` ``<ecu id="...">``), and ECU capability bitmap
+- ``0xAA`` -> ``0xEA`` (CAN) / ``0xBF`` -> ``0xFF`` (K-Line) ECU Init: parses 3-byte
+  SSM ID, 5-byte ECU ID (10-hex-char string matching RomRaider ``logger_*.xml``
+  ``<ecu id="...">``), and ECU capability bitmap
 - ``0xA8`` Read Addresses fast-poll: deduplicates byte addresses across selected
   ``P*`` / ``E*`` / ``S*`` parameters and chunks requests cleanly
 - ``0xA0`` Read Block (contiguous RAM/ROM reads)
@@ -54,12 +55,14 @@ SSM_TESTER_SRC = 0xF0
 
 SSM_CMD_READ_BLOCK = 0xA0
 SSM_CMD_READ_ADDRS = 0xA8
+SSM_CMD_CAN_ECU_INIT = 0xAA
 SSM_CMD_WRITE_BLOCK = 0xB0
 SSM_CMD_WRITE_ADDR = 0xB8
 SSM_CMD_ECU_INIT = 0xBF
 
 SSM_RESP_READ_BLOCK = 0xE0
 SSM_RESP_READ_ADDRS = 0xE8
+SSM_RESP_CAN_ECU_INIT = 0xEA
 SSM_RESP_WRITE_BLOCK = 0xF0
 SSM_RESP_WRITE_ADDR = 0xF8
 SSM_RESP_ECU_INIT = 0xFF
@@ -117,7 +120,7 @@ def decode_ssm_kline_packet(raw: bytes) -> tuple[int, int, bytes]:
 
 @dataclass(frozen=True)
 class SsmInitResponse:
-    """Decoded response from SSM2 ``0xBF`` ECU Init."""
+    """Decoded response from SSM2 ECU Init (``0xAA``/``0xEA`` CAN or ``0xBF``/``0xFF`` K-Line)."""
 
     ssm_id: str
     ecu_id: str
@@ -125,9 +128,18 @@ class SsmInitResponse:
     raw: bytes
 
 
-def parse_ssm_init_payload(payload: bytes) -> SsmInitResponse:
-    """Parse ``0xFF <3B SSM ID> <5B ECU ID> <capability bytes...>``."""
-    if len(payload) < 9 or payload[0] != SSM_RESP_ECU_INIT:
+def parse_ssm_init_payload(
+    payload: bytes,
+    *,
+    expected_response: int | None = None,
+) -> SsmInitResponse:
+    """Parse ``<0xEA|0xFF> <3B SSM ID> <5B ECU ID> <capability bytes...>``."""
+    valid_resps = (
+        (expected_response,)
+        if expected_response is not None
+        else (SSM_RESP_ECU_INIT, SSM_RESP_CAN_ECU_INIT)
+    )
+    if len(payload) < 9 or payload[0] not in valid_resps:
         raise ProtocolError(f"unexpected SSM2 ECU Init response: {payload.hex(' ')}")
     ssm_id = payload[1:4].hex().upper()
     ecu_id = payload[4:9].hex().upper()
@@ -138,6 +150,14 @@ def parse_ssm_init_payload(payload: bytes) -> SsmInitResponse:
         capability_bytes=cap_bytes,
         raw=bytes(payload),
     )
+
+
+def _is_can_init_unsupported_nrc(resp: bytes) -> bool:
+    if not resp or resp[0] != 0x7F:
+        return False
+    if len(resp) >= 3:
+        return resp[1] == SSM_CMD_CAN_ECU_INIT and resp[2] in (0x11, 0x12)
+    return len(resp) == 1
 
 
 def _validate_ssm_address(address: int) -> int:
@@ -287,10 +307,34 @@ class SsmSession(ProtocolSession):
                 raise ProtocolError(str(exc)) from exc
 
     def ecu_init(self, *, timeout_s: float = 1.0) -> SsmInitResponse:
-        """Issue SSM2 ``0xBF`` ECU Init and cache ECU ID & capability bitmap."""
+        """Issue SSM2 ECU Init (``0xAA`` on CAN, ``0xBF`` on K-Line) and cache ECU ID & bitmap."""
         with self._lock:
-            resp = self._exchange(bytes([SSM_CMD_ECU_INIT]), timeout_s=timeout_s)
-            info = parse_ssm_init_payload(resp)
+            if self.transport_mode == "can":
+                resp = self._exchange(bytes([SSM_CMD_CAN_ECU_INIT]), timeout_s=timeout_s)
+                if _is_can_init_unsupported_nrc(resp):
+                    try:
+                        fallback_resp = self._exchange(
+                            bytes([SSM_CMD_ECU_INIT]), timeout_s=timeout_s
+                        )
+                    except ProtocolError as exc:
+                        raise ProtocolError(
+                            f"SSM2 CAN ECU Init (0xAA) rejected ({resp.hex(' ')}); "
+                            f"0xBF fallback failed: {exc}"
+                        ) from exc
+                    if fallback_resp and fallback_resp[0] == SSM_RESP_ECU_INIT:
+                        info = parse_ssm_init_payload(
+                            fallback_resp, expected_response=SSM_RESP_ECU_INIT
+                        )
+                    else:
+                        raise ProtocolError(
+                            f"unexpected SSM2 CAN ECU Init response: {resp.hex(' ')} "
+                            f"(0xBF fallback returned: {fallback_resp.hex(' ')})"
+                        )
+                else:
+                    info = parse_ssm_init_payload(resp, expected_response=SSM_RESP_CAN_ECU_INIT)
+            else:
+                resp = self._exchange(bytes([SSM_CMD_ECU_INIT]), timeout_s=timeout_s)
+                info = parse_ssm_init_payload(resp, expected_response=SSM_RESP_ECU_INIT)
             with self._state_lock:
                 self._init_info = info
             return info
@@ -399,7 +443,7 @@ class SsmSession(ProtocolSession):
             target_mask = self.target_mask
         if logger_def is None:
             return ()
-        # RomRaider ecubyteindex is relative to ecuInitBytes (payload[1:] after 0xFF).
+        # RomRaider ecubyteindex is relative to ecuInitBytes (payload[1:] after 0xEA / 0xFF).
         init_bytes = init_info.raw[1:] if init_info is not None else None
         return logger_def.parameters_for_ecu(
             ecu_id=ecu_id or None,

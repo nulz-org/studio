@@ -77,8 +77,8 @@ def _capability_matches(
 ) -> bool:
     if capability_bytes is None or byte_index is None or bit_index is None:
         return True
-    # RomRaider ecubyteindex indexes into ecuInitBytes (SSM 0xBF response payload[1:]
-    # after 0xFF, where bytes 0..2 are SSM ID, 3..7 are ECU ID, and 8+ are capability bytes).
+    # RomRaider ecubyteindex indexes into ecuInitBytes (SSM ECU Init response payload[1:]
+    # after 0xEA/0xFF, where bytes 0..2 are SSM ID, 3..7 are ECU ID, and 8+ are capability bytes).
     if byte_index < 0 or byte_index >= len(capability_bytes):
         return False
     if bit_index < 0 or bit_index > 7:
@@ -310,6 +310,13 @@ class LoggerSwitchDef:
     ecu_bit: int | None = None
     target: int = 1
 
+    @property
+    def effective_ecu_bit(self) -> int | None:
+        """Resolve capability bit index, defaulting to ``bit`` when ``ecu_byte_index`` is set."""
+        if self.ecu_byte_index is not None and self.ecu_bit is None:
+            return self.bit
+        return self.ecu_bit
+
     def to_protocol_parameter(self, *, protocol_prefix: str = "ssm") -> ProtocolParameter:
         return ProtocolParameter(
             key=f"{protocol_prefix}:{self.id}",
@@ -326,7 +333,7 @@ class LoggerSwitchDef:
             bit=self.bit,
             storage_type="uint8",
             ecu_byte_index=self.ecu_byte_index,
-            ecu_bit=self.ecu_bit,
+            ecu_bit=self.effective_ecu_bit,
         )
 
 
@@ -433,7 +440,7 @@ class LoggerXmlDefinition:
         for sw in self.switches:
             if target_mask is not None and not (sw.target & target_mask):
                 continue
-            if not _capability_matches(capability_bytes, sw.ecu_byte_index, sw.ecu_bit):
+            if not _capability_matches(capability_bytes, sw.ecu_byte_index, sw.effective_ecu_bit):
                 continue
             sp = sw.to_protocol_parameter(protocol_prefix=protocol_prefix)
             if sp.key not in seen_keys:
