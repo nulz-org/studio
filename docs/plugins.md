@@ -1,6 +1,6 @@
 # nulz Plugin Ecosystem & Developer Guide
 
-`nulz` is built around a versioned **Plugin API v1.3** (`PLUGIN_API_VERSION = "1.3"`, backwards-compatible with `"1.0"`, `"1.1"`, and `"1.2"` plugins). Core workbench capabilities remain completely vendor-neutral while ECU protocols, CAN frame decoders, checksums, flashers, DTC catalogs, dyno presets, and custom UI views ship as isolated plugins.
+`nulz` is built around a versioned **Plugin API v1** (`PLUGIN_API_VERSION`, `major.minor` backwards-compatible across v1.x releases; see `packages/nulz-studio-sdk/CHANGELOG.md` for minor additions). Core workbench capabilities remain completely vendor-neutral while ECU protocols, CAN frame decoders, checksums, flashers, DTC catalogs, dyno presets, and custom UI views ship as isolated plugins.
 
 ---
 
@@ -16,12 +16,12 @@ Manage installed, built-in, and catalog plugins via **Tools -> Plugins...** or C
 
 ---
 
-## 2. Plugin API v1.3 Compatibility & `nulz-studio-sdk`
+## 2. Plugin API v1 Compatibility & `nulz-studio-sdk`
 
 ### API Compatibility Rules
 
-- Every plugin declares `api_version` in `PluginManifest` and `plugin.toml` using strict `major.minor` format (current host: `"1.3"`; `"1.0"`, `"1.1"`, and `"1.2"` plugins remain compatible).
-- In `plugin-catalog.json` (under `schema_version = "1.0"`), each catalog entry may declare optional `release_api_versions: [{"min_version": "<semver>", "api_version": "<major.minor>"}]` rules so hosts on Plugin API `>= 1.3` (`resolve_plugin_releases()` and `refresh_catalog_from_github_releases()`) select the newest host-compatible release per host API version. Raising an entry's top-level `api_version` to `"1.3"` under `schema_version = "1.0"` causes frozen API `1.1` (`v1.0.0-rc.22`) and API `1.2` (`v1.0.0-rc.23`) hosts to mark that catalog entry `incompatible` fail-closed after refresh instead of attempting to download an incompatible archive.
+- Every plugin declares `api_version` in `PluginManifest` and `plugin.toml` using strict `major.minor` format; the host exposes its current version as `PLUGIN_API_VERSION` and remains backwards-compatible with all lower minor versions of the same major line.
+- In `plugin-catalog.json` (under `schema_version = "1.0"`), each catalog entry may declare optional `release_api_versions: [{"min_version": "<semver>", "api_version": "<major.minor>"}]` rules so hosts supporting per-release rules (`resolve_plugin_releases()` and `refresh_catalog_from_github_releases()`, Plugin API `>= 1.3`) select the newest host-compatible release per host API version. Raising an entry's top-level `api_version` above a frozen host's `PLUGIN_API_VERSION` (for example `"1.3"` against `v1.0.0-rc.22` API `1.1` or `v1.0.0-rc.23` API `1.2`) causes older hosts to mark that entry `incompatible` fail-closed instead of downloading an incompatible archive.
 - Compatibility rule (`is_api_compatible(required, host)`):
   - `required.major == host.major`
   - `required.minor <= host.minor`
