@@ -1329,3 +1329,158 @@ def test_sm2_run_transport_trc_metadata_concurrent_tx_and_recovered_io_error() -
         assert all(b > a for a, b in itertools.pairwise(offsets))
         assert len(dev.streams[0].sent_batches) == 1
         assert dev.streams[0].sent_batches[0][0].arbitration_id == 0x7E0
+
+
+def test_sm2_legacy_can_shuttle_preserves_bus_pause_and_status_updates_poll_mono() -> None:
+    class _LegacyShuttleDevice(_FakeSm2Device):
+        def __init__(self) -> None:
+            super().__init__()
+            self.shuttle_replies: list[list[Any]] = []
+            self.shuttle_calls = 0
+
+        def can_shuttle(
+            self,
+            bus_idx: int,
+            tx_frames: tuple[Any, ...] = (),
+            *,
+            max_rx_frames: int = 256,
+            timeout_s: float = 1.0,
+        ) -> tuple[Any, list[Any]]:
+            del bus_idx, tx_frames, max_rx_frames, timeout_s
+            self.shuttle_calls += 1
+            return None, (self.shuttle_replies.pop(0) if self.shuttle_replies else [])
+
+    # 1. Legacy nulz-sm2 0.1.2 path uses can_shuttle directly, keeping real bus silence intact.
+    dev = _LegacyShuttleDevice()
+    conn = Sm2Connection(
+        TransportConfig(provider_id="sm2", interface="can", channel="0", bitrate=500_000),
+        device_factory=lambda _kw: dev,
+    )
+    conn.open()
+    dev.shuttle_replies.append([nulz_sm2.Sm2CanFrame(0x180, b"\x01" * 8, timestamp_s=1000.0)])
+    first = conn.recv_frame(timeout_s=0.05)
+    assert first is not None
+    assert first.received_monotonic is not None
+
+    # Status-only reply and empty legacy send_frame both advance _last_batch_mono.
+    time.sleep(0.025)
+    dev.shuttle_replies.append([nulz_sm2.Sm2CanFrame(0x7E0, b"\x00\x01", is_status_event=True)])
+    assert conn.recv_frame(timeout_s=0.0) is None
+    assert conn._last_batch_mono is not None
+    assert conn._last_batch_mono > first.received_monotonic
+
+    prev_poll = conn._last_batch_mono
+    time.sleep(0.015)
+    conn.send_frame(0x7E0, b"\x02\x3e\x00")
+    assert conn._last_batch_mono is not None
+    assert conn._last_batch_mono > prev_poll
+
+    # Burst arriving right after an empty poll must NOT stretch across the 40 ms pause.
+    dev.shuttle_replies.extend(
+        [
+            [],
+            [
+                nulz_sm2.Sm2CanFrame(0x180, b"\x02" * 8, timestamp_s=1000.05),
+                nulz_sm2.Sm2CanFrame(0x180, b"\x03" * 8, timestamp_s=1000.05),
+            ],
+        ]
+    )
+    f2 = conn.recv_frame(timeout_s=0.05)
+    f3 = conn.recv_frame(timeout_s=0.0)
+    assert f2 is not None and f3 is not None
+    assert f2.received_monotonic is not None and f3.received_monotonic is not None
+    assert (f2.received_monotonic - first.received_monotonic) >= 0.03
+    assert 0.0 < (f3.received_monotonic - f2.received_monotonic) < 0.015
+    conn.close()
+
+    # 2. Fallback mock without can_shuttle bounds burst spread when recv_can_frames(timeout_s>0).
+    plain_dev = _FakeSm2Device()
+    plain_conn = Sm2Connection(
+        TransportConfig(provider_id="sm2", interface="can", channel="0", bitrate=500_000),
+        device_factory=lambda _kw: plain_dev,
+    )
+    plain_conn.open()
+    plain_dev.rx_can_batches.append([nulz_sm2.Sm2CanFrame(0x180, b"\x01" * 8, timestamp_s=1000.0)])
+    p1 = plain_conn.recv_frame(timeout_s=0.05)
+    assert p1 is not None and p1.received_monotonic is not None
+    time.sleep(0.035)
+    plain_dev.rx_can_batches.append(
+        [
+            nulz_sm2.Sm2CanFrame(0x180, b"\x02" * 8, timestamp_s=1000.035),
+            nulz_sm2.Sm2CanFrame(0x180, b"\x03" * 8, timestamp_s=1000.035),
+        ]
+    )
+    p2 = plain_conn.recv_frame(timeout_s=0.05)
+    p3 = plain_conn.recv_frame(timeout_s=0.0)
+    assert p2 is not None and p3 is not None
+    assert p2.received_monotonic is not None and p3.received_monotonic is not None
+    assert 0.0 < (p3.received_monotonic - p2.received_monotonic) < 0.002
+    plain_conn.close()
+
+
+def test_sm2_stream_error_recovery_clamp_and_shared_open_rollback() -> None:
+    # 1. Recovered Sm2UsbIoError keeps its own message without contradictory reconnect hint.
+    class _FakeRecoveredIoError(Exception):
+        recovered = True
+
+    _FakeRecoveredIoError.__name__ = "Sm2UsbIoError"
+    rec_exc = _FakeRecoveredIoError(
+        "SM2 USB bulk OUT failed: [Errno 5] Input/Output Error "
+        "(USB pipe recovered; command was not automatically retried)"
+    )
+    assert "reconnect" not in sm2_defs_mod._format_sm2_error_detail(rec_exc).lower()
+
+    # 2. Clamping monotonic_s forward shifts timestamp_s by the same delta.
+    pairs, _, _ = sm2_defs_mod._pace_batch_timestamps(
+        [types.SimpleNamespace(timestamp_s=1000.000, monotonic_s=50.000)],
+        prev_poll_mono=None,
+        last_emitted_mono=50.010,
+        now_mono=50.010,
+        bitrate=500_000,
+    )
+    assert pairs == [(pytest.approx(1000.010), pytest.approx(50.010))]
+
+    # 3. Shared-device open rolls back 120-ohm termination and CAN if open_can_stream fails.
+    shared_dev = _StreamingFakeSm2Device()
+
+    def _boom_stream(bus_idx: int) -> Any:
+        del bus_idx
+        raise nulz_sm2.Sm2InvalidParameterError("stream busy")
+
+    shared_dev.open_can_stream = _boom_stream  # type: ignore[method-assign]
+    shared_conn = Sm2Connection(
+        TransportConfig(
+            provider_id="sm2",
+            interface="can",
+            channel="0",
+            options={"termination_120_ohm": True},
+        ),
+        device=shared_dev,
+    )
+    with pytest.raises(TransportError, match="stream busy"):
+        shared_conn.open()
+    assert shared_dev.termination_calls == [False]
+    assert shared_dev.disable_can_calls == [0]
+
+    # 4. set_can_filters restarts stream on non-terminal error, not on disconnect.
+    dev = _StreamingFakeSm2Device()
+    conn = Sm2Connection(
+        TransportConfig(provider_id="sm2", interface="can", channel="0"),
+        device_factory=lambda _kw: dev,
+    )
+    conn.open()
+    assert len(dev.streams) == 1
+
+    dev.fail_on_configure_can = nulz_sm2.Sm2InvalidParameterError("too many filters")
+    with pytest.raises(TransportError, match="too many filters"):
+        conn.set_can_filters([{"can_id": 0x180, "can_mask": 0x7FF, "extended": False}])
+    assert len(dev.streams) == 2
+    assert conn._can_stream is dev.streams[1]
+    assert dev.streams[1].closed is False
+
+    dev.fail_on_configure_can = nulz_sm2.Sm2DisconnectedError("unplugged")
+    with pytest.raises(TransportError, match="unplugged"):
+        conn.set_can_filters([{"can_id": 0x180, "can_mask": 0x7FF, "extended": False}])
+    assert len(dev.streams) == 2
+    assert conn._can_stream is None
+    conn.close()

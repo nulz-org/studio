@@ -9,6 +9,7 @@ fail-closed programming voltage control.
 from __future__ import annotations
 
 import contextlib
+import threading
 import time
 from collections import deque
 from typing import TYPE_CHECKING, Any, Literal
@@ -22,10 +23,14 @@ from nulz.transport.sm2_defs import (
     SM2_TIMESTAMP_SOURCE,
     _build_hw_can_filters,
     _build_sm2_tx_frame,
+    _is_sm2_terminal_device_error,
     _is_sm2_timeout,
     _is_sm2_transient_exception,
     _load_sm2,
     _parse_int_option,
+    _parse_kline_parity,
+    _poll_legacy_can,
+    _release_sm2_device,
     _require_sm2,
     _resolve_sm2_protocol,
     _sm2_frames_to_records,
@@ -65,6 +70,7 @@ class Sm2Connection(TransportConnection):
         self._fd_data_bitrate: int = 0
         self._can_bitrate: int = DEFAULT_BITRATE
         self._can_rx_queue: deque[FrameRecord] = deque(maxlen=SM2_CAN_RX_QUEUE_MAXLEN)
+        self._stream_lock = threading.RLock()
         self._can_stream: Any = None
         self._last_batch_mono: float | None = None
         self._last_emitted_mono: float | None = None
@@ -122,14 +128,16 @@ class Sm2Connection(TransportConnection):
         return stream.stats() if stream is not None and hasattr(stream, "stats") else None
 
     def _start_can_stream(self, dev: Any) -> None:  # noqa: ANN401
-        self._stop_can_stream()
-        open_stream = getattr(dev, "open_can_stream", None)
-        if callable(open_stream):
-            self._can_stream = open_stream(self._bus_idx)
+        with self._stream_lock:
+            self._stop_can_stream()
+            open_stream = getattr(dev, "open_can_stream", None)
+            if callable(open_stream):
+                self._can_stream = open_stream(self._bus_idx)
 
     def _stop_can_stream(self) -> None:
-        stream = self._can_stream
-        self._can_stream = None
+        with self._stream_lock:
+            stream = self._can_stream
+            self._can_stream = None
         if stream is not None:
             with contextlib.suppress(Exception):
                 stream.close()
@@ -172,6 +180,7 @@ class Sm2Connection(TransportConnection):
                 filters=hw_filters,
             )
         )
+        self._channel_configured = True
         self._last_batch_mono = None
         self._last_emitted_mono = None
         self._start_can_stream(dev)
@@ -247,15 +256,7 @@ class Sm2Connection(TransportConnection):
             _parse_int_option(self.config.option("p3_min_ms", 55), 55),
             _parse_int_option(self.config.option("p4_min_ms", 5), 5),
         )
-        parity_raw = str(self.config.option("parity", "none") or "none").strip().lower()
-        if parity_raw == "none":
-            self._kline_parity = "none"
-        elif parity_raw == "odd":
-            self._kline_parity = "odd"
-        elif parity_raw == "even":
-            self._kline_parity = "even"
-        else:
-            raise TransportError(f"unsupported SM2 K-Line parity: {parity_raw!r}")
+        self._kline_parity = _parse_kline_parity(self.config.option("parity", "none"))
         self._kline_no_checksum = bool(self.config.option("no_checksum", default=False))
         self._reconfigure_kline(dev)
 
@@ -283,7 +284,6 @@ class Sm2Connection(TransportConnection):
             self._device = dev
             if self._protocol == "can":
                 self._open_can_mode(dev)
-                self._channel_configured = True
             elif self._protocol == "iso15765":
                 raw_br = int(self.config.bitrate or 0)
                 self._can_bitrate = raw_br if raw_br > 0 else DEFAULT_BITRATE
@@ -306,52 +306,49 @@ class Sm2Connection(TransportConnection):
             raise _translate_sm2_error(exc, isotp=(self._protocol == "iso15765")) from exc
 
     def close(self) -> None:
-        self._stop_can_stream()
-        dev = self._device
-        owns = self._owns_device
-        was_vprog = self._vprog_used
-        was_term = self._termination_120_ohm
-        was_configured = self._channel_configured
-        proto = self._protocol
-        bus_idx = self._bus_idx
-        self._device = None
-        self._isotp_channel = None
-        self._isotp_active_pair = None
-        self._isotp_mode = "j2534_hw_fc"
-        self._kline_channel = None
-        self._can_rx_queue.clear()
-        self._last_batch_mono = None
-        self._last_emitted_mono = None
-        self._kline_rx_buf.clear()
-        self._vprog_used = False
-        self._termination_120_ohm = False
-        self._channel_configured = False
-        self._open = False
+        with self._stream_lock:
+            self._stop_can_stream()
+            dev = self._device
+            owns = self._owns_device
+            was_vprog = self._vprog_used
+            was_term = self._termination_120_ohm
+            was_configured = self._channel_configured
+            proto = self._protocol
+            bus_idx = self._bus_idx
+            self._device = None
+            self._isotp_channel = None
+            self._isotp_active_pair = None
+            self._isotp_mode = "j2534_hw_fc"
+            self._kline_channel = None
+            self._can_rx_queue.clear()
+            self._last_batch_mono = None
+            self._last_emitted_mono = None
+            self._kline_rx_buf.clear()
+            self._vprog_used = False
+            self._termination_120_ohm = False
+            self._channel_configured = False
+            self._open = False
         if dev is None:
             return
-        if was_vprog:
-            with contextlib.suppress(Exception):
-                dev.disable_programming_voltage()
-        if owns:
-            with contextlib.suppress(Exception):
-                dev.close()
-        elif was_configured and proto in ("can", "iso15765"):
-            if was_term:
-                with contextlib.suppress(Exception):
-                    dev.set_can_termination(enabled=False)
-            with contextlib.suppress(Exception):
-                dev.disable_can(bus_idx)
-        elif was_configured and proto in _KLINE_PROTOCOLS:
-            with contextlib.suppress(Exception):
-                dev.disable_kline()
+        _release_sm2_device(
+            dev,
+            owns=owns,
+            was_vprog=was_vprog,
+            was_term=was_term,
+            was_configured=was_configured,
+            proto=proto,
+            bus_idx=bus_idx,
+        )
 
     def flush(self) -> None:
         self._can_rx_queue.clear()
         self._last_batch_mono = None
         self._kline_rx_buf.clear()
-        if self._can_stream is not None:
+        with self._stream_lock:
+            stream = self._can_stream
+        if stream is not None:
             with contextlib.suppress(Exception):
-                self._can_stream.flush()
+                stream.flush()
             return
         dev = self._device
         if dev is None:
@@ -378,58 +375,64 @@ class Sm2Connection(TransportConnection):
 
     def set_can_filters(self, filters: Sequence[Any] | None) -> None:
         """Apply hardware acceptance filters on an active raw CAN connection."""
-        dev = self._require_device()
-        if self._protocol != "can":
-            raise TransportError("set_can_filters requires SM2 CAN protocol")
-        hw_filters = _build_hw_can_filters(filters)
-        self._stop_can_stream()
-        try:
-            self._bus_idx = int(
-                dev.configure_can(
-                    bitrate=self._can_bitrate,
-                    pins=self._can_pins,
-                    fd_data_bitrate=self._fd_data_bitrate,
-                    listen_only=bool(self.config.listen_only),
-                    termination_120_ohm=self._termination_120_ohm,
-                    filters=hw_filters,
+        with self._stream_lock:
+            dev = self._require_device()
+            if self._protocol != "can":
+                raise TransportError("set_can_filters requires SM2 CAN protocol")
+            hw_filters = _build_hw_can_filters(filters)
+            self._stop_can_stream()
+            reconfigured = False
+            try:
+                self._bus_idx = int(
+                    dev.configure_can(
+                        bitrate=self._can_bitrate,
+                        pins=self._can_pins,
+                        fd_data_bitrate=self._fd_data_bitrate,
+                        listen_only=bool(self.config.listen_only),
+                        termination_120_ohm=self._termination_120_ohm,
+                        filters=hw_filters,
+                    )
                 )
-            )
-            self._can_rx_queue.clear()
-            self._last_batch_mono = None
-            self._start_can_stream(dev)
-        except Exception as exc:
-            raise _translate_sm2_error(exc) from exc
+                reconfigured = True
+                self._can_rx_queue.clear()
+                self._last_batch_mono = None
+                self._start_can_stream(dev)
+            except Exception as exc:
+                if not reconfigured and self._open and not _is_sm2_terminal_device_error(exc):
+                    with contextlib.suppress(Exception):
+                        self._start_can_stream(dev)
+                raise _translate_sm2_error(exc) from exc
 
-    def _enqueue_sm2_frames(self, frames: Sequence[Any]) -> None:
+    def _enqueue_sm2_frames(
+        self,
+        frames: Sequence[Any],
+        *,
+        use_prev_poll: bool = True,
+    ) -> None:
         records, batch_mono, emitted_mono = _sm2_frames_to_records(
             frames,
-            prev_poll_mono=self._last_batch_mono,
+            prev_poll_mono=self._last_batch_mono if use_prev_poll else None,
             last_emitted_mono=self._last_emitted_mono,
             now_mono=time.monotonic(),
             bitrate=self._can_bitrate,
         )
+        self._last_batch_mono = batch_mono
         if not records:
             return
-        self._last_batch_mono = batch_mono
         self._last_emitted_mono = emitted_mono
         self._can_rx_queue.extend(records)
 
+    def _pop_queued_can_frame(self) -> FrameRecord | None:
+        return self._can_rx_queue.popleft() if self._can_rx_queue else None
+
     def _recv_frame_legacy(self, dev: Any, timeout_val: float) -> FrameRecord | None:  # noqa: ANN401
-        deadline = time.monotonic() + timeout_val
-        while True:
-            rem = 0.0 if timeout_val == 0.0 else max(0.0, deadline - time.monotonic())
-            try:
-                polled = dev.recv_can_frames(self._bus_idx, max_frames=256, timeout_s=rem)
-            except Exception as exc:
-                raise _translate_sm2_error(exc) from exc
-            if polled:
-                self._enqueue_sm2_frames(polled)
-                if self._can_rx_queue:
-                    return self._can_rx_queue.popleft()
-            else:
-                self._last_batch_mono = time.monotonic()
-            if timeout_val == 0.0 or time.monotonic() >= deadline or not polled:
-                return None
+        return _poll_legacy_can(
+            dev,
+            self._bus_idx,
+            timeout_val,
+            self._enqueue_sm2_frames,
+            self._pop_queued_can_frame,
+        )
 
     def recv_frame(self, timeout_s: float = 0.1) -> FrameRecord | None:
         dev = self._require_device()
@@ -485,8 +488,7 @@ class Sm2Connection(TransportConnection):
             )
         except Exception as exc:
             raise _translate_sm2_error(exc) from exc
-        if rx:
-            self._enqueue_sm2_frames(rx)
+        self._enqueue_sm2_frames(rx)
 
     # -- Native hardware ISO-TP (j2534_hw_fc) ----------------------------------
 
