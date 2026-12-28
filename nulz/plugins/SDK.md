@@ -1,8 +1,9 @@
-# nulz Plugin SDK (Plugin API v1.3)
+# nulz Plugin SDK (Plugin API v1)
 
-This document defines **Plugin API v1.3** (`PLUGIN_API_VERSION = "1.3"`, backwards-compatible
-with `"1.0"`, `"1.1"`, and `"1.2"` plugins) for extending the `nulz` universal ECU workbench without modifying
-core modules.
+This document defines **Plugin API v1** (`PLUGIN_API_VERSION`, `major.minor`
+backwards-compatible across v1.x releases) for extending the `nulz` universal
+ECU workbench without modifying core modules. See
+`packages/nulz-studio-sdk/CHANGELOG.md` for minor-version additions.
 
 Plugin authors should install **`nulz-studio-sdk`** (`uv add --dev nulz-studio-sdk`)
 and import all public contracts, specs, and verification helpers from the
@@ -11,15 +12,13 @@ standalone toolkit-free package **`nulz_studio_sdk`**.
 ## 1. Compatibility & Versioning
 
 - Every plugin declares `api_version` in `PluginManifest` and `plugin.toml`
-  using strict `major.minor` format (current host: `"1.3"`; `"1.0"`, `"1.1"`, and `"1.2"` plugins remain fully compatible).
-- Plugin API v1.2 adds first-class live `ProtocolSession` polling hooks
-  (`default_poll_keys`, `request_stop`/`clear_stop`, `probe_capabilities`,
-  `supported_reset_modes`/`perform_ecu_reset`, `read_learning_table_values`)
-  and `StudioDynamicWatchProvider` (`register_dynamic_watch`).
-- Plugin API v1.3 adds scoped `UiPluginContext` GUI-thread CAN RX
-  (`live_only=True`) and bus lifecycle listeners plus `play_audio_cue()`, and
-  per-release catalog compatibility rules (`release_api_versions` under
-  `schema_version = "1.0"`).
+  using strict `major.minor` format; the host exposes its current version as
+  `PLUGIN_API_VERSION` and remains backwards-compatible with lower minor
+  versions of the same major line.
+- Minor-version feature history (live `ProtocolSession` polling,
+  `StudioDynamicWatchProvider`, scoped `UiPluginContext` GUI-thread bus/audio
+  hooks, and `release_api_versions`) is tracked in
+  `packages/nulz-studio-sdk/CHANGELOG.md`.
 - Plugins whose ROM definitions rely on Plugin API v1.1 multi-address
   `BitwiseSwitch` controls (per-bit `address` and `description`, plus
   `TableDefProtocol.is_multi_address_bitwise` / `bitwise_regions` /

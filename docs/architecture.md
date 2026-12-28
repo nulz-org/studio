@@ -36,7 +36,7 @@ This document describes the internal architecture, concurrency guarantees, exten
                    \                    |               /
                     v                   v              v
 +-----------------------------------------------------------------------+
-|  nulz/plugins/   (PluginHost, Plugin API v1.3, SDK, Catalog Updater)  |
+|  nulz/plugins/   (PluginHost, Plugin API v1, SDK, Catalog Updater)    |
 |  - Built-in Core, Opt-in Built-ins (subaru), External Catalog / ZIPs  |
 +-----------------------------------------------------------------------+
 ```
@@ -72,7 +72,7 @@ To eliminate stale-frame races across source switches (for example, switching fr
 
 ## 4. PluginHost & Atomic Rollback Architecture
 
-`nulz/plugins/host.py` manages the complete lifecycle of built-in and external plugins under **Plugin API v1.3** (`PLUGIN_API_VERSION = "1.3"`, backwards-compatible with `"1.0"`, `"1.1"`, and `"1.2"`):
+`nulz/plugins/host.py` manages the complete lifecycle of built-in and external plugins under **Plugin API v1** (`PLUGIN_API_VERSION`, `major.minor` backwards-compatible within v1.x):
 
 - **Split Core / UI Loading**:
   1. `load_core()` discovers built-in plugins, entry-point plugins (`nulz.plugins`), and directory/ZIP plugins from configured plugin directories. It validates manifests, checks `is_api_compatible(required, host)`, resolves effective enable/disable state (honoring `default_enabled = false` for opt-in plugins), and invokes `register_core(PluginContext)`.
