@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import faulthandler
 import locale
+import logging
 import os
 import platform as py_platform
 import sys
@@ -44,6 +45,7 @@ SPOOL_FILE_NAME = _SPOOL_FILE_NAME
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 _FALSY = frozenset({"0", "false", "no", "off"})
 _IN_APP_MODULES = ["nulz", "nulz_studio_sdk", "nulz_telemetry"]
+_LOGGER = logging.getLogger(__name__)
 
 
 def is_env_disabled(environ: Mapping[str, str] | None = None) -> bool:
@@ -182,6 +184,19 @@ def _clean_properties(properties: Mapping[str, Any] | None) -> dict[str, Any]:
         if value is not None:
             out[str(key)] = value
     return out
+
+
+def _close_and_unlink_empty_crash_log(
+    crash_file: TextIO | None,
+    crash_path: Path | None,
+) -> None:
+    if crash_file is not None:
+        with contextlib.suppress(OSError):
+            crash_file.close()
+    if crash_path is not None:
+        with contextlib.suppress(OSError):
+            if crash_path.is_file() and crash_path.stat().st_size == 0:
+                crash_path.unlink()
 
 
 class AnalyticsClient:
@@ -457,12 +472,24 @@ class AnalyticsClient:
                 properties={"native_traceback": prev_trace},
                 mark_session_error=False,
             )
+        handle: TextIO | None = None
         try:
             crash_log_path.parent.mkdir(parents=True, exist_ok=True)
             handle = crash_log_path.open("w", encoding="utf-8")
             faulthandler.enable(file=handle, all_threads=True)
-        except OSError:
+        except OSError as exc:
+            if handle is not None:
+                _close_and_unlink_empty_crash_log(handle, crash_log_path)
+            _LOGGER.warning(
+                "failed to enable faulthandler (errno=%s): %s",
+                exc.errno,
+                exc,
+            )
             return False
+        except BaseException:
+            if handle is not None:
+                _close_and_unlink_empty_crash_log(handle, crash_log_path)
+            raise
         with self._lock:
             self._crash_file = handle
             self._crash_log_path = crash_log_path
@@ -497,12 +524,7 @@ class AnalyticsClient:
         if crash_file is not None:
             with contextlib.suppress(Exception):
                 faulthandler.disable()
-            with contextlib.suppress(OSError):
-                crash_file.close()
-            if crash_path is not None:
-                with contextlib.suppress(OSError):
-                    if crash_path.is_file() and crash_path.stat().st_size == 0:
-                        crash_path.unlink()
+            _close_and_unlink_empty_crash_log(crash_file, crash_path)
 
         if worker is not None:
             worker.stop(drain=True, timeout_seconds=1.5)

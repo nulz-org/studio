@@ -8,9 +8,12 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from posthog import Posthog
+
+if TYPE_CHECKING:
+    import pytest
 
 from nulz import TELEMETRY_HOST, TELEMETRY_PUBLIC_API_KEY, analytics, cli, logfile, settings
 from nulz._analytics_scrub import (
@@ -292,6 +295,62 @@ def test_faulthandler_crash_recovery_and_clean_exit(tmp_path: Path) -> None:
     assert exc_item["mechanism"]["synthetic"] is True
 
     assert read_and_clear_crash_log(crash_log) is None
+
+
+def test_enable_faulthandler_oserror_closes_handle_and_removes_empty_crash_log(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    crash_log = tmp_path / "crash.log"
+    crash_log.write_text("Fatal Python error: Segmentation fault\n", encoding="utf-8")
+
+    opened_handles: list[Any] = []
+
+    def _failing_enable(*, file: Any = None, all_threads: bool = True) -> None:
+        del all_threads
+        opened_handles.append(file)
+        raise OSError(12, "Cannot allocate memory")
+
+    monkeypatch.setattr(analytics.faulthandler, "enable", _failing_enable)
+
+    captured: list[dict[str, Any]] = []
+    client = analytics.AnalyticsClient(
+        distinct_id="anon-crash-oserror",
+        enabled=True,
+        api_key="phc_test",
+        environ={},
+        client_factory=_offline_posthog_factory(captured),
+    )
+    records: list[logging.LogRecord] = []
+
+    class _CaptureHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record)
+
+    nulz_logger = logging.getLogger(logfile.LOGGER_NAME)
+    prev_level = nulz_logger.level
+    handler = _CaptureHandler(level=logging.WARNING)
+    nulz_logger.addHandler(handler)
+    if nulz_logger.getEffectiveLevel() > logging.WARNING:
+        nulz_logger.setLevel(logging.WARNING)
+    try:
+        assert client.enable_faulthandler(crash_log) is False
+        assert len(opened_handles) == 1
+        assert opened_handles[0].closed is True
+        assert not crash_log.exists()
+    finally:
+        nulz_logger.removeHandler(handler)
+        nulz_logger.setLevel(prev_level)
+        client.shutdown()
+
+    assert not crash_log.exists()
+    assert len(captured) == 1
+    assert captured[0]["properties"]["source"] == "faulthandler"
+    assert len(records) == 1
+    assert records[0].name == analytics.__name__
+    assert records[0].levelno == logging.WARNING
+    assert "errno=12" in records[0].getMessage()
+    assert "Cannot allocate memory" in records[0].getMessage()
 
 
 def test_runtime_toggle_debounced_edits_and_fail_silent() -> None:
