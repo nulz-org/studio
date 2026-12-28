@@ -11,7 +11,7 @@ from PySide6.QtWidgets import QMenu, QVBoxLayout, QWidget
 from nulz.channels import ChannelCatalog, numeric_alert_thresholds
 from nulz.qt_ui.card_base import display_threshold_value
 from nulz.qt_ui.grid import WidgetCardBase, WidgetRenderContext
-from nulz.qt_ui.widgets._common import as_controller
+from nulz.qt_ui.widgets._common import as_controller, controller_monotonic
 from nulz.qt_ui.widgets.time_plot_canvas import _TimePlotCanvas
 from nulz.qt_ui.widgets.time_plot_render import (
     _draw_crisp_polyline,
@@ -220,6 +220,7 @@ class TimePlotWidgetCard(WidgetCardBase):
             loop_out=loop_out,
             loop_enabled=loop_enabled,
             markers=self._manual_markers_cache,
+            now_mono=controller_monotonic(ctrl),
         )
 
 

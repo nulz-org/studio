@@ -18,6 +18,7 @@ from nulz.sources import (
     GateHolder,
     PcanConfiguration,
     SourceGate,
+    SourceStatus,
     TrySubmit,
     run_pcan,
     run_transport,
@@ -26,6 +27,7 @@ from nulz.sources import (
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
+    from nulz.inbox import ProducerPort
     from nulz.model import FrameRecord
     from nulz.transport import TransportConfig
 
@@ -99,6 +101,23 @@ class _ControllerSourcesMixin(_ControllerHost):
 
     def source_capture(self) -> _SourceCapture:
         return _SourceCapture(self, self.generation)
+
+    def start_manual_live_source(
+        self,
+        *,
+        demo: bool = True,
+        source_name: str = "Universal Demo",
+        detail: str = "manual live source",
+    ) -> ProducerPort:
+        """Activate a threadless synchronous live source fed via the returned ProducerPort."""
+        self.stop_source()
+        self.new_model()
+        self.demo_source = bool(demo)
+        self.active_demo_source_name = source_name if demo else ""
+        self._manual_source_active = True
+        port = self.allocate_source_port()
+        port(SourceStatus("connected", detail, at=self.clock.monotonic()))
+        return port
 
     def add_can_rx_listener(
         self,

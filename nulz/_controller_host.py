@@ -103,6 +103,7 @@ class _ControllerHost:
         _settings_writer: AsyncSettingsWriter | None
         stop_event: threading.Event | None
         worker: threading.Thread | None
+        _manual_source_active: bool
         _retiring_workers: list[threading.Thread]
         control_requests: ControlMailbox | queue.Queue[object] | None
         control_active: bool

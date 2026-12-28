@@ -470,11 +470,15 @@ class RoadDynoWidgetCard(WidgetCardBase):
             if self._last_ctx is not None:
                 self.refresh(self._last_ctx)
 
-    def _on_pin_baseline(self) -> None:
+    def pin_baseline(self) -> None:
+        """Pin the latest dyno pull result as the visual comparison baseline."""
         if self._last_result is not None:
             self._baseline = self._last_result
             self._last_sig = None
             self._render_result(self._last_result, imperial=self._last_imperial)
+
+    def _on_pin_baseline(self) -> None:
+        self.pin_baseline()
 
     def _on_clear_baseline(self) -> None:
         self._baseline = None

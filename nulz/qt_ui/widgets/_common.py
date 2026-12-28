@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from typing import TYPE_CHECKING, cast
 
 from PySide6.QtWidgets import QApplication
@@ -17,6 +18,15 @@ if TYPE_CHECKING:
 def as_controller(controller: object) -> DashboardController:
     """Narrow an untyped ``WidgetRenderContext.controller`` to ``DashboardController``."""
     return cast("DashboardController", controller)
+
+
+def controller_monotonic(controller: object) -> float:
+    """Return ``controller.clock.monotonic()`` when available, else ``time.monotonic()``."""
+    clock = getattr(controller, "clock", None)
+    mono_fn = getattr(clock, "monotonic", None)
+    if callable(mono_fn):
+        return float(mono_fn())
+    return time.monotonic()
 
 
 def _opt_clipboard(clipboard: QClipboard | None) -> QClipboard | None:

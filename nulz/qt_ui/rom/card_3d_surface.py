@@ -100,6 +100,21 @@ class _Rom3DSurfaceCanvasBase(QWidget):
         self._sync_cursor()
         self.update()
 
+    def set_camera(
+        self,
+        *,
+        yaw: float | None = None,
+        pitch: float | None = None,
+        zoom: float | None = None,
+    ) -> None:
+        if yaw is not None:
+            self._yaw = float(yaw)
+        if pitch is not None:
+            self._pitch = float(pitch)
+        if zoom is not None:
+            self._zoom = float(zoom)
+        self.update()
+
     def reset_camera(self) -> None:
         self._yaw = self.DEFAULT_YAW
         self._pitch = self.DEFAULT_PITCH
