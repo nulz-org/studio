@@ -3,6 +3,8 @@
 Repository: `nulz-org/studio`
 Product: **`nulz studio`** (universal multi-ECU telemetry, ROM calibration, flashing, log analysis, and AI/MCP desktop workbench).
 
+- If `AGENTS.local.md` exists in the repository root, read and apply it as machine-local rules alongside this file (re-read it after context compaction).
+
 ---
 
 ## Core Architectural Boundaries
