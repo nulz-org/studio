@@ -1241,6 +1241,205 @@ class DefinitionManagerTest(unittest.TestCase):
                 sum(1 for a, b in zip(fzsess.stock_bytes, fzsess.working, strict=True) if a != b),
             )
 
+    def test_romraider_endian_precedence_and_integer_table_overrides(self) -> None:
+        xml = """<?xml version="1.0" encoding="UTF-8"?>
+<roms>
+  <rom>
+    <romid>
+      <xmlid>ROMID_BE_INT_LE</xmlid><internalidaddress>0000</internalidaddress>
+      <internalidstring>RBLE</internalidstring><endian>big</endian><filesize>128</filesize>
+    </romid>
+    <table name="IntLEWithAxes" type="3D" storageaddress="0x0010"
+           storagetype="uint16" endian="little" sizex="2" sizey="1">
+      <scaling units="raw" expression="x" to_byte="x" format="0"/>
+      <table type="X Axis" name="InheritedLE" storageaddress="0x0018"
+             storagetype="uint16" sizex="2"/>
+      <table type="Y Axis" name="ExplicitBE" storageaddress="0x0020"
+             storagetype="uint16" endian="big" sizey="1"/>
+    </table>
+    <table name="LegacyFloat" type="1D" storageaddress="0x0028"
+           storagetype="float" endian="little"/>
+  </rom>
+  <rom>
+    <romid>
+      <xmlid>ROMID_LE_INT_BE</xmlid><internalidaddress>0000</internalidaddress>
+      <internalidstring>RLBE</internalidstring><endian>little</endian><filesize>128</filesize>
+    </romid>
+    <table name="IntExplicitBE" type="1D" storageaddress="0x0010"
+           storagetype="uint16" endian="big"/>
+    <table name="IntDefaultLE" type="1D" storageaddress="0x0014" storagetype="uint16"/>
+    <table name="FloatLE" type="1D" storageaddress="0x0018" storagetype="float"/>
+  </rom>
+  <rom>
+    <romid>
+      <xmlid>SAME_ROM_MM_WINS_LE</xmlid><internalidaddress>0000</internalidaddress>
+      <internalidstring>SMLE</internalidstring><endian>big</endian>
+      <memmodel endian="little">MCU_LE</memmodel><filesize>128</filesize>
+    </romid>
+    <table name="IntMarkedBE" type="1D" storageaddress="0x0010"
+           storagetype="uint16" endian="big"/>
+    <table name="FloatMarkedBE" type="1D" storageaddress="0x0014"
+           storagetype="float" endian="big"/>
+  </rom>
+  <rom>
+    <romid>
+      <xmlid>SAME_ROM_MM_WINS_BE</xmlid><internalidaddress>0000</internalidaddress>
+      <internalidstring>SMBE</internalidstring><endian>little</endian>
+      <memmodel endian="big">SH7058</memmodel><filesize>128</filesize>
+    </romid>
+    <table name="IntMarkedLE" type="1D" storageaddress="0x0010"
+           storagetype="uint16" endian="little"/>
+    <table name="FloatMarkedLE" type="1D" storageaddress="0x0014"
+           storagetype="float" endian="little"/>
+  </rom>
+  <rom>
+    <romid>
+      <xmlid>BASE_MM_LE</xmlid><memmodel endian="little">MCU_BASE</memmodel><filesize>128</filesize>
+    </romid>
+    <table name="BaseInt" type="1D" storagetype="uint16" endian="big"/>
+    <table name="BaseFloat" type="1D" storagetype="float" endian="big"/>
+  </rom>
+  <rom base="BASE_MM_LE">
+    <romid>
+      <xmlid>CHILD_ROMID_BE_UNDER_MM_LE</xmlid><internalidaddress>0000</internalidaddress>
+      <internalidstring>CML1</internalidstring><endian>big</endian><memmodel>MCU_CHILD</memmodel>
+    </romid>
+    <table name="BaseInt" storageaddress="0x0010"/>
+    <table name="BaseFloat" storageaddress="0x0014"/>
+  </rom>
+  <rom>
+    <romid><xmlid>BASE_ROMID_BE</xmlid><endian>big</endian><filesize>128</filesize></romid>
+    <table name="BaseInt" type="1D" storagetype="uint16" endian="big"/>
+    <table name="BaseFloat" type="1D" storagetype="float" endian="big"/>
+  </rom>
+  <rom base="BASE_ROMID_BE">
+    <romid>
+      <xmlid>CHILD_MM_LE_UNDER_ROMID_BE</xmlid><internalidaddress>0000</internalidaddress>
+      <internalidstring>CML2</internalidstring><memmodel endian="little">MCU_LE_CHILD</memmodel>
+    </romid>
+    <table name="BaseInt" storageaddress="0x0010"/>
+    <table name="BaseFloat" storageaddress="0x0014"/>
+  </rom>
+  <rom>
+    <romid>
+      <xmlid>OVERLAY_MM</xmlid><internalidaddress>0000</internalidaddress>
+      <internalidstring>OVMM</internalidstring>
+      <memmodel endian="big">MCU_OV</memmodel><filesize>64</filesize>
+    </romid>
+    <table name="OvInt" type="1D" storageaddress="0x0010" storagetype="uint16" endian="big"/>
+  </rom>
+  <rom base="OVERLAY_MM">
+    <romid><xmlid>OVERLAY_MM</xmlid><memmodel endian="little">MCU_OV_LE</memmodel></romid>
+    <table name="OvFloat" type="1D" storageaddress="0x0014" storagetype="float" endian="big"/>
+  </rom>
+</roms>
+"""
+        pack = parse_romraider_xml(xml)
+
+        # 1) <romid><endian>big</endian> preserves per-table/per-axis integer endian="little"
+        #    while keeping float endian="little" big-endian.
+        rble = pack.by_id("ROMID_BE_INT_LE")
+        assert rble is not None
+        self.assertEqual(rble.rom_id.endian, "big")
+        int_le = rble.table_by_name("IntLEWithAxes")
+        leg_fl = rble.table_by_name("LegacyFloat")
+        assert int_le is not None and leg_fl is not None
+        assert int_le.x_axis is not None and int_le.y_axis is not None
+        self.assertEqual(
+            (int_le.endian, int_le.x_axis.endian, int_le.y_axis.endian, leg_fl.endian),
+            ("little", "little", "big", "big"),
+        )
+        buf1 = bytearray(128)
+        buf1[0:4] = b"RBLE"
+        struct.pack_into("<2H", buf1, 0x0010, 0x1234, 0x5678)
+        struct.pack_into("<2H", buf1, 0x0018, 0x0102, 0x0304)
+        struct.pack_into(">H", buf1, 0x0020, 0x0506)
+        struct.pack_into(">f", buf1, 0x0028, 6500.0)
+        s1 = RomSession(rble, bytes(buf1))
+        self.assertEqual(s1.read_table_matrix(int_le.id), [[float(0x1234), float(0x5678)]])
+        self.assertEqual(s1.read_axis_values(int_le.id, "x"), [float(0x0102), float(0x0304)])
+        self.assertEqual(s1.read_axis_values(int_le.id, "y"), [float(0x0506)])
+        self.assertAlmostEqual(s1.read_cell(leg_fl.id, 0, 0), 6500.0, places=3)
+        s1.write_table_cells(int_le.id, {(0, 0): float(0xABCD)})
+        self.assertEqual(bytes(s1.working[0x0010:0x0012]), struct.pack("<H", 0xABCD))
+        s1.write_axis_values(int_le.id, "y", {0: float(0x2244)})
+        self.assertEqual(bytes(s1.working[0x0020:0x0022]), struct.pack(">H", 0x2244))
+        s1.write_table_cells(leg_fl.id, {(0, 0): 7100.0})
+        self.assertEqual(bytes(s1.working[0x0028:0x002C]), struct.pack(">f", 7100.0))
+
+        # 2) Reverse: <romid><endian>little</endian> preserves per-table uint16 endian="big"
+        #    while defaulting untagged uint16 and float tables to little-endian.
+        rlbe = pack.by_id("ROMID_LE_INT_BE")
+        assert rlbe is not None
+        self.assertEqual(rlbe.rom_id.endian, "little")
+        int_be = rlbe.table_by_name("IntExplicitBE")
+        int_def = rlbe.table_by_name("IntDefaultLE")
+        fl_le = rlbe.table_by_name("FloatLE")
+        assert int_be is not None and int_def is not None and fl_le is not None
+        self.assertEqual((int_be.endian, int_def.endian, fl_le.endian), ("big", "little", "little"))
+        buf2 = bytearray(128)
+        buf2[0:4] = b"RLBE"
+        struct.pack_into(">H", buf2, 0x0010, 0x1357)
+        struct.pack_into("<H", buf2, 0x0014, 0x2468)
+        struct.pack_into("<f", buf2, 0x0018, 2.75)
+        s2 = RomSession(rlbe, bytes(buf2))
+        self.assertEqual(s2.read_cell(int_be.id, 0, 0), float(0x1357))
+        self.assertEqual(s2.read_cell(int_def.id, 0, 0), float(0x2468))
+        self.assertAlmostEqual(s2.read_cell(fl_le.id, 0, 0), 2.75, places=4)
+        s2.write_table_cells(int_be.id, {(0, 0): float(0x3579)})
+        self.assertEqual(bytes(s2.working[0x0010:0x0012]), struct.pack(">H", 0x3579))
+        s2.write_table_cells(int_def.id, {(0, 0): float(0x468A)})
+        self.assertEqual(bytes(s2.working[0x0014:0x0016]), struct.pack("<H", 0x468A))
+        s2.write_table_cells(fl_le.id, {(0, 0): 3.5})
+        self.assertEqual(bytes(s2.working[0x0018:0x001C]), struct.pack("<f", 3.5))
+
+        # 3) Same-<romid> conflict: <memmodel endian="..."> overrides <romid><endian> and
+        #    per-table endian attributes in both directions.
+        smle = pack.by_id("SAME_ROM_MM_WINS_LE")
+        smbe = pack.by_id("SAME_ROM_MM_WINS_BE")
+        assert smle is not None and smbe is not None
+        self.assertEqual((smle.rom_id.endian, smbe.rom_id.endian), ("little", "big"))
+        smle_i, smle_f = smle.table_by_name("IntMarkedBE"), smle.table_by_name("FloatMarkedBE")
+        smbe_i, smbe_f = smbe.table_by_name("IntMarkedLE"), smbe.table_by_name("FloatMarkedLE")
+        assert smle_i is not None and smle_f is not None
+        assert smbe_i is not None and smbe_f is not None
+        self.assertEqual(
+            (smle_i.endian, smle_f.endian, smbe_i.endian, smbe_f.endian),
+            ("little", "little", "big", "big"),
+        )
+        buf3 = bytearray(128)
+        buf3[0:4] = b"SMLE"
+        struct.pack_into("<H", buf3, 0x0010, 0x1122)
+        struct.pack_into("<f", buf3, 0x0014, 1.5)
+        s3 = RomSession(smle, bytes(buf3))
+        self.assertEqual(s3.read_cell(smle_i.id, 0, 0), float(0x1122))
+        self.assertAlmostEqual(s3.read_cell(smle_f.id, 0, 0), 1.5, places=4)
+        s3.write_table_cells(smle_i.id, {(0, 0): float(0x3344)})
+        self.assertEqual(bytes(s3.working[0x0010:0x0012]), struct.pack("<H", 0x3344))
+        s3.write_table_cells(smle_f.id, {(0, 0): 4.25})
+        self.assertEqual(bytes(s3.working[0x0014:0x0018]), struct.pack("<f", 4.25))
+
+        # 4) Base/child inheritance and same-xmlid overlay: <memmodel endian="..."> is
+        #    inherited independently and is never clobbered by <romid><endian>.
+        cml1 = pack.by_id("CHILD_ROMID_BE_UNDER_MM_LE")
+        cml2 = pack.by_id("CHILD_MM_LE_UNDER_ROMID_BE")
+        ovmm = pack.by_id("OVERLAY_MM")
+        assert cml1 is not None and cml2 is not None and ovmm is not None
+        self.assertEqual(cml1.rom_id.memmodel, "MCU_CHILD")
+        self.assertEqual(
+            (cml1.rom_id.endian, cml2.rom_id.endian, ovmm.rom_id.endian),
+            ("little", "little", "little"),
+        )
+        for rom_def, names in (
+            (cml1, ("BaseInt", "BaseFloat")),
+            (cml2, ("BaseInt", "BaseFloat")),
+            (ovmm, ("OvInt", "OvFloat")),
+        ):
+            for name in names:
+                tbl = rom_def.table_by_name(name)
+                assert tbl is not None
+                self.assertEqual(tbl.endian, "little", f"{rom_def.rom_id.xmlid}:{name}")
+
 
 if __name__ == "__main__":
     unittest.main()
