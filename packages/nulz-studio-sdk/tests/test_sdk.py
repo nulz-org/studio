@@ -636,6 +636,111 @@ class VerifyPluginContractBoundariesTest(unittest.TestCase):
         self.assertEqual(pump_rx_log[-1], ("remove", _on_rx))
         self.assertEqual(raw_lc_log, [])
 
+    def test_can_frame_decoder_registry_caches_sorted_providers_without_per_frame_sort(
+        self,
+    ) -> None:
+        class _PriorityTrackingDecoder:
+            def __init__(self, decoder_id: str, priority: int, tag: str) -> None:
+                self.decoder_id = decoder_id
+                self.display_name = decoder_id
+                self._priority = priority
+                self._tag = tag
+                self.priority_reads = 0
+
+            @property
+            def priority(self) -> int:
+                self.priority_reads += 1
+                return self._priority
+
+            def decode_frame(
+                self,
+                can_id: int,
+                data: bytes,
+                *,
+                is_extended_id: bool = False,
+                timestamp: float = 0.0,
+            ) -> dict[str, float] | None:
+                del data, is_extended_id, timestamp
+                if can_id == 0x200:
+                    return {self._tag: 1.0, "winner": float(self._priority)}
+                return None
+
+        reg = sdk.CanFrameDecoderRegistry()
+        low = _PriorityTrackingDecoder("dec.low", 50, "low")
+        high = _PriorityTrackingDecoder("dec.high", 10, "high")
+        reg.register(low)
+        reg.register(high)
+
+        cached_tuple = reg.providers()
+        self.assertEqual([p.decoder_id for p in cached_tuple], ["dec.high", "dec.low"])
+        self.assertIs(reg.providers(), cached_tuple)
+
+        reads_before = (low.priority_reads, high.priority_reads)
+        for _ in range(500):
+            decoded = reg.decode_frame(0x200, b"\x00" * 8)
+            self.assertEqual(decoded, {"high": 1.0, "low": 1.0, "winner": 50.0})
+        # decode_frame() never re-reads priorities or resorts per frame.
+        self.assertEqual((low.priority_reads, high.priority_reads), reads_before)
+
+        # Replacing or unregistering refreshes the cached sorted tuple immediately.
+        higher = _PriorityTrackingDecoder("dec.low", 5, "low_promoted")
+        reg.register(higher, replace=True)
+        updated_tuple = reg.providers()
+        self.assertIsNot(updated_tuple, cached_tuple)
+        self.assertEqual([p.decoder_id for p in updated_tuple], ["dec.low", "dec.high"])
+        self.assertEqual(
+            reg.decode_frame(0x200, b"\x00" * 8),
+            {"low_promoted": 1.0, "high": 1.0, "winner": 10.0},
+        )
+
+        reg.unregister("dec.low")
+        self.assertEqual([p.decoder_id for p in reg.providers()], ["dec.high"])
+        self.assertEqual(reg.decode_frame(0x200, b"\x00" * 8), {"high": 1.0, "winner": 10.0})
+
+    def test_can_frame_decoder_registry_register_is_atomic_on_invalid_priority(self) -> None:
+        class _Decoder:
+            def __init__(self, decoder_id: str, priority: Any) -> None:
+                self.decoder_id = decoder_id
+                self.display_name = decoder_id
+                self.priority = priority
+
+            def decode_frame(
+                self,
+                can_id: int,
+                data: bytes,
+                *,
+                is_extended_id: bool = False,
+                timestamp: float = 0.0,
+            ) -> dict[str, float] | None:
+                del can_id, data, is_extended_id, timestamp
+                return {self.decoder_id: 1.0}
+
+        reg = sdk.CanFrameDecoderRegistry()
+        ok = _Decoder("dec.ok", 20)
+        reg.register(ok, replace=False)
+
+        # Invalid priority on new registration raises without poisoning _providers/_order/cache.
+        with self.assertRaises(ValueError):
+            reg.register(_Decoder("dec.bad", "not-an-int"), replace=False)
+        self.assertIsNone(reg.get("dec.bad"))
+        self.assertEqual(reg.providers(), (ok,))
+
+        # Subsequent registrations (other decoders and the failed id with valid priority) work.
+        good2 = _Decoder("dec.good2", 10)
+        reg.register(good2, replace=False)
+        self.assertEqual([p.decoder_id for p in reg.providers()], ["dec.good2", "dec.ok"])
+        fixed = _Decoder("dec.bad", 30)
+        reg.register(fixed, replace=False)
+        self.assertEqual(
+            [p.decoder_id for p in reg.providers()], ["dec.good2", "dec.ok", "dec.bad"]
+        )
+
+        # Invalid priority with replace=True leaves the prior valid provider intact.
+        with self.assertRaises(TypeError):
+            reg.register(_Decoder("dec.ok", None), replace=True)
+        self.assertIs(reg.get("dec.ok"), ok)
+        self.assertEqual(reg.providers(), (good2, ok, fixed))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -247,8 +247,8 @@ class _ControllerHost:
         _eval_numeric_cache: (
             tuple[
                 TelemetryModel,
-                dict[str, float],
-                dashboard_virtuals.VirtualEngine,
+                int,
+                dashboard_virtuals.VirtualEngine | None,
                 dict[str, float],
             ]
             | None

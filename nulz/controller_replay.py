@@ -158,6 +158,7 @@ class _ControllerReplayMixin(_ControllerHost):
         cloned._snapshot_times = deque(t + dt for t in cloned._snapshot_times)  # noqa: SLF001
         cloned._frame_times = deque(t + dt for t in cloned._frame_times)  # noqa: SLF001
         self.model = cloned
+        self._eval_numeric_cache = None
         self.data_epoch += 1
         self.last_ui_group = 0
         self.source_drops = 0
@@ -333,6 +334,7 @@ class _ControllerReplayMixin(_ControllerHost):
         ):
             return False
         self.model = pending.candidate_model
+        self._eval_numeric_cache = None
         self.sync_workspace_runtime()
         self.data_epoch += 1
         self.last_ui_group = 0
@@ -634,4 +636,4 @@ class _ControllerReplayMixin(_ControllerHost):
         return True
 
     def reset_acceleration(self, names: Iterable[str] | None = None) -> None:
-        self.model.drive.acceleration.reset_results(names)
+        self.model.reset_acceleration(names)

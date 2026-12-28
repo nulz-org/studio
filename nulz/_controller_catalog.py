@@ -483,8 +483,11 @@ class _ControllerCatalogMixin(_ControllerHost):
     ) -> object:
         del now
         if key.startswith("fx:") and self.virtual_engine is not None:
-            numeric = self.model.numeric_values()
-            val: object = self.virtual_engine.evaluate(key, numeric.get)
+            val: object = (
+                self._current_numeric_values().get(key)
+                if self.virtual_engine.compiled_for(key) is not None
+                else None
+            )
         elif key in RUN_METRICS:
             run = self.model.drive.acceleration.run(RUN_METRICS[key])
             val = None if run.last is None else run.last.seconds

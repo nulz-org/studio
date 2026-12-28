@@ -35,7 +35,7 @@ from nulz._model_core import (
 from nulz._model_demo import DEMO_CHANNEL_KEYS, DemoGenerator, project_demo_sample
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterable, Sequence
 
     from nulz.acceleration import AccelerationTimer
 
@@ -84,6 +84,53 @@ class TelemetryModel:
         self._malformed_frames: int = 0
         self._schema_mismatches: int = 0
         self._error_frames: int = 0
+        self._mutation_rev: int = 0
+
+    @property
+    def mutation_rev(self) -> int:
+        """Monotonic counter incremented whenever model channel values mutate."""
+        return self._mutation_rev
+
+    def mark_mutated(self) -> int:
+        """Explicitly advance ``mutation_rev`` after out-of-band state mutations."""
+        self._mutation_rev += 1
+        return self._mutation_rev
+
+    def set_value(self, key: str, value: Any) -> None:  # noqa: ANN401
+        """Set one channel value and advance ``mutation_rev``."""
+        k = str(key)
+        self.values[k] = value
+        if _finite(value):
+            self.raw[k] = float(value)
+        else:
+            self.raw.pop(k, None)
+        self._mutation_rev += 1
+
+    def pop_value(self, key: str, default: object = None) -> Any:  # noqa: ANN401
+        """Remove one channel value from ``values``/``raw`` and advance ``mutation_rev``."""
+        k = str(key)
+        existed = k in self.values or k in self.raw
+        val = self.values.pop(k, default)
+        self.raw.pop(k, None)
+        if existed:
+            self._mutation_rev += 1
+        return val
+
+    def set_protocol_value(self, key: str, value: Any) -> None:  # noqa: ANN401
+        """Set one diagnostic protocol channel value and advance ``mutation_rev``."""
+        k = str(key)
+        self.protocol_values[k] = value
+        self.values[k] = value
+        if _finite(value):
+            self.raw[k] = float(value)
+        else:
+            self.raw.pop(k, None)
+        self._mutation_rev += 1
+
+    def reset_acceleration(self, names: Iterable[str] | None = None) -> None:
+        """Reset acceleration timer results and advance ``mutation_rev``."""
+        self.drive.acceleration.reset_results(names)
+        self._mutation_rev += 1
 
     @property
     def acceleration(self) -> AccelerationTimer:
@@ -119,6 +166,7 @@ class TelemetryModel:
         self._malformed_frames = 0
         self._schema_mismatches = 0
         self._error_frames = 0
+        self._mutation_rev += 1
         reset_all = getattr(self.can_decoders, "reset_all", None)
         if callable(reset_all):
             with contextlib.suppress(RuntimeError, ValueError, TypeError, OSError):
@@ -249,11 +297,13 @@ class TelemetryModel:
         for key, val in decoded.items():
             if not key:
                 continue
-            self.values[str(key)] = val
+            k = key if type(key) is str else str(key)
+            self.values[k] = val
             if _finite(val):
-                self.raw[str(key)] = float(val)
+                self.raw[k] = float(val)
             updated = True
         if updated:
+            self._mutation_rev += 1
             self._update_drive_from_values(decoded, sample_ts)
             if record_snapshot:
                 self._record_snapshot_arrival(mono, sample_ts)
@@ -291,6 +341,7 @@ class TelemetryModel:
                 if lp_key:
                     self.logparam_values[str(lp_key)] = lp_val
         if updated:
+            self._mutation_rev += 1
             self._update_drive_from_values(values, sample_ts)
             if record_snapshot:
                 self._record_snapshot_arrival(mono, sample_ts)
@@ -329,6 +380,7 @@ class TelemetryModel:
                 self.external_updated_at[k] = mono
                 updated = True
         if updated:
+            self._mutation_rev += 1
             self._update_drive_from_values(values, sample_ts)
             self._record_snapshot_arrival(mono, sample_ts)
         return updated
@@ -358,6 +410,8 @@ class TelemetryModel:
                     with contextlib.suppress(Exception):
                         fn()
                     break
+        if removed:
+            self._mutation_rev += 1
         return len(removed)
 
     def ingest_snapshot(
@@ -390,6 +444,7 @@ class TelemetryModel:
             for lp_key, lp_val in snapshot.logparam_values.items():
                 if lp_key:
                     self.logparam_values[str(lp_key)] = lp_val
+        self._mutation_rev += 1
         self._update_drive_from_values(snapshot.values, sample_ts)
         self._record_snapshot_arrival(mono, sample_ts)
         return True
@@ -404,6 +459,7 @@ class TelemetryModel:
             if self.external_values or self.external_updated_at:
                 self.external_values.clear()
                 self.external_updated_at.clear()
+                self._mutation_rev += 1
                 changed = True
             return changed
         for key in keys:
@@ -415,6 +471,8 @@ class TelemetryModel:
             if key in self.external_updated_at:
                 del self.external_updated_at[key]
                 changed = True
+        if changed:
+            self._mutation_rev += 1
         return changed
 
     def clear_protocol_values(
@@ -424,17 +482,18 @@ class TelemetryModel:
         logparams: Sequence[str] | set[str] | None = None,
     ) -> bool:
         """Clear all or selected diagnostic protocol values."""
-        changed = False
         if keys is None:
             for k in list(self.protocol_values):
                 self.values.pop(k, None)
                 self.raw.pop(k, None)
-            if self.protocol_values or self.protocol_updated_at or self.logparam_values:
-                self.protocol_values.clear()
-                self.protocol_updated_at.clear()
-                self.logparam_values.clear()
-                changed = True
-            return changed
+            if not (self.protocol_values or self.protocol_updated_at or self.logparam_values):
+                return False
+            self.protocol_values.clear()
+            self.protocol_updated_at.clear()
+            self.logparam_values.clear()
+            self._mutation_rev += 1
+            return True
+        changed = False
         for key in keys:
             if key in self.protocol_values:
                 del self.protocol_values[key]
@@ -444,11 +503,12 @@ class TelemetryModel:
             if key in self.protocol_updated_at:
                 del self.protocol_updated_at[key]
                 changed = True
-        if logparams is not None:
-            for lp in logparams:
-                if lp in self.logparam_values:
-                    del self.logparam_values[lp]
-                    changed = True
+        for lp in logparams or ():
+            if lp in self.logparam_values:
+                del self.logparam_values[lp]
+                changed = True
+        if changed:
+            self._mutation_rev += 1
         return changed
 
     def field_age(self, key: str, now: float | None = None) -> float | None:

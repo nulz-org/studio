@@ -11,7 +11,8 @@ from PySide6.QtWidgets import QApplication, QWidget
 from nulz import logfile as dashboard_log
 from nulz import settings as dashboard_settings
 from nulz.channels import assign_workspace_colors
-from nulz.controller import PumpBudget, ViewSnapshot
+from nulz.controller import PumpBudget, PumpResult, ViewSnapshot
+from nulz.controller_types import pump_continuation_delay_ms
 from nulz.qt_ui.grid import WidgetRenderContext
 from nulz.qt_ui.icons import render_icon, render_pixmap
 from nulz.qt_ui.menubar import sync_menu_states as sync_window_menu_states
@@ -213,9 +214,39 @@ class _ShellRuntimeMixin:
             else:
                 self.controller.start_recording(self.plan.record)
 
+    def _pump_continuation_delay_ms(self: DashboardMainWindow, result: PumpResult) -> int:
+        inbox = getattr(self.controller, "inbox", None)
+        try_stats = getattr(inbox, "try_stats", None)
+        stats = try_stats() if callable(try_stats) else None
+        return pump_continuation_delay_ms(
+            consecutive_more_work=int(getattr(self, "_consecutive_pump_more_work", 0)),
+            consumed_items=(
+                int(getattr(result, "consumed_events", 0))
+                + int(getattr(result, "consumed_replay_items", 0))
+            ),
+            replay_seeking=bool(getattr(self.controller, "replay_seeking", False)),
+            pending_frames=(None if stats is None else int(getattr(stats, "pending_frames", 0))),
+            frame_limit=int(getattr(inbox, "frame_limit", 0) or 0),
+        )
+
+    def _schedule_pump_continuation(self: DashboardMainWindow, result: PumpResult) -> None:
+        cont_timer = getattr(self, "_pump_continue_timer", None)
+        if not result.more_work:
+            self._consecutive_pump_more_work = 0
+            return
+        self._consecutive_pump_more_work = int(getattr(self, "_consecutive_pump_more_work", 0)) + 1
+        delay_ms = self._pump_continuation_delay_ms(result)
+        if cont_timer is not None:
+            cont_timer.start(delay_ms)
+        else:
+            QTimer.singleShot(delay_ms, self._pump_tick)
+
     def _pump_tick(self: DashboardMainWindow) -> None:
         if self.closed:
             return
+        cont_timer = getattr(self, "_pump_continue_timer", None)
+        if cont_timer is not None and cont_timer.isActive():
+            cont_timer.stop()
         result = self.controller.pump_step(PumpBudget())
         pending_rec = getattr(self, "_pending_record_path", None)
         if pending_rec is not None and not self.controller.is_primary_protocol_connecting():
@@ -235,8 +266,7 @@ class _ShellRuntimeMixin:
                 has_error_notice = True
         if has_error_notice:
             self.play_cue("error")
-        if result.more_work:
-            QTimer.singleShot(0, self._pump_tick)
+        self._schedule_pump_continuation(result)
 
     def _adjust_timer_cadence(
         self: DashboardMainWindow,
@@ -275,8 +305,9 @@ class _ShellRuntimeMixin:
             self._paint_timer.setTimerType(paint_timer_type)
         if self._paint_timer.interval() != target_paint_ms:
             self._paint_timer.setInterval(target_paint_ms)
-        if self._pump_timer.timerType() != pump_timer_type:
-            self._pump_timer.setTimerType(pump_timer_type)
+        for timer in (self._pump_timer, getattr(self, "_pump_continue_timer", None)):
+            if timer is not None and timer.timerType() != pump_timer_type:
+                timer.setTimerType(pump_timer_type)
         if self._pump_timer.interval() != target_pump_ms:
             self._pump_timer.setInterval(target_pump_ms)
 

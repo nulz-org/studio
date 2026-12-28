@@ -15,7 +15,7 @@ from nulz.sources import ControlStatus, EcuIdentity, SourceStatus
 from nulz.transport.external_sensors import ExternalSensorSample
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
     from pathlib import Path
 
 Resource = Literal["source", "mlg", "trc", "excerpt", "settings", "external", "protocol"]
@@ -35,6 +35,7 @@ NoticeSeverity = Literal["info", "warning", "error"]
 
 DEFAULT_FRAME_LIMIT = 20_000
 DEFAULT_DRAIN_LIMIT = 4_000
+DEFAULT_POP_BATCH_SIZE = 64
 
 
 @runtime_checkable
@@ -129,6 +130,13 @@ class Envelope:
 class Pull:
     kind: PullKind
     envelope: Envelope | None = None
+    observed_at: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PullBatch:
+    kind: PullKind
+    envelopes: tuple[Envelope, ...] = ()
     observed_at: float | None = None
 
 
@@ -234,11 +242,18 @@ class Inbox:
         self._frame_limit = frame_limit
         self._lock = threading.Lock()
         self._queue: deque[Envelope] = deque()
+        self._consumer_front: deque[Envelope] = deque()
         self._sequence = 0
         self._pending_frames = 0
         self._pending_reliable = 0
+        self._consumer_front_frames = 0
+        self._consumer_front_reliable = 0
         self._frame_limit_drops = 0
         self._sealed_frame_drops = 0
+
+    @property
+    def frame_limit(self) -> int:
+        return self._frame_limit
 
     def producer(self, origin: Origin) -> ProducerPort:
         return ProducerPort(self, origin)
@@ -262,7 +277,7 @@ class Inbox:
                     port.record_sealed_drop()
                     self._sealed_frame_drops += 1
                     return "sealed"
-                if self._pending_frames >= self._frame_limit:
+                if self._pending_frames + self._consumer_front_frames >= self._frame_limit:
                     port.record_limit_drop()
                     self._frame_limit_drops += 1
                     return "frame_limit"
@@ -299,7 +314,7 @@ class Inbox:
                 port.record_sealed_drop(count)
                 self._sealed_frame_drops += count
                 return 0
-            available = self._frame_limit - self._pending_frames
+            available = self._frame_limit - (self._pending_frames + self._consumer_front_frames)
             if available <= 0:
                 port.record_limit_drop(count)
                 self._frame_limit_drops += count
@@ -329,8 +344,30 @@ class Inbox:
                 self._frame_limit_drops += dropped
         return accepted
 
+    @staticmethod
+    def _pop_batch_from_deque(
+        queue: deque[Envelope],
+        max_items: int,
+    ) -> tuple[tuple[Envelope, ...], int, int]:
+        first = queue.popleft()
+        if isinstance(first.event, FrameRecord):
+            batch: list[Envelope] = [first]
+            while len(batch) < max_items and queue and isinstance(queue[0].event, FrameRecord):
+                batch.append(queue.popleft())
+            return tuple(batch), len(batch), 0
+        if isinstance(first.event, (ExternalSensorSample, ProtocolSample)):
+            return (first,), 1, 0
+        return (first,), 0, 1
+
     def try_pop(self) -> Pull:
         """Nonblocking pop of one envelope, returning ``busy`` on lock contention."""
+        if self._consumer_front:
+            envelope = self._consumer_front.popleft()
+            if isinstance(envelope.event, (FrameRecord, ExternalSensorSample, ProtocolSample)):
+                self._consumer_front_frames -= 1
+            else:
+                self._consumer_front_reliable -= 1
+            return Pull("item", envelope, None)
         if not self._lock.acquire(blocking=False):
             return Pull("busy")
         try:
@@ -345,14 +382,59 @@ class Inbox:
         finally:
             self._lock.release()
 
+    def try_pop_batch(self, max_items: int = DEFAULT_POP_BATCH_SIZE) -> PullBatch:
+        """Nonblocking pop of a leading FrameRecord prefix or one non-frame event.
+
+        Never crosses a reliable control/lifecycle event boundary so strict FIFO
+        ordering, ``_pending_frames``, ``_pending_reliable``, and ``close_ready``
+        invariants remain exact.
+        """
+        if max_items <= 0:
+            raise ValueError("max_items must be positive")
+        if self._consumer_front:
+            batch, frames, reliable = self._pop_batch_from_deque(self._consumer_front, max_items)
+            self._consumer_front_frames -= frames
+            self._consumer_front_reliable -= reliable
+            return PullBatch("item", batch, None)
+        if not self._lock.acquire(blocking=False):
+            return PullBatch("busy")
+        try:
+            if not self._queue:
+                return PullBatch("empty", (), self._monotonic())
+            batch, frames, reliable = self._pop_batch_from_deque(self._queue, max_items)
+            self._pending_frames -= frames
+            self._pending_reliable -= reliable
+            return PullBatch("item", batch, None)
+        finally:
+            self._lock.release()
+
+    def requeue_front(self, envelopes: Sequence[Envelope]) -> None:
+        """Return an unconsumed popped tail to the consumer front without locking.
+
+        Consumer-thread only: matches the single-consumer contract of ``try_pop*``
+        so the GUI pump loop never blocks on producer lock contention.
+        """
+        if not envelopes:
+            return
+        frames = 0
+        reliable = 0
+        for env in envelopes:
+            if isinstance(env.event, (FrameRecord, ExternalSensorSample, ProtocolSample)):
+                frames += 1
+            else:
+                reliable += 1
+        self._consumer_front.extendleft(reversed(envelopes))
+        self._consumer_front_frames += frames
+        self._consumer_front_reliable += reliable
+
     def try_stats(self, port: ProducerPort | None = None) -> InboxStats | None:
         """Nonblocking snapshot of queue depth and drop counters."""
         if not self._lock.acquire(blocking=False):
             return None
         try:
             return InboxStats(
-                pending_frames=self._pending_frames,
-                pending_reliable=self._pending_reliable,
+                pending_frames=self._pending_frames + self._consumer_front_frames,
+                pending_reliable=self._pending_reliable + self._consumer_front_reliable,
                 frame_limit_drops=self._frame_limit_drops,
                 sealed_frame_drops=self._sealed_frame_drops,
                 last_sequence=self._sequence,

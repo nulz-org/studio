@@ -1123,7 +1123,7 @@ class ControllerDemoIntegrationTest(unittest.TestCase):
                 self.assertTrue(ctrl.start_csv_recording(csv_path, force=True))
                 rec_clock = ctrl.recording_clock
                 start_mono = rec_clock.started if rec_clock is not None else 0.0
-                ctrl.model.values["ecu_knock_flag"] = 1.0
+                ctrl.model.set_value("ecu_knock_flag", 1.0)
                 ctrl.record_snapshot(None, start_mono + 0.5)
                 ctrl.mark_now("Lap 1", now=start_mono + 1.0)
                 ctrl.stop_recording()
@@ -1140,7 +1140,7 @@ class ControllerDemoIntegrationTest(unittest.TestCase):
 
                 # Starting a new model restores live session-relative event detection.
                 ctrl.new_model()
-                ctrl.model.values["ecu_knock_flag"] = 1.0
+                ctrl.model.set_value("ecu_knock_flag", 1.0)
                 ctrl._record_live_sample(start_mono + 60.0)
                 self.assertEqual(len(ctrl.events()), 1)
                 self.assertEqual(ctrl.events()[0].kind, "Knock")
@@ -1158,7 +1158,7 @@ class ControllerDemoIntegrationTest(unittest.TestCase):
                 self.assertTrue(ctrl.start_csv_recording(csv_path, force=True))
                 ctrl.stop_recording()
                 self.assertFalse(csv_path.exists())
-                ctrl.model.values["ecu_knock_flag"] = 1.0
+                ctrl.model.set_value("ecu_knock_flag", 1.0)
                 ctrl._record_live_sample(10.0)
                 self.assertEqual(len(ctrl.events()), 1)
                 self.assertEqual(ctrl.events()[0].kind, "Knock")
@@ -1172,7 +1172,7 @@ class ControllerDemoIntegrationTest(unittest.TestCase):
                 )
                 ctrl._reset_recording_markers(fail_csv, None)
                 ctrl.recording_failed(failing_rec, OSError("disk full"))
-                ctrl.model.values["ecu_knock_flag"] = 1.0
+                ctrl.model.set_value("ecu_knock_flag", 1.0)
                 ctrl._record_live_sample(20.0)
                 self.assertEqual(len(ctrl.events()), 1)
                 self.assertEqual(ctrl.events()[0].kind, "Knock")
@@ -1185,7 +1185,7 @@ class ControllerDemoIntegrationTest(unittest.TestCase):
                 while time.monotonic() < deadline and ctrl._pending_resources:
                     ctrl.pump()
                     time.sleep(0.01)
-                ctrl.model.values["ecu_knock_flag"] = 1.0
+                ctrl.model.set_value("ecu_knock_flag", 1.0)
                 ctrl._record_live_sample(30.0)
                 self.assertEqual(len(ctrl.events()), 1)
                 self.assertEqual(ctrl.events()[0].kind, "Knock")

@@ -78,6 +78,7 @@ class RomLiveTracker:
         self._states: dict[str, MapTrackingState] = {}
         self._tracked_tables: set[str] = set()
         self._controller: _ControllerLike | None = None
+        self._controller_subscribed: bool = False
         self._catalog_ref: _CatalogLike | None = None
         self._bp_cache_rev: int = -1
         self._bp_cache: dict[tuple[str, str], tuple[float, ...] | None] = {}
@@ -101,6 +102,26 @@ class RomLiveTracker:
             return None
         return cast("_CatalogLike | None", getattr(self._controller, "catalog", None))
 
+    def _wants_controller_snapshots(self) -> bool:
+        return (
+            self._controller is not None
+            and self._session is not None
+            and bool(self._tracked_tables)
+        )
+
+    def _sync_controller_subscription(self) -> None:
+        ctrl = self._controller
+        if ctrl is None:
+            self._controller_subscribed = False
+            return
+        want = self._wants_controller_snapshots()
+        if want and not self._controller_subscribed:
+            ctrl.add_snapshot_listener(self._on_controller_snapshot)
+            self._controller_subscribed = True
+        elif not want and self._controller_subscribed:
+            ctrl.remove_snapshot_listener(self._on_controller_snapshot)
+            self._controller_subscribed = False
+
     def set_session(self, session: RomSession | None) -> None:
         self._session = session
         self._states.clear()
@@ -110,6 +131,7 @@ class RomLiveTracker:
         self._custom_y_bindings.clear()
         self._bp_cache.clear()
         self._bp_cache_rev = -1
+        self._sync_controller_subscription()
         if session is None:
             return
         cat = self._active_catalog()
@@ -147,10 +169,12 @@ class RomLiveTracker:
         """Ensure ``table_id`` is actively tracked and return its state."""
         state = self.state_for(table_id)
         self._tracked_tables.add(table_id)
+        self._sync_controller_subscription()
         return state
 
     def unwatch_table(self, table_id: str) -> None:
         self._tracked_tables.discard(table_id)
+        self._sync_controller_subscription()
 
     def tracked_table_ids(self) -> tuple[str, ...]:
         return tuple(sorted(self._tracked_tables))
@@ -295,17 +319,20 @@ class RomLiveTracker:
         return state
 
     def attach_controller(self, controller: _ControllerLike) -> None:
-        """Subscribe to a toolkit-free DashboardController for live/replay updates."""
+        """Subscribe to a toolkit-free DashboardController when tables are tracked."""
         if self._controller is controller:
+            self._sync_controller_subscription()
             return
         self.detach_controller()
         self._controller = controller
-        controller.add_snapshot_listener(self._on_controller_snapshot)
+        self._sync_controller_subscription()
         self._refresh_auto_bindings()
 
     def detach_controller(self) -> None:
         if self._controller is not None:
-            self._controller.remove_snapshot_listener(self._on_controller_snapshot)
+            if self._controller_subscribed:
+                self._controller.remove_snapshot_listener(self._on_controller_snapshot)
+                self._controller_subscribed = False
             self._controller = None
 
     def _on_controller_snapshot(

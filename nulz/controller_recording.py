@@ -546,27 +546,33 @@ class _ControllerRecordingMixin(_ControllerHost):
             self._snapshot_listeners.remove(listener)
 
     def _current_numeric_values(self) -> dict[str, float]:
-        if not hasattr(self.model, "numeric_values"):
+        model = self.model
+        if not hasattr(model, "numeric_values"):
             return {}
-        base = self.model.numeric_values()
-        if self.virtual_engine is not None and self.virtual_engine.keys:
-            cached = self._eval_numeric_cache
-            if (
-                cached is not None
-                and cached[0] is self.model
-                and cached[1] is base
-                and cached[2] is self.virtual_engine
-            ):
-                return cached[3]
-            evaluated = self.virtual_engine.evaluate_all(base.get)
+        rev = getattr(model, "mutation_rev", None)
+        ve = self.virtual_engine
+        active_ve = ve if (ve is not None and ve.keys) else None
+        cached = self._eval_numeric_cache
+        if (
+            isinstance(rev, int)
+            and cached is not None
+            and cached[0] is model
+            and cached[1] == rev
+            and cached[2] is active_ve
+        ):
+            return cached[3]
+        base = model.numeric_values()
+        if active_ve is not None:
+            evaluated = active_ve.evaluate_all(base.get)
             numeric = base | {
-                vkey: val
-                for vkey, val in evaluated.items()
-                if val is not None and math.isfinite(val)
+                k: v for k, v in evaluated.items() if v is not None and math.isfinite(v)
             }
-            self._eval_numeric_cache = (self.model, base, self.virtual_engine, numeric)
-            return numeric
-        return base
+        else:
+            numeric = base
+        self._eval_numeric_cache = (
+            (model, rev, active_ve, numeric) if isinstance(rev, int) else None
+        )
+        return numeric
 
     def _notify_snapshot_listeners(
         self,
@@ -677,13 +683,7 @@ class _ControllerRecordingMixin(_ControllerHost):
         if self.player is not None:
             series = self.player.timeline.series
             if series is None:
-                return SeriesWindow(
-                    times=(),
-                    series=dict.fromkeys(keys, ()),
-                    gaps=(),
-                    t_start=lo,
-                    t_end=hi,
-                )
+                return SeriesWindow((), dict.fromkeys(keys, ()), (), lo, hi)
             win = series.query(
                 keys,
                 lo,

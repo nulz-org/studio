@@ -104,6 +104,7 @@ class _RomPluginCore:
         self._live_tuning: LiveTuningManagerProtocol | None = None
         self._live_tuning_listener: Callable[[LiveTuningStatus], None] | None = None
         self._live_tuning_tx_session: RomSessionProtocol | None = None
+        self._live_snapshot_subscribed: bool = False
         self._live_popover: _LiveTuningPopover | None = None
         self._last_live_error_toasted: str = ""
         self._last_telemetry_ctx: dict[str, object] | None = None
@@ -114,8 +115,6 @@ class _RomPluginCore:
         self._lt_bridge.status_changed.connect(self._apply_live_tuning_status)
         if hasattr(window.controller, "add_bus_lifecycle_listener"):
             window.controller.add_bus_lifecycle_listener(self._on_bus_lifecycle_event)
-        if hasattr(window.controller, "add_snapshot_listener"):
-            window.controller.add_snapshot_listener(self._on_telemetry_snapshot)
 
         self._register_workbench_extensions()
         self._init_starter_workspace()
@@ -431,8 +430,11 @@ class _RomPluginCore:
     def _on_shutdown(self) -> None:
         if hasattr(self.window.controller, "remove_bus_lifecycle_listener"):
             self.window.controller.remove_bus_lifecycle_listener(self._on_bus_lifecycle_event)
-        if hasattr(self.window.controller, "remove_snapshot_listener"):
+        if self._live_snapshot_subscribed and hasattr(
+            self.window.controller, "remove_snapshot_listener"
+        ):
             self.window.controller.remove_snapshot_listener(self._on_telemetry_snapshot)
+            self._live_snapshot_subscribed = False
         for sig, slot in (
             (self._lt_bridge.bus_event, self._handle_bus_lifecycle_event),
             (self._lt_bridge.status_changed, self._apply_live_tuning_status),

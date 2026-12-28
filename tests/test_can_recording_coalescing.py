@@ -679,8 +679,8 @@ class CanCoalescingAndWatchFilteringControllerTest(unittest.TestCase):
                 ctrl.watch_manager.apply(watch_prov.provider_id, watch_cat.signals)
                 mlg_active = root / "watch_active.mlg"
                 self.assertTrue(ctrl.start_recording(mlg_active))
-                ctrl.model.values["watch:bulk_signal_001"] = 1.11
-                ctrl.model.values["watch:bulk_signal_002"] = 2.22
+                ctrl.model.set_value("watch:bulk_signal_001", 1.11)
+                ctrl.model.set_value("watch:bulk_signal_002", 2.22)
                 t4 = clock.advance(0.02)
                 port.post(FrameRecord(0x6F0, struct.pack(">HH4x", 3000, 400), t4, t4))
                 ctrl.pump(now=t4)
