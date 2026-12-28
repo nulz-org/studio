@@ -276,6 +276,8 @@ class TelemetryModel:
         if frame.is_error_frame:
             self._error_frames += 1
             return False
+        if frame.is_tx or frame.is_remote_frame:
+            return False
 
         self._frame_times.append(mono)
         _trim_window(self._frame_times, mono)

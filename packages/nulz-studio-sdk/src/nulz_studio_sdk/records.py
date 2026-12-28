@@ -30,6 +30,7 @@ class FrameRecord:
     dlc: int | None = None
     recording_started: float | None = None
     recording_elapsed: float | None = None
+    is_tx: bool = False
 
 
 @dataclass(frozen=True, slots=True)

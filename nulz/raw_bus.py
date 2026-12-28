@@ -4,11 +4,19 @@ from __future__ import annotations
 
 import threading
 import time
+from bisect import bisect_left, bisect_right
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+from nulz._replay_timelines import (
+    FLAG_ERROR,
+    FLAG_EXTENDED,
+    FLAG_REMOTE,
+    FLAG_RTR_DLC_SHIFT,
+    FLAG_TX,
+)
 from nulz.formats import trc as peak_trc_audit
 
 if TYPE_CHECKING:
@@ -467,23 +475,18 @@ def _load_raw_frames_from_trc(
     t_end: float | None,
 ) -> list[RawCanFrame]:
     out: list[RawCanFrame] = []
-    seq = 1
-    first_ts: float | None = None
-    for rec in peak_trc_audit.iter_records(path):
+    for seq, rec in enumerate(peak_trc_audit.iter_records(path), start=1):
         ts_abs = rec.offset_ms / 1000.0
-        if first_ts is None:
-            first_ts = ts_abs
-        rel_ts = ts_abs - first_ts
-        if t_start is not None and rel_ts < t_start:
+        if t_start is not None and ts_abs < t_start:
             continue
-        if t_end is not None and rel_ts > t_end:
+        if t_end is not None and ts_abs > t_end:
             break
         if isinstance(rec, peak_trc_audit.StatusRecord):
             out.append(
                 RawCanFrame(
                     seq=seq,
-                    timestamp=rel_ts,
-                    received_monotonic=rel_ts,
+                    timestamp=ts_abs,
+                    received_monotonic=ts_abs,
                     arbitration_id=rec.code,
                     data=rec.data,
                     dlc=len(rec.data),
@@ -498,8 +501,8 @@ def _load_raw_frames_from_trc(
             out.append(
                 RawCanFrame(
                     seq=seq,
-                    timestamp=rel_ts,
-                    received_monotonic=rel_ts,
+                    timestamp=ts_abs,
+                    received_monotonic=ts_abs,
                     arbitration_id=rec.can_id,
                     data=rec.data,
                     dlc=rec.dlc,
@@ -509,7 +512,6 @@ def _load_raw_frames_from_trc(
                     direction=direction,
                 )
             )
-        seq += 1
     return out
 
 
@@ -520,44 +522,51 @@ def load_raw_frames_from_replay(
     t_end: float | None = None,
 ) -> list[RawCanFrame]:
     """Extract raw CAN frames from a loaded FrameTimeline or its backing TRC file."""
-    raw_path = getattr(timeline, "path", None)
-    path = raw_path if isinstance(raw_path, Path) else None
-    raw_kind = getattr(timeline, "kind", "")
-    kind = raw_kind if isinstance(raw_kind, str) else ""
-    if kind == "trc" and path is not None and path.is_file():
-        return _load_raw_frames_from_trc(path, t_start=t_start, t_end=t_end)
-
     ids = getattr(timeline, "ids", None)
     payloads = getattr(timeline, "payloads", None)
     flags = getattr(timeline, "flags", None)
     times = getattr(timeline, "times", None)
-    if ids is None or payloads is None or times is None:
-        return []
-    out: list[RawCanFrame] = []
-    for idx in range(len(times)):
-        ts = float(times[idx])
-        if t_start is not None and ts < t_start:
-            continue
-        if t_end is not None and ts > t_end:
-            break
-        arb_id = int(ids[idx])
-        payload = payloads[idx]
-        is_err = bool(flags[idx] & 0x01) if flags is not None else False
-        out.append(
-            RawCanFrame(
-                seq=idx + 1,
-                timestamp=ts,
-                received_monotonic=ts,
-                arbitration_id=arb_id,
-                data=payload,
-                dlc=len(payload),
-                is_extended_id=arb_id > 0x7FF,
-                is_remote_frame=False,
-                is_error_frame=is_err,
-                direction="rx",
+    if ids is not None and payloads is not None and times is not None:
+        n = len(times)
+        lo = bisect_left(times, t_start) if t_start is not None else 0
+        hi = bisect_right(times, t_end) if t_end is not None else n
+        out: list[RawCanFrame] = []
+        for idx in range(lo, hi):
+            ts = float(times[idx])
+            arb_id = int(ids[idx])
+            payload = payloads[idx]
+            flag = int(flags[idx]) if flags is not None else 0
+            is_err = bool(flag & FLAG_ERROR)
+            is_ext = bool(flag & FLAG_EXTENDED) or arb_id > 0x7FF
+            is_rtr = bool(flag & FLAG_REMOTE)
+            dlc = (flag >> FLAG_RTR_DLC_SHIFT) if is_rtr else len(payload)
+            direction: FrameDirection = "tx" if (flag & FLAG_TX) else "rx"
+            out.append(
+                RawCanFrame(
+                    seq=idx + 1,
+                    timestamp=ts,
+                    received_monotonic=ts,
+                    arbitration_id=arb_id,
+                    data=payload,
+                    dlc=dlc,
+                    is_extended_id=is_ext,
+                    is_remote_frame=is_rtr,
+                    is_error_frame=is_err,
+                    direction=direction,
+                )
             )
-        )
-    return out
+        return out
+
+    raw_path = getattr(timeline, "path", None)
+    path = raw_path if isinstance(raw_path, Path) else None
+    raw_kind = getattr(timeline, "kind", "")
+    kind = raw_kind if isinstance(raw_kind, str) else ""
+    if kind.lower() == "trc" and path is not None and path.is_file():
+        try:
+            return _load_raw_frames_from_trc(path, t_start=t_start, t_end=t_end)
+        except (OSError, peak_trc_audit.TraceError):
+            return []
+    return []
 
 
 def query_replay_raw_bus(  # noqa: PLR0913
@@ -578,6 +587,8 @@ def query_replay_raw_bus(  # noqa: PLR0913
 ) -> dict[str, Any]:
     """Query raw CAN frames or per-ID summary from a loaded replay timeline."""
     frames = load_raw_frames_from_replay(timeline, t_start=t_start, t_end=t_end)
+    latest_seq = frames[-1].seq if frames else 0
+    oldest_seq = frames[0].seq if frames else None
     id_set = frozenset(int(v) for v in can_ids) if can_ids is not None else None
     if mode == "summary":
         summary_flt = _FrameFilter(
@@ -590,7 +601,7 @@ def query_replay_raw_bus(  # noqa: PLR0913
         return _summarize_raw_frames(
             frames,
             source="replay",
-            latest_seq=len(frames),
+            latest_seq=latest_seq,
             dropped_total=0,
             flt=summary_flt,
         )
@@ -610,8 +621,8 @@ def query_replay_raw_bus(  # noqa: PLR0913
     selected = matched[:capped_limit]
     return {
         "source": "replay",
-        "latest_seq": len(frames),
-        "oldest_seq": 1 if frames else None,
+        "latest_seq": latest_seq,
+        "oldest_seq": oldest_seq,
         "buffered_frames": len(frames),
         "dropped_total": 0,
         "matched_count": len(matched),

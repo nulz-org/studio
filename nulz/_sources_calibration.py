@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
@@ -12,6 +13,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from nulz.model import FrameRecord
+
+LOG = logging.getLogger(__name__)
 
 CALIBRATION_REQUEST_ID = 0x7E0
 CALIBRATION_RESPONSE_ID = 0x7E8
@@ -245,9 +248,17 @@ class CalibrationRead:
         return False, _decode_uds_ascii(assembled, expected_did, label)
 
 
-def _send_calibration_frame(bus: object, can_module: object, payload: bytes) -> None:
-    message_cls = getattr(can_module, "Message", None)
-    send_fn = getattr(bus, "send", None)
+@dataclass(frozen=True, slots=True)
+class _CalibrationTxTarget:
+    bus: object
+    can_module: object
+    clock: Callable[[], float]
+    on_tx: Callable[[int, bytes, float], object] | None = None
+
+
+def _send_calibration_frame(target: _CalibrationTxTarget, payload: bytes) -> None:
+    message_cls = getattr(target.can_module, "Message", None)
+    send_fn = getattr(target.bus, "send", None)
     if not callable(message_cls) or not callable(send_fn):
         raise TransportError("CAN bus/module does not support sending calibration frames")
     send_fn(
@@ -258,11 +269,16 @@ def _send_calibration_frame(bus: object, can_module: object, payload: bytes) -> 
         ),
         timeout=0.1,
     )
+    if target.on_tx is not None:
+        sent_at = target.clock()
+        try:
+            target.on_tx(CALIBRATION_REQUEST_ID, payload, sent_at)
+        except Exception:
+            LOG.debug("calibration on_tx callback failed", exc_info=True)
 
 
 def _advance_calibration_timeout(
-    bus: object,
-    can_module: object,
+    target: _CalibrationTxTarget,
     read: CalibrationRead,
     emit: Callable[[object], object],
     pacing: _CalibrationPacing,
@@ -298,7 +314,7 @@ def _advance_calibration_timeout(
             return True
         next_label = read.probe_label()
         try:
-            _send_calibration_frame(bus, can_module, payload)
+            _send_calibration_frame(target, payload)
         except Exception as error:  # noqa: BLE001
             pacing.calibration_read = None
             emit(
@@ -313,8 +329,7 @@ def _advance_calibration_timeout(
 
 
 def _handle_calibration_fallback(
-    bus: object,
-    can_module: object,
+    target: _CalibrationTxTarget,
     read: CalibrationRead,
     fallback: _FallbackToNextProbeError,
     *,
@@ -325,7 +340,7 @@ def _handle_calibration_fallback(
         return (), read.failure_prefix() or str(fallback)
     next_label = read.probe_label()
     try:
-        _send_calibration_frame(bus, can_module, payload)
+        _send_calibration_frame(target, payload)
     except Exception as error:  # noqa: BLE001
         prefix = read.failure_prefix()
         reason = (
@@ -337,17 +352,20 @@ def _handle_calibration_fallback(
     return None, None
 
 
-def _read_calibration(
+def _read_calibration(  # noqa: PLR0913
     bus: object,
     can_module: object,
     frame: FrameRecord | None,
     emit: Callable[[object], object],
     pacing: _CalibrationPacing,
+    *,
+    on_tx: Callable[[int, bytes, float], object] | None = None,
 ) -> None:
     read = pacing.calibration_read
     if read is None:
         return
-    if _advance_calibration_timeout(bus, can_module, read, emit, pacing):
+    target = _CalibrationTxTarget(bus=bus, can_module=can_module, clock=pacing.clock, on_tx=on_tx)
+    if _advance_calibration_timeout(target, read, emit, pacing):
         return
     now = pacing.clock()
     if (
@@ -363,9 +381,9 @@ def _read_calibration(
     try:
         flow, ids = read.receive(frame.data)
         if flow:
-            _send_calibration_frame(bus, can_module, CALIBRATION_FLOW_CONTROL)
+            _send_calibration_frame(target, CALIBRATION_FLOW_CONTROL)
     except _FallbackToNextProbeError as fallback:
-        ids, reason = _handle_calibration_fallback(bus, can_module, read, fallback, now=now)
+        ids, reason = _handle_calibration_fallback(target, read, fallback, now=now)
     except (ValueError, can_error_cls, TransportError, OSError) as error:
         ids = ()
         prefix = read.failure_prefix()

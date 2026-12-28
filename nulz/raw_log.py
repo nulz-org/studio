@@ -61,9 +61,10 @@ def row(number: int, elapsed: float, frame: FrameRecord) -> str:
             f"{prefix} Error {frame.arbitration_id:08X} 4 {status} "
             f"CAN error dlc={dlc} data={data.hex().upper()}\n"
         )
+    direction = "Tx" if frame.is_tx else "Rx"
     width = 8 if frame.is_extended_id else 4
     payload = "RTR" if frame.is_remote_frame else data.hex(" ").upper()
-    return f"{prefix} Rx {frame.arbitration_id:0{width}X} {dlc} {payload}\n"
+    return f"{prefix} {direction} {frame.arbitration_id:0{width}X} {dlc} {payload}\n"
 
 
 class RawLogWriter:
@@ -188,7 +189,7 @@ class RawLogWriter:
 
 
 class BusRecording:
-    """The receive-side clock and raw sink of the current recording."""
+    """The shared clock and raw CAN RX/TX sink of the current recording."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -293,6 +294,7 @@ class BusRecording:
             dlc=frame.dlc,
             recording_started=started,
             recording_elapsed=elapsed,
+            is_tx=frame.is_tx,
         )
 
     def _has_clock(self) -> bool:
