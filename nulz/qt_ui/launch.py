@@ -251,7 +251,7 @@ def _record_app_started(
     )
 
 
-def _finish_analytics_for_window(
+def _record_app_closed(
     window: DashboardMainWindow | None,
     plan: dashboard_cli.LaunchDashboard,
     client: dashboard_analytics.AnalyticsClient,
@@ -269,7 +269,6 @@ def _finish_analytics_for_window(
                 "had_unhandled_error": unhandled_failed or client.had_unhandled_error,
             },
         )
-    dashboard_analytics.shutdown()
 
 
 def _install_qt_excepthooks(unhandled_failed: dict[str, bool]) -> Callable[[], None]:
@@ -318,6 +317,83 @@ def _install_qt_excepthooks(unhandled_failed: dict[str, bool]) -> Callable[[], N
     return _restore
 
 
+class _LaunchShutdownGuard:
+    """Coordinate idempotent window shutdown, aboutToQuit flush, and final teardown."""
+
+    def __init__(
+        self,
+        plan: dashboard_cli.LaunchDashboard,
+        analytics_client: dashboard_analytics.AnalyticsClient,
+        unhandled_failed: dict[str, bool],
+    ) -> None:
+        self._plan = plan
+        self._analytics_client = analytics_client
+        self._unhandled_failed = unhandled_failed
+        self.window: DashboardMainWindow | None = None
+        self._app_closed_sent = False
+        self._about_to_quit_connected = False
+        self._about_to_quit_flushed = False
+
+    def connect_about_to_quit(self, app: QApplication) -> None:
+        if self._plan.smoke_test or self._about_to_quit_connected:
+            return
+        app.aboutToQuit.connect(self.on_about_to_quit)
+        self._about_to_quit_connected = True
+
+    def _emit_app_closed_once(self) -> None:
+        if self._app_closed_sent:
+            return
+        self._app_closed_sent = True
+        _record_app_closed(
+            self.window,
+            self._plan,
+            self._analytics_client,
+            unhandled_failed=self._unhandled_failed["value"],
+        )
+
+    def on_about_to_quit(self) -> None:
+        if self.window is not None:
+            try:
+                self.window.shutdown()
+            except Exception:
+                LOG.exception("window shutdown failed during aboutToQuit")
+        try:
+            self._emit_app_closed_once()
+            self._analytics_client.flush(
+                timeout_seconds=dashboard_analytics.DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_SECONDS
+            )
+            self._about_to_quit_flushed = True
+        except Exception:
+            LOG.exception("analytics flush failed during aboutToQuit")
+
+    def finalize(
+        self,
+        app: QApplication,
+        *,
+        owns_app: bool,
+        restore_hooks: Callable[[], None],
+    ) -> None:
+        if self._about_to_quit_connected:
+            self._about_to_quit_connected = False
+            with contextlib.suppress(RuntimeError, TypeError):
+                app.aboutToQuit.disconnect(self.on_about_to_quit)
+        try:
+            if self.window is not None:
+                self.window.shutdown()
+        finally:
+            try:
+                self._emit_app_closed_once()
+            finally:
+                try:
+                    dashboard_analytics.shutdown(
+                        drain_timeout_seconds=0.0 if self._about_to_quit_flushed else None
+                    )
+                finally:
+                    restore_hooks()
+                    if owns_app:
+                        app.processEvents()
+
+
 def launch_qt(plan: dashboard_cli.LaunchDashboard) -> int:
     """Start the PySide6 workbench window for ``plan`` and return its exit code."""
     _set_windows_app_user_model_id()
@@ -343,14 +419,16 @@ def launch_qt(plan: dashboard_cli.LaunchDashboard) -> int:
         sys.platform,
     )
 
-    window: DashboardMainWindow | None = None
+    guard = _LaunchShutdownGuard(plan, analytics_client, unhandled_failed)
     try:
         window = DashboardMainWindow(plan)
+        guard.window = window
         install_rom_plugin(window)
         install_agent_plugin(window)
         window.plugin_host.load_ui(window)
         window.mount_plugin_ui_contributions()
         window.restore_saved_dock_layout()
+        guard.connect_about_to_quit(app)
         signal_poll = _install_close_signals(app, window)
         try:
             _record_app_started(
@@ -369,12 +447,4 @@ def launch_qt(plan: dashboard_cli.LaunchDashboard) -> int:
         finally:
             signal_poll.stop()
     finally:
-        _finish_analytics_for_window(
-            window,
-            plan,
-            analytics_client,
-            unhandled_failed=unhandled_failed["value"],
-        )
-        restore_hooks()
-        if owns_app:
-            app.processEvents()
+        guard.finalize(app, owns_app=owns_app, restore_hooks=restore_hooks)

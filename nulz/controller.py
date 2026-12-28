@@ -385,6 +385,7 @@ class DashboardController(
 
         self._next_recording_id = 0
         self._active_recording_id: int | None = None
+        self._pending_recording_analytics: dict[int, int | None] = {}
         self._active_recording_start_epoch: float = 0.0
         self._last_recording_elapsed: float = 0.0
         self._deferred_mlg_row: MlgRow | MlgMarker | None = None
@@ -789,6 +790,8 @@ class DashboardController(
             if not self._pending_resources:
                 return True
             if time.monotonic() >= deadline:
+                if self.closing:
+                    self._fail_pending_recording_analytics("shutdown_timeout")
                 return False
             time.sleep(0.005)
 

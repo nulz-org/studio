@@ -244,14 +244,42 @@ class _ControllerPumpMixin(_ControllerHost):
             )
         )
 
+    def _clear_active_recording_state(self) -> None:
+        self.recorder = None
+        self.recording_clock = None
+        self._active_recording_id = None
+        self._deferred_mlg_row = None
+        self._notify_record_state()
+
+    def _stash_async_recording_markers(self, recording_id: int, marker_count: int) -> None:
+        if recording_id in self._pending_recording_analytics:
+            self._pending_recording_analytics[recording_id] = marker_count
+
+    def _finish_async_recording_analytics(
+        self,
+        recording_id: int,
+        *,
+        outcome: str,
+        reason: str = "",
+    ) -> None:
+        if recording_id not in self._pending_recording_analytics:
+            return
+        stored = self._pending_recording_analytics.pop(recording_id)
+        markers = len(self._live_manual_markers) if stored is None else stored
+        dashboard_analytics.track_recording_stopped(
+            marker_count=markers, outcome=outcome, reason=reason
+        )
+
+    def _fail_pending_recording_analytics(self, reason: str) -> None:
+        for recording_id in list(self._pending_recording_analytics):
+            self._finish_async_recording_analytics(recording_id, outcome="failed", reason=reason)
+
     def _handle_mlg_saved(self, envelope: Envelope, event: WriterSaved, *, active: bool) -> None:
         origin = envelope.origin
         self._pending_resources.discard(origin)
         if active:
-            self.recorder = None
-            self.recording_clock = None
-            self._active_recording_id = None
-            self._notify_record_state()
+            self._clear_active_recording_state()
+        self._finish_async_recording_analytics(origin.instance_id, outcome="ok")
         if event.records and event.output is not None:
             status = f"MLG: saved {event.output.name}, {event.records} snapshots"
             self.log.info("recording saved: %s, %d snapshots", event.output, event.records)
@@ -277,12 +305,14 @@ class _ControllerPumpMixin(_ControllerHost):
         if event.terminal:
             self._pending_resources.discard(origin)
         if active:
-            self.recorder = None
-            self.recording_clock = None
-            self._active_recording_id = None
-            self._deferred_mlg_row = None
             self.bus_recording.stop()
-            self._notify_record_state()
+            self._clear_active_recording_state()
+        if event.terminal:
+            self._finish_async_recording_analytics(
+                origin.instance_id,
+                outcome="failed",
+                reason=f"writer_{event.stage}",
+            )
         if event.retained is None:
             if active or (self.recorder is None and origin.instance_id == self._next_recording_id):
                 self._release_recording_event_ownership()

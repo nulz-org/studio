@@ -96,6 +96,7 @@ class _ControllerRecordingMixin(_ControllerHost):
         self._set_raw_record_status("TRC: off")
         self._notify_record_state()
         self._set_record_status(f"CSV: recording {target.name}")
+        dashboard_analytics.track("recording_started", {"format": "csv", "paired_trc": False})
         self.log.info("recording CSV to %s", target)
         return True
 
@@ -196,6 +197,7 @@ class _ControllerRecordingMixin(_ControllerHost):
             self._set_raw_record_status("TRC: off")
         self._notify_record_state()
         self._set_record_status(f"MLG: recording {target.name}")
+        self._pending_recording_analytics[recording_id] = None
         dashboard_analytics.track("recording_started", {"format": "mlg", "paired_trc": record_trc})
         self.log.info("recording to %s", target)
         return True
@@ -205,26 +207,23 @@ class _ControllerRecordingMixin(_ControllerHost):
         if self.recorder is None:
             return
         recorder = self.recorder
-        self.recorder = None
-        self.recording_clock = None
-        self._active_recording_id = None
-        self._deferred_mlg_row = None
-        self._notify_record_state()
-        dashboard_analytics.track(
-            "recording_stopped", {"marker_count": len(self._live_manual_markers)}
-        )
+        marker_count = len(self._live_manual_markers)
+        self._clear_active_recording_state()
         if isinstance(recorder, AsyncMlgWriter):
+            self._stash_async_recording_markers(recorder.recording_id, marker_count)
             recorder.request_finish()
             return
         try:
             summary = recorder.close()
         except (OSError, ValueError) as error:
             self.recording_failed(recorder, error)
+            dashboard_analytics.track_recording_stopped(
+                marker_count=marker_count, outcome="failed", reason="close_error"
+            )
             return
         if isinstance(summary, dashboard_csv.CsvRecordingSummary):
             self._finalize_csv_summary(summary)
-            return
-        if summary.event_records:
+        elif summary.event_records:
             self._set_record_status(
                 f"MLG: saved {summary.output.name}, {summary.event_records} snapshots"
             )
@@ -235,6 +234,7 @@ class _ControllerRecordingMixin(_ControllerHost):
             self._release_recording_event_ownership()
             detail = "existing file unchanged" if summary.output_existed else "file not created"
             self._set_record_status(f"MLG: no complete snapshots, {detail}")
+        dashboard_analytics.track_recording_stopped(marker_count=marker_count, outcome="ok")
 
     def _finalize_csv_summary(self, summary: dashboard_csv.CsvRecordingSummary) -> None:
         if summary.records:
@@ -284,14 +284,11 @@ class _ControllerRecordingMixin(_ControllerHost):
             return False
         if outcome == "full":
             recorder.request_abort("MLG backlog exhausted; capture is incomplete")
-        self.recorder = None
-        self.recording_clock = None
-        self._active_recording_id = None
-        self._deferred_mlg_row = None
+        self._stash_async_recording_markers(recorder.recording_id, len(self._live_manual_markers))
         self.bus_recording.stop()
         if not self.live_events:
             self._release_recording_event_ownership()
-        self._notify_record_state()
+        self._clear_active_recording_state()
         return True
 
     @staticmethod
@@ -326,6 +323,19 @@ class _ControllerRecordingMixin(_ControllerHost):
             return item.recording_elapsed
         return clock.elapsed(item, now)
 
+    def _abort_sync_recording(
+        self,
+        recorder: TelemetryMlgRecorder | dashboard_csv.CsvLogRecorder,
+        error: Exception,
+    ) -> None:
+        marker_count = len(self._live_manual_markers)
+        self.bus_recording.stop()
+        self._clear_active_recording_state()
+        self.recording_failed(recorder, error)
+        dashboard_analytics.track_recording_stopped(
+            marker_count=marker_count, outcome="failed", reason="write_error"
+        )
+
     def record_snapshot(
         self,
         item: FrameRecord | SnapshotRecord | None,
@@ -356,12 +366,7 @@ class _ControllerRecordingMixin(_ControllerHost):
         try:
             self.recorder.append(self.model, elapsed)
         except (OSError, ValueError) as error:
-            recorder = self.recorder
-            self.recorder = None
-            self.recording_clock = None
-            self.bus_recording.stop()
-            self._notify_record_state()
-            self.recording_failed(recorder, error)
+            self._abort_sync_recording(self.recorder, error)
 
     def _write_sync_marker(
         self,
@@ -372,11 +377,7 @@ class _ControllerRecordingMixin(_ControllerHost):
         try:
             recorder.append_marker(text, elapsed)
         except (OSError, ValueError, dashboard_csv.LogFormatError) as error:
-            self.recorder = None
-            self.recording_clock = None
-            self.bus_recording.stop()
-            self._notify_record_state()
-            self.recording_failed(recorder, error)
+            self._abort_sync_recording(recorder, error)
             return False
         return True
 

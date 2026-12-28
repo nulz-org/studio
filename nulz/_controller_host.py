@@ -208,6 +208,7 @@ class _ControllerHost:
 
         _next_recording_id: int
         _active_recording_id: int | None
+        _pending_recording_analytics: dict[int, int | None]
         _active_recording_start_epoch: float
         _last_recording_elapsed: float
         _deferred_mlg_row: MlgRow | MlgMarker | None
@@ -372,6 +373,16 @@ class _ControllerHost:
             record: bool = True,
         ) -> bool: ...
         def _submit_mlg_row(self, row: MlgRow | MlgMarker) -> bool: ...
+        def _clear_active_recording_state(self) -> None: ...
+        def _stash_async_recording_markers(self, recording_id: int, marker_count: int) -> None: ...
+        def _finish_async_recording_analytics(
+            self,
+            recording_id: int,
+            *,
+            outcome: str,
+            reason: str = "",
+        ) -> None: ...
+        def _fail_pending_recording_analytics(self, reason: str) -> None: ...
         def _release_recording_event_ownership(self) -> None: ...
         def record_snapshot(
             self,

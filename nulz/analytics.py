@@ -42,6 +42,7 @@ if TYPE_CHECKING:
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 CRASH_LOG_NAME = "crash.log"
 SPOOL_FILE_NAME = _SPOOL_FILE_NAME
+DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_SECONDS = 2.0
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 _FALSY = frozenset({"0", "false", "no", "off"})
 _IN_APP_MODULES = ["nulz", "nulz_studio_sdk", "nulz_telemetry"]
@@ -508,8 +509,13 @@ class AnalyticsClient:
         with contextlib.suppress(Exception):
             client.flush(timeout_seconds=timeout_seconds)
 
-    def shutdown(self) -> None:
+    def shutdown(self, *, drain_timeout_seconds: float | None = None) -> None:
         self.flush_rom_table_edits()
+        timeout = (
+            DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_SECONDS
+            if drain_timeout_seconds is None
+            else max(0.0, float(drain_timeout_seconds))
+        )
         with self._lock:
             client = self._client
             self._client = None
@@ -527,7 +533,7 @@ class AnalyticsClient:
             _close_and_unlink_empty_crash_log(crash_file, crash_path)
 
         if worker is not None:
-            worker.stop(drain=True, timeout_seconds=1.5)
+            worker.stop(drain=True, timeout_seconds=timeout)
             if spool is not None and not worker.is_alive():
                 spool.close()
             if client is not None:
@@ -536,7 +542,11 @@ class AnalyticsClient:
             if spool is not None:
                 spool.close()
             if client is not None:
-                stop_posthog_client(client, drain=True, timeout_seconds=1.5)
+                stop_posthog_client(
+                    client,
+                    drain=True,
+                    timeout_seconds=timeout,
+                )
 
 
 _GLOBAL_LOCK = threading.Lock()
@@ -634,6 +644,21 @@ def enable_faulthandler(crash_log_path: Path) -> bool:
     if client is None:
         return False
     return client.enable_faulthandler(crash_log_path)
+
+
+def track_recording_stopped(
+    *,
+    marker_count: int,
+    outcome: str = "ok",
+    reason: str = "",
+) -> None:
+    props: dict[str, Any] = {
+        "marker_count": max(0, int(marker_count)),
+        "outcome": outcome,
+    }
+    if reason:
+        props["reason"] = reason
+    track("recording_stopped", props)
 
 
 def track_rom_opened(
@@ -745,10 +770,10 @@ def track_agent_turn_finished(
     )
 
 
-def shutdown() -> None:
+def shutdown(*, drain_timeout_seconds: float | None = None) -> None:
     with _GLOBAL_LOCK:
         global _GLOBAL_CLIENT  # noqa: PLW0603
         client = _GLOBAL_CLIENT
         _GLOBAL_CLIENT = None
     if client is not None:
-        client.shutdown()
+        client.shutdown(drain_timeout_seconds=drain_timeout_seconds)
