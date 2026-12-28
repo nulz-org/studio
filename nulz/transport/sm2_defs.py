@@ -486,6 +486,19 @@ def _parse_kline_parity(raw: object) -> Literal["none", "odd", "even"]:
     raise TransportError(f"unsupported SM2 K-Line parity: {parity_raw!r}")
 
 
+def _clear_sm2_can_rx_fifo(dev: Any, bus_idx: int) -> None:  # noqa: ANN401
+    sm2 = _load_sm2()
+    if sm2 is None:
+        return
+    mask = (
+        sm2.FifoClearMask.CAN0_RX,
+        sm2.FifoClearMask.CAN1_RX,
+        sm2.FifoClearMask.CAN2_RX,
+    )[bus_idx % 3]
+    with contextlib.suppress(Exception):
+        dev.clear_fifos(mask)
+
+
 def _release_sm2_device(  # noqa: PLR0913
     dev: Any,  # noqa: ANN401
     *,
@@ -576,6 +589,7 @@ __all__ = [
     "_KLINE_PROTOCOLS",
     "_build_hw_can_filters",
     "_build_sm2_tx_frame",
+    "_clear_sm2_can_rx_fifo",
     "_is_sm2_disconnect_error",
     "_is_sm2_recoverable_io_error",
     "_is_sm2_terminal_device_error",

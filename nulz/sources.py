@@ -502,9 +502,16 @@ def _run_transport(  # noqa: PLR0913, PLR0917
         mode = "active/ACK"
     terminal_error: str | None = None
     bus_recording = _resolve_bus_recording(capture)
-    if bus_recording is not None:
+    ts_owner: object | None = None
+    if bus_recording is not None and not stop_event.is_set():
         ts_source = getattr(conn, "timestamp_source", None)
-        bus_recording.set_timestamp_source(str(ts_source) if ts_source else None)
+        ts_clock = getattr(conn, "monotonic_clock", None)
+        ts_owner = object()
+        bus_recording.set_timestamp_source(
+            str(ts_source) if ts_source else None,
+            owner=ts_owner,
+            monotonic_clock=ts_clock if callable(ts_clock) else None,
+        )
     helper = _ReceiveHelper(
         emit=emit,
         capture=capture,
@@ -524,8 +531,8 @@ def _run_transport(  # noqa: PLR0913, PLR0917
             conn, config, helper, gate_holder=gate_holder, label=label
         )
     finally:
-        if bus_recording is not None:
-            bus_recording.set_timestamp_source(None)
+        if bus_recording is not None and ts_owner is not None:
+            bus_recording.clear_timestamp_source(owner=ts_owner)
         helper.cancel_pending_on_close(f"{label} channel closed")
         try:
             conn.close()
@@ -708,6 +715,11 @@ def _run_pcan(  # noqa: PLR0913, PLR0917
     bitrate = getattr(config, "bitrate", DEFAULT_BITRATE)
     mode = "listen-only" if getattr(config, "listen_only", False) else "active/ACK"
     terminal_error: str | None = None
+    bus_recording = _resolve_bus_recording(capture)
+    ts_owner: object | None = None
+    if bus_recording is not None and not stop_event.is_set():
+        ts_owner = object()
+        bus_recording.set_timestamp_source(None, owner=ts_owner)
     helper = _ReceiveHelper(
         emit=emit,
         capture=capture,
@@ -719,6 +731,8 @@ def _run_pcan(  # noqa: PLR0913, PLR0917
         emit(SourceStatus("connected", f"{channel}, {bitrate} bit/s, {mode}", at=time.monotonic()))
         terminal_error = _pcan_recv_loop(bus, can_module, config, helper, gate_holder=gate_holder)
     finally:
+        if bus_recording is not None and ts_owner is not None:
+            bus_recording.clear_timestamp_source(owner=ts_owner)
         helper.cancel_pending_on_close("PCAN channel closed")
         terminal_error = _close_pcan_bus(bus, config, terminal_error)
         if terminal_error is not None:

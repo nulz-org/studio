@@ -34,6 +34,8 @@ class Clock(Protocol):
 
 
 class SystemClock:
+    is_system_clock: bool = True
+
     def monotonic(self) -> float:
         return time.monotonic()
 

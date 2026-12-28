@@ -12,7 +12,7 @@ import contextlib
 import threading
 import time
 from collections import deque
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from nulz.model import DEFAULT_BITRATE, FrameRecord
 from nulz.transport.base import TransportConfig, TransportConnection, TransportError
@@ -23,6 +23,7 @@ from nulz.transport.sm2_defs import (
     SM2_TIMESTAMP_SOURCE,
     _build_hw_can_filters,
     _build_sm2_tx_frame,
+    _clear_sm2_can_rx_fifo,
     _is_sm2_terminal_device_error,
     _is_sm2_timeout,
     _is_sm2_transient_exception,
@@ -126,6 +127,13 @@ class Sm2Connection(TransportConnection):
         """Return live ``Sm2CanStreamStats`` when background CAN streaming is active."""
         stream = self._can_stream
         return stream.stats() if stream is not None and hasattr(stream, "stats") else None
+
+    @property
+    def monotonic_clock(self) -> Callable[[], float] | None:
+        """Return the underlying ``Sm2Device`` monotonic clock when available."""
+        dev = self._device
+        clk = getattr(dev, "monotonic_clock", None) or getattr(dev, "_clock", None)
+        return cast("Callable[[], float]", clk) if callable(clk) else None
 
     def _start_can_stream(self, dev: Any) -> None:  # noqa: ANN401
         with self._stream_lock:
@@ -361,15 +369,7 @@ class Sm2Connection(TransportConnection):
             with contextlib.suppress(Exception):
                 self._kline_channel.flush()
             return
-        sm2 = _load_sm2()
-        if sm2 is not None:
-            mask = (
-                sm2.FifoClearMask.CAN0_RX,
-                sm2.FifoClearMask.CAN1_RX,
-                sm2.FifoClearMask.CAN2_RX,
-            )[self._bus_idx % 3]
-            with contextlib.suppress(Exception):
-                dev.clear_fifos(mask)
+        _clear_sm2_can_rx_fifo(dev, self._bus_idx)
 
     # -- CAN / CAN-FD operations -----------------------------------------------
 
@@ -409,11 +409,13 @@ class Sm2Connection(TransportConnection):
         *,
         use_prev_poll: bool = True,
     ) -> None:
+        clk = self.monotonic_clock
+        now_mono = float(clk()) if clk is not None else time.monotonic()
         records, batch_mono, emitted_mono = _sm2_frames_to_records(
             frames,
             prev_poll_mono=self._last_batch_mono if use_prev_poll else None,
             last_emitted_mono=self._last_emitted_mono,
-            now_mono=time.monotonic(),
+            now_mono=now_mono,
             bitrate=self._can_bitrate,
         )
         self._last_batch_mono = batch_mono
