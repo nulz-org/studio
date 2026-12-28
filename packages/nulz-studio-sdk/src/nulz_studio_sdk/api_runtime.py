@@ -192,8 +192,22 @@ class CanFrameDecoderRegistry:
     def __init__(self, providers: Sequence[CanFrameDecoderProvider] = ()) -> None:
         self._providers: dict[str, CanFrameDecoderProvider] = {}
         self._order: list[str] = []
+        self._sorted_cache: tuple[CanFrameDecoderProvider, ...] = ()
         for provider in providers:
             self.register(provider)
+
+    @staticmethod
+    def _build_sorted_cache(
+        providers: dict[str, CanFrameDecoderProvider],
+        order: list[str],
+    ) -> tuple[CanFrameDecoderProvider, ...]:
+        indexed = [
+            (int(getattr(providers[did], "priority", 100)), idx, providers[did])
+            for idx, did in enumerate(order)
+            if did in providers
+        ]
+        indexed.sort(key=lambda item: (item[0], item[1]))
+        return tuple(item[2] for item in indexed)
 
     def register(
         self,
@@ -206,27 +220,33 @@ class CanFrameDecoderRegistry:
             raise ValueError("CanFrameDecoderProvider.decoder_id cannot be empty")
         if did in self._providers and not replace:
             raise ValueError(f"CAN frame decoder {did!r} already registered")
-        if did not in self._providers:
-            self._order.append(did)
-        self._providers[did] = provider
+        next_providers = dict(self._providers)
+        next_order = list(self._order)
+        if did not in next_providers:
+            next_order.append(did)
+        next_providers[did] = provider
+        next_cache = self._build_sorted_cache(next_providers, next_order)
+        self._providers = next_providers
+        self._order = next_order
+        self._sorted_cache = next_cache
 
     def unregister(self, decoder_id: str) -> None:
         key = decoder_id.strip().lower()
-        self._providers.pop(key, None)
-        if key in self._order:
-            self._order.remove(key)
+        if key not in self._providers and key not in self._order:
+            return
+        next_providers = dict(self._providers)
+        next_providers.pop(key, None)
+        next_order = [did for did in self._order if did != key]
+        next_cache = self._build_sorted_cache(next_providers, next_order)
+        self._providers = next_providers
+        self._order = next_order
+        self._sorted_cache = next_cache
 
     def get(self, decoder_id: str) -> CanFrameDecoderProvider | None:
         return self._providers.get(decoder_id.strip().lower())
 
     def providers(self) -> tuple[CanFrameDecoderProvider, ...]:
-        indexed = [
-            (int(getattr(self._providers[did], "priority", 100)), idx, self._providers[did])
-            for idx, did in enumerate(self._order)
-            if did in self._providers
-        ]
-        indexed.sort(key=lambda item: (item[0], item[1]))
-        return tuple(item[2] for item in indexed)
+        return self._sorted_cache
 
     def decode_frame(
         self,
@@ -237,8 +257,11 @@ class CanFrameDecoderRegistry:
         timestamp: float = 0.0,
     ) -> dict[str, Any]:
         """Decode one CAN frame across all registered decoders and merge channel values."""
+        providers = self._sorted_cache
+        if not providers:
+            return {}
         merged: dict[str, Any] = {}
-        for provider in self.providers():
+        for provider in providers:
             can_handle = getattr(provider, "can_handle_frame", None)
             if callable(can_handle) and not can_handle(
                 can_id,
@@ -257,7 +280,7 @@ class CanFrameDecoderRegistry:
 
     def reset_all(self) -> None:
         """Invoke optional ``reset()`` on every registered CAN frame decoder."""
-        for provider in self.providers():
+        for provider in self._sorted_cache:
             reset_fn = getattr(provider, "reset", None)
             if callable(reset_fn):
                 reset_fn()

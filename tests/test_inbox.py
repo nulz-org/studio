@@ -10,14 +10,17 @@ from nulz.inbox import (
     Inbox,
     Origin,
     Pull,
+    PullBatch,
     WorkerExited,
     WriterFailed,
     WriterReady,
     WriterSaved,
 )
-from nulz.model import FrameRecord
+from nulz.model import FrameRecord, SnapshotRecord
+from nulz.protocols.base import ProtocolSample
 from nulz.replay import ReplayLoaded
 from nulz.sources import ControlStatus, EcuIdentity, SourceStatus
+from nulz.transport.external_sensors import ExternalSensorSample
 
 
 class SteppingClock:
@@ -249,6 +252,187 @@ class SequencedInboxTest(unittest.TestCase):
         stats_after = inbox.try_stats(port)
         assert stats_after is not None
         self.assertEqual(stats_after.sealed_frame_drops, 2)
+
+    def test_try_pop_batch_batches_only_frame_prefixes_and_preserves_reliable_boundaries(self):
+        clock = SteppingClock(50.0)
+        inbox = Inbox(clock, frame_limit=16)
+        self.assertEqual(inbox.frame_limit, 16)
+        source = inbox.producer(Origin("source", 1, generation=1))
+        ext = inbox.producer(Origin("external", 2, generation=1))
+        proto = inbox.producer(Origin("protocol", 3, generation=1))
+
+        f1 = FrameRecord(0x6F0, b"\x01" * 8)
+        f2 = FrameRecord(0x6F0, b"\x02" * 8)
+        f3 = FrameRecord(0x6F0, b"\x03" * 8)
+        status = SourceStatus("connected", "ok")
+        f4 = FrameRecord(0x6F0, b"\x04" * 8)
+        ext_sample = ExternalSensorSample(source_id="wb", timestamp=1.0, values={"wb_afr": 14.7})
+        proto_sample = ProtocolSample(protocol_id="obd2", timestamp=1.1, values={"obd:rpm": 900.0})
+        snap = SnapshotRecord(timestamp=1.2, values={"engine_rpm": 1200.0})
+        exited = WorkerExited(50.5)
+
+        for p, ev in (
+            (source, f1),
+            (source, f2),
+            (source, f3),
+            (source, status),
+            (source, f4),
+            (ext, ext_sample),
+            (proto, proto_sample),
+            (source, snap),
+            (source, exited),
+        ):
+            self.assertEqual(p.post(ev), "accepted")
+
+        with self.assertRaises(ValueError):
+            inbox.try_pop_batch(0)
+
+        # Leading homogeneous FrameRecord prefix stops before SourceStatus and respects max_items.
+        b1 = inbox.try_pop_batch(2)
+        self.assertEqual(b1.kind, "item")
+        self.assertEqual([e.event for e in b1.envelopes], [f1, f2])
+        s1 = inbox.try_stats()
+        assert s1 is not None
+        self.assertEqual(s1.pending_frames, 4)  # f3, f4, ext_sample, proto_sample
+        self.assertEqual(s1.pending_reliable, 3)  # status, snap, exited
+
+        # Remaining FrameRecord prefix stops strictly before SourceStatus.
+        b2 = inbox.try_pop_batch(10)
+        self.assertEqual([e.event for e in b2.envelopes], [f3])
+
+        # Reliable event is popped strictly alone.
+        b3 = inbox.try_pop_batch(10)
+        self.assertEqual([e.event for e in b3.envelopes], [status])
+        s3 = inbox.try_stats()
+        assert s3 is not None
+        self.assertEqual(s3.pending_reliable, 2)
+
+        # FrameRecord prefix before ExternalSensorSample stops before ext_sample.
+        b4 = inbox.try_pop_batch(10)
+        self.assertEqual([e.event for e in b4.envelopes], [f4])
+
+        # ExternalSensorSample, ProtocolSample, SnapshotRecord, WorkerExited each pop singly.
+        for expected in (ext_sample, proto_sample, snap, exited):
+            pulled = inbox.try_pop_batch(10)
+            self.assertEqual(pulled.kind, "item")
+            self.assertEqual([e.event for e in pulled.envelopes], [expected])
+
+        clock.value = 51.0
+        empty = inbox.try_pop_batch(10)
+        self.assertEqual(empty, PullBatch("empty", (), 51.0))
+        final_stats = inbox.try_stats()
+        assert final_stats is not None
+        self.assertEqual((final_stats.pending_frames, final_stats.pending_reliable), (0, 0))
+
+    def test_try_pop_batch_busy_and_requeue_front_restores_order_and_counters(self):
+        clock = SteppingClock(60.0)
+        inbox = Inbox(clock, frame_limit=8)
+        source = inbox.producer(Origin("source", 1, generation=1))
+        frames = [FrameRecord(0x6F0, bytes([i]) * 8) for i in range(4)]
+        self.assertEqual(source.post_frames(frames), 4)
+        status = SourceStatus("stopped", "done")
+        self.assertEqual(source.post(status), "accepted")
+
+        inbox._lock.acquire()
+        try:
+            self.assertEqual(inbox.try_pop_batch(4), PullBatch("busy"))
+        finally:
+            inbox._lock.release()
+
+        pulled = inbox.try_pop_batch(4)
+        self.assertEqual(len(pulled.envelopes), 4)
+        # Requeue the unconsumed tail [frames[1], frames[2], frames[3]] while a later frame arrives.
+        later = FrameRecord(0x6F0, b"\xff" * 8)
+        self.assertEqual(source.post(later), "accepted")
+        inbox.requeue_front(pulled.envelopes[1:])
+
+        stats = inbox.try_stats()
+        assert stats is not None
+        self.assertEqual(stats.pending_frames, 4)
+        self.assertEqual(stats.pending_reliable, 1)
+
+        # Popping everything back yields exact original FIFO order before status and later frame.
+        drained: list[object] = []
+        seqs: list[int] = []
+        while True:
+            batch = inbox.try_pop_batch(8)
+            if batch.kind != "item":
+                break
+            drained.extend(e.event for e in batch.envelopes)
+            seqs.extend(e.sequence for e in batch.envelopes)
+        self.assertEqual(drained, [frames[1], frames[2], frames[3], status, later])
+        self.assertEqual(seqs, sorted(seqs))
+
+    def test_requeue_front_is_nonblocking_under_held_lock_and_counts_against_frame_limit(self):
+        clock = SteppingClock(70.0)
+        inbox = Inbox(clock, frame_limit=3)
+        source = inbox.producer(Origin("source", 1, generation=1))
+        frames = [FrameRecord(0x6F0, bytes([i]) * 8) for i in range(3)]
+        status = SourceStatus("connected", "ok")
+        self.assertEqual(source.post_frames(frames), 3)
+        self.assertEqual(source.post(status), "accepted")
+
+        popped_frames = inbox.try_pop_batch(3)
+        self.assertEqual(len(popped_frames.envelopes), 3)
+        popped_status = inbox.try_pop_batch(1)
+        self.assertEqual([e.event for e in popped_status.envelopes], [status])
+
+        # Requeue while producer holds _lock: consumer must never block or deadlock.
+        inbox._lock.acquire()
+        try:
+            inbox.requeue_front(popped_status.envelopes)
+            # Place [frames[1], frames[2]] ahead of status.
+            inbox.requeue_front(popped_frames.envelopes[1:])
+
+            # Consumer drains _consumer_front lock-free with exact FIFO and batch boundaries.
+            front_frames = inbox.try_pop_batch(1)
+            self.assertEqual([e.event for e in front_frames.envelopes], [frames[1]])
+            one = inbox.try_pop()
+            self.assertEqual(one.kind, "item")
+            assert one.envelope is not None
+            self.assertEqual(one.envelope.event, frames[2])
+
+            # Requeue frames[1], frames[2] back ahead of status while _lock is still held.
+            inbox.requeue_front((front_frames.envelopes[0], one.envelope))
+            # Drain [frames[1], frames[2]] as one FrameRecord batch (stopping before status).
+            batch_f = inbox.try_pop_batch(10)
+            self.assertEqual([e.event for e in batch_f.envelopes], [frames[1], frames[2]])
+            batch_s = inbox.try_pop_batch(10)
+            self.assertEqual([e.event for e in batch_s.envelopes], [status])
+
+            # Once _consumer_front is empty and _lock is held, consumer reports busy lock-free.
+            self.assertEqual(inbox.try_pop(), Pull("busy"))
+            self.assertEqual(inbox.try_pop_batch(4), PullBatch("busy"))
+
+            # Leave [frames[1], frames[2], status] in _consumer_front to verify limit + stats.
+            inbox.requeue_front((batch_f.envelopes[0], batch_f.envelopes[1], batch_s.envelopes[0]))
+        finally:
+            inbox._lock.release()
+
+        # try_stats includes _consumer_front_frames (2) and _consumer_front_reliable (1).
+        stats = inbox.try_stats(source)
+        assert stats is not None
+        self.assertEqual((stats.pending_frames, stats.pending_reliable), (2, 1))
+
+        # Producers see _pending_frames + _consumer_front_frames against frame_limit=3.
+        f3 = FrameRecord(0x6F0, b"\xaa" * 8)
+        f4 = FrameRecord(0x6F0, b"\xbb" * 8)
+        self.assertEqual(source.post(f3), "accepted")
+        self.assertEqual(source.post(f4), "frame_limit")
+        self.assertEqual(source.post_frames([f4, f4]), 0)
+
+        stats2 = inbox.try_stats(source)
+        assert stats2 is not None
+        self.assertEqual((stats2.pending_frames, stats2.pending_reliable), (3, 1))
+        self.assertEqual(stats2.frame_limit_drops, 3)
+
+        drained: list[object] = []
+        while True:
+            pulled = inbox.try_pop_batch(10)
+            if pulled.kind != "item":
+                break
+            drained.extend(e.event for e in pulled.envelopes)
+        self.assertEqual(drained, [frames[1], frames[2], status, f3])
 
 
 if __name__ == "__main__":

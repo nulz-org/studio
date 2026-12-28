@@ -579,9 +579,8 @@ class DynamicWatchManagerTests(unittest.TestCase):
                 self.assertIsNone(ctrl.catalog.get("watch:restricted_diag_register"))
 
                 # Seed live watch values and verify clear() purges model + decoder cache + catalog.
-                ctrl.model.values["watch:engine_speed_ram"] = 1800.0
-                ctrl.model.raw["watch:engine_speed_ram"] = 1800.0
-                ctrl.model.values["watch:fuel_loop_mode"] = "CLOSED"
+                ctrl.model.set_value("watch:engine_speed_ram", 1800.0)
+                ctrl.model.set_value("watch:fuel_loop_mode", "CLOSED")
                 ctrl.watch_manager.clear()
                 self.assertNotIn("watch:engine_speed_ram", ctrl.model.values)
                 self.assertNotIn("watch:fuel_loop_mode", ctrl.model.values)
@@ -766,10 +765,8 @@ class DynamicWatchManagerTests(unittest.TestCase):
                 ctrl.watch_manager.apply(prov.provider_id, cat.signals)
                 mlg_path = Path(td) / "watch_run.mlg"
                 self.assertTrue(ctrl.start_recording(mlg_path, force=True))
-                ctrl.model.values[k1] = 1.23
-                ctrl.model.raw[k1] = 1.23
-                ctrl.model.values[k2] = 4.56
-                ctrl.model.raw[k2] = 4.56
+                ctrl.model.set_value(k1, 1.23)
+                ctrl.model.set_value(k2, 4.56)
                 ctrl.record_snapshot(None, ctrl.clock.monotonic())
                 ctrl.stop_recording()
                 self.assertTrue(ctrl.drain_until_idle(timeout=3.0))
@@ -889,7 +886,7 @@ class DynamicWatchManagerTests(unittest.TestCase):
                 ctrl.sync_workspace_runtime()
                 self.assertIs(ctrl.catalog, prev_cat)
 
-                ctrl.model.values["watch:engine_speed_ram"] = 1800.0
+                ctrl.model.set_value("watch:engine_speed_ram", 1800.0)
                 ctrl.watch_manager.clear(notify_bus=False, sync_runtime=False)
                 # Not mutated off-thread yet; drained on pump().
                 self.assertIn("watch:engine_speed_ram", ctrl.model.values)

@@ -498,6 +498,9 @@ class DashboardController(
             self.model.protocol_updated_at.update(prev_proto_at)
             self.model.values.update(prev_proto)
             self.model.logparam_values.update(prev_lp)
+        if prev_ext or prev_proto:
+            self.model.mark_mutated()
+        self._eval_numeric_cache = None
         self.history.clear()
         self.live_events.clear()
         self._live_events_owned_by_recording = False
@@ -528,10 +531,7 @@ class DashboardController(
             or self.has_primary_protocol_session()
         )
 
-    def _reset_replay_state_on_stop(
-        self,
-        on_clear_player: Callable[[], None] | None,
-    ) -> None:
+    def _reset_replay_state_on_stop(self, on_clear_player: Callable[[], None] | None) -> None:
         self.player = None
         self.replay_loading = None
         if self._replay_channel_defs or self._replay_logparam_aliases:

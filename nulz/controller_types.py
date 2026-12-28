@@ -20,6 +20,36 @@ CONTROL_QUEUE_SIZE = 64
 HERO_HISTORY_LIMIT = 180
 DEFAULT_REPLAY_BUDGET = 256
 DEFAULT_PUMP_BUDGET_NS = 3_000_000
+PUMP_STARVATION_STREAK = 3
+PUMP_YIELD_MS = 2
+PUMP_HIGH_BACKLOG_YIELD_MS = 1
+
+
+def pump_continuation_delay_ms(
+    *,
+    consecutive_more_work: int,
+    consumed_items: int,
+    replay_seeking: bool,
+    pending_frames: int | None = None,
+    frame_limit: int = 0,
+) -> int:
+    """Choose the next Qt pump continuation timer delay in milliseconds.
+
+    Keeps ``_pending_seek`` and short bursts at ``0 ms`` while inserting a short
+    non-zero yield after sustained consecutive ``more_work`` ticks (or repeated
+    zero-progress ticks under lock contention) so Qt paint/input events and
+    background transport threads are not starved.
+    """
+    if replay_seeking:
+        return 0
+    if consumed_items <= 0:
+        return 0 if consecutive_more_work < 2 else PUMP_YIELD_MS
+    if consecutive_more_work < PUMP_STARVATION_STREAK:
+        return 0
+    if pending_frames is not None and frame_limit > 0 and pending_frames >= frame_limit // 2:
+        return PUMP_HIGH_BACKLOG_YIELD_MS
+    return PUMP_YIELD_MS
+
 
 RUN_METRICS = {"zero_to_100_s": "0-100", "hundred_to_200_s": "100-200"}
 

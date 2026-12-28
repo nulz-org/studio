@@ -539,10 +539,10 @@ def test_collect_live_channel_values_on_real_telemetry_model_and_isotp_config() 
     from nulz.service_actions import collect_live_channel_values
 
     model = TelemetryModel()
-    model.values["rpm"] = 2400.0
-    model.values["coolant"] = 88.5
-    model.protocol_values["vehicle_speed_kmh"] = 0.0
-    model.values["gear_label"] = "N"
+    model.set_value("rpm", 2400.0)
+    model.set_value("coolant", 88.5)
+    model.set_protocol_value("vehicle_speed_kmh", 0.0)
+    model.set_value("gear_label", "N")
     snap = collect_live_channel_values(model)
     assert snap["rpm"] == pytest.approx(2400.0)
     assert snap["engine_rpm"] == pytest.approx(2400.0)

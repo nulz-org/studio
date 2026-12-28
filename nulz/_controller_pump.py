@@ -22,6 +22,7 @@ from nulz.controller_types import (
 )
 from nulz.inbox import (
     DEFAULT_DRAIN_LIMIT,
+    DEFAULT_POP_BATCH_SIZE,
     Envelope,
     Notice,
     NoticeKind,
@@ -32,11 +33,7 @@ from nulz.inbox import (
     WriterReady,
     WriterSaved,
 )
-from nulz.model import (
-    FrameClock,
-    FrameRecord,
-    SnapshotRecord,
-)
+from nulz.model import FrameClock, FrameRecord, SnapshotRecord
 from nulz.replay import MAX_ITEMS_PER_STEP, ReplayLoaded, ReplayProgress
 from nulz.sources import ControlStatus, EcuIdentity, SourceStatus
 from nulz.transport import ExternalSensorSample
@@ -586,28 +583,22 @@ class _ControllerPumpMixin(_ControllerHost):
                 self._handle_retired_source_event(envelope)
             return False
 
+        event = envelope.event
+        if isinstance(event, FrameRecord):
+            rx = event.received_monotonic
+            frame_now = envelope.accepted_at if rx is None else rx
+            return self._pump_frame_event(event, frame_now, callbacks.record_snapshot)
         if self._pump_source_control_event(envelope, current, callbacks):
             return False
-        event = envelope.event
         if isinstance(event, SnapshotRecord):
-            snap_now = (
-                event.received_monotonic
-                if event.received_monotonic is not None
-                else envelope.accepted_at
-            )
+            rx = event.received_monotonic
+            snap_now = envelope.accepted_at if rx is None else rx
             flushed = self._flush_due_can_snapshot(snap_now, callbacks.record_snapshot)
             if self.model.ingest_snapshot(event, now=snap_now):
                 self._record_live_sample(snap_now)
                 callbacks.record_snapshot(event, snap_now)
                 return True
             return flushed
-        if isinstance(event, FrameRecord):
-            frame_now = (
-                event.received_monotonic
-                if event.received_monotonic is not None
-                else envelope.accepted_at
-            )
-            return self._pump_frame_event(event, frame_now, callbacks.record_snapshot)
         return False
 
     def _has_deferred_mlg_row(self) -> bool:
@@ -631,6 +622,32 @@ class _ControllerPumpMixin(_ControllerHost):
             return False
         return self._pump_source_envelope(envelope, current, callbacks)
 
+    def _dispatch_envelope_batch(
+        self,
+        envelopes: tuple[Envelope, ...],
+        start_ns: int,
+        effective: PumpBudget,
+        current: float,
+        callbacks: _PumpCallbacks,
+    ) -> tuple[bool, int, bool]:
+        new_snapshot = False
+        count = 0
+        for idx, envelope in enumerate(envelopes):
+            if idx > 0 and self._budget_exhausted(start_ns, effective.max_ns):
+                self.inbox.requeue_front(envelopes[idx:])
+                return new_snapshot, count, True
+            count += 1
+            try:
+                new_snapshot = self._dispatch_envelope(envelope, current, callbacks) or new_snapshot
+            except BaseException:
+                self.inbox.requeue_front(envelopes[idx + 1 :])
+                raise
+            self._last_watermark = envelope.accepted_at
+            if self._has_deferred_mlg_row():
+                self.inbox.requeue_front(envelopes[idx + 1 :])
+                return new_snapshot, count, True
+        return new_snapshot, count, False
+
     def _drain_inbox_slice(
         self,
         effective: PumpBudget,
@@ -645,25 +662,25 @@ class _ControllerPumpMixin(_ControllerHost):
             if processed > 0 and self._budget_exhausted(start_ns, effective.max_ns):
                 inbox_more = True
                 break
-            pulled = self.inbox.try_pop()
-            if pulled.kind == "busy":
-                inbox_more = True
+            pulled = self.inbox.try_pop_batch(
+                min(DEFAULT_POP_BATCH_SIZE, effective.max_events - processed)
+            )
+            if pulled.kind != "item":
+                if pulled.kind == "busy":
+                    inbox_more = True
+                else:
+                    self._last_watermark = pulled.observed_at
                 break
-            if pulled.kind == "empty":
-                self._last_watermark = pulled.observed_at
-                break
-            envelope = pulled.envelope
-            if envelope is None:
-                break
-            processed += 1
-            new_snapshot = self._dispatch_envelope(envelope, current, callbacks) or new_snapshot
-            self._last_watermark = envelope.accepted_at
-            if self._has_deferred_mlg_row():
+            snap, count, stopped = self._dispatch_envelope_batch(
+                pulled.envelopes, start_ns, effective, current, callbacks
+            )
+            new_snapshot = snap or new_snapshot
+            processed += count
+            if stopped:
                 inbox_more = True
                 break
         else:
-            if effective.max_events > 0:
-                inbox_more = True
+            inbox_more = effective.max_events > 0
         if not inbox_more and self._flush_due_can_snapshot(current, callbacks.record_snapshot):
             new_snapshot = True
         return new_snapshot, processed, inbox_more
@@ -767,11 +784,7 @@ class _ControllerPumpMixin(_ControllerHost):
         max_events: int = DEFAULT_DRAIN_LIMIT,
     ) -> bool:
         result = self.pump_step(
-            PumpBudget(
-                max_events=max_events,
-                max_replay_items=MAX_ITEMS_PER_STEP,
-                max_ns=0,
-            ),
+            PumpBudget(max_events=max_events, max_replay_items=MAX_ITEMS_PER_STEP, max_ns=0),
             on_stop_recording=on_stop_recording,
             on_open_replay=on_open_replay,
             on_record_snapshot=on_record_snapshot,

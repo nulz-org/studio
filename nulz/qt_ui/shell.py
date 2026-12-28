@@ -7,7 +7,7 @@ import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import QApplication, QMainWindow, QMenu, QWidget
 
 from nulz import PLUGIN_DIR_NAME
@@ -553,6 +553,12 @@ class DashboardMainWindow(
         self._update_bridge.check_finished.connect(self._on_background_check_finished)
 
     def _start_timers_and_source(self) -> None:
+        self._consecutive_pump_more_work: int = 0
+        self._pump_continue_timer = QTimer(self)
+        self._pump_continue_timer.setSingleShot(True)
+        self._pump_continue_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._pump_continue_timer.timeout.connect(self._pump_tick)
+
         self._pump_timer = QTimer(self)
         self._pump_timer.setInterval(15)
         self._pump_timer.timeout.connect(self._pump_tick)
@@ -694,6 +700,7 @@ class DashboardMainWindow(
         if app is not None:
             app.removeEventFilter(self)
         self._pump_timer.stop()
+        self._pump_continue_timer.stop()
         self._paint_timer.stop()
         self._bg_update_timer.stop()
         self._periodic_update_timer.stop()

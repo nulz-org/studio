@@ -44,11 +44,13 @@ def format_bitrate_label(rate: int, *, can_unit: str = "kbit/s") -> str:
 
 def _finite(value: object) -> bool:
     """Return True if ``value`` is a finite int or float (excluding bool)."""
+    if isinstance(value, float):
+        return math.isfinite(value)
+    if type(value) is int:
+        return True
     if isinstance(value, bool):
         return False
-    if isinstance(value, (int, float)):
-        return math.isfinite(float(value))
-    return False
+    return isinstance(value, int)
 
 
 def _trim_window(

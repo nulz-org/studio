@@ -57,6 +57,7 @@ class _RomPluginLiveBase(_RomPluginCore):
     def set_live_tuning_manager(self, manager: LiveTuningManagerProtocol | None) -> None:
         """Bind an explicit live-tuning manager (for tests or custom providers)."""
         if manager is self._live_tuning:
+            self._sync_live_snapshot_subscription()
             self._refresh_live_tuning_ui()
             return
         self._teardown_live_tuning()
@@ -64,7 +65,36 @@ class _RomPluginLiveBase(_RomPluginCore):
             self._live_tuning = manager
             self._sync_telemetry_context(manager)
             self._attach_live_tuning_listener(manager)
+            self._sync_live_snapshot_subscription()
         self._refresh_live_tuning_ui()
+
+    @staticmethod
+    def _manager_required_semantics(mgr: LiveTuningManagerProtocol | None) -> frozenset[str]:
+        if mgr is None:
+            return frozenset()
+        req_fn = getattr(mgr, "required_telemetry_semantics", None)
+        if not callable(req_fn):
+            return frozenset()
+        return frozenset(str(s) for s in _iter_non_text(req_fn()) if str(s))
+
+    def _sync_live_snapshot_subscription(self) -> None:
+        controller = getattr(self.window, "controller", None)
+        if controller is None:
+            self._live_snapshot_subscribed = False
+            return
+        want = bool(
+            not getattr(self.window, "closed", False)
+            and self._live_tuning is not None
+            and self._manager_required_semantics(self._live_tuning)
+        )
+        if want and not self._live_snapshot_subscribed:
+            if hasattr(controller, "add_snapshot_listener"):
+                controller.add_snapshot_listener(self._on_telemetry_snapshot)
+                self._live_snapshot_subscribed = True
+        elif not want and self._live_snapshot_subscribed:
+            if hasattr(controller, "remove_snapshot_listener"):
+                controller.remove_snapshot_listener(self._on_telemetry_snapshot)
+            self._live_snapshot_subscribed = False
 
     def _is_live_telemetry_active(self) -> bool:
         return getattr(self.window.controller, "player", None) is None
@@ -141,11 +171,7 @@ class _RomPluginLiveBase(_RomPluginCore):
         self._last_telemetry_ctx = None
         if prev is None or all(v is None for v in prev.values()):
             return
-        req_fn = getattr(mgr, "required_telemetry_semantics", None)
-        if not callable(req_fn):
-            return
-        raw_sem = req_fn()
-        semantics = sorted(str(s) for s in _iter_non_text(raw_sem) if str(s))
+        semantics = sorted(self._manager_required_semantics(mgr))
         if not semantics:
             return
         mgr.on_telemetry_context(dict.fromkeys(semantics))
@@ -159,11 +185,7 @@ class _RomPluginLiveBase(_RomPluginCore):
     ) -> None:
         if not self._is_live_telemetry_active():
             return
-        req_fn = getattr(mgr, "required_telemetry_semantics", None)
-        if not callable(req_fn):
-            return
-        raw_sem = req_fn()
-        semantics = frozenset(str(s) for s in _iter_non_text(raw_sem) if str(s))
+        semantics = self._manager_required_semantics(mgr)
         if not semantics:
             return
         found = self._collect_telemetry_context(semantics, snapshot_values=snapshot_values)
@@ -291,6 +313,7 @@ class _RomPluginLiveBase(_RomPluginCore):
         self._live_tuning_tx_session = None
         self._last_live_error_toasted = ""
         self._last_telemetry_ctx = None
+        self._sync_live_snapshot_subscription()
         if tx_session is not None and hasattr(tx_session, "remove_transaction_listener"):
             tx_session.remove_transaction_listener(self._on_live_session_transaction)
         if mgr is not None:
@@ -337,11 +360,13 @@ class _RomPluginLiveBase(_RomPluginCore):
                     close_fn()
             raise
         self._live_tuning = mgr
+        self._sync_live_snapshot_subscription()
         return mgr
 
     def _sync_live_tuning_for_active_session(self) -> None:
         active = self.session
         if self._live_tuning is not None and self._live_tuning.session is active:
+            self._sync_live_snapshot_subscription()
             self._update_live_status_pill()
             return
         self._teardown_live_tuning()
@@ -385,6 +410,7 @@ class _RomPluginLiveBase(_RomPluginCore):
             self._push_live_error_toast(status.last_error)
         else:
             self._last_live_error_toasted = ""
+        self._sync_live_snapshot_subscription()
         self._refresh_live_tuning_ui()
         if self._live_popover is not None:
             try:

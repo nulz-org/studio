@@ -268,7 +268,12 @@ class EventDetector:
 
     def observe(self, time_s: float, model: object) -> tuple[EventRecord, ...]:
         """Inspect current decoded model state at ``time_s`` and return new events."""
-        if not math.isfinite(time_s) or time_s < 0.0 or not hasattr(model, "value"):
+        if (
+            not self._rules
+            or not math.isfinite(time_s)
+            or time_s < 0.0
+            or not hasattr(model, "value")
+        ):
             return ()
         produced: list[EventRecord] = []
         for rule in self._rules:

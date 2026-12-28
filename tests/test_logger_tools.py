@@ -196,8 +196,8 @@ class CsvLogAndReplayParityTests(unittest.TestCase):
                 t0 = ctrl.clock.monotonic() + 0.05
                 for i in range(4):
                     ts = t0 + i * 0.25
-                    ctrl.model.values["coolant_temp_c"] = 90.0 + i
-                    ctrl.model.values["engine_rpm"] = 2000.0 + i * 500.0
+                    ctrl.model.set_value("coolant_temp_c", 90.0 + i)
+                    ctrl.model.set_value("engine_rpm", 2000.0 + i * 500.0)
                     ctrl.ingest_protocol_sample(
                         ProtocolSample(
                             protocol_id="ssm",
@@ -621,7 +621,7 @@ class LoggerToolsHardeningTests(unittest.TestCase):
 
                 # Once at least one row is captured, manual markers persist to the sidecar.
                 self.assertTrue(ctrl.start_csv_recording(live_csv, force=True))
-                ctrl.model.values["engine_rpm"] = 2400.0
+                ctrl.model.set_value("engine_rpm", 2400.0)
                 ctrl.record_snapshot(None, ctrl.clock.monotonic() + 0.1)
                 ev2 = ctrl.mark_now("Pull 2", now=ctrl.clock.monotonic() + 0.5)
                 self.assertIsNotNone(ev2)
@@ -875,7 +875,7 @@ class LoggerToolsHardeningTests(unittest.TestCase):
 
                 live_csv = tdir / "live_marked.csv"
                 self.assertTrue(ctrl.start_recording(live_csv, force=True))
-                ctrl.model.values["engine_rpm"] = 2500.0
+                ctrl.model.set_value("engine_rpm", 2500.0)
                 ctrl.record_snapshot(None, ctrl.clock.monotonic() + 0.1)
                 ev_live = ctrl.mark_now("Marker 1")
                 self.assertIsNotNone(ev_live)
@@ -890,7 +890,7 @@ class LoggerToolsHardeningTests(unittest.TestCase):
                 # 5) MLG -> CSV excerpt preserves embedded MLG markers (including CLI SourceFile).
                 mlg_path = tdir / "src_markers.mlg"
                 rec_model = TelemetryModel()
-                rec_model.values["engine_rpm"] = 3200.0
+                rec_model.set_value("engine_rpm", 3200.0)
                 rec = dashboard_recording.TelemetryMlgRecorder(
                     mlg_path,
                     1700000000.0,
@@ -1041,7 +1041,7 @@ class LoggerToolsHardeningTests(unittest.TestCase):
                 tdir = Path(tmp)
                 live_csv = tdir / "rename_roundtrip.csv"
                 self.assertTrue(ctrl.start_recording(live_csv, force=True))
-                ctrl.model.values["engine_rpm"] = 3000.0
+                ctrl.model.set_value("engine_rpm", 3000.0)
                 ctrl.record_snapshot(None, ctrl.clock.monotonic() + 0.1)
                 ev = ctrl.mark_now("Marker 1")
                 assert ev is not None

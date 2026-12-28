@@ -576,7 +576,7 @@ class ExternalSensorsAndTimelineMergeTests(unittest.TestCase):
                 self.assertEqual(ctrl.active_external_sensors(), ("udp-re",))
 
                 # External sample is normalized under ext: and cannot clobber built-in rpm.
-                ctrl.model.values["engine_rpm"] = 2500.0
+                ctrl.model.set_value("engine_rpm", 2500.0)
                 ctrl.ingest_external_sample(
                     ExternalSensorSample("wb", 10.0, {"rpm": 9999.0}),
                     now=10.0,

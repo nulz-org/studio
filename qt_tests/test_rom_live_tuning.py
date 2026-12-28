@@ -778,26 +778,26 @@ def test_live_tuning_receives_live_telemetry_context_updates_and_reset(qt_app, t
         assert mgr.telemetry_context == {}
 
         # Live snapshot arrives with active_map_index = 2 -> forwarded via semantic tag.
-        window.controller.model.values["active_map_index"] = 2.0
+        window.controller.model.set_value("active_map_index", 2.0)
         window.controller._notify_snapshot_listeners({"active_map_index": 2.0}, 1.0, is_seek=False)
         assert mgr.telemetry_context == {"active_map_slot": 2.0}
 
         # Map switch to slot 4 arrives -> forwarded immediately.
-        window.controller.model.values["active_map_index"] = 4.0
+        window.controller.model.set_value("active_map_index", 4.0)
         window.controller._notify_snapshot_listeners({"active_map_index": 4.0}, 2.0, is_seek=False)
         assert mgr.telemetry_context == {"active_map_slot": 4.0}
 
         # Telemetry reset clears active_map_index -> manager notified with None (no stale slot).
-        window.controller.model.values.pop("active_map_index", None)
+        window.controller.model.pop_value("active_map_index", None)
         window.controller._notify_snapshot_listeners({}, 3.0, is_seek=False)
         assert mgr.telemetry_context == {"active_map_slot": None}
 
         # Replay snapshots must NOT contaminate live tuning context.
-        window.controller.model.values["active_map_index"] = 3.0
+        window.controller.model.set_value("active_map_index", 3.0)
         window.controller._notify_snapshot_listeners({"active_map_index": 3.0}, 4.0, is_seek=False)
         assert mgr.telemetry_context == {"active_map_slot": 3.0}
         with mock.patch.object(window.controller, "player", object()):
-            window.controller.model.values["active_map_index"] = 1.0
+            window.controller.model.set_value("active_map_index", 1.0)
             window.controller._notify_snapshot_listeners(
                 {"active_map_index": 1.0}, 5.0, is_seek=True
             )
@@ -808,7 +808,7 @@ def test_live_tuning_receives_live_telemetry_context_updates_and_reset(qt_app, t
         assert mgr.telemetry_context == {"active_map_slot": None}
 
         # live_reconnect_sync forces fresh telemetry context sync before reconnect_sync().
-        window.controller.model.values["active_map_index"] = 2.0
+        window.controller.model.set_value("active_map_index", 2.0)
         plugin.live_reconnect_sync()
         assert mgr.telemetry_context == {"active_map_slot": 2.0}
 
