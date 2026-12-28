@@ -51,6 +51,7 @@ from nulz.rom.romraider_parse import (
     _normalize_table_type,
     _parse_bool,
     _parse_endian,
+    _parse_explicit_endian,
     _parse_filesize,
     _parse_float_opt,
     _parse_hex_addr,
@@ -186,12 +187,31 @@ def _safe_parse_xml_root(payload: bytes | str) -> ET.Element:
     return root
 
 
+def _extract_memmodel_endian(elem: ET.Element) -> str | None:
+    for attr_k, attr_v in elem.attrib.items():
+        if attr_k.lower() == "endian":
+            return _parse_explicit_endian(attr_v)
+    return None
+
+
 def _parse_romid_elem(elem: ET.Element) -> dict[str, str]:
     fields: dict[str, str] = {}
+    memmodel_endian: str | None = None
     for field_elem in elem:
+        tag = _strip_ns(field_elem.tag)
         val = (field_elem.text or "").strip()
-        if val:
-            fields[_strip_ns(field_elem.tag)] = val
+        if tag == "endian":
+            parsed_endian = _parse_explicit_endian(val)
+            if parsed_endian is not None:
+                fields["endian"] = parsed_endian
+        elif val:
+            fields[tag] = val
+        if tag == "memmodel":
+            parsed_mm = _extract_memmodel_endian(field_elem)
+            if parsed_mm is not None:
+                memmodel_endian = parsed_mm
+    if memmodel_endian is not None and "endian" not in fields:
+        fields["endian"] = memmodel_endian
     return fields
 
 
@@ -571,6 +591,7 @@ __all__ = [
     "_parse_bool",
     "_parse_checksum_elem",
     "_parse_endian",
+    "_parse_explicit_endian",
     "_parse_filesize",
     "_parse_float_opt",
     "_parse_hex_addr",

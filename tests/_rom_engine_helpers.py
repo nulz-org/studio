@@ -413,10 +413,6 @@ _SUBARU_STYLE_MULTI_XML = """<?xml version="1.0" encoding="UTF-8"?>
     </table>
     <table name="DTC P0420" storageaddress="0x00A0"/>
     <table name="Raw Flag Byte" storageaddress="0x00B0"/>
-    <table name="Little Endian Float Scalar" type="1D" category="Custom//Scalars"
-           storageaddress="0x00C0" storagetype="float" endian="little" userlevel="3">
-      <scaling units="Nm" expression="x*2" to_byte="x/2" format="0.00"/>
-    </table>
   </rom>
 
   <rom base="ROOTBASE">
@@ -469,6 +465,24 @@ _SUBARU_STYLE_MULTI_XML = """<?xml version="1.0" encoding="UTF-8"?>
     </table>
     <table name="Unimplemented Base Table" type="1D" category="Fuel" storagetype="uint8">
       <scaling units="raw" expression="x" to_byte="x" format="0"/>
+    </table>
+  </rom>
+</roms>
+"""
+
+_LITTLE_ENDIAN_FLOAT_XML = """<?xml version="1.0" encoding="UTF-8"?>
+<roms>
+  <rom>
+    <romid>
+      <xmlid>LETEST01</xmlid>
+      <internalidaddress>0008</internalidaddress>
+      <internalidstring>LETEST01</internalidstring>
+      <filesize>512</filesize>
+      <endian>little</endian>
+    </romid>
+    <table name="Little Endian Float Scalar" type="1D" category="Custom//Scalars"
+           storageaddress="0x00C0" storagetype="float" endian="little" userlevel="3">
+      <scaling units="Nm" expression="x*2" to_byte="x/2" format="0.00"/>
     </table>
   </rom>
 </roms>

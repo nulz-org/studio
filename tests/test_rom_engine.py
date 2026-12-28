@@ -48,6 +48,7 @@ from nulz.rom.checksums import (
     verify_checksums,
 )
 from tests._rom_engine_helpers import (
+    _LITTLE_ENDIAN_FLOAT_XML,
     _SUBARU_STYLE_MULTI_XML,
     ROOT,
     _build_synthetic_fixture,
@@ -784,8 +785,6 @@ class RomRaiderXmlProviderTest(unittest.TestCase):
         buf[0x00A0:0x00A4] = b"\x01\x02\x03\x04"
         # Raw Flag Byte hex (1 byte at 0xB0)
         buf[0x00B0] = 0x5A
-        # Little-endian float scalar at 0xC0: raw 12.5 -> eng 25.0 Nm
-        struct.pack_into("<f", buf, 0x00C0, 12.5)
 
         self.assertTrue(rom_def.match_image(buf))
         session = RomSession(rom_def, bytes(buf))
@@ -864,17 +863,26 @@ class RomRaiderXmlProviderTest(unittest.TestCase):
         session.write_table_cells(flag.id, {(0, 0): 0xA5})
         self.assertEqual(session.working[0x00B0], 0xA5)
 
-        # 5) Little-endian float scalar round-trip.
-        le_tbl = rom_def.table_by_name("Little Endian Float Scalar")
+        # 5) Little-endian float scalar round-trip (explicit <endian>little</endian> ROM).
+        le_pack = parse_romraider_xml(_LITTLE_ENDIAN_FLOAT_XML)
+        le_rom = le_pack.by_id("LETEST01")
+        assert le_rom is not None
+        self.assertEqual(le_rom.rom_id.endian, "little")
+        le_buf = bytearray(512)
+        le_buf[0x0008 : 0x0008 + 8] = b"LETEST01"
+        struct.pack_into("<f", le_buf, 0x00C0, 12.5)
+        self.assertTrue(le_rom.match_image(le_buf))
+        le_session = RomSession(le_rom, bytes(le_buf))
+        le_tbl = le_rom.table_by_name("Little Endian Float Scalar")
         assert le_tbl is not None
         self.assertEqual(le_tbl.endian, "little")
-        self.assertAlmostEqual(session.read_cell(le_tbl.id, 0, 0), 25.0, places=4)
-        session.write_table_cells(le_tbl.id, {(0, 0): 30.5})
+        self.assertAlmostEqual(le_session.read_cell(le_tbl.id, 0, 0), 25.0, places=4)
+        le_session.write_table_cells(le_tbl.id, {(0, 0): 30.5})
         self.assertAlmostEqual(
-            struct.unpack_from("<f", session.working, 0x00C0)[0], 15.25, places=4
+            struct.unpack_from("<f", le_session.working, 0x00C0)[0], 15.25, places=4
         )
         with self.assertRaises(ValueError):
-            session.write_table_cells(le_tbl.id, {(0, 0): float("nan")})
+            le_session.write_table_cells(le_tbl.id, {(0, 0): float("nan")})
 
     def test_geometry_bijection_all_eight_flag_combinations_and_float_nan_unmodified(self):
         for swap_xy in (False, True):
@@ -1077,6 +1085,316 @@ class RomRaiderXmlProviderTest(unittest.TestCase):
                 zf.writestr("def.xml", xml_text)
             zip_pack = load_definition_pack(zip_path)
             self.assertEqual(zip_pack.rom_ids(), ("C1",))
+
+    def test_romraider_float_endian_unspecified_vs_explicit_memmodel_and_romid(self):
+        # 1) Unspecified ROM/memmodel endian (classic 32-bit RomRaider definition style):
+        #    storagetype="float" with endian="little" (tables, axes, scalingbase) must read
+        #    and write as BIG_ENDIAN, while integer tables still honor endian="little".
+        unspec_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<roms>
+  <scalingbase name="LegacyFloat" units="RPM" expression="x" to_byte="x" format="0"
+               storagetype="float" endian="little"/>
+  <rom>
+    <romid>
+      <xmlid>BASE32</xmlid>
+      <memmodel>SH7055</memmodel>
+      <filesize>256</filesize>
+    </romid>
+    <table name="Rev Limit" type="2D" category="Limits" storagetype="float"
+           endian="little" sizey="2">
+      <scaling units="RPM" expression="x" to_byte="x" format="0"/>
+      <table type="Static Y Axis" sizey="2">
+        <data>On</data><data>Off</data>
+      </table>
+    </table>
+    <table name="Injector Flow Scaling" type="1D" category="Fueling">
+      <scaling base="LegacyFloat"/>
+    </table>
+    <table name="Map3D" type="3D" category="Fueling" storagetype="uint16"
+           endian="big" sizex="2" sizey="2">
+      <scaling units="raw" expression="x" to_byte="x" format="0"/>
+      <table type="X Axis" name="Load" storagetype="float" endian="little" sizex="2">
+        <scaling units="g/rev" expression="x" to_byte="x" format="0.00"/>
+      </table>
+      <table type="Y Axis" name="RPM" storagetype="float" endian="little" sizey="2">
+        <scaling units="RPM" expression="x" to_byte="x" format="0"/>
+      </table>
+    </table>
+    <table name="LittleInt16" type="2D" category="Misc" storagetype="uint16"
+           endian="little" sizex="2">
+      <scaling units="raw" expression="x" to_byte="x" format="0"/>
+      <table type="X Axis" name="FloatUnderLEInt" storagetype="float" sizex="2">
+        <scaling units="V" expression="x" to_byte="x" format="0.00"/>
+      </table>
+    </table>
+  </rom>
+  <rom base="BASE32">
+    <romid>
+      <xmlid>SH7058_UNSPEC</xmlid>
+      <internalidaddress>0000</internalidaddress>
+      <internalidstring>UNSP</internalidstring>
+      <memmodel>SH7058</memmodel>
+    </romid>
+    <table name="Rev Limit" storageaddress="0x0010"/>
+    <table name="Injector Flow Scaling" storageaddress="0x0020"/>
+    <table name="Map3D" storageaddress="0x0030">
+      <table type="X Axis" storageaddress="0x0040"/>
+      <table type="Y Axis" storageaddress="0x0048"/>
+    </table>
+    <table name="LittleInt16" storageaddress="0x0060">
+      <table type="X Axis" storageaddress="0x0068"/>
+    </table>
+  </rom>
+  <rom>
+    <romid>
+      <xmlid>EMPTY_ATTR</xmlid>
+      <internalidaddress>0000</internalidaddress>
+      <internalidstring>EMPT</internalidstring>
+      <memmodel endian="">SH7058</memmodel>
+      <filesize>64</filesize>
+    </romid>
+    <table name="FloatEmptyAttr" type="1D" storageaddress="0x0010"
+           storagetype="float" endian="little">
+      <scaling units="RPM" expression="x" to_byte="x" format="0"/>
+    </table>
+  </rom>
+  <rom>
+    <romid>
+      <xmlid>BAD_ATTR</xmlid>
+      <internalidaddress>0000</internalidaddress>
+      <internalidstring>BADA</internalidstring>
+      <memmodel endian="bogus">SH7058</memmodel>
+      <filesize>64</filesize>
+    </romid>
+    <table name="FloatBadAttr" type="1D" storageaddress="0x0010"
+           storagetype="float" endian="little">
+      <scaling units="RPM" expression="x" to_byte="x" format="0"/>
+    </table>
+  </rom>
+</roms>
+"""
+        pack = parse_romraider_xml(unspec_xml)
+        rom = pack.by_id("SH7058_UNSPEC")
+        assert rom is not None
+        self.assertEqual(rom.rom_id.endian, "big")
+
+        rev = rom.table_by_name("Rev Limit")
+        inj = rom.table_by_name("Injector Flow Scaling")
+        m3d = rom.table_by_name("Map3D")
+        lint = rom.table_by_name("LittleInt16")
+        assert rev is not None and inj is not None and m3d is not None and lint is not None
+        assert m3d.x_axis is not None and m3d.y_axis is not None and lint.x_axis is not None
+        self.assertEqual(rev.endian, "big")
+        self.assertEqual(inj.endian, "big")
+        self.assertEqual(m3d.endian, "big")
+        self.assertEqual(m3d.x_axis.endian, "big")
+        self.assertEqual(m3d.y_axis.endian, "big")
+        self.assertEqual(lint.endian, "little")
+        self.assertEqual(lint.x_axis.endian, "big")
+
+        buf = bytearray(256)
+        buf[0:4] = b"UNSP"
+        struct.pack_into(">2f", buf, 0x0010, 6200.0, 6100.0)
+        struct.pack_into(">f", buf, 0x0020, 11023.0)
+        struct.pack_into(">4H", buf, 0x0030, 100, 200, 300, 400)
+        struct.pack_into(">2f", buf, 0x0040, 0.5, 1.25)
+        struct.pack_into(">2f", buf, 0x0048, 2000.0, 6000.0)
+        struct.pack_into("<2H", buf, 0x0060, 0x1234, 0x5678)
+        struct.pack_into(">2f", buf, 0x0068, 1.5, 4.5)
+
+        sess = RomSession(rom, bytes(buf))
+        self.assertEqual(sess.read_table_matrix(rev.id), [[6200.0, 6100.0]])
+        self.assertAlmostEqual(sess.read_cell(inj.id, 0, 0), 11023.0, places=3)
+        self.assertEqual(sess.read_axis_values(m3d.id, "x"), [0.5, 1.25])
+        self.assertEqual(sess.read_axis_values(m3d.id, "y"), [2000.0, 6000.0])
+        self.assertEqual(sess.read_table_matrix(lint.id), [[float(0x1234), float(0x5678)]])
+        self.assertEqual(sess.read_axis_values(lint.id, "x"), [1.5, 4.5])
+
+        # Writes on unspecified-endian float tables and axes must emit big-endian bytes (>f),
+        # while integer endian="little" still emits little-endian bytes (<H).
+        sess.write_table_cells(rev.id, {(0, 0): 6800.0})
+        self.assertEqual(bytes(sess.working[0x0010:0x0014]), struct.pack(">f", 6800.0))
+        self.assertAlmostEqual(sess.read_cell(rev.id, 0, 0), 6800.0, places=3)
+        sess.write_axis_values(m3d.id, "y", {1: 7200.0})
+        self.assertEqual(bytes(sess.working[0x004C:0x0050]), struct.pack(">f", 7200.0))
+        self.assertEqual(sess.read_axis_values(m3d.id, "y"), [2000.0, 7200.0])
+        sess.write_table_cells(lint.id, {(0, 1): float(0xABCD)})
+        self.assertEqual(bytes(sess.working[0x0062:0x0064]), struct.pack("<H", 0xABCD))
+        sess.undo()
+        sess.undo()
+        sess.undo()
+        self.assertEqual(bytes(sess.working), bytes(buf))
+
+        # Empty or unrecognized memmodel endian attributes behave as unspecified.
+        empty_rom = pack.by_id("EMPTY_ATTR")
+        bad_rom = pack.by_id("BAD_ATTR")
+        assert empty_rom is not None and bad_rom is not None
+        empty_tbl = empty_rom.table_by_name("FloatEmptyAttr")
+        bad_tbl = bad_rom.table_by_name("FloatBadAttr")
+        assert empty_tbl is not None and bad_tbl is not None
+        self.assertEqual(empty_tbl.endian, "big")
+        self.assertEqual(bad_tbl.endian, "big")
+
+        # 2) Explicit <memmodel endian="..."> and <romid><endian> (including inheritance and
+        #    overrides) must be honored on both read and write.
+        explicit_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<roms>
+  <rom>
+    <romid>
+      <xmlid>MM_LE_BASE</xmlid>
+      <memmodel endian="little">MCU_LE</memmodel>
+      <filesize>128</filesize>
+    </romid>
+    <table name="FloatImplicit" type="1D" storagetype="float">
+      <scaling units="bar" expression="x" to_byte="x" format="0.00"/>
+    </table>
+    <table name="FloatExplicitLE" type="2D" storagetype="float" endian="little" sizey="2">
+      <scaling units="RPM" expression="x" to_byte="x" format="0"/>
+      <table type="Y Axis" name="Load" storagetype="float" endian="little" sizey="2">
+        <scaling units="g/rev" expression="x" to_byte="x" format="0.00"/>
+      </table>
+    </table>
+    <table name="FloatMarkedBE" type="1D" storagetype="float" endian="big">
+      <scaling units="V" expression="x" to_byte="x" format="0.00"/>
+    </table>
+    <table name="Int16Default" type="1D" storagetype="uint16">
+      <scaling units="raw" expression="x" to_byte="x" format="0"/>
+    </table>
+  </rom>
+  <rom base="MM_LE_BASE">
+    <romid>
+      <xmlid>MM_LE_CHILD</xmlid>
+      <internalidaddress>0000</internalidaddress>
+      <internalidstring>MMLE</internalidstring>
+      <memmodel>MCU_LE_REV2</memmodel>
+    </romid>
+    <table name="FloatImplicit" storageaddress="0x0010"/>
+    <table name="FloatExplicitLE" storageaddress="0x0018">
+      <table type="Y Axis" storageaddress="0x0020"/>
+    </table>
+    <table name="FloatMarkedBE" storageaddress="0x0028"/>
+    <table name="Int16Default" storageaddress="0x0030"/>
+  </rom>
+  <rom base="MM_LE_BASE">
+    <romid>
+      <xmlid>MM_BE_OVERRIDE</xmlid>
+      <internalidaddress>0000</internalidaddress>
+      <internalidstring>MMBE</internalidstring>
+      <memmodel ENDIAN="BIG">SH7058</memmodel>
+    </romid>
+    <table name="FloatExplicitLE" storageaddress="0x0018">
+      <table type="Y Axis" storageaddress="0x0020"/>
+    </table>
+    <table name="Int16Default" storageaddress="0x0030"/>
+  </rom>
+  <rom>
+    <romid>
+      <xmlid>MM_EMPTY_TEXT_LE</xmlid>
+      <internalidaddress>0000</internalidaddress>
+      <internalidstring>MMET</internalidstring>
+      <memmodel endian="little"/>
+      <filesize>64</filesize>
+    </romid>
+    <table name="ScalarFloat" type="1D" storageaddress="0x0010" storagetype="float">
+      <scaling units="deg" expression="x" to_byte="x" format="0.0"/>
+    </table>
+  </rom>
+  <rom>
+    <romid>
+      <xmlid>ROMID_BE_EXPLICIT</xmlid>
+      <internalidaddress>0000</internalidaddress>
+      <internalidstring>RIBE</internalidstring>
+      <memmodel>SH7058</memmodel>
+      <endian>big</endian>
+      <filesize>64</filesize>
+    </romid>
+    <table name="LegacyFloat" type="1D" storageaddress="0x0010"
+           storagetype="float" endian="little">
+      <scaling units="RPM" expression="x" to_byte="x" format="0"/>
+    </table>
+  </rom>
+</roms>
+"""
+        exp_pack = parse_romraider_xml(explicit_xml)
+
+        # Inherited <memmodel endian="little"> survives child <memmodel> text override.
+        le_child = exp_pack.by_id("MM_LE_CHILD")
+        assert le_child is not None
+        self.assertEqual(le_child.rom_id.memmodel, "MCU_LE_REV2")
+        self.assertEqual(le_child.rom_id.endian, "little")
+        f_imp = le_child.table_by_name("FloatImplicit")
+        f_exp = le_child.table_by_name("FloatExplicitLE")
+        f_be = le_child.table_by_name("FloatMarkedBE")
+        i_def = le_child.table_by_name("Int16Default")
+        assert f_imp is not None and f_exp is not None and f_be is not None and i_def is not None
+        assert f_exp.x_axis is not None
+        self.assertEqual(f_imp.endian, "little")
+        self.assertEqual(f_exp.endian, "little")
+        self.assertEqual(f_exp.x_axis.endian, "little")
+        self.assertEqual(f_be.endian, "little")
+        self.assertEqual(i_def.endian, "little")
+
+        le_buf = bytearray(128)
+        le_buf[0:4] = b"MMLE"
+        struct.pack_into("<f", le_buf, 0x0010, 1.75)
+        struct.pack_into("<2f", le_buf, 0x0018, 6500.0, 6400.0)
+        struct.pack_into("<2f", le_buf, 0x0020, 0.8, 1.6)
+        struct.pack_into("<f", le_buf, 0x0028, 3.25)
+        struct.pack_into("<H", le_buf, 0x0030, 0x2468)
+        le_sess = RomSession(le_child, bytes(le_buf))
+        self.assertAlmostEqual(le_sess.read_cell(f_imp.id, 0, 0), 1.75, places=4)
+        self.assertEqual(le_sess.read_table_matrix(f_exp.id), [[6500.0, 6400.0]])
+        self.assertAlmostEqual(float(le_sess.read_axis_values(f_exp.id, "x")[0]), 0.8, places=4)
+        self.assertAlmostEqual(float(le_sess.read_axis_values(f_exp.id, "x")[1]), 1.6, places=4)
+        self.assertAlmostEqual(le_sess.read_cell(f_be.id, 0, 0), 3.25, places=4)
+        self.assertEqual(le_sess.read_cell(i_def.id, 0, 0), float(0x2468))
+
+        le_sess.write_table_cells(f_imp.id, {(0, 0): 2.5})
+        self.assertEqual(bytes(le_sess.working[0x0010:0x0014]), struct.pack("<f", 2.5))
+        le_sess.write_axis_values(f_exp.id, "x", {0: 1.125})
+        self.assertEqual(bytes(le_sess.working[0x0020:0x0024]), struct.pack("<f", 1.125))
+        le_sess.write_table_cells(i_def.id, {(0, 0): float(0x1357)})
+        self.assertEqual(bytes(le_sess.working[0x0030:0x0032]), struct.pack("<H", 0x1357))
+
+        # Child <memmodel ENDIAN="BIG"> overrides inherited little-endian memmodel.
+        be_ov = exp_pack.by_id("MM_BE_OVERRIDE")
+        assert be_ov is not None
+        self.assertEqual(be_ov.rom_id.endian, "big")
+        be_tbl = be_ov.table_by_name("FloatExplicitLE")
+        be_int = be_ov.table_by_name("Int16Default")
+        assert be_tbl is not None and be_tbl.x_axis is not None and be_int is not None
+        self.assertEqual(be_tbl.endian, "big")
+        self.assertEqual(be_tbl.x_axis.endian, "big")
+        self.assertEqual(be_int.endian, "big")
+
+        # Empty-text <memmodel endian="little"/> still parses explicit little endian.
+        mmet = exp_pack.by_id("MM_EMPTY_TEXT_LE")
+        assert mmet is not None
+        self.assertEqual(mmet.rom_id.endian, "little")
+        mmet_tbl = mmet.table_by_name("ScalarFloat")
+        assert mmet_tbl is not None
+        self.assertEqual(mmet_tbl.endian, "little")
+        mmet_buf = bytearray(64)
+        mmet_buf[0:4] = b"MMET"
+        struct.pack_into("<f", mmet_buf, 0x0010, 18.5)
+        mmet_sess = RomSession(mmet, bytes(mmet_buf))
+        self.assertAlmostEqual(mmet_sess.read_cell(mmet_tbl.id, 0, 0), 18.5, places=4)
+        mmet_sess.write_table_cells(mmet_tbl.id, {(0, 0): 22.25})
+        self.assertEqual(bytes(mmet_sess.working[0x0010:0x0014]), struct.pack("<f", 22.25))
+
+        # Explicit <romid><endian>big</endian> honors big-endian even on float endian="little".
+        ribe = exp_pack.by_id("ROMID_BE_EXPLICIT")
+        assert ribe is not None
+        ribe_tbl = ribe.table_by_name("LegacyFloat")
+        assert ribe_tbl is not None
+        self.assertEqual(ribe_tbl.endian, "big")
+        ribe_buf = bytearray(64)
+        ribe_buf[0:4] = b"RIBE"
+        struct.pack_into(">f", ribe_buf, 0x0010, 7000.0)
+        ribe_sess = RomSession(ribe, bytes(ribe_buf))
+        self.assertAlmostEqual(ribe_sess.read_cell(ribe_tbl.id, 0, 0), 7000.0, places=3)
+        ribe_sess.write_table_cells(ribe_tbl.id, {(0, 0): 7400.0})
+        self.assertEqual(bytes(ribe_sess.working[0x0010:0x0014]), struct.pack(">f", 7400.0))
 
 
 if __name__ == "__main__":

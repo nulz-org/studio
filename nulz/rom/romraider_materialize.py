@@ -22,6 +22,7 @@ from nulz.rom.romraider_parse import (
     _normalize_table_type,
     _parse_bool,
     _parse_endian,
+    _parse_explicit_endian,
     _parse_filesize,
     _parse_float_opt,
     _parse_hex_addr,
@@ -50,6 +51,30 @@ class _AxisContext:
     scaling_bases: Mapping[str, Mapping[str, str]]
     rom_offset: int = 0
     extra_logparam_aliases: Mapping[str, str] | None = None
+    explicit_rom_endian: str | None = None
+
+
+def _resolve_element_endian(
+    raw_endian: str | None,
+    *,
+    storage_type: str | None,
+    default_endian: str,
+    explicit_rom_endian: str | None,
+) -> str:
+    """Resolve effective table/axis endianness following RomRaider semantics.
+
+    When the ROM declares an explicit ``<memmodel endian="...">`` or
+    ``<romid><endian>``, honor it. When ROM/memmodel endianness is unspecified,
+    honor table/axis ``endian`` for non-float types, while treating
+    ``storagetype="float"`` with ``endian="little"`` as ``"big"`` (matching
+    RomRaider's ``RomAttributeParser`` / ``DOMRomUnmarshaller`` convention).
+    """
+    if explicit_rom_endian is not None:
+        return explicit_rom_endian
+    parsed = _parse_endian(raw_endian, default=default_endian)
+    if storage_type == "float" and parsed == "little":
+        return "big"
+    return parsed
 
 
 def _materialize_scaling(
@@ -196,9 +221,11 @@ def _materialize_axis(
         storage_type = "uint8"
     else:
         storage_type = None
-    endian = _parse_endian(
+    endian = _resolve_element_endian(
         raw_ax.attrs.get("endian") or first_scaling_attrs.get("endian"),
-        default=ctx.default_endian,
+        storage_type=storage_type,
+        default_endian=ctx.default_endian,
+        explicit_rom_endian=ctx.explicit_rom_endian,
     )
     length = (
         _parse_int_auto(
@@ -505,15 +532,18 @@ def _materialize_table(
     raw_sx = _parse_int_auto(raw.attrs.get("sizex"))
     raw_sy = _parse_int_auto(raw.attrs.get("sizey"))
     storage_type = _resolve_table_storage_type(raw, first_scaling_attrs, table_type, raw_sx, raw_sy)
-    endian = _parse_endian(
+    endian = _resolve_element_endian(
         raw.attrs.get("endian") or first_scaling_attrs.get("endian"),
-        default=ctx.default_endian,
+        storage_type=storage_type,
+        default_endian=ctx.default_endian,
+        explicit_rom_endian=ctx.explicit_rom_endian,
     )
     table_ctx = _AxisContext(
         default_endian=endian,
         scaling_bases=ctx.scaling_bases,
         rom_offset=ctx.rom_offset,
         extra_logparam_aliases=ctx.extra_logparam_aliases,
+        explicit_rom_endian=ctx.explicit_rom_endian,
     )
     states = _materialize_states(raw)
     bits = _materialize_bits(raw, storage_type)
@@ -570,7 +600,8 @@ def _materialize_rom(
     if (not internal_id_string and not internal_id_hex) or raw_id_address is None:
         return None
 
-    rom_endian = _parse_endian(rf.get("endian"), default="big")
+    explicit_rom_endian = _parse_explicit_endian(rf.get("endian"))
+    rom_endian = explicit_rom_endian if explicit_rom_endian is not None else "big"
     file_size = _parse_filesize(rf.get("filesize"))
     offset = _parse_signed_hex_int(rf.get("offset")) or 0
     eff_id_offset = resolved.id_addr_offset if resolved.id_addr_offset is not None else offset
@@ -609,6 +640,7 @@ def _materialize_rom(
         scaling_bases=eff_bases,
         rom_offset=offset,
         extra_logparam_aliases=extra_logparam_aliases,
+        explicit_rom_endian=explicit_rom_endian,
     )
     tables: list[TableDef] = []
     for raw_tbl in resolved.tables:
