@@ -798,9 +798,11 @@ class ControllerLiveTuningHooksTest(unittest.TestCase):
         ctrl, _clock, control_statuses = self._make_controller()
         payload = bytes(range(8))
 
-        # Validation errors.
+        # Validation errors (empty or >8 byte payload, out-of-range ID, bool ID).
         with self.assertRaises(ValueError):
-            ctrl.send_can_frame(0x500, b"\x01\x02")
+            ctrl.send_can_frame(0x500, b"")
+        with self.assertRaises(ValueError):
+            ctrl.send_can_frame(0x500, b"\x00" * 9)
         with self.assertRaises(ValueError):
             ctrl.send_can_frame(0x800, payload)
         with self.assertRaises(ValueError):

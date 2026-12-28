@@ -249,6 +249,7 @@ class Settings:
     enabled_plugins: tuple[str, ...] = ()
     plugin_dirs: tuple[str, ...] = ()
     plugin_settings: dict[str, dict[str, Any]] = field(default_factory=dict)
+    dynamic_watch_selections: dict[str, dict[str, Any]] = field(default_factory=dict)
     toolbar_button_style: str = DEFAULT_TOOLBAR_BUTTON_STYLE
     dock_layout_state: str = ""
     window_state: str = ""

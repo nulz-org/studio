@@ -9,6 +9,7 @@ from nulz._controller_host import _ControllerHost
 from nulz._protocol_live_helpers import (
     ProtocolSessionMeta,
     _cleanup_session_and_connection,
+    _pop_session_dynamic_watch_provider,
     _ProtocolSessionSync,
     run_protocol_poll_loop,
     signal_session_detach,
@@ -570,11 +571,22 @@ class _ControllerSessionsMixin(_ControllerHost):
         worker_alive = (
             worker is not None and worker.is_alive() and worker is not threading.current_thread()
         )
+        # Claim exclusive watch-provider teardown ownership before retiring the worker
+        # so the retired thread never races with UI-thread clear(None) or a new connection.
+        detached_watch = _pop_session_dynamic_watch_provider(session) if worker_alive else None
         signal_session_detach(sync, session, wait_for_borrow=not worker_alive, timeout_s=2.0)
         if worker_alive:
             self._retire_previous_worker(worker, was_demo=False)
         else:
             _cleanup_session_and_connection(session, owned_conn, clear_watch=True)
+
+        wm = getattr(self, "watch_manager", None)
+        if wm is not None:
+            wm.on_protocol_session_detached(
+                session_id,
+                detached_provider=detached_watch,
+                provider_cleanup_delegated=not worker_alive or detached_watch is None,
+            )
 
         removed_keys = self._protocol_keys.pop(session_id, set())
         removed_lps = self._protocol_logparams.pop(session_id, set())

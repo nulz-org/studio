@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     from nulz.channels import ChannelCatalog, ChannelSpec
     from nulz.controller import DashboardController
 
+_GROUP_TITLE_ROLE = Qt.ItemDataRole.UserRole + 1
 CHANNEL_MIME_TYPE = "application/x-nulz-channel-key"
 
 
@@ -124,6 +125,7 @@ class ChannelCatalogDock(QFrame):
     channel_add_requested = Signal(str)
     virtuals_requested = Signal()
     poll_params_requested = Signal()
+    dynamic_watch_requested = Signal()
     close_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -132,6 +134,15 @@ class ChannelCatalogDock(QFrame):
         self._theme: ThemeTokens = DARK_THEME
         self._catalog: ChannelCatalog | None = None
         self._channel_items: dict[str, tuple[QTreeWidgetItem, ChannelSpec]] = {}
+        self._expanded_groups: set[str] = {
+            "Virtual (fx)",
+            "Dynamic Watch",
+            "Engine",
+            "Fuel",
+            "Airflow",
+        }
+        self._had_dynamic_watch_group = False
+        self._last_needle = ""
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -182,6 +193,7 @@ class ChannelCatalogDock(QFrame):
                 (self.search_input, "dock.channels.search"),
                 (self.tree, "dock.channels.tree"),
                 (self.poll_params_btn, "dock.channels.poll_params_btn"),
+                (self.dynamic_watch_btn, "dock.channels.dynamic_watch_btn"),
                 (self.virtuals_btn, "dock.channels.virtuals_btn"),
                 (self.close_btn, "dock.channels.close_btn"),
             )
@@ -199,11 +211,38 @@ class ChannelCatalogDock(QFrame):
         self.poll_params_btn.clicked.connect(self.poll_params_requested.emit)
         self.poll_params_btn.hide()
         actions.addWidget(self.poll_params_btn)
+        self.dynamic_watch_btn = QPushButton("Dynamic Watch...")
+        self.dynamic_watch_btn.setToolTip("Configure live Dynamic Watch channels")
+        self.dynamic_watch_btn.clicked.connect(self.dynamic_watch_requested.emit)
+        self.dynamic_watch_btn.hide()
+        actions.addWidget(self.dynamic_watch_btn)
         self.virtuals_btn = QPushButton("fx Virtual Parameters...")
         self.virtuals_btn.setToolTip("Create and edit virtual (fx) parameters (Alt+Shift+V)")
         self.virtuals_btn.clicked.connect(self.virtuals_requested.emit)
         actions.addWidget(self.virtuals_btn)
         return actions
+
+    def set_dynamic_watch_summary(
+        self,
+        *,
+        available: bool,
+        active: bool = False,
+        signal_count: int = 0,
+        enabled: bool = True,
+    ) -> None:
+        """Show or hide the Dynamic Watch button when watch providers are registered."""
+        if not available:
+            self.dynamic_watch_btn.hide()
+            return
+        lbl = (
+            f"Dynamic Watch ({signal_count} ch)..."
+            if active and signal_count > 0
+            else "Dynamic Watch..."
+        )
+        if self.dynamic_watch_btn.text() != lbl:
+            self.dynamic_watch_btn.setText(lbl)
+        self.dynamic_watch_btn.setEnabled(bool(enabled))
+        self.dynamic_watch_btn.show()
 
     def set_protocol_poll_summary(
         self,
@@ -275,62 +314,96 @@ class ChannelCatalogDock(QFrame):
             or needle in spec.group.lower()
         )
 
+    def _capture_expanded_groups(self) -> None:
+        if self._last_needle or self.tree.topLevelItemCount() == 0:
+            return
+        for idx in range(self.tree.topLevelItemCount()):
+            top = self.tree.topLevelItem(idx)
+            if top is None:
+                continue
+            gname = top.data(0, _GROUP_TITLE_ROLE)
+            if isinstance(gname, str) and gname:
+                if top.isExpanded():
+                    self._expanded_groups.add(gname)
+                else:
+                    self._expanded_groups.discard(gname)
+
+    def _add_catalog_group(
+        self,
+        title: str,
+        specs: list[ChannelSpec],
+        *,
+        expanded: bool,
+        needle: str,
+    ) -> None:
+        if not specs:
+            return
+        t = self._theme
+        parent = QTreeWidgetItem([f"{title} ({len(specs)})", ""])
+        parent.setData(0, _GROUP_TITLE_ROLE, title)
+        parent.setFlags(Qt.ItemFlag.ItemIsEnabled)
+        for spec in specs:
+            child = QTreeWidgetItem([spec.label, ""])
+            child.setData(0, Qt.ItemDataRole.UserRole, spec.key)
+            child.setTextAlignment(1, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            if spec.is_virtual:
+                child.setIcon(0, render_icon("fx", t.cyan, 13))
+                child.setForeground(0, QColor(t.cyan))
+            child.setForeground(1, QColor(t.muted))
+            child.setToolTip(
+                0,
+                f"{spec.label}\nKey: {spec.key} | Alias: {spec.alias}"
+                + (f" | Unit: {spec.unit}" if spec.unit else "")
+                + (f"\n{spec.description}" if spec.description else ""),
+            )
+            parent.addChild(child)
+            self._channel_items[spec.key] = (child, spec)
+        self.tree.addTopLevelItem(parent)
+        parent.setExpanded(expanded or bool(needle))
+
     def _rebuild_tree(self) -> None:
+        self._capture_expanded_groups()
         self.tree.clear()
         self._channel_items.clear()
         if self._catalog is None:
+            self._had_dynamic_watch_group = False
+            self._last_needle = ""
             return
-        t = self._theme
         needle = self.search_input.text().strip().lower()
         groups: dict[str, list[ChannelSpec]] = {}
         virtual_specs: list[ChannelSpec] = []
-
         for spec in self._catalog:
             if not self._matches(spec, needle):
                 continue
             if spec.is_virtual:
                 virtual_specs.append(spec)
-                continue
-            groups.setdefault(spec.group, []).append(spec)
-
-        def _add_group(
-            title: str,
-            specs: list[ChannelSpec],
-            *,
-            expanded: bool = False,
-        ) -> None:
-            if not specs:
-                return
-            parent = QTreeWidgetItem([f"{title} ({len(specs)})", ""])
-            parent.setFlags(Qt.ItemFlag.ItemIsEnabled)
-            for spec in specs:
-                child = QTreeWidgetItem([spec.label, ""])
-                child.setData(0, Qt.ItemDataRole.UserRole, spec.key)
-                child.setTextAlignment(
-                    1, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
-                )
-                if spec.is_virtual:
-                    child.setIcon(0, render_icon("fx", t.cyan, 13))
-                    child.setForeground(0, QColor(t.cyan))
-                child.setForeground(1, QColor(t.muted))
-                child.setToolTip(
-                    0,
-                    f"{spec.label}\nKey: {spec.key} | Alias: {spec.alias}"
-                    + (f" | Unit: {spec.unit}" if spec.unit else "")
-                    + (f"\n{spec.description}" if spec.description else ""),
-                )
-                parent.addChild(child)
-                self._channel_items[spec.key] = (child, spec)
-            self.tree.addTopLevelItem(parent)
-            parent.setExpanded(expanded or bool(needle))
-
-        _add_group("Virtual (fx)", virtual_specs, expanded=True)
+            else:
+                groups.setdefault(spec.group, []).append(spec)
+        has_watch_group = "Dynamic Watch" in groups
+        if has_watch_group and not self._had_dynamic_watch_group:
+            self._expanded_groups.add("Dynamic Watch")
+        self._had_dynamic_watch_group = has_watch_group
+        self._add_catalog_group(
+            "Virtual (fx)",
+            virtual_specs,
+            expanded=("Virtual (fx)" in self._expanded_groups),
+            needle=needle,
+        )
+        if "Dynamic Watch" in groups:
+            self._add_catalog_group(
+                "Dynamic Watch",
+                groups.pop("Dynamic Watch"),
+                expanded=("Dynamic Watch" in self._expanded_groups),
+                needle=needle,
+            )
         for group_name, specs in groups.items():
-            _add_group(
+            self._add_catalog_group(
                 group_name,
                 specs,
-                expanded=(group_name in {"Engine", "Fuel", "Airflow"}),
+                expanded=(group_name in self._expanded_groups),
+                needle=needle,
             )
+        self._last_needle = needle
 
     def refresh_values(self, controller: DashboardController) -> None:
         """Update live value column for visible catalog rows without rebuilding the tree."""

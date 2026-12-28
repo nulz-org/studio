@@ -135,6 +135,8 @@ class DashboardMainWindow(
             controller=controller,
             plugin_host=plugin_host,
         )
+        if hasattr(self.controller, "watch_manager"):
+            self.controller.watch_manager.set_ecu_identity_resolver(self._resolve_rom_ecu_identity)
         self._init_registries(
             widget_registry=widget_registry,
             dock_registry=dock_registry,
@@ -293,6 +295,20 @@ class DashboardMainWindow(
         else:
             self._connect_mode = "can"
             self._connect_target_id = ""
+
+    def _resolve_rom_ecu_identity(self) -> dict[str, Any]:
+        rom_sess = self.rom_plugin.session if self.rom_plugin is not None else None
+        if rom_sess is None:
+            return {}
+        rid = rom_sess.definition.rom_id
+        out: dict[str, Any] = {}
+        xmlid = str(getattr(rid, "xmlid", "") or "").strip()
+        memmodel = str(getattr(rid, "memmodel", "") or "").strip()
+        if xmlid:
+            out["rom_id"] = xmlid
+        if memmodel:
+            out["mcu"] = memmodel
+        return out
 
     def _resolve_default_transport_interface(self) -> None:
         """Fill a missing transport interface from the active provider in the registry."""

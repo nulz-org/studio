@@ -7,6 +7,7 @@ from nulz.qt_ui.dialogs.colors_dialog import (
     ColorsDialog,
 )
 from nulz.qt_ui.dialogs.dtc_manager_dialog import DtcManagerDialog
+from nulz.qt_ui.dialogs.dynamic_watch_dialog import DynamicWatchDialog
 from nulz.qt_ui.dialogs.ecu_tools_dialog import EcuToolsDialog
 from nulz.qt_ui.dialogs.events_dialog import EventsDialog
 from nulz.qt_ui.dialogs.export_loop_dialog import ExportLoopDialog
@@ -24,6 +25,7 @@ __all__ = [
     "ColorPickerDialog",
     "ColorsDialog",
     "DtcManagerDialog",
+    "DynamicWatchDialog",
     "EcuToolsDialog",
     "EventsDialog",
     "ExportLoopDialog",

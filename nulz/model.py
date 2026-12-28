@@ -306,6 +306,33 @@ class TelemetryModel:
             self._record_snapshot_arrival(mono, sample_ts)
         return updated
 
+    def clear_watch_values(self) -> int:
+        """Remove all ``watch:*`` values from live state and clear decoder watch caches."""
+        removed: set[str] = set()
+        for store in (
+            self.values,
+            self.raw,
+            self.protocol_values,
+            self.protocol_updated_at,
+            self.logparam_values,
+        ):
+            for key in [k for k in store if k.startswith("watch:")]:
+                del store[key]
+                removed.add(key)
+        decoders = self.can_decoders
+        providers: tuple[object, ...] = ()
+        if decoders is not None:
+            providers_fn = getattr(decoders, "providers", None)
+            providers = tuple(providers_fn()) if callable(providers_fn) else (decoders,)
+        for prov in providers:
+            for attr in ("clear_watch_cache", "reset_watch_cache"):
+                fn = getattr(prov, attr, None)
+                if callable(fn):
+                    with contextlib.suppress(Exception):
+                        fn()
+                    break
+        return len(removed)
+
     def ingest_snapshot(
         self,
         snapshot: SnapshotRecord,

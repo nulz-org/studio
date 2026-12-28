@@ -14,6 +14,7 @@ from nulz._protocol_live_helpers import (
     ProtocolSessionMeta,
     _acquire_protocol_session_lock,
     _cleanup_session_and_connection,
+    _pop_session_dynamic_watch_provider,
     _ProtocolSessionSync,
     _provider_supports_target,
     _validate_transport_capabilities,
@@ -316,21 +317,31 @@ class _ControllerProtocolLiveMixin(_ControllerHost):
         try:
             yield session
         finally:
+            detached_watch: Any | None = None
             if mutating:
-                self._notify_protocol_session_mutated(session_id, session)
+                detached_watch = _pop_session_dynamic_watch_provider(session)
             if sync is not None:
                 sync.release_borrow()
+            if mutating:
+                self._notify_protocol_session_mutated(
+                    session_id,
+                    detached_watch=detached_watch,
+                )
 
     def _notify_protocol_session_mutated(
         self,
         session_id: str,
-        session: ProtocolSession,
+        *,
+        detached_watch: object | None = None,
     ) -> None:
-        watch_prov = getattr(session, "_dynamic_watch_provider", None)
-        on_disc = getattr(watch_prov, "on_bus_disconnected", None)
+        on_disc = getattr(detached_watch, "on_bus_disconnected", None)
         if callable(on_disc):
             with contextlib.suppress(Exception):
                 on_disc()
+        wm = getattr(self, "watch_manager", None)
+        if wm is not None:
+            with contextlib.suppress(Exception):
+                wm.on_protocol_session_mutated(session_id, notified_provider=detached_watch)
         for cb in tuple(self._protocol_watch_mutated_callbacks):
             with contextlib.suppress(Exception):
                 cb(session_id)
@@ -722,7 +733,8 @@ class _ControllerProtocolLiveMixin(_ControllerHost):
         known_keys = self._protocol_keys.get(sid, set())
         extra_defs = (
             entry[0].channel_defs()
-            if entry is not None and any(k not in known_keys for k in event.values)
+            if entry is not None
+            and any(not k.startswith("watch:") and k not in known_keys for k in event.values)
             else ()
         )
         if sid == self._primary_protocol_session_id:

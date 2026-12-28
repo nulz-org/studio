@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
+from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from nulz_telemetry.dynamic import DynamicWatchRegistry
 
@@ -97,6 +99,13 @@ else:
 DEFAULT_ENTRY_POINT_GROUP = "nulz.plugins"
 
 
+_RegT = TypeVar("_RegT")
+
+
+def _reg(val: _RegT | None, factory: Callable[[], _RegT]) -> _RegT:
+    return val if val is not None else factory()
+
+
 class PluginHost:
     """Versioned plugin host orchestrating built-in and external workbench plugins.
 
@@ -149,34 +158,24 @@ class PluginHost:
         self.checksums = checksums if checksums is not None else ChecksumRegistry()
         self.log_formats = log_formats if log_formats is not None else LogFormatRegistry()
         self.diagnostics = diagnostics if diagnostics is not None else DiagnosticsRegistry()
-        self.service_actions = (
-            service_actions if service_actions is not None else ServiceActionRegistry()
-        )
-        self.presets = presets if presets is not None else PresetRegistry()
-        self.event_rules = event_rules if event_rules is not None else EventRuleRegistry()
-        self.axis_bindings = axis_bindings if axis_bindings is not None else AxisBindingRegistry()
-        self.mcp_extensions = (
-            mcp_extensions if mcp_extensions is not None else McpExtensionRegistry()
-        )
-        self.flash_providers = flash_providers if flash_providers is not None else FlashRegistry()
-        self.live_tuning_providers = (
-            live_tuning_providers if live_tuning_providers is not None else LiveTuningRegistry()
-        )
-        self.can_decoders = can_decoders if can_decoders is not None else CanFrameDecoderRegistry()
-        self.demo_sources = demo_sources if demo_sources is not None else DemoSourceRegistry()
-        self.dynamic_watch = dynamic_watch if dynamic_watch is not None else DynamicWatchRegistry()
-        self.logparam_aliases = (
-            logparam_aliases if logparam_aliases is not None else LogParamAliasRegistry()
-        )
-        self.dyno_presets = dyno_presets if dyno_presets is not None else DynoPresetRegistry()
-        self.widgets = widgets if widgets is not None else default_widget_registry()
-        self.docks = docks if docks is not None else default_dock_registry()
-        self.menus = menus if menus is not None else MenuRegistry()
-        self.toolbar_items = toolbar_items if toolbar_items is not None else ToolBarRegistry()
-        self.status_pills = status_pills if status_pills is not None else StatusPillRegistry()
-        self.settings_sections = (
-            settings_sections if settings_sections is not None else SettingsSectionRegistry()
-        )
+        self.service_actions = _reg(service_actions, ServiceActionRegistry)
+        self.presets = _reg(presets, PresetRegistry)
+        self.event_rules = _reg(event_rules, EventRuleRegistry)
+        self.axis_bindings = _reg(axis_bindings, AxisBindingRegistry)
+        self.mcp_extensions = _reg(mcp_extensions, McpExtensionRegistry)
+        self.flash_providers = _reg(flash_providers, FlashRegistry)
+        self.live_tuning_providers = _reg(live_tuning_providers, LiveTuningRegistry)
+        self.can_decoders = _reg(can_decoders, CanFrameDecoderRegistry)
+        self.demo_sources = _reg(demo_sources, DemoSourceRegistry)
+        self.dynamic_watch = _reg(dynamic_watch, DynamicWatchRegistry)
+        self.logparam_aliases = _reg(logparam_aliases, LogParamAliasRegistry)
+        self.dyno_presets = _reg(dyno_presets, DynoPresetRegistry)
+        self.widgets = _reg(widgets, default_widget_registry)
+        self.docks = _reg(docks, default_dock_registry)
+        self.menus = _reg(menus, MenuRegistry)
+        self.toolbar_items = _reg(toolbar_items, ToolBarRegistry)
+        self.status_pills = _reg(status_pills, StatusPillRegistry)
+        self.settings_sections = _reg(settings_sections, SettingsSectionRegistry)
 
         self._plugin_settings: dict[str, dict[str, Any]] = {}
         self._plugin_settings_getter = plugin_settings_getter
@@ -196,6 +195,15 @@ class PluginHost:
         self._ui_ownership: dict[str, _ScopedOwnership] = {}
         self._rom_definition_sources: list[tuple[int, str, Path]] = []
         self._rom_def_source_seq: int = 0
+        self._pre_unload_listeners: list[Callable[[str], None]] = []
+
+    def add_pre_unload_listener(self, cb: Callable[[str], None]) -> None:
+        if cb not in self._pre_unload_listeners:
+            self._pre_unload_listeners.append(cb)
+
+    def remove_pre_unload_listener(self, cb: Callable[[str], None]) -> None:
+        if cb in self._pre_unload_listeners:
+            self._pre_unload_listeners.remove(cb)
 
     def set_plugin_settings_store(
         self,
@@ -616,18 +624,17 @@ class PluginHost:
         return load_zip_plugin(self, zip_path, disabled=disabled, enabled=enabled)
 
     def iter_ui_load_candidates(self) -> list[tuple[str, Any, PluginRecord]]:
-        candidates: list[tuple[str, Any, PluginRecord]] = []
+        out: list[tuple[str, Any, PluginRecord]] = []
         for pid in list(self._record_order):
-            plugin = self._loaded_instances.get(pid)
-            rec = self._records.get(pid)
+            plugin, rec = self._loaded_instances.get(pid), self._records.get(pid)
             if (
                 plugin is not None
                 and rec is not None
                 and rec.state == "loaded"
                 and not rec.ui_loaded
             ):
-                candidates.append((pid, plugin, rec))
-        return candidates
+                out.append((pid, plugin, rec))
+        return out
 
     def finalize_ui_load(
         self,
@@ -638,23 +645,10 @@ class PluginHost:
     ) -> PluginRecord:
         self._ui_ownership[pid] = ui_own
         return self.record_status(
-            PluginRecord(
-                plugin_id=rec.plugin_id,
-                manifest=rec.manifest,
-                state=rec.state,
-                source=rec.source,
-                error=rec.error,
-                ui_loaded=True,
-                ui_error="",
-                owned_capabilities=merged_caps,
-                source_path=rec.source_path,
-            )
+            replace(rec, ui_loaded=True, ui_error="", owned_capabilities=merged_caps)
         )
 
-    def load_ui(
-        self,
-        window: Any,  # noqa: ANN401
-    ) -> tuple[PluginRecord, ...]:
+    def load_ui(self, window: Any) -> tuple[PluginRecord, ...]:  # noqa: ANN401
         """Invoke optional ``register_ui(ctx)`` on every core-loaded plugin with isolation."""
         return load_ui_plugins(self, window)
 
@@ -663,6 +657,9 @@ class PluginHost:
         pid = plugin_id.strip().lower()
         if pid not in self._loaded_instances:
             return False
+        for cb in tuple(self._pre_unload_listeners):
+            with contextlib.suppress(Exception):
+                cb(pid)
         ui_own = self._ui_ownership.pop(pid, None)
         if ui_own is not None:
             ui_own.rollback()
@@ -681,13 +678,13 @@ class PluginHost:
         rec = self._records.get(pid)
         if rec is not None:
             self._record_status(
-                PluginRecord(
-                    plugin_id=rec.plugin_id,
-                    manifest=rec.manifest,
+                replace(
+                    rec,
                     state="disabled",
-                    source=rec.source,
+                    error="",
+                    ui_loaded=False,
+                    ui_error="",
                     owned_capabilities={},
-                    source_path=rec.source_path,
                 )
             )
         return True

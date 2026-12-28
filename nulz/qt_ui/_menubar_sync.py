@@ -95,6 +95,39 @@ def _sync_demo_source_actions(
             act.setEnabled(not flashing)
 
 
+def _sync_tools_and_watch_actions(
+    window: DashboardMainWindow,
+    actions: dict[str, QAction],
+    *,
+    flashing: bool,
+) -> None:
+    for key in (
+        "rec.replay",
+        "file.open",
+        "file.settings",
+        "app.settings",
+        "app.check_updates",
+        "tools.flasher",
+        "tools.dtc_manager",
+        "tools.ecu_tools",
+        "tools.service_functions",
+        "tools.plugins",
+        "tools.protocol",
+        "rec.trc",
+    ):
+        _set_action_enabled(actions, key, val=not flashing)
+    wm = getattr(window.controller, "watch_manager", None)
+    has_watch = bool(wm is not None and wm.has_providers())
+    _set_action_enabled(actions, "tools.dynamic_watch", val=has_watch and not flashing)
+    dw_act = actions.get("tools.dynamic_watch")
+    if dw_act is not None:
+        dw_act.setToolTip(
+            "Configure live Dynamic Watch channels"
+            if has_watch
+            else "No Dynamic Watch providers registered by enabled plugins"
+        )
+
+
 def _apply_menu_action_states(  # noqa: PLR0913
     window: DashboardMainWindow,
     *,
@@ -168,21 +201,7 @@ def _apply_menu_action_states(  # noqa: PLR0913
     )
     _set_action_enabled(actions, "rec.csv", val=not in_replay and not flashing and not recording)
     _set_action_enabled(actions, "rec.mark", val=recording and not in_replay and not flashing)
-    for key in (
-        "rec.replay",
-        "file.open",
-        "file.settings",
-        "app.settings",
-        "app.check_updates",
-        "tools.flasher",
-        "tools.dtc_manager",
-        "tools.ecu_tools",
-        "tools.service_functions",
-        "tools.plugins",
-        "tools.protocol",
-        "rec.trc",
-    ):
-        _set_action_enabled(actions, key, val=not flashing)
+    _sync_tools_and_watch_actions(window, actions, flashing=flashing)
     _set_action_checked(actions, "rec.trc", val=window.controller.settings.record_trc)
     _set_action_text(
         actions, "rec.replay", "Switch to Live Mode" if in_replay else "Toggle Replay Bar"
@@ -247,6 +266,14 @@ def sync_menu_states(window: DashboardMainWindow, *, force: bool = False) -> Non
         if hasattr(window.controller, "available_demo_sources")
         else ()
     )
+    wm = getattr(window.controller, "watch_manager", None)
+    watch_snap = wm.snapshot() if wm is not None else None
+    watch_sig = (
+        bool(wm.has_providers()) if wm is not None else False,
+        bool(watch_snap.active) if watch_snap is not None else False,
+        int(watch_snap.signal_count) if watch_snap is not None else 0,
+        int(wm.revision) if wm is not None else 0,
+    )
     sig: tuple[object, ...] = (
         in_replay,
         recording,
@@ -275,6 +302,7 @@ def sync_menu_states(window: DashboardMainWindow, *, force: bool = False) -> Non
         rom_sig,
         avail_ver,
         plugin_update_count,
+        watch_sig,
         flashing,
     )
     if not force and window.last_menu_sync_sig == sig:

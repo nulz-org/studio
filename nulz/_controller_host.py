@@ -10,6 +10,7 @@ if TYPE_CHECKING:
     import threading
     from collections import deque
     from collections.abc import Callable, Iterable, Mapping, Sequence
+    from contextlib import AbstractContextManager
     from pathlib import Path
 
     from nulz import channels as dashboard_channels
@@ -43,6 +44,7 @@ if TYPE_CHECKING:
     from nulz.replay import ReplayPlayer, ReplayProgress, Timeline
     from nulz.runtime import AsyncMlgWriter, AsyncSettingsWriter, MlgMarker, MlgRow
     from nulz.sources import ControlMailbox, GateHolder
+    from nulz.telemetry.watch_manager import DynamicWatchManager
     from nulz.transport import (
         ExternalChannelDef,
         ExternalSensorConnection,
@@ -192,6 +194,8 @@ class _ControllerHost:
         _primary_protocol_transport_hint: str
         _last_protocol_target_id: str
         _protocol_watch_mutated_callbacks: list[Callable[[str], None]]
+        watch_manager: DynamicWatchManager
+        _last_watch_runtime_rev: int
 
         player: ReplayPlayer | None
         replay_loading: ReplayProgress | None
@@ -240,6 +244,37 @@ class _ControllerHost:
 
         last_ui_group: int
         hero_history: dict[str, deque[float]]
+
+        def send_can_frame(
+            self,
+            arb_id: int,
+            payload: bytes,
+            *,
+            command: str = "live_tuning",
+            spacing_s: float = 0.0,
+            is_extended_id: bool = False,
+        ) -> bool: ...
+
+        def send_can_batch(
+            self,
+            arb_id: int,
+            payloads: Sequence[bytes],
+            *,
+            spacing_s: float = 0.0,
+            command: str = "dynamic_watch",
+            is_extended_id: bool = False,
+        ) -> bool: ...
+
+        def active_protocol_sessions(self) -> tuple[str, ...]: ...
+
+        def borrow_protocol_session(
+            self,
+            session_id: str,
+            *,
+            mutating: bool = False,
+            request_stop: bool = True,
+            timeout_s: float = 2.0,
+        ) -> AbstractContextManager[ProtocolSession]: ...
 
         def base_catalog(
             self,

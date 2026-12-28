@@ -297,7 +297,9 @@ class _ShellRuntimeMixin:
             view.completed_groups,
             self.controller.data_epoch,
             getattr(self.controller.history, "version", 0),
-            getattr(self.controller.model, "watch_active_generation", 0),
+            self.controller.watch_manager.revision
+            if hasattr(self.controller, "watch_manager")
+            else 0,
             player.position if player is not None else None,
             player.region() if player is not None else None,
             self._workspace.active_tab_id,
@@ -547,6 +549,77 @@ class _ShellRuntimeMixin:
                 self._clock_group.hide()
             self._last_clock_text = ("", "")
 
+    def _on_dynamic_watch_changed(self: DashboardMainWindow) -> None:
+        self._sync_workspace_ui()
+        self._sync_menu_states(force=True)
+        self._paint_tick()
+
+    def _sync_watch_chrome(
+        self: DashboardMainWindow,
+        *,
+        in_replay: bool,
+    ) -> tuple[str, str] | None:
+        wm = getattr(self.controller, "watch_manager", None)
+        pill = getattr(self, "watch_pill_btn", None)
+        if wm is None:
+            if pill is not None:
+                self.set_topbar_widget_visible(pill, False)  # noqa: FBT003
+            return None
+        snap = wm.snapshot()
+        show_pill = bool(snap.active and not in_replay)
+        if pill is not None:
+            if show_pill:
+                txt = f"Watch: {snap.signal_count} ch"
+                if pill.text() != txt:
+                    pill.setText(txt)
+                t = self._theme
+                icon_color = t.cyan if snap.confirmed else t.amber
+                icon_sig = (t.name, icon_color)
+                if getattr(self, "_last_watch_pill_icon_sig", None) != icon_sig:
+                    self._last_watch_pill_icon_sig = icon_sig
+                    pill.setIcon(render_icon("crosshair", icon_color, scaled_px(14)))
+                st = snap.status
+                hz_part = f" · {st.effective_hz:.1f} Hz" if st.effective_hz is not None else ""
+                conf_txt = "confirmed" if snap.confirmed else "pending"
+                tip = (
+                    f"Dynamic Watch: {snap.provider_name}\n"
+                    f"{snap.signal_count} channel(s) · {st.group_count} group(s){hz_part} "
+                    f"({conf_txt})"
+                )
+                if pill.toolTip() != tip:
+                    pill.setToolTip(tip)
+                pill.setEnabled(not self.bus_exclusive_active)
+            self.set_topbar_widget_visible(pill, show_pill)
+        if not show_pill:
+            return None
+        t = self._theme
+        seg_color = t.cyan if snap.confirmed else t.amber
+        seg_html = f'<span style="color:{seg_color};">Watch {snap.signal_count} ch</span>'
+        seg_tip = (
+            f"Watch:      {snap.signal_count} ch ({snap.provider_name}, "
+            f"{'confirmed' if snap.confirmed else 'pending'})"
+        )
+        return (seg_html, seg_tip)
+
+    def _collect_footer_segments(
+        self: DashboardMainWindow,
+        view: ViewSnapshot,
+        *,
+        in_replay: bool,
+    ) -> list[tuple[str, str]]:
+        plugin_segments: list[tuple[str, str]] = []
+        watch_seg = self._sync_watch_chrome(in_replay=in_replay)
+        if watch_seg is not None:
+            plugin_segments.append(watch_seg)
+        for contributor in tuple(self._status_bar_contributors):
+            try:
+                segs = contributor(view, self._theme)
+                if segs:
+                    plugin_segments.extend(segs)
+            except Exception:
+                LOG.debug("status bar contributor raised", exc_info=True)
+        return plugin_segments
+
     def _sync_chrome(self: DashboardMainWindow, view: ViewSnapshot, now: float) -> None:
         t = self._theme
         in_replay = self.controller.player is not None
@@ -609,15 +682,7 @@ class _ShellRuntimeMixin:
             source_short = f"{tgt_lbl} \u00b7 {ch_disp}" if ch_disp else tgt_lbl
         else:
             source_short = ch_disp
-        plugin_segments: list[tuple[str, str]] = []
-        for contributor in tuple(self._status_bar_contributors):
-            try:
-                segs = contributor(view, t)
-                if segs:
-                    plugin_segments.extend(segs)
-            except Exception:
-                LOG.debug("status bar contributor raised", exc_info=True)
-                continue
+        plugin_segments = self._collect_footer_segments(view, in_replay=in_replay)
         self.footer.update_from_snapshot(
             view,
             record_status=self.controller.record_status,

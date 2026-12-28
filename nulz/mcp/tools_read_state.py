@@ -142,6 +142,26 @@ def _paginated_read(
     )
 
 
+def _loaded_plugins_list(ctrl: DashboardController) -> list[str]:
+    host = getattr(ctrl, "plugin_host", None)
+    return (
+        list(host.loaded_plugin_ids())
+        if host is not None and hasattr(host, "loaded_plugin_ids")
+        else []
+    )
+
+
+def _watch_state_dict(ctrl: DashboardController) -> dict[str, Any] | None:
+    wm = getattr(ctrl, "watch_manager", None)
+    return wm.to_mcp_dict() if wm is not None else None
+
+
+def _active_protocols_list(ctrl: DashboardController) -> list[str]:
+    return (
+        list(ctrl.active_protocol_sessions()) if hasattr(ctrl, "active_protocol_sessions") else []
+    )
+
+
 def _connection_section(ctrl: DashboardController) -> dict[str, Any]:
     if hasattr(ctrl, "connection_mode"):
         mode: str = ctrl.connection_mode()
@@ -153,15 +173,6 @@ def _connection_section(ctrl: DashboardController) -> dict[str, Any]:
         mode = "live"
     else:
         mode = "idle"
-    host = getattr(ctrl, "plugin_host", None)
-    loaded_plugins = (
-        list(host.loaded_plugin_ids())
-        if host is not None and hasattr(host, "loaded_plugin_ids")
-        else []
-    )
-    active_protocols = (
-        list(ctrl.active_protocol_sessions()) if hasattr(ctrl, "active_protocol_sessions") else []
-    )
     model_can_id = getattr(ctrl.model, "can_id", None)
     raw_crc = getattr(ctrl.model, "schema_crc16", None)
     return {
@@ -178,11 +189,12 @@ def _connection_section(ctrl: DashboardController) -> dict[str, Any]:
         "bitrate": ctrl.bitrate,
         "protocol_version": getattr(ctrl.model, "protocol_version", None),
         "schema_crc16": f"0x{raw_crc:04X}" if raw_crc is not None else None,
-        "active_protocols": active_protocols,
-        "loaded_plugins": loaded_plugins,
+        "active_protocols": _active_protocols_list(ctrl),
+        "loaded_plugins": _loaded_plugins_list(ctrl),
         "demo_source_selection": getattr(ctrl, "demo_source_selection", "auto"),
         "demo_source_id": getattr(ctrl, "active_demo_source_id", None),
         "demo_source_name": getattr(ctrl, "active_demo_source_name", "") or None,
+        "dynamic_watch": _watch_state_dict(ctrl),
     }
 
 
@@ -205,9 +217,6 @@ def _health_section(ctrl: DashboardController) -> dict[str, Any]:
     model = ctrl.model
     decoder = getattr(model, "decoder", None)
     expected_id, received_id = _decoder_identities(model)
-    active_protocols = (
-        list(ctrl.active_protocol_sessions()) if hasattr(ctrl, "active_protocol_sessions") else []
-    )
     return {
         "neutral_model": decoder is None,
         "schema_verified": bool(getattr(model, "schema_verified", False)),
@@ -217,7 +226,7 @@ def _health_section(ctrl: DashboardController) -> dict[str, Any]:
         "source_drops": ctrl.source_drops,
         "stale_discards": ctrl.stale_discards,
         "error_frames": int(getattr(model, "error_frames", 0)),
-        "active_protocols": active_protocols,
+        "active_protocols": _active_protocols_list(ctrl),
     }
 
 
@@ -465,11 +474,6 @@ def _handle_get_protocol_info(bridge: WorkbenchBridge) -> dict[str, Any]:
         decoder = getattr(model, "decoder", None)
         expected_id, received_id = _decoder_identities(model)
         host = getattr(ctrl, "plugin_host", None)
-        loaded_plugins = (
-            list(host.loaded_plugin_ids())
-            if host is not None and hasattr(host, "loaded_plugin_ids")
-            else []
-        )
         registered_protocols: list[str] = []
         if host is not None and hasattr(host, "protocols"):
             proto_reg = host.protocols
@@ -484,11 +488,6 @@ def _handle_get_protocol_info(bridge: WorkbenchBridge) -> dict[str, Any]:
                     for d in proto_reg.describe_providers()
                     if isinstance(d, dict) and d.get("provider_id")
                 ]
-        active_protocol_sessions = (
-            list(ctrl.active_protocol_sessions())
-            if hasattr(ctrl, "active_protocol_sessions")
-            else []
-        )
         active_external_sensors = (
             list(ctrl.active_external_sensors()) if hasattr(ctrl, "active_external_sensors") else []
         )
@@ -514,10 +513,11 @@ def _handle_get_protocol_info(bridge: WorkbenchBridge) -> dict[str, Any]:
             "schema_verified": bool(getattr(model, "schema_verified", False)),
             "expected_identity": expected_id,
             "received_identity": received_id,
-            "active_protocol_sessions": active_protocol_sessions,
+            "active_protocol_sessions": _active_protocols_list(ctrl),
             "active_external_sensors": active_external_sensors,
             "registered_protocols": registered_protocols,
-            "loaded_plugins": loaded_plugins,
+            "loaded_plugins": _loaded_plugins_list(ctrl),
+            "dynamic_watch": _watch_state_dict(ctrl),
             "demo_sources": [
                 {"source_id": sid, "display_name": name, "mode": mode}
                 for sid, name, mode in (
@@ -545,10 +545,9 @@ def _handle_get_live_snapshot(bridge: WorkbenchBridge, args: dict[str, Any]) -> 
             if requested is not None or val is not None:
                 values[key] = val
         ts = float(ctrl.player.position) if ctrl.player is not None else ctrl.history.latest_time
+        mode = "replay" if ctrl.player is not None else ("demo" if ctrl.demo_source else "live")
         return {
-            "mode": (
-                "replay" if ctrl.player is not None else ("demo" if ctrl.demo_source else "live")
-            ),
+            "mode": mode,
             "timestamp_s": round(ts, 6) if ts is not None else None,
             "schema_verified": bool(getattr(ctrl.model, "schema_verified", False)),
             "values": values,

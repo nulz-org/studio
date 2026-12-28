@@ -26,22 +26,6 @@ from nulz_telemetry.codecs import (
     evaluate_scale_expression,
     extract_bits,
 )
-from nulz_telemetry.dynamic import (
-    DynamicBinding,
-    DynamicBindingKind,
-    DynamicSignalCatalog,
-    DynamicSignalDef,
-    DynamicWatchCapabilities,
-    DynamicWatchPlan,
-    DynamicWatchPreset,
-    DynamicWatchProvider,
-    DynamicWatchRegistry,
-    DynamicWatchStatus,
-    ReadSafety,
-    decode_watch_group_payload,
-    load_dynamic_catalog,
-    pack_dynamic_groups,
-)
 from nulz_telemetry.schema import (
     TELEMETRY_DEF_SCHEMA,
     ControlSpec,
@@ -63,6 +47,30 @@ from nulz_telemetry.schema import (
 )
 
 from nulz.channels import ChannelSpec
+from nulz.telemetry.dynamic import (
+    CanWatchConnection,
+    DynamicBinding,
+    DynamicBindingKind,
+    DynamicSignalCatalog,
+    DynamicSignalDef,
+    DynamicWatchCapabilities,
+    DynamicWatchPlan,
+    DynamicWatchPreset,
+    DynamicWatchProfileOption,
+    DynamicWatchProvider,
+    DynamicWatchRegistry,
+    DynamicWatchStatus,
+    DynamicWatchTransportMode,
+    ReadSafety,
+    StudioDynamicWatchProvider,
+    canonical_watch_key,
+    decode_watch_group_payload,
+    load_dynamic_catalog,
+    pack_dynamic_groups,
+    provider_ecu_profiles,
+    provider_protocol_ids,
+    provider_transport_mode,
+)
 
 
 def channel_def_to_spec(
@@ -111,6 +119,7 @@ __all__ = [
     "BitNumbering",
     "BitmaskCodec",
     "ByteOrder",
+    "CanWatchConnection",
     "ChannelDef",
     "ChannelKind",
     "ChannelLookup",
@@ -123,9 +132,11 @@ __all__ = [
     "DynamicWatchCapabilities",
     "DynamicWatchPlan",
     "DynamicWatchPreset",
+    "DynamicWatchProfileOption",
     "DynamicWatchProvider",
     "DynamicWatchRegistry",
     "DynamicWatchStatus",
+    "DynamicWatchTransportMode",
     "EnumCodec",
     "ExprCodec",
     "FrameDef",
@@ -137,12 +148,14 @@ __all__ = [
     "ReadSafety",
     "SignalDef",
     "SignalPlacement",
+    "StudioDynamicWatchProvider",
     "TelemetryDef",
     "TelemetryDefError",
     "TelemetryFrameDecoder",
     "ValueCodec",
     "VariantRule",
     "WireIdentitySpec",
+    "canonical_watch_key",
     "channel_def_from_dict",
     "channel_def_to_spec",
     "codec_from_dict",
@@ -155,6 +168,9 @@ __all__ = [
     "load_dynamic_catalog",
     "load_telemetry_def",
     "pack_dynamic_groups",
+    "provider_ecu_profiles",
+    "provider_protocol_ids",
+    "provider_transport_mode",
     "resolve_variant",
     "telemetry_def_channel_specs",
 ]

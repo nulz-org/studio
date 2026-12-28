@@ -499,6 +499,13 @@ def _build_tools_menu(
     _add_action(
         window,
         tools_menu,
+        "tools.dynamic_watch",
+        "Dynamic Watch...",
+        window.open_dynamic_watch_dialog,
+    )
+    _add_action(
+        window,
+        tools_menu,
         "ch.virtuals",
         "Virtual Parameters (fx)...",
         window.open_virtuals_dialog,

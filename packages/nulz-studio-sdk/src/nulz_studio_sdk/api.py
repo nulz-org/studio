@@ -48,6 +48,16 @@ from nulz_studio_sdk.diagnostics import (
     FreezeFrameField,
     FreezeFrameSnapshot,
 )
+from nulz_studio_sdk.dynamic_watch import (
+    CanWatchConnection,
+    DynamicWatchProfileOption,
+    DynamicWatchTransportMode,
+    StudioDynamicWatchProvider,
+    canonical_watch_key,
+    provider_ecu_profiles,
+    provider_protocol_ids,
+    provider_transport_mode,
+)
 from nulz_studio_sdk.dyno import VehicleDynoProfile
 from nulz_studio_sdk.log_formats import LogFormatProvider, LogFormatRegistry
 from nulz_studio_sdk.protocols import ProtocolProvider, ProtocolRegistry
@@ -327,6 +337,7 @@ __all__ = [
     "AxisBindingRule",
     "CanFrameDecoderProvider",
     "CanFrameDecoderRegistry",
+    "CanWatchConnection",
     "ChecksumProvider",
     "ChecksumRegistry",
     "DataPackAsset",
@@ -339,6 +350,8 @@ __all__ = [
     "DiagnosticsExtensionProvider",
     "DiagnosticsProviderProtocol",
     "DiagnosticsRegistry",
+    "DynamicWatchProfileOption",
+    "DynamicWatchTransportMode",
     "DynoPresetRegistry",
     "EventRule",
     "EventRuleProvider",
@@ -380,15 +393,20 @@ __all__ = [
     "ServiceActionSafetyError",
     "ServiceActionSpec",
     "ServiceActionStatus",
+    "StudioDynamicWatchProvider",
     "TransportProvider",
     "TransportRegistry",
     "VehicleDynoProfile",
     "WorkbenchPlugin",
+    "canonical_watch_key",
     "evaluate_scale_expression",
     "is_api_compatible",
     "load_data_pack_manifest",
     "normalize_pack_rel_path",
     "parse_api_version",
+    "provider_ecu_profiles",
+    "provider_protocol_ids",
+    "provider_transport_mode",
     "validate_plugin_data_pack",
     "validate_plugin_id",
 ]
