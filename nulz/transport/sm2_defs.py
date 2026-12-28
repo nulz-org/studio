@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+import contextlib
+import time
+from typing import TYPE_CHECKING, Any, Literal
 
 from nulz.model import FrameRecord
 from nulz.transport.base import TransportError, UnsupportedProtocolError
 from nulz.transport.isotp import IsoTpError, IsoTpTimeoutError
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
 SM2_USB_VID = 0x20A2
 SM2_USB_PID = 0x0001
@@ -212,6 +214,13 @@ def _is_sm2_timeout(exc: Exception) -> bool:
     return type(exc).__name__ == "Sm2TimeoutError"
 
 
+def _is_sm2_disconnect_error(exc: Exception) -> bool:
+    sm2 = _load_sm2()
+    if sm2 is not None and isinstance(exc, sm2.Sm2DisconnectedError):
+        return True
+    return type(exc).__name__ == "Sm2DisconnectedError"
+
+
 def _is_sm2_usb_io_error(exc: Exception) -> bool:
     sm2 = _load_sm2()
     io_cls = getattr(sm2, "Sm2UsbIoError", None) if sm2 is not None else None
@@ -222,6 +231,12 @@ def _is_sm2_usb_io_error(exc: Exception) -> bool:
 
 def _is_sm2_recoverable_io_error(exc: Exception) -> bool:
     return _is_sm2_usb_io_error(exc) and bool(getattr(exc, "recovered", False))
+
+
+def _is_sm2_terminal_device_error(exc: Exception) -> bool:
+    if _is_sm2_disconnect_error(exc):
+        return True
+    return _is_sm2_usb_io_error(exc) and not _is_sm2_recoverable_io_error(exc)
 
 
 def _is_sm2_transient_exception(exc: Exception) -> bool:
@@ -237,6 +252,8 @@ def _is_sm2_protocol_error(exc: Exception) -> bool:
 
 def _format_sm2_error_detail(exc: Exception) -> str:
     text = str(exc)
+    if _is_sm2_recoverable_io_error(exc):
+        return text
     low = text.lower()
     if ("errno 5" in low or "input/output error" in low) and "reconnect" not in low:
         return (
@@ -321,6 +338,8 @@ def _pace_batch_timestamps(
             clamped = floor if floor is not None and mono_val < floor else mono_val
             floor = clamped
             ts_val = float(getattr(frame, "timestamp_s", 0.0) or 0.0)
+            if clamped > mono_val and ts_val > 0.0:
+                ts_val += clamped - mono_val
             resolved.append((ts_val, clamped))
         end_mono = resolved[-1][1]
         return resolved, end_mono, end_mono
@@ -357,7 +376,8 @@ def _sm2_frames_to_records(
     """Convert raw SM2 CAN frames (filtering status events) to paced ``FrameRecord`` objects."""
     bus_frames = [f for f in frames if not getattr(f, "is_status_event", False)]
     if not bus_frames:
-        return [], prev_poll_mono, last_emitted_mono
+        poll_mono = max(now_mono, last_emitted_mono) if last_emitted_mono is not None else now_mono
+        return [], poll_mono, last_emitted_mono
     pairs, batch_mono, emitted_mono = _pace_batch_timestamps(
         bus_frames,
         prev_poll_mono=prev_poll_mono,
@@ -455,6 +475,96 @@ def _build_hw_can_filters(raw_filters: Any) -> list[Any] | None:  # noqa: ANN401
     return out
 
 
+def _parse_kline_parity(raw: object) -> Literal["none", "odd", "even"]:
+    parity_raw = str(raw or "none").strip().lower()
+    if parity_raw == "none":
+        return "none"
+    if parity_raw == "odd":
+        return "odd"
+    if parity_raw == "even":
+        return "even"
+    raise TransportError(f"unsupported SM2 K-Line parity: {parity_raw!r}")
+
+
+def _release_sm2_device(  # noqa: PLR0913
+    dev: Any,  # noqa: ANN401
+    *,
+    owns: bool,
+    was_vprog: bool,
+    was_term: bool,
+    was_configured: bool,
+    proto: str,
+    bus_idx: int,
+) -> None:
+    if was_vprog:
+        with contextlib.suppress(Exception):
+            dev.disable_programming_voltage()
+    if owns:
+        with contextlib.suppress(Exception):
+            dev.close()
+    elif was_configured and proto in ("can", "iso15765"):
+        if was_term:
+            with contextlib.suppress(Exception):
+                dev.set_can_termination(enabled=False)
+        with contextlib.suppress(Exception):
+            dev.disable_can(bus_idx)
+    elif was_configured and proto in _KLINE_PROTOCOLS:
+        with contextlib.suppress(Exception):
+            dev.disable_kline()
+
+
+def _poll_legacy_can_shuttle(
+    shuttle: Any,  # noqa: ANN401
+    bus_idx: int,
+    timeout_val: float,
+    enqueue_frames: Any,  # noqa: ANN401
+    pop_frame: Callable[[], FrameRecord | None],
+) -> FrameRecord | None:
+    deadline = time.monotonic() + timeout_val
+    while True:
+        rem = 0.0 if timeout_val == 0.0 else max(0.0, deadline - time.monotonic())
+        try:
+            _status, polled = shuttle(bus_idx, (), max_rx_frames=256, timeout_s=max(0.5, rem))
+        except Exception as exc:
+            raise _translate_sm2_error(exc) from exc
+        enqueue_frames(polled, use_prev_poll=True)
+        frame = pop_frame()
+        if frame is not None:
+            return frame
+        if timeout_val == 0.0:
+            return None
+        rem = deadline - time.monotonic()
+        if rem <= 0.0:
+            return None
+        time.sleep(min(0.002, rem))
+
+
+def _poll_legacy_can(
+    dev: Any,  # noqa: ANN401
+    bus_idx: int,
+    timeout_val: float,
+    enqueue_frames: Any,  # noqa: ANN401
+    pop_frame: Callable[[], FrameRecord | None],
+) -> FrameRecord | None:
+    """Poll CAN frames on legacy ``nulz-sm2`` devices without ``open_can_stream``."""
+    shuttle = getattr(dev, "can_shuttle", None)
+    if callable(shuttle):
+        return _poll_legacy_can_shuttle(shuttle, bus_idx, timeout_val, enqueue_frames, pop_frame)
+    deadline = time.monotonic() + timeout_val
+    while True:
+        rem = 0.0 if timeout_val == 0.0 else max(0.0, deadline - time.monotonic())
+        try:
+            polled = dev.recv_can_frames(bus_idx, max_frames=256, timeout_s=rem)
+        except Exception as exc:
+            raise _translate_sm2_error(exc) from exc
+        enqueue_frames(polled, use_prev_poll=(rem == 0.0))
+        frame = pop_frame()
+        if frame is not None:
+            return frame
+        if timeout_val == 0.0 or time.monotonic() >= deadline or not polled:
+            return None
+
+
 __all__ = [
     "SM2_CAN_PIN_PAIR_CHOICES",
     "SM2_CAN_RX_QUEUE_MAXLEN",
@@ -466,12 +576,17 @@ __all__ = [
     "_KLINE_PROTOCOLS",
     "_build_hw_can_filters",
     "_build_sm2_tx_frame",
+    "_is_sm2_disconnect_error",
     "_is_sm2_recoverable_io_error",
+    "_is_sm2_terminal_device_error",
     "_is_sm2_timeout",
     "_is_sm2_transient_exception",
     "_load_sm2",
     "_pace_batch_timestamps",
     "_parse_int_option",
+    "_parse_kline_parity",
+    "_poll_legacy_can",
+    "_release_sm2_device",
     "_require_sm2",
     "_resolve_sm2_protocol",
     "_sm2_frames_to_records",
