@@ -235,12 +235,19 @@ class SpoolWorker:
                 self._discard_event.set()
                 self._cond.notify_all()
                 return
-            self._draining_for_stop = True
-            self._stop_deadline = self._clock() + timeout
-            self._consecutive_failures = 0
-            self._busy_retries = 0
-            self._next_drain_at = self._clock()
-            self._cond.notify_all()
+            if timeout <= 0.0:
+                self._stop_event.set()
+                self._cond.notify_all()
+            else:
+                self._draining_for_stop = True
+                self._stop_deadline = self._clock() + timeout
+                self._consecutive_failures = 0
+                self._busy_retries = 0
+                self._next_drain_at = self._clock()
+                self._cond.notify_all()
+        if timeout <= 0.0:
+            self._thread.join(timeout=0.05)
+            return
         self._thread.join(timeout=timeout)
         with self._cond:
             self._stop_event.set()

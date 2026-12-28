@@ -582,3 +582,269 @@ def test_logfile_hooks_forward_unhandled_exceptions(monkeypatch) -> None:
     finally:
         sys.excepthook = prev_sys
         threading.excepthook = prev_thread
+
+
+def test_recording_lifecycle_tracks_csv_and_failure_stops(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import types
+    from typing import cast
+    from unittest import mock
+
+    from nulz.controller import DashboardController
+    from nulz.inbox import Envelope, Origin, WriterFailed
+    from nulz.runtime import AsyncMlgWriter, MlgRow
+
+    events: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(
+        analytics,
+        "track",
+        lambda name, props=None: events.append((name, dict(props or {}))),
+    )
+
+    # 1) CSV start -> normal stop.
+    ctrl = DashboardController()
+    csv_path = tmp_path / "drive.csv"
+    assert ctrl.start_recording(csv_path, force=True) is True
+    ctrl.stop_recording()
+    assert events == [
+        ("recording_started", {"format": "csv", "paired_trc": False}),
+        ("recording_stopped", {"marker_count": 0, "outcome": "ok"}),
+    ]
+
+    # 1b) Sync recorder close error emits failed/close_error instead of ok.
+    events.clear()
+    ctrl_close_err = DashboardController()
+    bad_close = types.SimpleNamespace(
+        close=mock.Mock(side_effect=OSError("disk full on close")),
+        abort=mock.Mock(return_value=None),
+        close_error=None,
+    )
+    ctrl_close_err.recorder = cast("Any", bad_close)
+    ctrl_close_err.stop_recording()
+    assert events == [
+        ("recording_stopped", {"marker_count": 0, "outcome": "failed", "reason": "close_error"}),
+    ]
+
+    # 2) Async MLG normal stop defers recording_stopped until WriterSaved arrives.
+    events.clear()
+    ctrl_ok = DashboardController()
+    assert ctrl_ok.start_recording(tmp_path / "ok.mlg", force=True) is True
+    ctrl_ok.mark_now("pull 1")
+    ctrl_ok.stop_recording()
+    assert events == [("recording_started", {"format": "mlg", "paired_trc": False})]
+    assert ctrl_ok.drain_until_idle(timeout=2.0) is True
+    assert events == [
+        ("recording_started", {"format": "mlg", "paired_trc": False}),
+        ("recording_stopped", {"marker_count": 1, "outcome": "ok"}),
+    ]
+
+    # 2b) Async MLG writer open failure emits recording_stopped(outcome="failed") once.
+    events.clear()
+
+    def _fail_open(*_args: Any, **_kwargs: Any) -> Any:
+        raise OSError("disk full")
+
+    ctrl_mlg = DashboardController(recorder_factory=cast("Any", _fail_open))
+    assert ctrl_mlg.start_recording(tmp_path / "fail.mlg", force=True) is True
+    assert ctrl_mlg.drain_until_idle(timeout=2.0) is True
+    ctrl_mlg.stop_recording()
+    assert events == [
+        ("recording_started", {"format": "mlg", "paired_trc": False}),
+        ("recording_stopped", {"marker_count": 0, "outcome": "failed", "reason": "writer_open"}),
+    ]
+
+    # 2c) Async MLG finalize failure after stop_recording emits writer_finalize, not ok.
+    events.clear()
+
+    def _fail_finalize(*_args: Any, **_kwargs: Any) -> Any:
+        return types.SimpleNamespace(
+            append_values=mock.Mock(),
+            append_marker=mock.Mock(),
+            close=mock.Mock(side_effect=OSError("finalize failed")),
+            abort=mock.Mock(return_value=None),
+            close_error=None,
+        )
+
+    ctrl_fin = DashboardController(recorder_factory=cast("Any", _fail_finalize))
+    assert ctrl_fin.start_recording(tmp_path / "fin.mlg", force=True) is True
+    ctrl_fin.stop_recording()
+    assert events == [("recording_started", {"format": "mlg", "paired_trc": False})]
+    assert ctrl_fin.drain_until_idle(timeout=2.0) is True
+    assert events == [
+        ("recording_started", {"format": "mlg", "paired_trc": False}),
+        (
+            "recording_stopped",
+            {"marker_count": 0, "outcome": "failed", "reason": "writer_finalize"},
+        ),
+    ]
+
+    # 3) Backlog overflow defers recording_stopped until terminal WriterFailed arrives (once).
+    events.clear()
+    ctrl_full = DashboardController()
+    fake_writer = mock.create_autospec(AsyncMlgWriter, instance=True)
+    fake_writer.recording_id = 7
+    fake_writer.try_put.return_value = "full"
+    ctrl_full.recorder = fake_writer
+    ctrl_full._active_recording_id = 7
+    ctrl_full._pending_recording_analytics[7] = None
+    row = MlgRow(recording_id=7, elapsed=0.1, values=(1, 0.1))
+    assert ctrl_full._submit_mlg_row(row) is True
+    assert events == []
+    ctrl_full._handle_mlg_worker_event(
+        Envelope(
+            origin=Origin("mlg", 7, ctrl_full.generation),
+            sequence=1,
+            accepted_at=0.0,
+            event=WriterFailed(
+                stage="backlog",
+                detail="MLG backlog exhausted",
+                output=tmp_path / "full.mlg",
+                retained=None,
+                terminal=True,
+            ),
+        )
+    )
+    assert events == [
+        (
+            "recording_stopped",
+            {"marker_count": 0, "outcome": "failed", "reason": "writer_backlog"},
+        ),
+    ]
+
+    # 4) Sync recorder append error emits recording_stopped(outcome="failed", reason="write_error").
+    events.clear()
+    ctrl_sync = DashboardController(model=cast("Any", object()))
+    sync_rec = types.SimpleNamespace(
+        append=mock.Mock(side_effect=OSError("io error")),
+        abort=mock.Mock(return_value=None),
+        close_error=None,
+    )
+    ctrl_sync.recorder = cast("Any", sync_rec)
+    ctrl_sync.recording_clock = cast(
+        "Any", types.SimpleNamespace(elapsed=mock.Mock(return_value=0.1))
+    )
+    ctrl_sync.record_snapshot(None, 1.0)
+    assert events == [
+        ("recording_stopped", {"marker_count": 0, "outcome": "failed", "reason": "write_error"}),
+    ]
+
+    # 5) Shutdown drain timeout closes any stuck pending async recording as shutdown_timeout.
+    events.clear()
+    ctrl_timeout = DashboardController()
+    ctrl_timeout.closing = True
+    ctrl_timeout._pending_resources.add(Origin("mlg", 9, ctrl_timeout.generation))
+    ctrl_timeout._pending_recording_analytics[9] = 2
+    assert ctrl_timeout.drain_until_idle(timeout=0.0) is False
+    assert ctrl_timeout.drain_until_idle(timeout=0.0) is False
+    assert events == [
+        (
+            "recording_stopped",
+            {"marker_count": 2, "outcome": "failed", "reason": "shutdown_timeout"},
+        ),
+    ]
+
+
+def test_shutdown_uses_default_drain_timeout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stop_calls: list[tuple[bool, float]] = []
+
+    client = analytics.AnalyticsClient(
+        distinct_id="win-install-1",
+        enabled=True,
+        host="https://ingest.nulz.org",
+        api_key="phc_test_key",
+        environ={},
+        spool_path=tmp_path / analytics.SPOOL_FILE_NAME,
+    )
+    assert client._spool_worker is not None
+    orig_stop = client._spool_worker.stop
+
+    def _recording_stop(*, drain: bool, timeout_seconds: float = 1.5) -> None:
+        stop_calls.append((drain, timeout_seconds))
+        orig_stop(drain=False, timeout_seconds=0.1)
+
+    monkeypatch.setattr(client._spool_worker, "stop", _recording_stop)
+    client.shutdown()
+    assert stop_calls == [(True, analytics.DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_SECONDS)]
+    assert analytics.DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_SECONDS == 2.0
+
+
+def test_shutdown_zero_drain_after_flush_skips_second_offline_attempt(
+    tmp_path: Path,
+) -> None:
+    import time
+
+    from nulz._analytics_worker import BatchSendOutcome
+
+    attempts = {"count": 0}
+
+    def _fast_fail(_batch: list[dict[str, Any]]) -> BatchSendOutcome:
+        attempts["count"] += 1
+        return BatchSendOutcome(acked_uuids=frozenset(), retryable_failure=True)
+
+    client = analytics.AnalyticsClient(
+        distinct_id="offline-install-1",
+        enabled=True,
+        host="https://ingest.nulz.org",
+        api_key="phc_test_key",
+        environ={},
+        spool_path=tmp_path / analytics.SPOOL_FILE_NAME,
+        spool_sender=_fast_fail,
+    )
+    client.track("app_closed", {"session_duration_sec": 5})
+    client.flush(timeout_seconds=1.0)
+    assert attempts["count"] == 1
+
+    t0 = time.monotonic()
+    client.shutdown(drain_timeout_seconds=0.0)
+    elapsed = time.monotonic() - t0
+    assert attempts["count"] == 1
+    assert elapsed < 0.5
+    assert client._spool is not None
+    assert client._spool.pending_count() == 1
+
+    # Slow in-flight send that outlives flush(): shutdown(drain_timeout_seconds=0.0)
+    # returns promptly without discarding the in-flight ack or starting a 2nd attempt.
+    import threading
+
+    started = threading.Event()
+    release = threading.Event()
+    slow_attempts = {"count": 0}
+
+    def _slow_ok(batch: list[dict[str, Any]]) -> BatchSendOutcome:
+        slow_attempts["count"] += 1
+        started.set()
+        release.wait(timeout=2.0)
+        uuids = frozenset(str(item.get("uuid", "")) for item in batch)
+        return BatchSendOutcome(acked_uuids=uuids, retryable_failure=False)
+
+    spool_path_2 = tmp_path / "slow-spool.db"
+    client2 = analytics.AnalyticsClient(
+        distinct_id="offline-install-2",
+        enabled=True,
+        host="https://ingest.nulz.org",
+        api_key="phc_test_key",
+        environ={},
+        spool_path=spool_path_2,
+        spool_sender=_slow_ok,
+    )
+    worker2 = client2._spool_worker
+    assert worker2 is not None
+    client2.track("app_closed", {"session_duration_sec": 7})
+    client2.flush(timeout_seconds=0.05)
+    assert started.wait(timeout=1.0) is True
+
+    t1 = time.monotonic()
+    client2.shutdown(drain_timeout_seconds=0.0)
+    elapsed2 = time.monotonic() - t1
+    assert elapsed2 < 0.5
+    release.set()
+    worker2._thread.join(timeout=1.0)
+    assert slow_attempts["count"] == 1
+    assert client2._spool is not None
+    assert client2._spool.pending_count() == 0
+    client2._spool.close()
