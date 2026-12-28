@@ -92,6 +92,39 @@ class TelemetryModelTest(unittest.TestCase):
         self.assertEqual(stats.error_frames, 1)
         self.assertGreater(stats.telemetry_frame_hz, 0.0)
 
+    def test_tx_frames_are_ignored_by_ingest_frame(self):
+        seen: list[int] = []
+
+        def _decoder(arb_id: int, data: bytes, *, is_extended_id: bool, timestamp: float):
+            del data, is_extended_id, timestamp
+            seen.append(arb_id)
+            return {"decoded_tx": 1.0}
+
+        dashboard = TelemetryModel(can_decoders=_decoder)
+        tx_frame = FrameRecord(
+            0x280,
+            b"\x01\x02\x03\x04\x05\x06\x07\x08",
+            timestamp=1.0,
+            received_monotonic=10.0,
+            is_tx=True,
+        )
+        self.assertFalse(dashboard.ingest_frame(tx_frame, now=10.0))
+        rtr_frame = FrameRecord(
+            0x280,
+            b"",
+            timestamp=1.05,
+            received_monotonic=10.05,
+            is_remote_frame=True,
+            dlc=4,
+        )
+        self.assertFalse(dashboard.ingest_frame(rtr_frame, now=10.05))
+        self.assertEqual(seen, [])
+        self.assertEqual(dashboard.values, {})
+        self.assertEqual(len(dashboard._frame_times), 0)
+        stats = dashboard.stats(now=10.05)
+        self.assertEqual(stats.completed_groups, 0)
+        self.assertEqual(stats.telemetry_frame_hz, 0.0)
+
     def test_protocol_and_external_sensor_ingest_and_selective_clear(self):
         dashboard = TelemetryModel()
         self.assertTrue(
@@ -173,6 +206,67 @@ class FrameClockTest(unittest.TestCase):
         t4 = clock.elapsed(FrameRecord(0x100, b"", timestamp=2000.0, received_monotonic=101.5))
         assert t4 is not None
         self.assertAlmostEqual(t4, 1.5, places=6)
+
+    def test_tx_frames_track_hw_clock_offset_without_freezing_rx_or_collapsing_bursts(self):
+        # Case 1: hardware clock lags host monotonic by 50 ms after anchor.
+        lag_clock = FrameClock(started=100.0)
+        self.assertAlmostEqual(
+            lag_clock.elapsed(FrameRecord(0x100, b"", timestamp=1000.0, received_monotonic=700.0))
+            or 0.0,
+            600.0,
+            places=6,
+        )
+        rx1 = lag_clock.elapsed(
+            FrameRecord(0x100, b"", timestamp=1000.010, received_monotonic=700.060)
+        )
+        tx1 = lag_clock.elapsed(
+            FrameRecord(0x6FF, b"\x01", timestamp=None, received_monotonic=700.062, is_tx=True)
+        )
+        rx2 = lag_clock.elapsed(
+            FrameRecord(0x100, b"", timestamp=1000.014, received_monotonic=700.064)
+        )
+        rx3 = lag_clock.elapsed(
+            FrameRecord(0x100, b"", timestamp=1000.032, received_monotonic=700.082)
+        )
+        assert rx1 is not None and tx1 is not None and rx2 is not None and rx3 is not None
+        self.assertAlmostEqual(rx1, 600.010, places=6)
+        self.assertAlmostEqual(tx1, 600.012, places=6)
+        self.assertAlmostEqual(rx2, 600.014, places=6)
+        self.assertAlmostEqual(rx3, 600.032, places=6)
+
+        # Case 2: hardware clock leads host monotonic by 50 ms; TX burst keeps spacing.
+        lead_clock = FrameClock(started=100.0)
+        self.assertAlmostEqual(
+            lead_clock.elapsed(FrameRecord(0x100, b"", timestamp=1000.0, received_monotonic=700.0))
+            or 0.0,
+            600.0,
+            places=6,
+        )
+        lead_rx = lead_clock.elapsed(
+            FrameRecord(0x100, b"", timestamp=1000.060, received_monotonic=700.010)
+        )
+        burst = [
+            lead_clock.elapsed(
+                FrameRecord(0x6FF, b"\x01", timestamp=None, received_monotonic=mono, is_tx=True)
+            )
+            for mono in (700.012, 700.022, 700.032)
+        ]
+        assert lead_rx is not None and all(v is not None for v in burst)
+        self.assertAlmostEqual(lead_rx, 600.060, places=6)
+        self.assertAlmostEqual(burst[0] or 0.0, 600.062, places=6)
+        self.assertAlmostEqual(burst[1] or 0.0, 600.072, places=6)
+        self.assertAlmostEqual(burst[2] or 0.0, 600.082, places=6)
+
+        # Case 3: hardware jump beyond tolerance resets offset back to 0.0.
+        reanchored = lead_clock.elapsed(
+            FrameRecord(0x100, b"", timestamp=2000.0, received_monotonic=701.000)
+        )
+        tx_after = lead_clock.elapsed(
+            FrameRecord(0x6FF, b"\x02", timestamp=None, received_monotonic=701.025, is_tx=True)
+        )
+        assert reanchored is not None and tx_after is not None
+        self.assertAlmostEqual(reanchored, 601.000, places=6)
+        self.assertAlmostEqual(tx_after, 601.025, places=6)
 
 
 class DriveObserverTest(unittest.TestCase):

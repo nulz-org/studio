@@ -17,10 +17,14 @@ from nulz._replay_series import ReplaySeries, _ProgressReporter
 from nulz._replay_timelines import (
     FLAG_ERROR,
     FLAG_EXTENDED,
+    FLAG_REMOTE,
+    FLAG_RTR_DLC_SHIFT,
+    FLAG_TX,
     CsvTimeline,
     FrameTimeline,
     RecordTimeline,
     Timeline,
+    _FrameColumns,
 )
 from nulz.events import EventDetector, EventRecord, detect_gaps
 from nulz.formats import mlvlg
@@ -92,25 +96,6 @@ def parse_candump_line(line: str) -> tuple[int, bytes, float | None, bool] | Non
             match.group("id"), match.group("data").strip(), match.group("ts")
         )
     return None
-
-
-class _FrameColumns:
-    def __init__(self) -> None:
-        self.times: array[float] = array("d")
-        self.ids: array[int] = array("I")
-        self.flags: array[int] = array("B")
-        self.payloads: list[bytes] = []
-
-    def append(self, time_s: float, can_id: int, flags: int, payload: bytes) -> None:
-        if self.times and time_s < self.times[-1]:
-            time_s = self.times[-1]
-        self.times.append(time_s)
-        self.ids.append(can_id & 0x1FFFFFFF)
-        self.flags.append(flags)
-        self.payloads.append(payload)
-
-    def timeline(self, path: Path | str, kind: str) -> FrameTimeline:
-        return FrameTimeline(path, kind, self.times, self.ids, self.flags, self.payloads)
 
 
 def _read_trc_headers(
@@ -190,7 +175,8 @@ def _parse_trc_fast_row(raw: bytes) -> tuple[float, int, int, bytes] | None:
             payload = bytes(hex_byte[tok] for tok in parts[5:])
     except (KeyError, ValueError):
         return None
-    return t_s, cid & 0x1FFFFFFF, FLAG_EXTENDED if len(id_tok) == 8 else 0, payload
+    flags = (FLAG_EXTENDED if len(id_tok) == 8 else 0) | (FLAG_TX if parts[2] == b"Tx" else 0)
+    return t_s, cid & 0x1FFFFFFF, flags, payload
 
 
 def _append_trc_fallback(
@@ -226,9 +212,17 @@ def _append_trc_fallback(
             columns.append(t_s, 0, FLAG_ERROR, b"")
         return None
     if rec.remote:
+        flags = (
+            (FLAG_EXTENDED if rec.extended else 0)
+            | (FLAG_TX if rec.direction == "Tx" else 0)
+            | FLAG_REMOTE
+            | ((rec.dlc & 0x0F) << FLAG_RTR_DLC_SHIFT)
+        )
+        columns.append(t_s, rec.can_id, flags, b"")
         return None
     payload = rec.data if type(rec.data) is bytes else bytes(rec.data)
-    columns.append(t_s, rec.can_id, FLAG_EXTENDED if rec.extended else 0, payload)
+    flags = (FLAG_EXTENDED if rec.extended else 0) | (FLAG_TX if rec.direction == "Tx" else 0)
+    columns.append(t_s, rec.can_id, flags, payload)
     return None
 
 

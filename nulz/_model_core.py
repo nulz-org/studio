@@ -94,15 +94,21 @@ class FrameClock:
     def __init__(self, started: float) -> None:
         self.started = float(started)
         self._source_origin: float | None = None
+        self._source_mono_offset: float = 0.0
         self._last_elapsed: float = 0.0
 
     def _source_elapsed(self, ts_val: float, mono_elapsed: float | None) -> float:
         if self._source_origin is None:
             self._source_origin = ts_val - mono_elapsed if mono_elapsed is not None else ts_val
         src_elapsed = ts_val - self._source_origin
-        if mono_elapsed is None or abs(src_elapsed - mono_elapsed) <= FRAME_CLOCK_TOLERANCE_SECONDS:
+        if mono_elapsed is None:
+            return max(0.0, src_elapsed)
+        offset = src_elapsed - mono_elapsed
+        if abs(offset) <= FRAME_CLOCK_TOLERANCE_SECONDS:
+            self._source_mono_offset = offset
             return max(0.0, src_elapsed)
         self._source_origin = ts_val - mono_elapsed
+        self._source_mono_offset = 0.0
         return max(0.0, mono_elapsed)
 
     def elapsed(
@@ -126,7 +132,7 @@ class FrameClock:
         if src_ts is not None and _finite(src_ts):
             chosen = self._source_elapsed(float(src_ts), mono_elapsed)
         elif mono_elapsed is not None:
-            chosen = max(0.0, mono_elapsed)
+            chosen = max(0.0, mono_elapsed + self._source_mono_offset)
         else:
             chosen = self._last_elapsed
 

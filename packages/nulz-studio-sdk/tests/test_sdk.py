@@ -23,6 +23,7 @@ from nulz_studio_sdk import (
     ByteChange,
     ChecksumDomainStatus,
     ChecksumReport,
+    FrameRecord,
     IsoTpChannel,
     IsoTpConfig,
     IsoTpError,
@@ -183,6 +184,12 @@ class StandaloneSdkSurfaceTest(unittest.TestCase):
         )
         self.assertTrue(report.valid)
         self.assertEqual(RomFormatRegistry().providers(), ())
+
+        rx_frame = FrameRecord(0x6FE, b"\x01\x02", 1.0, 2.0)
+        self.assertFalse(rx_frame.is_tx)
+        tx_frame = FrameRecord(0x6FF, b"\xaa\xbb", is_tx=True)
+        self.assertTrue(tx_frame.is_tx)
+        self.assertNotEqual(tx_frame, FrameRecord(0x6FF, b"\xaa\xbb"))
 
 
 class VerifyPluginContractBoundariesTest(unittest.TestCase):

@@ -435,3 +435,498 @@ class RawLogTest(unittest.TestCase):
                 t_old.join(timeout=2.0)
             if t_new.is_alive():
                 t_new.join(timeout=2.0)
+
+    def test_row_and_bus_recording_emit_tx_direction_without_perturbing_hw_clock(self):
+        self.assertIn(
+            " Tx 06FF 2 AA BB\n", row(1, 0.015, FrameRecord(0x6FF, b"\xaa\xbb", is_tx=True))
+        )
+        self.assertIn(
+            " Tx 18DAF110 3 02 22 11\n",
+            row(
+                2, 0.020, FrameRecord(0x18DAF110, b"\x02\x22\x11", is_extended_id=True, is_tx=True)
+            ),
+        )
+        self.assertIn(
+            " Tx 0321 4 RTR\n",
+            row(3, 0.025, FrameRecord(0x321, b"", is_remote_frame=True, dlc=4, is_tx=True)),
+        )
+        self.assertIn(
+            " Error 00000008 4 01 02 03 04 ",
+            row(
+                4, 0.030, FrameRecord(0x0008, b"\x01\x02\x03\x04", is_error_frame=True, is_tx=True)
+            ),
+        )
+        self.assertIn(" Rx 06FE 1 55\n", row(5, 0.035, FrameRecord(0x6FE, b"\x55")))
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "mixed_rx_tx.trc"
+            capture = BusRecording()
+            capture.start(path, 1_700_000_000.0, 500.0)
+
+            # Pre-start TX frame must be ignored just like pre-start RX frames.
+            pre_tx = capture.capture(
+                FrameRecord(
+                    0x6FF, b"\x00" * 8, timestamp=None, received_monotonic=499.9, is_tx=True
+                )
+            )
+            self.assertIsNone(pre_tx.recording_elapsed)
+            self.assertTrue(pre_tx.is_tx)
+
+            # Interleave RX frames with Unix-epoch hardware timestamps and host TX frames
+            # carrying only monotonic received_monotonic (timestamp=None).
+            rx1 = capture.capture(
+                FrameRecord(
+                    0x6F0, b"\x11" * 8, timestamp=1_700_000_000.100, received_monotonic=500.100
+                )
+            )
+            tx1 = capture.capture(
+                FrameRecord(
+                    0x6FF,
+                    bytes.fromhex("01 02 03 04 05 06 07 08"),
+                    timestamp=None,
+                    received_monotonic=500.150,
+                    is_tx=True,
+                )
+            )
+            rx2 = capture.capture(
+                FrameRecord(
+                    0x6FE, b"\xaa" * 8, timestamp=1_700_000_000.180, received_monotonic=500.181
+                )
+            )
+            tx_ext = capture.capture(
+                FrameRecord(
+                    0x18DAF110,
+                    b"\x02\x22\xf1\x90",
+                    timestamp=None,
+                    received_monotonic=500.220,
+                    is_extended_id=True,
+                    is_tx=True,
+                )
+            )
+            tx_rtr = capture.capture(
+                FrameRecord(
+                    0x321,
+                    b"",
+                    timestamp=None,
+                    received_monotonic=500.250,
+                    is_remote_frame=True,
+                    dlc=0,
+                    is_tx=True,
+                )
+            )
+            self.finish(capture)
+
+            self.assertFalse(rx1.is_tx)
+            self.assertTrue(tx1.is_tx)
+            self.assertTrue(tx_ext.is_tx)
+            self.assertTrue(tx_rtr.is_tx)
+            # Hardware RX timestamp origin stayed intact across TX frames (0.180, not 0.181).
+            assert rx2.recording_elapsed is not None
+            self.assertAlmostEqual(rx2.recording_elapsed, 0.180, places=6)
+
+            trace = trc.load_trace(path)
+            self.assertEqual(
+                [(f.direction, f.can_id, f.extended, f.remote) for f in trace.frames],
+                [
+                    ("Rx", 0x6F0, False, False),
+                    ("Tx", 0x6FF, False, False),
+                    ("Rx", 0x6FE, False, False),
+                    ("Tx", 0x18DAF110, True, False),
+                    ("Tx", 0x321, False, True),
+                ],
+            )
+            offsets = [f.offset_ms for f in trace.frames]
+            self.assertEqual(offsets, sorted(offsets))
+            self.assertAlmostEqual(offsets[0], 100.0, places=3)
+            self.assertAlmostEqual(offsets[1], 150.0, places=3)
+            self.assertAlmostEqual(offsets[2], 180.0, places=3)
+            # rx2 established a -1 ms hardware-to-monotonic offset (180 ms vs 181 ms);
+            # subsequent TX frames track the hardware clock domain at 219 ms and 249 ms.
+            self.assertAlmostEqual(offsets[3], 219.0, places=3)
+            self.assertAlmostEqual(offsets[4], 249.0, places=3)
+
+    def test_source_capture_records_live_tx_frames_to_trc_with_transport_clock_and_roundtrips(self):
+        from nulz import controller as dashboard_controller
+        from nulz import excerpt, raw_bus, replay, settings, sources
+        from nulz.inbox import Inbox
+        from nulz.plugins import create_plugin_host
+        from nulz.transport.base import (
+            TransportCapabilities,
+            TransportConfig,
+            TransportConnection,
+            TransportProvider,
+        )
+
+        # Transport uses a dedicated monotonic clock offset from real time.monotonic()
+        # (like SM2 high-res clock on Windows) to verify TX pacing and BusRecording stay aligned.
+        fake_now = [250.000]
+        sent_frames: list[tuple[int, bytes, bool, bool]] = []
+        tx_done = threading.Event()
+
+        class _LoopbackConn(TransportConnection):
+            timestamp_source = "test_transport_clock"
+
+            @property
+            def monotonic_clock(self):
+                return lambda: fake_now[0]
+
+            def __init__(self, cfg: TransportConfig) -> None:
+                super().__init__(cfg)
+                self._rx_queue: list[FrameRecord] = []
+
+            def open(self) -> None:
+                self._open = True
+
+            def close(self) -> None:
+                self._open = False
+
+            def recv_frame(self, timeout_s: float = 0.1) -> FrameRecord | None:
+                if self._rx_queue:
+                    return self._rx_queue.pop(0)
+                if len(sent_frames) >= 5:
+                    tx_done.set()
+                time.sleep(min(0.005, max(0.0, timeout_s)))
+                return None
+
+            def send_frame(
+                self,
+                can_id: int,
+                data: bytes,
+                *,
+                is_extended_id: bool = False,
+                is_remote_frame: bool = False,
+                timeout_s: float = 0.1,
+            ) -> None:
+                del timeout_s
+                fake_now[0] += 0.010
+                sent_frames.append((can_id, data, is_extended_id, is_remote_frame))
+                if can_id == 0x6FF:
+                    self._rx_queue.append(
+                        FrameRecord(
+                            0x6FE,
+                            b"\x01\x00\x00\x00\x00\x00\x00\x00",
+                            timestamp=1_700_000_000.0 + (fake_now[0] - 250.0) + 0.002,
+                            received_monotonic=fake_now[0] + 0.002,
+                        )
+                    )
+                elif can_id == 0x745:
+                    self._rx_queue.append(
+                        FrameRecord(
+                            0x74D,
+                            bytes.fromhex("02 62 F1 89 00 00 00 00"),
+                            timestamp=1_700_000_000.0 + (fake_now[0] - 250.0) + 0.003,
+                            received_monotonic=fake_now[0] + 0.003,
+                        )
+                    )
+
+        class _LoopbackProv(TransportProvider):
+            provider_id = "mock_tx_trc"
+            display_name = "Mock TX TRC"
+            capabilities = TransportCapabilities(can_frames=True, raw_tx=True)
+            supported_protocols = ("can",)
+
+            def live_can_interfaces(self) -> tuple[str, ...]:
+                return ("can",)
+
+            def list_devices(self) -> list[object]:
+                return []
+
+            def open(self, config: TransportConfig) -> TransportConnection:
+                conn = _LoopbackConn(config)
+                conn.open()
+                return conn
+
+        host = create_plugin_host(include_entry_points=False, plugin_dirs=())
+        host.transports.register(_LoopbackProv())
+        ctrl = dashboard_controller.DashboardController(
+            settings=settings.Settings(record_trc=True),
+            inbox=Inbox(),
+            plugin_host=host,
+        )
+        rx_listener_ids: list[int] = []
+        ctrl.add_can_rx_listener(None, lambda cid, _data: rx_listener_ids.append(cid))
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                mlg_path = Path(directory) / "session.mlg"
+                trc_path = mlg_path.with_suffix(".trc")
+                self.assertTrue(ctrl.start_pcan("ch0", provider_id="mock_tx_trc", interface="can"))
+                deadline = time.monotonic() + 3.0
+                while ctrl.source_state != "connected" and time.monotonic() < deadline:
+                    ctrl.pump()
+                    time.sleep(0.005)
+                self.assertEqual(ctrl.source_state, "connected")
+
+                # Start recording before transmitting; SystemClock samples fake_now (250.000).
+                self.assertTrue(ctrl.start_recording(mlg_path))
+                fake_now[0] += 0.005
+                self.assertTrue(
+                    ctrl.send_can_frame(0x6FF, bytes.fromhex("10 01 02 03 04 05 06 07"))
+                )
+                self.assertTrue(
+                    ctrl.send_can_batch(
+                        0x6FF,
+                        (bytes.fromhex("20 01 02 03 04 05 06 07"),),
+                        command="dynamic_watch",
+                    )
+                )
+                ok_raw, _detail, _req_id = ctrl.submit_raw_can_frames(
+                    [
+                        (0x745, bytes.fromhex("03 22 F1 89 00 00 00 00"), False, False, 0.0),
+                        (0x18DAF110, bytes.fromhex("02 10 03"), True, False, 0.0),
+                        (0x321, b"", False, True, 0.0),
+                    ]
+                )
+                self.assertTrue(ok_raw)
+                self.assertTrue(tx_done.wait(timeout=3.0))
+
+                # Give RX replies one short poll slice to arrive and be captured.
+                wait_until = time.monotonic() + 2.0
+                while len(rx_listener_ids) < 3 and time.monotonic() < wait_until:
+                    ctrl.pump()
+                    time.sleep(0.005)
+
+                # Stale capture generation must not record TX into bus_recording or monitor.
+                stale_capture = ctrl.source_capture()
+                ctrl.generation += 1
+                stale_capture.record_tx(
+                    sources.ControlRequest("raw_tx", 0x7E0, b"\x02\x3e\x00"),
+                    fake_now[0] + 0.050,
+                )
+
+                ctrl.stop_recording()
+                ctrl.stop_source()
+                self.assertTrue(ctrl.drain_until_idle(timeout=5.0))
+
+                # TX frames must never fire CAN RX listeners.
+                self.assertEqual(sorted(rx_listener_ids), [0x6FE, 0x6FE, 0x74D])
+
+                # 1) TRC parser round-trip
+                trace = trc.load_trace(trc_path)
+                tx_frames = [f for f in trace.frames if f.direction == "Tx"]
+                rx_frames = [f for f in trace.frames if f.direction == "Rx"]
+                self.assertEqual(
+                    [(f.can_id, f.extended, f.remote) for f in tx_frames],
+                    [
+                        (0x6FF, False, False),
+                        (0x6FF, False, False),
+                        (0x745, False, False),
+                        (0x18DAF110, True, False),
+                        (0x321, False, True),
+                    ],
+                )
+                self.assertEqual([f.can_id for f in rx_frames], [0x6FE, 0x6FE, 0x74D])
+                self.assertNotIn(0x7E0, [f.can_id for f in trace.frames])
+                offsets = [f.offset_ms for f in trace.frames]
+                self.assertEqual(offsets, sorted(offsets))
+                self.assertGreater(offsets[0], 0.0)
+
+                # 2) Replay FrameTimeline round-trip preserves is_tx, is_extended_id, and RTR
+                timeline = replay.load_timeline(trc_path)
+                assert isinstance(timeline, replay.FrameTimeline)
+                replayed = [timeline.item(idx) for idx in range(len(timeline))]
+                self.assertEqual(
+                    [
+                        (fr.is_tx, fr.arbitration_id, fr.is_extended_id, fr.is_remote_frame)
+                        for fr in replayed
+                    ],
+                    [(f.direction == "Tx", f.can_id, f.extended, f.remote) for f in trace.frames],
+                )
+
+                # 3) Replay raw bus query reads in-memory FrameTimeline directly without
+                # re-parsing the TRC file from disk, preserving both Tx and RTR frames.
+                with mock.patch(
+                    "nulz.formats.trc.iter_records",
+                    side_effect=AssertionError("FrameTimeline query must not re-read TRC disk"),
+                ):
+                    q_tx = raw_bus.query_replay_raw_bus(timeline, mode="frames", direction="tx")
+                self.assertEqual(q_tx["matched_count"], 5)
+                self.assertTrue(all(item["dir"] == "tx" for item in q_tx["frames"]))
+                self.assertTrue(any(item["rtr"] for item in q_tx["frames"]))
+                mem_tl = replay.FrameTimeline(
+                    Path(directory) / "missing.trc",
+                    "TRC",
+                    timeline.times,
+                    timeline.ids,
+                    timeline.flags,
+                    timeline.payloads,
+                )
+                q_mem_tx = raw_bus.query_replay_raw_bus(mem_tl, mode="frames", direction="tx")
+                self.assertEqual(q_mem_tx["matched_count"], 5)
+                self.assertTrue(all(item["dir"] == "tx" for item in q_mem_tx["frames"]))
+                self.assertTrue(any(item["rtr"] for item in q_mem_tx["frames"]))
+
+                # 4) Excerpt preserves Tx rows cleanly.
+                cut_path = Path(directory) / "cut.trc"
+                saved = excerpt.save_excerpt(timeline, 0.0, timeline.duration + 1.0, cut_path)
+                self.assertEqual(saved.records, len(trace.frames))
+                cut_trace = trc.load_trace(cut_path)
+                self.assertEqual(
+                    [(f.direction, f.can_id, f.remote) for f in cut_trace.frames],
+                    [(f.direction, f.can_id, f.remote) for f in trace.frames],
+                )
+        finally:
+            ctrl.close(timeout=5.0)
+
+    def test_calibration_followup_tx_frames_are_recorded_to_trc(self):
+        from nulz import controller as dashboard_controller
+        from nulz import settings, sources
+        from nulz.inbox import Inbox
+        from nulz.plugins import create_plugin_host
+        from nulz.transport.base import (
+            TransportCapabilities,
+            TransportConfig,
+            TransportConnection,
+            TransportProvider,
+        )
+
+        fake_now = [100.0]
+        done = threading.Event()
+
+        class _CalConn(TransportConnection):
+            @property
+            def monotonic_clock(self):
+                return lambda: fake_now[0]
+
+            def __init__(self, cfg: TransportConfig) -> None:
+                super().__init__(cfg)
+                self._rx: list[FrameRecord] = []
+
+            def open(self) -> None:
+                self._open = True
+
+            def close(self) -> None:
+                self._open = False
+
+            def recv_frame(self, timeout_s: float = 0.1) -> FrameRecord | None:
+                if self._rx:
+                    return self._rx.pop(0)
+                time.sleep(min(0.005, max(0.0, timeout_s)))
+                return None
+
+            def send_frame(
+                self,
+                can_id: int,
+                data: bytes,
+                *,
+                is_extended_id: bool = False,
+                is_remote_frame: bool = False,
+                timeout_s: float = 0.1,
+            ) -> None:
+                del is_extended_id, is_remote_frame, timeout_s
+                fake_now[0] += 0.010
+                if can_id == 0x7E0 and data == sources.CALIBRATION_REQUEST:
+                    self._rx.append(
+                        FrameRecord(
+                            0x7E8,
+                            bytes.fromhex("03 7F 09 11 00 00 00 00"),
+                            timestamp=fake_now[0] + 0.002,
+                            received_monotonic=fake_now[0] + 0.002,
+                        )
+                    )
+                elif can_id == 0x7E0 and data == sources.UDS_SWVER_REQUEST:
+                    self._rx.append(
+                        FrameRecord(
+                            0x7E8,
+                            bytes.fromhex("10 0B 62 F1 89 53 57 2D"),
+                            timestamp=fake_now[0] + 0.002,
+                            received_monotonic=fake_now[0] + 0.002,
+                        )
+                    )
+                elif can_id == 0x7E0 and data == sources.CALIBRATION_FLOW_CONTROL:
+                    self._rx.append(
+                        FrameRecord(
+                            0x7E8,
+                            bytes.fromhex("21 32 30 32 36 41 00 00"),
+                            timestamp=fake_now[0] + 0.002,
+                            received_monotonic=fake_now[0] + 0.002,
+                        )
+                    )
+                    done.set()
+
+        class _CalProv(TransportProvider):
+            provider_id = "mock_cal_tx"
+            display_name = "Mock Cal TX"
+            capabilities = TransportCapabilities(can_frames=True, raw_tx=True)
+            supported_protocols = ("can",)
+
+            def live_can_interfaces(self) -> tuple[str, ...]:
+                return ("can",)
+
+            def list_devices(self) -> list[object]:
+                return []
+
+            def open(self, config: TransportConfig) -> TransportConnection:
+                conn = _CalConn(config)
+                conn.open()
+                return conn
+
+        host = create_plugin_host(include_entry_points=False, plugin_dirs=())
+        host.transports.register(_CalProv())
+        ctrl = dashboard_controller.DashboardController(
+            settings=settings.Settings(record_trc=True),
+            inbox=Inbox(),
+            plugin_host=host,
+        )
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                mlg_path = Path(directory) / "cal.mlg"
+                trc_path = mlg_path.with_suffix(".trc")
+                self.assertTrue(ctrl.start_pcan("ch0", provider_id="mock_cal_tx", interface="can"))
+                deadline = time.monotonic() + 3.0
+                while ctrl.source_state != "connected" and time.monotonic() < deadline:
+                    ctrl.pump()
+                    time.sleep(0.005)
+                self.assertEqual(ctrl.source_state, "connected")
+                self.assertTrue(ctrl.start_recording(mlg_path))
+                fake_now[0] += 0.005
+                self.assertTrue(
+                    ctrl.send_can_frame(
+                        0x7E0,
+                        sources.CALIBRATION_REQUEST,
+                        command=sources.IDENTIFY_ECU,
+                    )
+                )
+                self.assertTrue(done.wait(timeout=3.0))
+                wait_until = time.monotonic() + 2.0
+                while (
+                    len(ctrl.raw_bus_monitor.snapshot_frames()["frames"]) < 6
+                    and time.monotonic() < wait_until
+                ):
+                    ctrl.pump()
+                    time.sleep(0.005)
+                mon_frames = ctrl.raw_bus_monitor.snapshot_frames()["frames"]
+                expected_seq = [
+                    ("Tx", 0x7E0, sources.CALIBRATION_REQUEST),
+                    ("Rx", 0x7E8, bytes.fromhex("03 7F 09 11 00 00 00 00")),
+                    ("Tx", 0x7E0, sources.UDS_SWVER_REQUEST),
+                    ("Rx", 0x7E8, bytes.fromhex("10 0B 62 F1 89 53 57 2D")),
+                    ("Tx", 0x7E0, sources.CALIBRATION_FLOW_CONTROL),
+                    ("Rx", 0x7E8, bytes.fromhex("21 32 30 32 36 41 00 00")),
+                ]
+                self.assertEqual(
+                    [(f["seq"], f["dir"], f["can_id"]) for f in mon_frames],
+                    [(i + 1, d.lower(), cid) for i, (d, cid, _data) in enumerate(expected_seq)],
+                )
+                mon_ts = [f["ts"] for f in mon_frames]
+                self.assertEqual(mon_ts, sorted(mon_ts))
+                self.assertAlmostEqual(mon_ts[0], 100.015, places=3)
+                self.assertAlmostEqual(mon_ts[1], 100.017, places=3)
+                self.assertAlmostEqual(mon_ts[2], 100.025, places=3)
+                self.assertAlmostEqual(mon_ts[3], 100.027, places=3)
+                self.assertAlmostEqual(mon_ts[4], 100.035, places=3)
+                self.assertAlmostEqual(mon_ts[5], 100.037, places=3)
+
+                ctrl.stop_recording()
+                ctrl.stop_source()
+                self.assertTrue(ctrl.drain_until_idle(timeout=5.0))
+
+                trace = trc.load_trace(trc_path)
+                self.assertEqual(
+                    [(f.direction, f.can_id, f.data) for f in trace.frames],
+                    expected_seq,
+                )
+                offsets = [f.offset_ms for f in trace.frames]
+                for got, want in zip(offsets, (15.0, 17.0, 25.0, 27.0, 35.0, 37.0), strict=True):
+                    self.assertAlmostEqual(got, want, places=3)
+        finally:
+            ctrl.close(timeout=5.0)

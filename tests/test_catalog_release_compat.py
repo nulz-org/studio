@@ -8,7 +8,7 @@ import json
 import unittest
 from typing import Any
 
-from nulz.plugins.api import PLUGIN_API_VERSION
+from nulz.plugins.api import PLUGIN_API_VERSION, is_api_compatible
 from nulz.plugins.catalog import check_plugin_updates
 from nulz.plugins.catalog_models import (
     CatalogEntry,
@@ -343,7 +343,8 @@ class CatalogReleaseCompatibilityTest(unittest.TestCase):
         bundled = load_bundled_catalog()
         self.assertGreaterEqual(len(bundled), 1)
         primary = bundled[0]
-        self.assertEqual(primary.api_version, PLUGIN_API_VERSION)
+        self.assertEqual(primary.api_version, "1.3")
+        self.assertTrue(is_api_compatible(primary.api_version, PLUGIN_API_VERSION))
         self.assertIn("dynamic_watch", primary.capabilities)
         self.assertIn("service_action", primary.capabilities)
         self.assertTrue(primary.release_api_versions)

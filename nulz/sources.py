@@ -287,10 +287,14 @@ class _ReceiveHelper:
         self.is_mailbox = isinstance(control_requests, ControlMailbox)
         self.batch: list[FrameRecord] = []
 
+    def notify_calibration_tx(self, can_id: int, payload: bytes, sent_at: float) -> None:
+        if self.tx_observer is not None:
+            try:
+                self.tx_observer(ControlRequest(IDENTIFY_ECU, can_id, payload), sent_at)
+            except Exception:
+                LOG.debug("calibration tx_observer callback failed", exc_info=True)
+
     def process_frame(self, frame: FrameRecord, bus: object, can_module: object) -> None:
-        if self.pacing.calibration_read is not None:
-            self.flush_batch()
-            _read_calibration(bus, can_module, frame, self.emit, self.pacing)
         if self.direct_bus_recording is not None:
             if self.direct_bus_recording.clock is not None:
                 frame = self.direct_bus_recording.capture(frame, stamp=True)
@@ -302,6 +306,16 @@ class _ReceiveHelper:
             )
             if isinstance(captured, FrameRecord):
                 frame = captured
+        if self.pacing.calibration_read is not None:
+            self.flush_batch()
+            _read_calibration(
+                bus,
+                can_module,
+                frame,
+                self.emit,
+                self.pacing,
+                on_tx=self.notify_calibration_tx,
+            )
         if self.post_frames is not None:
             self.batch.append(frame)
         else:
@@ -458,7 +472,14 @@ def _transport_recv_loop(
             return f"{label} receive failed: {error}"
         if frame is None:
             if helper.pacing.calibration_read is not None:
-                _read_calibration(bus_shim, _SimpleCanModuleShim, None, helper.emit, helper.pacing)
+                _read_calibration(
+                    bus_shim,
+                    _SimpleCanModuleShim,
+                    None,
+                    helper.emit,
+                    helper.pacing,
+                    on_tx=helper.notify_calibration_tx,
+                )
             continue
         terminal_error = _drain_transport_burst(
             conn, frame, helper, transient=transient, label=label
@@ -503,20 +524,21 @@ def _run_transport(  # noqa: PLR0913, PLR0917
     terminal_error: str | None = None
     bus_recording = _resolve_bus_recording(capture)
     ts_owner: object | None = None
+    ts_clock = getattr(conn, "monotonic_clock", None)
+    active_clock = ts_clock if callable(ts_clock) else None
     if bus_recording is not None and not stop_event.is_set():
         ts_source = getattr(conn, "timestamp_source", None)
-        ts_clock = getattr(conn, "monotonic_clock", None)
         ts_owner = object()
         bus_recording.set_timestamp_source(
             str(ts_source) if ts_source else None,
             owner=ts_owner,
-            monotonic_clock=ts_clock if callable(ts_clock) else None,
+            monotonic_clock=active_clock,
         )
     helper = _ReceiveHelper(
         emit=emit,
         capture=capture,
         control_requests=control_requests,
-        pacing=ControlPacing(),
+        pacing=ControlPacing(clock=active_clock if active_clock is not None else time.monotonic),
         stop_event=stop_event,
     )
     try:
@@ -688,7 +710,14 @@ def _pcan_recv_loop(
             return f"PCAN receive failed: {error}"
         if message is None:
             if helper.pacing.calibration_read is not None:
-                _read_calibration(bus, can_module, None, helper.emit, helper.pacing)
+                _read_calibration(
+                    bus,
+                    can_module,
+                    None,
+                    helper.emit,
+                    helper.pacing,
+                    on_tx=helper.notify_calibration_tx,
+                )
             continue
         terminal_error = _drain_pcan_burst(
             bus, can_module, message, helper=helper, transient=transient

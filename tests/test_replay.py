@@ -59,7 +59,115 @@ class LoadTimelineTest(unittest.TestCase):
         self.assertEqual(frame.timestamp, 0.0128)
         self.assertEqual(frame.received_monotonic, 4.5)
         self.assertFalse(frame.is_error_frame)
+        self.assertFalse(frame.is_tx)
         self.assertTrue(timeline.item(3).is_error_frame)
+
+    def test_peak_trc_preserves_tx_and_rx_direction_flags(self):
+        mixed_trc = (
+            ";$FILEVERSION=1.1\n"
+            ";$STARTTIME=46250.0\n"
+            "     1)         1.0  Tx         06FF  8  01 02 03 04 05 06 07 08\n"
+            "     2)         2.5  Rx         06FE  8  AA BB CC DD EE FF 00 11\n"
+            "     3)         5.0  Tx     18DAF110  3  02 22 F1\n"
+            "     4)         6.0  Tx         0321  4  RTR\n"
+        )
+        timeline = self.load("mixed.trc", mixed_trc)
+        assert isinstance(timeline, replay.FrameTimeline)
+        self.assertEqual(len(timeline), 4)
+        f0, f1, f2, f3 = timeline.item(0), timeline.item(1), timeline.item(2), timeline.item(3)
+        self.assertTrue(f0.is_tx)
+        self.assertFalse(f0.is_extended_id)
+        self.assertEqual(f0.arbitration_id, 0x6FF)
+        self.assertFalse(f1.is_tx)
+        self.assertEqual(f1.arbitration_id, 0x6FE)
+        self.assertTrue(f2.is_tx)
+        self.assertTrue(f2.is_extended_id)
+        self.assertEqual(f2.arbitration_id, 0x18DAF110)
+        self.assertTrue(f3.is_tx)
+        self.assertTrue(f3.is_remote_frame)
+        self.assertEqual(f3.dlc, 4)
+        self.assertEqual(f3.data, b"")
+
+        # Replay analysis must ignore host Tx and RTR frames even when a decoder matches the ID.
+        seen_ids: list[int] = []
+
+        def _decode(arb_id: int, data: bytes, *, is_extended_id: bool, timestamp: float):
+            del is_extended_id, timestamp
+            seen_ids.append(arb_id)
+            return {"first_byte": float(data[0])}
+
+        _events, series = replay.build_analysis(timeline, can_decoders=_decode)
+        self.assertEqual(seen_ids, [0x6FE])
+        self.assertEqual(list(series.times), [0.0025])
+        self.assertEqual(list(series.columns["first_byte"]), [float(0xAA)])
+
+    def test_query_replay_raw_bus_trc_uses_in_memory_timeline_and_consistent_seqs(self):
+        from nulz import raw_bus
+
+        shifted_trc = (
+            ";$FILEVERSION=1.1\n"
+            ";$STARTTIME=46250.0\n"
+            "     1)      1000.0  Rx         0180  2  00 01\n"
+            "     2)      5000.0  Rx         06FE  2  11 22\n"
+            "     3)      5100.0  Tx         06FF  2  AA BB\n"
+            "     4)      5150.0  Tx         0321  4  RTR\n"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            trc_path = Path(directory) / "shifted.trc"
+            trc_path.write_text(shifted_trc, encoding="ascii")
+            timeline = replay.load_timeline(trc_path)
+            assert isinstance(timeline, replay.FrameTimeline)
+            self.assertEqual(list(timeline.times), [1.0, 5.0, 5.1, 5.15])
+
+            # Real loaded FrameTimeline must serve queries from memory without re-parsing disk.
+            with mock.patch(
+                "nulz.formats.trc.iter_records",
+                side_effect=AssertionError("unexpected disk re-parse"),
+            ):
+                in_window = raw_bus.query_replay_raw_bus(
+                    timeline, mode="frames", t_start=5.0, t_end=5.2
+                )
+            self.assertEqual(in_window["matched_count"], 3)
+            self.assertEqual(in_window["oldest_seq"], 2)
+            self.assertEqual(in_window["latest_seq"], 4)
+            self.assertEqual([f["seq"] for f in in_window["frames"]], [2, 3, 4])
+            self.assertEqual([f["ts"] for f in in_window["frames"]], [5.0, 5.1, 5.15])
+            self.assertEqual([f["dir"] for f in in_window["frames"]], ["rx", "tx", "tx"])
+            self.assertEqual(in_window["frames"][2]["rtr"], True)
+            self.assertEqual(in_window["frames"][2]["dlc"], 4)
+
+            zero_window = raw_bus.query_replay_raw_bus(
+                timeline, mode="frames", t_start=0.0, t_end=0.2
+            )
+            self.assertEqual(zero_window["matched_count"], 0)
+            self.assertIsNone(zero_window["oldest_seq"])
+            self.assertEqual(zero_window["latest_seq"], 0)
+
+            # Backing-file fallback (timeline without in-memory arrays) matches window & seqs.
+            class _DiskOnlyTimeline:
+                kind = "TRC"
+                path = trc_path
+
+            disk_window = raw_bus.query_replay_raw_bus(
+                _DiskOnlyTimeline(), mode="frames", t_start=5.0, t_end=5.2
+            )
+            self.assertEqual(disk_window["oldest_seq"], 2)
+            self.assertEqual(disk_window["latest_seq"], 4)
+            self.assertEqual(disk_window["frames"], in_window["frames"])
+
+        # Non-strict TRC accepted by load_trc() (gap in message numbers + backward offset)
+        # works from in-memory FrameTimeline without raising TraceError.
+        non_strict_trc = (
+            ";$FILEVERSION=1.1\n"
+            ";$STARTTIME=46250.0\n"
+            "     1)        10.0  Rx         0180  2  01 02\n"
+            "     3)         9.9  Tx         06FF  2  AA BB\n"
+        )
+        non_strict_tl = self.load("non_strict.trc", non_strict_trc)
+        fallback = raw_bus.query_replay_raw_bus(non_strict_tl, mode="frames")
+        self.assertEqual(fallback["matched_count"], 2)
+        self.assertEqual([f["dir"] for f in fallback["frames"]], ["rx", "tx"])
+        self.assertEqual([f["can_id"] for f in fallback["frames"]], [0x180, 0x6FF])
 
     def test_a_cp1251_header_comment_replays_and_survives_an_excerpt(self):
         comment = "; \u0417\u0430\u043f\u0438\u0441\u044c \u0441\u0442\u0435\u043d\u0434\u0430\n"

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from array import array
 from bisect import bisect_left, bisect_right
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -21,7 +22,6 @@ from nulz.model import (
 )
 
 if TYPE_CHECKING:
-    from array import array
     from collections.abc import Iterable
 
     from nulz._replay_series import ReplaySeries, _ProgressReporter
@@ -29,6 +29,9 @@ if TYPE_CHECKING:
 CHECKPOINT_SECONDS = 1.0
 FLAG_ERROR = 0x01
 FLAG_EXTENDED = 0x02
+FLAG_TX = 0x04
+FLAG_REMOTE = 0x08
+FLAG_RTR_DLC_SHIFT = 4
 
 
 def _is_finite_number(value: object) -> bool:
@@ -302,14 +305,37 @@ class FrameTimeline(Timeline):
 
     def item(self, index: int, received: float | None = None) -> FrameRecord:
         flag = self.flags[index]
+        is_rtr = bool(flag & FLAG_REMOTE)
         return FrameRecord(
             arbitration_id=self.ids[index],
             data=self.payloads[index],
             timestamp=self.times[index],
             received_monotonic=received,
             is_extended_id=bool(flag & FLAG_EXTENDED),
+            is_remote_frame=is_rtr,
             is_error_frame=bool(flag & FLAG_ERROR),
+            dlc=(flag >> FLAG_RTR_DLC_SHIFT) if is_rtr else None,
+            is_tx=bool(flag & FLAG_TX),
         )
+
+
+class _FrameColumns:
+    def __init__(self) -> None:
+        self.times: array[float] = array("d")
+        self.ids: array[int] = array("I")
+        self.flags: array[int] = array("B")
+        self.payloads: list[bytes] = []
+
+    def append(self, time_s: float, can_id: int, flags: int, payload: bytes) -> None:
+        if self.times and time_s < self.times[-1]:
+            time_s = self.times[-1]
+        self.times.append(time_s)
+        self.ids.append(can_id & 0x1FFFFFFF)
+        self.flags.append(flags)
+        self.payloads.append(payload)
+
+    def timeline(self, path: Path | str, kind: str) -> FrameTimeline:
+        return FrameTimeline(path, kind, self.times, self.ids, self.flags, self.payloads)
 
 
 class RecordTimeline(Timeline):

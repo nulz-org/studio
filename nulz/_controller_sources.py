@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 from nulz import analytics as dashboard_analytics
 from nulz._controller_host import _ControllerHost
 from nulz.controller_types import CONTROL_QUEUE_SIZE
+from nulz.model import FrameRecord
 from nulz.sources import (
     ControlMailbox,
     ControlRequest,
@@ -28,7 +29,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
     from nulz.inbox import ProducerPort
-    from nulz.model import FrameRecord, PendingCanSnapshot, SnapshotRecord
+    from nulz.model import PendingCanSnapshot, SnapshotRecord
     from nulz.transport import TransportConfig
 
 
@@ -55,14 +56,32 @@ class _SourceCapture:
     def record_tx(self, request: ControlRequest, sent_at: float) -> None:
         if self._generation != self._controller.generation:
             return
+        payload = request.payload if type(request.payload) is bytes else bytes(request.payload)
+        is_ext = bool(request.is_extended_id)
+        is_rtr = bool(request.is_remote_frame)
         self.raw_bus_monitor.record_raw(
             arbitration_id=request.can_id,
-            data=request.payload,
+            data=payload,
             timestamp=sent_at,
             received_monotonic=sent_at,
-            is_extended_id=bool(request.is_extended_id),
+            is_extended_id=is_ext,
+            is_remote_frame=is_rtr,
             direction="tx",
         )
+        if self.bus_recording.clock is not None:
+            self.bus_recording.capture(
+                FrameRecord(
+                    arbitration_id=request.can_id,
+                    data=payload,
+                    timestamp=None,
+                    received_monotonic=sent_at,
+                    is_extended_id=is_ext,
+                    is_remote_frame=is_rtr,
+                    dlc=len(payload),
+                    is_tx=True,
+                ),
+                stamp=False,
+            )
 
 
 class _ControllerSourcesMixin(_ControllerHost):

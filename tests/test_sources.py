@@ -850,6 +850,69 @@ class CalibrationReadTest(unittest.TestCase):
         self.bus.send.assert_not_called()
         self.assertEqual([event.state for event in self.events], ["error", "error"])
 
+    def test_calibration_followup_tx_notifies_on_tx_for_flow_control_and_fallbacks(self):
+        observed: list[tuple[int, bytes, float]] = []
+
+        def _on_tx(can_id: int, payload: bytes, sent_at: float) -> None:
+            observed.append((can_id, payload, sent_at))
+
+        # 1) NRC fallback -> UDS F189 probe -> multi-frame First Frame -> ISO-TP Flow Control.
+        self.identify()
+        self.now += 0.01
+        sources._read_calibration(
+            self.bus,
+            self.can,
+            model.FrameRecord(0x7E8, bytes.fromhex("03 7F 09 11 00 00 00 00")),
+            self.events.append,
+            self.pacing,
+            on_tx=_on_tx,
+        )
+        self.now += 0.02
+        sources._read_calibration(
+            self.bus,
+            self.can,
+            model.FrameRecord(0x7E8, bytes.fromhex("10 0B 62 F1 89 53 57 2D")),
+            self.events.append,
+            self.pacing,
+            on_tx=_on_tx,
+        )
+        self.assertEqual(
+            [(cid, data) for cid, data, _ts in observed],
+            [
+                (0x7E0, sources.UDS_SWVER_REQUEST),
+                (0x7E0, sources.CALIBRATION_FLOW_CONTROL),
+            ],
+        )
+
+        # 2) Phase timeout fallback notifies on_tx; failed send does not.
+        observed.clear()
+        self.identify()
+        self.now += sources.CALIBRATION_PHASE_TIMEOUT
+        sources._read_calibration(
+            self.bus,
+            self.can,
+            None,
+            self.events.append,
+            self.pacing,
+            on_tx=_on_tx,
+        )
+        self.assertEqual(
+            [(cid, data) for cid, data, _ts in observed],
+            [(0x7E0, sources.UDS_SWVER_REQUEST)],
+        )
+        observed.clear()
+        self.bus.send.side_effect = OSError("bus off")
+        self.now += sources.CALIBRATION_PHASE_TIMEOUT
+        sources._read_calibration(
+            self.bus,
+            self.can,
+            None,
+            self.events.append,
+            self.pacing,
+            on_tx=_on_tx,
+        )
+        self.assertEqual(observed, [])
+
 
 class PcanBurstThroughputTest(unittest.TestCase):
     def test_burst_drains_nonblocking_and_yields_for_control_request(self):
