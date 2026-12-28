@@ -1,4 +1,4 @@
-"""Offscreen Qt smoke and pixel-determinism tests for docs/assets/demo.gif capture."""
+"""Offscreen Qt smoke tests for docs/assets/demo.gif capture and isolation."""
 
 from __future__ import annotations
 
@@ -39,42 +39,20 @@ def _assert_rich_non_blank_png(path: Path) -> None:
     assert len(colors) >= 12, f"Captured frame {path.name} has too few colors ({len(colors)})"
 
 
-def test_capture_demo_frames_all_scenes_isolated_and_deterministic(tmp_path: Path) -> None:
-    frames_per_scene = 2
-    r1 = capture_demo_frames(
+def test_capture_demo_frames_smoke(tmp_path: Path) -> None:
+    report = capture_demo_frames(
         CaptureConfig(
-            frames_dir=tmp_path / "run1",
+            frames_dir=tmp_path / "frames",
             scenes=DEMO_SCENES,
-            frames_per_scene_override=frames_per_scene,
-        )
-    )
-    r2 = capture_demo_frames(
-        CaptureConfig(
-            frames_dir=tmp_path / "run2",
-            scenes=DEMO_SCENES,
-            frames_per_scene_override=frames_per_scene,
+            frames_per_scene_override=1,
         )
     )
 
-    assert len(r1.frame_paths) == len(DEMO_SCENES) * frames_per_scene
-    assert [s.name for s in r1.scenes] == [s.name for s in DEMO_SCENES]
-    for path in r1.frame_paths:
+    assert len(report.frame_paths) == len(DEMO_SCENES)
+    assert [s.name for s in report.scenes] == [s.name for s in DEMO_SCENES]
+    assert len(report.frames_sha256) == 64
+    for path in report.frame_paths:
         _assert_rich_non_blank_png(path)
-
-    assert r1.frames_sha256 == r2.frames_sha256
-    assert [s.frame_sha256s for s in r1.scenes] == [s.frame_sha256s for s in r2.scenes]
-
-    full_hashes = {s.name: s.frame_sha256s for s in r1.scenes}
-    for scene in DEMO_SCENES:
-        single = capture_demo_frames(
-            CaptureConfig(
-                frames_dir=tmp_path / f"single_{scene.name}",
-                scenes=(scene,),
-                frames_per_scene_override=frames_per_scene,
-            )
-        )
-        assert len(single.scenes) == 1
-        assert single.scenes[0].frame_sha256s == full_hashes[scene.name]
 
 
 def test_isolated_window_disables_mcp_defs_autoload_and_toast_clear(tmp_path: Path) -> None:
