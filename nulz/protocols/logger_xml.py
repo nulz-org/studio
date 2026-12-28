@@ -1,7 +1,8 @@
 """RomRaider ``logger_*.xml`` definition provider (``RomRaiderLoggerXmlProvider``).
 
 Parses standard RomRaider Logger XML files (e.g. ``logger_STD_EN_v*.xml``,
-``logger_METRIC_EN_v*.xml``) safely (rejecting ``<!DOCTYPE`` / ``<!ENTITY``)
+``logger_METRIC_EN_v*.xml``) safely (allowing harmless empty-subset DOCTYPE headers
+while rejecting ``<!ENTITY`` / DTD declarations and external entity references)
 and exposes:
 - Standard ECU parameters (``P*``) with byte addresses, bitmask capability index
   (``ecubyteindex`` / ``ecubit``), and multi-unit ``<conversion>`` lists
@@ -88,18 +89,64 @@ def _parse_float_opt(raw: str | None) -> float | None:
     return v if math.isfinite(v) else None
 
 
+_RELATIVE_PRESSURE_UNITS: dict[str, str] = {
+    "kpa": "kPa(g)",
+    "bar": "bar(g)",
+    "psi": "psi(g)",
+}
+
+
+def _is_relative_pressure_param(param_id: str, name: str, *, protocol_id: str) -> bool:
+    if protocol_id.strip().upper() == "SSM" and param_id.strip().upper() == "P25":
+        return True
+    return "relative pressure" in name.strip().lower()
+
+
+def _normalize_conversion_unit(units_txt: str, *, relative_pressure: bool) -> str:
+    if not relative_pressure or not units_txt:
+        return units_txt
+    return _RELATIVE_PRESSURE_UNITS.get(units_txt.strip().lower(), units_txt)
+
+
 def _safe_parse_xml(raw_bytes: bytes, source_name: str = "<logger.xml>") -> ET.Element:
-    """Parse XML bytes while rejecting DOCTYPE/ENTITY declarations (XXE defense)."""
+    """Parse XML bytes safely (allowing empty-subset DOCTYPE, blocking entities/XXE)."""
     parser = expat.ParserCreate()
+    parser.SetParamEntityParsing(expat.XML_PARAM_ENTITY_PARSING_NEVER)
     tb = ET.TreeBuilder()
+    in_doctype = False
 
-    def _reject_doctype(*_args: object) -> None:
-        raise ValueError(f"XML DOCTYPE/ENTITY declarations are disallowed in {source_name}")
+    def _reject_dtd(*_args: object) -> None:
+        raise ValueError(f"XML ENTITY/DTD declarations are disallowed in {source_name}")
 
-    parser.StartDoctypeDeclHandler = _reject_doctype
-    parser.EntityDeclHandler = _reject_doctype
-    parser.UnparsedEntityDeclHandler = _reject_doctype
+    def _start_doctype(*_args: object) -> None:
+        nonlocal in_doctype
+        in_doctype = True
+
+    def _end_doctype() -> None:
+        nonlocal in_doctype
+        in_doctype = False
+
+    def _default_handler(data: str) -> None:
+        if in_doctype and data.strip():
+            raise ValueError(f"XML internal DTD subset content is disallowed in {source_name}")
+
+    def _reject_skipped_entity(entity_name: str, is_parameter_entity: bool) -> None:  # noqa: FBT001
+        del is_parameter_entity
+        raise ValueError(
+            f"XML external or undefined entity reference &{entity_name}; is disallowed in "
+            f"{source_name}"
+        )
+
+    parser.StartDoctypeDeclHandler = _start_doctype
+    parser.EndDoctypeDeclHandler = _end_doctype
+    parser.DefaultHandler = _default_handler
+    parser.EntityDeclHandler = _reject_dtd
+    parser.UnparsedEntityDeclHandler = _reject_dtd
+    parser.NotationDeclHandler = _reject_dtd
+    parser.ElementDeclHandler = _reject_dtd
+    parser.AttlistDeclHandler = _reject_dtd
     parser.ExternalEntityRefHandler = lambda *_a: 0
+    parser.SkippedEntityHandler = _reject_skipped_entity
     parser.StartElementHandler = tb.start
     parser.EndElementHandler = tb.end
     parser.CharacterDataHandler = tb.data
@@ -111,7 +158,11 @@ def _safe_parse_xml(raw_bytes: bytes, source_name: str = "<logger.xml>") -> ET.E
     return tb.close()
 
 
-def _parse_conversions(elem: ET.Element) -> tuple[LoggerConversionDef, ...]:
+def _parse_conversions(
+    elem: ET.Element,
+    *,
+    relative_pressure: bool = False,
+) -> tuple[LoggerConversionDef, ...]:
     out: list[LoggerConversionDef] = []
     for child in elem:
         if _strip_ns(child.tag) != "conversions":
@@ -119,7 +170,10 @@ def _parse_conversions(elem: ET.Element) -> tuple[LoggerConversionDef, ...]:
         for c_el in child:
             if _strip_ns(c_el.tag) != "conversion":
                 continue
-            units_txt = (c_el.attrib.get("units") or "").strip()
+            units_txt = _normalize_conversion_unit(
+                (c_el.attrib.get("units") or "").strip(),
+                relative_pressure=relative_pressure,
+            )
             expr_txt = (c_el.attrib.get("expr") or "x").strip() or "x"
             fmt_txt = (c_el.attrib.get("format") or "0.00").strip()
             raw_st = (c_el.attrib.get("storagetype") or "").strip().lower()
@@ -168,7 +222,11 @@ def _find_protocol_element(root: ET.Element, want_proto: str, source_name: str) 
     raise ValueError(f"no <protocol> element found in {source_name}")
 
 
-def _parse_parameter_element(p_el: ET.Element) -> LoggerParamDef | None:
+def _parse_parameter_element(
+    p_el: ET.Element,
+    *,
+    protocol_id: str = "SSM",
+) -> LoggerParamDef | None:
     pid = (p_el.attrib.get("id") or "").strip()
     if not pid:
         return None
@@ -194,6 +252,7 @@ def _parse_parameter_element(p_el: ET.Element) -> LoggerParamDef | None:
                 if _strip_ns(ref.tag) == "ref"
                 and (r_id := (ref.attrib.get("parameter") or "").strip())
             )
+    rel_pressure = _is_relative_pressure_param(pid, name, protocol_id=protocol_id)
     return LoggerParamDef(
         id=pid,
         name=name,
@@ -205,17 +264,21 @@ def _parse_parameter_element(p_el: ET.Element) -> LoggerParamDef | None:
         ecu_byte_index=_parse_hex_or_int(p_el.attrib.get("ecubyteindex")),
         ecu_bit=_parse_hex_or_int(p_el.attrib.get("ecubit")),
         target=_parse_hex_or_int(p_el.attrib.get("target")) or 1,
-        conversions=_parse_conversions(p_el),
+        conversions=_parse_conversions(p_el, relative_pressure=rel_pressure),
         depends_refs=tuple(depends),
     )
 
 
-def _parse_parameters_section(section: ET.Element) -> list[LoggerParamDef]:
+def _parse_parameters_section(
+    section: ET.Element,
+    *,
+    protocol_id: str = "SSM",
+) -> list[LoggerParamDef]:
     params: list[LoggerParamDef] = []
     for p_el in section:
         if _strip_ns(p_el.tag) != "parameter":
             continue
-        parsed = _parse_parameter_element(p_el)
+        parsed = _parse_parameter_element(p_el, protocol_id=protocol_id)
         if parsed is not None:
             params.append(parsed)
     return params
@@ -243,7 +306,11 @@ def _parse_ecu_binding(sub: ET.Element) -> LoggerEcuAddressDef | None:
     )
 
 
-def _parse_ecuparams_section(section: ET.Element) -> list[LoggerEcuParamDef]:
+def _parse_ecuparams_section(
+    section: ET.Element,
+    *,
+    protocol_id: str = "SSM",
+) -> list[LoggerEcuParamDef]:
     ecu_params: list[LoggerEcuParamDef] = []
     for ep_el in section:
         if _strip_ns(ep_el.tag) != "ecuparam":
@@ -258,6 +325,7 @@ def _parse_ecuparams_section(section: ET.Element) -> list[LoggerEcuParamDef]:
                 binding = _parse_ecu_binding(sub)
                 if binding is not None:
                     bindings.append(binding)
+        rel_pressure = _is_relative_pressure_param(epid, name, protocol_id=protocol_id)
         ecu_params.append(
             LoggerEcuParamDef(
                 id=epid,
@@ -265,7 +333,7 @@ def _parse_ecuparams_section(section: ET.Element) -> list[LoggerEcuParamDef]:
                 description=(ep_el.attrib.get("desc") or "").strip(),
                 target=_parse_hex_or_int(ep_el.attrib.get("target")) or 1,
                 ecu_bindings=tuple(bindings),
-                conversions=_parse_conversions(ep_el),
+                conversions=_parse_conversions(ep_el, relative_pressure=rel_pressure),
             )
         )
     return ecu_params
@@ -282,15 +350,20 @@ def _parse_switches_section(section: ET.Element) -> list[LoggerSwitchDef]:
         addr = _parse_hex_addr(sw_el.attrib.get("byte"))
         if addr is None:
             continue
+        bit = _parse_hex_or_int(sw_el.attrib.get("bit")) or 0
+        ecu_byte_index = _parse_hex_or_int(sw_el.attrib.get("ecubyteindex"))
+        ecu_bit = _parse_hex_or_int(sw_el.attrib.get("ecubit"))
+        if ecu_byte_index is not None and ecu_bit is None:
+            ecu_bit = bit
         switches.append(
             LoggerSwitchDef(
                 id=sid,
                 name=(sw_el.attrib.get("name") or sid).strip(),
                 description=(sw_el.attrib.get("desc") or "").strip(),
                 address=addr,
-                bit=_parse_hex_or_int(sw_el.attrib.get("bit")) or 0,
-                ecu_byte_index=_parse_hex_or_int(sw_el.attrib.get("ecubyteindex")),
-                ecu_bit=_parse_hex_or_int(sw_el.attrib.get("ecubit")),
+                bit=bit,
+                ecu_byte_index=ecu_byte_index,
+                ecu_bit=ecu_bit,
                 target=_parse_hex_or_int(sw_el.attrib.get("target")) or 1,
             )
         )
@@ -343,9 +416,9 @@ def parse_logger_xml_bytes(
     for section in proto_el:
         sec_tag = _strip_ns(section.tag)
         if sec_tag == "parameters":
-            params.extend(_parse_parameters_section(section))
+            params.extend(_parse_parameters_section(section, protocol_id=actual_proto))
         elif sec_tag == "ecuparams":
-            ecu_params.extend(_parse_ecuparams_section(section))
+            ecu_params.extend(_parse_ecuparams_section(section, protocol_id=actual_proto))
         elif sec_tag == "switches":
             switches.extend(_parse_switches_section(section))
         elif sec_tag == "dtcodes":

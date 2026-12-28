@@ -40,11 +40,15 @@ ATM_KPA = 101.325
 # Canonical lowercase unit aliases -> normalized unit key for lookup.
 _UNIT_ALIASES: dict[str, str] = {
     "degc": "degc",
+    "deg c": "degc",
+    "degrees c": "degc",
     "\u00b0c": "degc",
     "\u2103": "degc",
     "c": "degc",
     "celsius": "degc",
     "degf": "degf",
+    "deg f": "degf",
+    "degrees f": "degf",
     "\u00b0f": "degf",
     "\u2109": "degf",
     "f": "degf",

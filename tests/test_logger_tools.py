@@ -745,8 +745,8 @@ class LoggerToolsHardeningTests(unittest.TestCase):
         nan_mem = {0x020100 + i: 0xFF for i in range(8)}
 
         def ssm_nan_ecu(req: bytes):
-            if req[0] == 0xBF:
-                return b"\xff\x00\x00\x00\x2f\x12\x78\x52\x06"
+            if req[0] == 0xAA:
+                return b"\xea\x00\x00\x00\x2f\x12\x78\x52\x06"
             if req[0] == 0xA0:
                 base = int.from_bytes(req[2:5], "big")
                 cnt = req[5] + 1
@@ -942,8 +942,8 @@ class LoggerToolsHardeningTests(unittest.TestCase):
         u8_mem = {0x020100: 0xFE, 0x020101: 0x80}
 
         def ssm_u8_ecu(req: bytes):
-            if req[0] == 0xBF:
-                return b"\xff\x00\x00\x00\x2f\x12\x78\x52\x06"
+            if req[0] == 0xAA:
+                return b"\xea\x00\x00\x00\x2f\x12\x78\x52\x06"
             if req[0] == 0xA0:
                 base = int.from_bytes(req[2:5], "big")
                 cnt = req[5] + 1
