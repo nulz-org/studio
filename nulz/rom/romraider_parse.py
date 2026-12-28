@@ -129,15 +129,20 @@ def _parse_bool(raw: str | None) -> bool | None:
     return None
 
 
-def _parse_endian(raw: str | None, default: str = "big") -> str:
+def _parse_explicit_endian(raw: str | None) -> str | None:
     if raw is None:
-        return default
+        return None
     text = raw.strip().lower()
     if text in ("little", "le", "little-endian"):
         return "little"
     if text in ("big", "be", "big-endian"):
         return "big"
-    return default
+    return None
+
+
+def _parse_endian(raw: str | None, default: str = "big") -> str:
+    parsed = _parse_explicit_endian(raw)
+    return parsed if parsed is not None else default
 
 
 def _parse_filesize(raw: str | None) -> int:
