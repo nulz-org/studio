@@ -167,12 +167,14 @@ class _SignalRowDelegate(QStyledItemDelegate):
         qcol, series, lo, span = entry
         is_timed = isinstance(series, SparklineData)
         vals = series.values if is_timed else series
+        v0 = vals[0] if vals else None
+        v1 = vals[-1] if vals else None
         s_sig = (
             len(vals),
             round(series.t_start, 3) if is_timed else id(series),
             round(series.t_end, 3) if is_timed else 0,
-            vals[0] if vals else None,
-            vals[-1] if vals else None,
+            None if (v0 is None or math.isnan(v0)) else v0,
+            None if (v1 is None or math.isnan(v1)) else v1,
         )
         pm_key: tuple[object, ...] = (
             sw_i,

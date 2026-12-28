@@ -451,6 +451,16 @@ class WidgetCardBase(QFrame):
         """Override in subclasses to repaint live telemetry values."""
         self.set_alert_active(self.evaluate_alerts(ctx))
 
+    def pending_refresh_deadline(self) -> float | None:
+        """Return monotonic timestamp when this card next needs a refresh without new data.
+
+        Returns ``None`` when up to date with no throttled refresh or active hysteresis
+        (including sample-driven cards such as ``AccelTimersWidgetCard``), ``0.0`` if a
+        custom card requires continuous wall-clock refreshes without new samples, or a
+        future monotonic deadline when a deferred update or shrink hysteresis is due.
+        """
+        return None
+
     def extra_menu_actions(self, menu: QMenu) -> None:
         """Override in subclasses to inject widget-type quick actions."""
 

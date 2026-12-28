@@ -108,6 +108,7 @@ class _RomTableCardBase(WidgetCardBase):
         self._last_static_sig: tuple[object, ...] | None = None
         self._last_render_sig: tuple[object, ...] | None = None
         self._last_render_bucket: int = -1
+        self._deferred_refresh_at: float | None = None
         self._last_live_txt: str = ""
         self._table_help_text: str = ""
         self._mirror_help_text: str = ""
@@ -359,6 +360,7 @@ class _RomTableCardBase(WidgetCardBase):
             id(cmp_sess) if cmp_sess is not None else 0,
             cmp_sess.revision if cmp_sess is not None else -1,
             cmp_bytes_id,
+            self._get_tracker().revision,
             self.stack.currentIndex(),
             self._table_id,
             ctx.theme.name,
@@ -366,6 +368,9 @@ class _RomTableCardBase(WidgetCardBase):
             ctx.controller.data_epoch,
             self.table_canvas.view_mode,
         )
+
+    def pending_refresh_deadline(self) -> float | None:
+        return self._deferred_refresh_at
 
     def _should_skip_render_tick(
         self, ctx: WidgetRenderContext, static_sig: tuple[object, ...]
@@ -376,7 +381,9 @@ class _RomTableCardBase(WidgetCardBase):
         bucket = int(controller_monotonic(ctx.controller) * 10.0)
         static_changed = static_sig != self._last_static_sig
         if not static_changed and streaming and bucket == self._last_render_bucket:
+            self._deferred_refresh_at = (bucket + 1) / 10.0 + 1e-4
             return True
+        self._deferred_refresh_at = None
         self._last_static_sig = static_sig
         self._last_render_bucket = bucket
         return False

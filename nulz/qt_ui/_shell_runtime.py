@@ -293,8 +293,16 @@ class _ShellRuntimeMixin:
             if (rom_session is not None and rom_session.compare_bytes is not None)
             else 0
         )
+        ev_sig = self.controller.events_signature()
+        run_states = tuple((r.name, r.state) for r in self.controller.model.drive.acceleration.runs)
+        rom_tracker = getattr(self.rom_plugin, "tracker", None)
         return (
             view.completed_groups,
+            bool(view.source_active),
+            getattr(self.controller.model, "last_snapshot_monotonic", None),
+            view.runs,
+            run_states,
+            ev_sig,
             self.controller.data_epoch,
             getattr(self.controller.history, "version", 0),
             self.controller.watch_manager.revision
@@ -302,6 +310,8 @@ class _ShellRuntimeMixin:
             else 0,
             player.position if player is not None else None,
             player.region() if player is not None else None,
+            bool(player.loop) if player is not None else False,
+            bool(player.playing) if player is not None else False,
             self._workspace.active_tab_id,
             self._theme.name,
             round(current_ui_scale(), 2),
@@ -311,6 +321,7 @@ class _ShellRuntimeMixin:
             id(self._workspace),
             id(rom_session) if rom_session is not None else 0,
             rom_session.revision if rom_session is not None else -1,
+            rom_tracker.revision if rom_tracker is not None else -1,
             id(cmp_session) if cmp_session is not None else 0,
             cmp_session.revision if cmp_session is not None else -1,
             compare_bytes_id,
@@ -336,9 +347,11 @@ class _ShellRuntimeMixin:
             return
 
         paint_sig = self._build_widget_paint_sig(view)
-        if want_fast or paint_sig != self._last_widget_paint_sig:
+        if paint_sig != self._last_widget_paint_sig:
             self._last_widget_paint_sig = paint_sig
             self._paint_active_widgets()
+        elif self.workspace_area.canvas.has_due_card_refresh(now):
+            self._paint_due_widgets(now)
         work_ms = (time.perf_counter() - t0) * 1000.0
         if self.fps_overlay.isVisible():
             self.fps_overlay.record_frame(work_ms, now, idle=not want_fast)
@@ -737,18 +750,24 @@ class _ShellRuntimeMixin:
         self._last_widget_paint_sig = None
         self._paint_active_widgets()
 
-    def _paint_active_widgets(self: DashboardMainWindow) -> None:
-        ctx = WidgetRenderContext(
+    def _make_render_context(self: DashboardMainWindow) -> WidgetRenderContext:
+        return WidgetRenderContext(
             controller=self.controller,
             catalog=self.controller.catalog,
             theme=self._theme,
             colors=self._effective_colors(),
             replay_active=self.controller.player is not None,
         )
-        self.workspace_area.canvas.refresh_all(ctx)
+
+    def _paint_active_widgets(self: DashboardMainWindow) -> None:
+        self.workspace_area.canvas.refresh_all(self._make_render_context())
+
+    def _paint_due_widgets(self: DashboardMainWindow, now_mono: float) -> None:
+        self.workspace_area.canvas.refresh_due(self._make_render_context(), now_mono)
 
     def _sync_workspace_ui(self: DashboardMainWindow) -> None:
         self._cached_colors_key = None
+        self._last_widget_paint_sig = None
         self.workspace_area.sync_workspace(self._workspace)
         cat = self.controller.catalog
         cat_sig: tuple[object, ...] = (

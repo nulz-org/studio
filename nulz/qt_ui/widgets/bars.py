@@ -477,6 +477,9 @@ class CombinedBarsWidgetCard(WidgetCardBase):
 
     def __init__(self, spec: WidgetSpec, parent: QWidget | None = None) -> None:
         super().__init__(spec, parent)
+        self._last_cfg_sig: tuple[object, ...] | None = None
+        self._last_refresh_bucket: int = -1
+        self._deferred_refresh_at: float | None = None
         layout = QVBoxLayout(self.body)
         layout.setContentsMargins(0, 0, 0, 0)
         self._canvas = _BarsCanvas(self.body)
@@ -485,6 +488,9 @@ class CombinedBarsWidgetCard(WidgetCardBase):
     def set_theme(self, theme: ThemeTokens) -> None:
         super().set_theme(theme)
         self._canvas.set_theme(theme)
+
+    def pending_refresh_deadline(self) -> float | None:
+        return self._deferred_refresh_at
 
     def extra_menu_actions(self, menu: QMenu) -> None:
         cur_orient = str(self.spec.options.get("orientation", "vertical"))
@@ -581,12 +587,10 @@ class CombinedBarsWidgetCard(WidgetCardBase):
         )
         now_mono = controller_monotonic(ctrl)
         bucket = int(now_mono * 7.5)
-        if (
-            streaming
-            and cfg_sig == getattr(self, "_last_cfg_sig", None)
-            and bucket == getattr(self, "_last_refresh_bucket", -1)
-        ):
+        if streaming and cfg_sig == self._last_cfg_sig and bucket == self._last_refresh_bucket:
+            self._deferred_refresh_at = (bucket + 1) / 7.5 + 1e-4
             return
+        self._deferred_refresh_at = None
         self._last_cfg_sig = cfg_sig
         self._last_refresh_bucket = bucket
         items: list[_BarItem] = []

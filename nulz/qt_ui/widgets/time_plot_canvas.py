@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import math
 import time
-from array import array
 from bisect import bisect_left
 from typing import TYPE_CHECKING, cast
 
@@ -16,6 +15,10 @@ from nulz.events import (
     EventRecord,
     SeriesWindow,
     decimate_minmax_anchored,
+    decimate_minmax_anchored_tail,
+)
+from nulz.events import (
+    series_minmax as _series_minmax,
 )
 from nulz.qt_ui.theme import (
     DARK_THEME,
@@ -43,27 +46,11 @@ from nulz.qt_ui.widgets.time_plot_render import (
 )
 
 if TYPE_CHECKING:
+    from array import array
     from collections.abc import Sequence
 
 
-def _series_minmax(vals: tuple[float | None, ...] | array[float]) -> tuple[float, float]:
-    lo = math.inf
-    hi = -math.inf
-    if isinstance(vals, array):
-        c_min = min(vals)
-        c_max = max(vals)
-        if math.isfinite(c_min) and math.isfinite(c_max):
-            return c_min, c_max
-        for v in vals:
-            if math.isfinite(v):
-                lo = min(lo, v)
-                hi = max(hi, v)
-        return lo, hi
-    for v in vals:
-        if v is not None and math.isfinite(v):
-            lo = min(lo, v)
-            hi = max(hi, v)
-    return lo, hi
+_SHRINK_HYSTERESIS_SECONDS = 2.0
 
 
 class _TimePlotCanvas(QWidget):
@@ -165,7 +152,13 @@ class _TimePlotCanvas(QWidget):
             tuple((k, colors[k].rgba() if k in colors else 0) for p in panes for k in p),
             tuple((k, thresholds.get(k, ())) for p in panes for k in p),
         )
+        hysteresis_due = self.has_expired_hysteresis(
+            time.monotonic() if now_mono is None else now_mono
+        )
         if state_sig == self._last_state_sig:
+            if hysteresis_due:
+                self._bounds_cache.clear()
+                self.update()
             return
         self._last_state_sig = state_sig
         if (
@@ -179,6 +172,8 @@ class _TimePlotCanvas(QWidget):
         if win_id != self._dec_cache_win_id:
             self._dec_cache_win_id = win_id
             self._dec_cache.clear()
+            self._bounds_cache.clear()
+        elif hysteresis_due:
             self._bounds_cache.clear()
         self._window = window
         self._panes = panes
@@ -225,6 +220,21 @@ class _TimePlotCanvas(QWidget):
                 return idx
         return max(0, len(self._pane_rects) - 1)
 
+    def pending_hysteresis_deadline(self) -> float | None:
+        """Return monotonic deadline for any pending Y-axis shrink hysteresis, else None."""
+        return min(
+            (
+                s + _SHRINK_HYSTERESIS_SECONDS
+                for _, _, s in self._held_bounds.values()
+                if s is not None
+            ),
+            default=None,
+        )
+
+    def has_expired_hysteresis(self, now_mono: float) -> bool:
+        due = self.pending_hysteresis_deadline()
+        return due is not None and now_mono >= due
+
     def _apply_bounds_hysteresis(
         self,
         keys: tuple[str, ...],
@@ -250,10 +260,10 @@ class _TimePlotCanvas(QWidget):
         cur_span = max(1e-9, cur_hi - cur_lo)
         tgt_span = max(1e-9, target_hi - target_lo)
         if tgt_span < cur_span * 0.55:
-            if shrink_since is None:
+            if shrink_since is None or now_mono < shrink_since:
                 self._held_bounds[keys] = (cur_lo, cur_hi, now_mono)
                 return (cur_lo, cur_hi)
-            if (now_mono - shrink_since) >= 2.0:
+            if now_mono >= shrink_since + _SHRINK_HYSTERESIS_SECONDS:
                 self._held_bounds[keys] = (target_lo, target_hi, None)
                 return (target_lo, target_hi)
             return (cur_lo, cur_hi)
@@ -281,6 +291,7 @@ class _TimePlotCanvas(QWidget):
                     lo = min(lo, th)
                     hi = max(hi, th)
         if not math.isfinite(lo) or not math.isfinite(hi):
+            self._held_bounds.pop(keys, None)
             res = (0.0, 1.0)
             self._bounds_cache[keys] = res
             return res
@@ -297,7 +308,6 @@ class _TimePlotCanvas(QWidget):
         max_right_w = 0
         pane_bounds_list: list[dict[str, tuple[float, float]]] = []
         for pane_keys in self._panes:
-            shared_b = self._series_bounds(pane_keys)
             bmap: dict[str, tuple[float, float]] = {}
             if self._y_mode == "normalized":
                 for key in pane_keys:
@@ -313,6 +323,7 @@ class _TimePlotCanvas(QWidget):
                         max_right_w, axis_fm.horizontalAdvance(_fmt_axis_val(v, r_span))
                     )
             else:
+                shared_b = self._series_bounds(pane_keys)
                 for key in pane_keys:
                     bmap[key] = shared_b
             pane_bounds_list.append(bmap)
@@ -443,6 +454,8 @@ class _TimePlotCanvas(QWidget):
         key: str,
         vals: tuple[float | None, ...] | array[float],
         max_pts: int,
+        *,
+        dirty_t_start: float | None = None,
     ) -> tuple[Sequence[float], Sequence[float | None]]:
         dec_key = (key, max_pts)
         cached_dec = self._dec_cache.get(dec_key)
@@ -460,8 +473,19 @@ class _TimePlotCanvas(QWidget):
                 "tuple[Sequence[float], Sequence[float | None]]",
                 dec_fn(key, win.t_start, win.t_end, max_pts, virtual_engine=provider[1]),
             )
-        else:
-            res = decimate_minmax_anchored(win.times, vals, max_pts, win.t_start, win.t_end)
+            if dirty_t_start is None:
+                self._dec_cache[dec_key] = res
+            return res
+        if dirty_t_start is not None:
+            return decimate_minmax_anchored_tail(
+                win.times,
+                vals,
+                max_pts,
+                win.t_start,
+                win.t_end,
+                dirty_t_start=dirty_t_start,
+            )
+        res = decimate_minmax_anchored(win.times, vals, max_pts, win.t_start, win.t_end)
         self._dec_cache[dec_key] = res
         return res
 
@@ -494,7 +518,9 @@ class _TimePlotCanvas(QWidget):
             span = hi - lo if hi > lo else 1.0
             inv_span = p_h / span
 
-            dec_t, dec_v = self._decimate_series(win, key, vals, max_pts)
+            dec_t, dec_v = self._decimate_series(
+                win, key, vals, max_pts, dirty_t_start=dirty_t_start
+            )
             n_pts = len(dec_t)
             if n_pts < 2:
                 continue
@@ -702,6 +728,8 @@ class _TimePlotCanvas(QWidget):
         if not self._panes or w <= 24 or h <= 24:
             self._pane_rects = []
             self._legend_hits = []
+            self._held_bounds.clear()
+            self._bounds_cache.clear()
             painter.fillRect(event.rect(), QColor(t.cell))
             painter.setPen(QColor(t.muted))
             painter.drawText(

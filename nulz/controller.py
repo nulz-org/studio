@@ -422,6 +422,7 @@ class DashboardController(
         self._live_events_owned_by_recording: bool = False
         self.live_events: list[EventRecord] = []
         self._live_manual_markers: list[EventRecord] = []
+        self._live_markers_revision: int = 0
         self._live_marker_renames: dict[str, str] = {}
         self._live_mlg_path: Path | None = None
         self._live_trc_path: Path | None = None
@@ -502,6 +503,7 @@ class DashboardController(
         self.live_events.clear()
         self._live_events_owned_by_recording = False
         self._live_manual_markers.clear()
+        self._live_markers_revision += 1
         self._live_time_origin = None
         self._last_live_snapshot_mono = None
         self._live_event_detector = EventDetector(rule_registry=self.plugin_host.event_rules)

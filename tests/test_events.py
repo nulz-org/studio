@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import csv
+import math
 import tempfile
 import unittest
+from array import array
+from bisect import bisect_left
 from pathlib import Path
 
 from nulz import (
@@ -368,6 +371,251 @@ class LiveMarkerReplayAndCsvExportTest(unittest.TestCase):
         mid2 = [(t, v) for t, v in zip(t2, v2, strict=True) if 1.0 <= t <= 29.0]
         self.assertGreater(len(mid1), 20)
         self.assertEqual(mid1, mid2)
+
+    def test_decimate_minmax_anchored_tail_matches_full_window_across_edge_cases(self):
+        # Build a 30s series with dense samples, plateaus, sharp spikes, duplicate timestamps,
+        # NaN/None gaps, and a sparse stretch spanning multiple empty bins.
+        raw_t: list[float] = []
+        raw_v: list[float | None] = []
+        t = 100.0
+        for i in range(1200):
+            if 900 <= i < 940:
+                # Sparse gap of ~0.45s (multiple empty 0.1s bins) right before the tail.
+                if i == 900:
+                    t += 0.45
+                else:
+                    continue
+            elif i == 1050:
+                # Duplicate timestamp.
+                pass
+            else:
+                t += 0.025
+            raw_t.append(t)
+            if 960 <= i < 972:
+                raw_v.append(None)
+            elif 1010 <= i < 1020:
+                raw_v.append(50.0)  # constant plateau -> single point per bin
+            else:
+                raw_v.append(
+                    100.0
+                    + math.sin(i * 0.17) * 20.0
+                    + (45.0 if i % 29 == 0 else 0.0)
+                    - (35.0 if i % 37 == 0 else 0.0)
+                )
+
+        times_arr = array("d", raw_t)
+        vals_arr = array("d", (math.nan if v is None else v for v in raw_v))
+        t_start = raw_t[0]
+        t_end = raw_t[-1]
+        max_pts = 450
+
+        for times_in, vals_in in ((times_arr, vals_arr), (tuple(raw_t), tuple(raw_v))):
+            full_t, full_v = events.decimate_minmax_anchored(
+                times_in, vals_in, max_pts, t_start, t_end
+            )
+            probes = [
+                t_start - 1.0,
+                t_start,
+                raw_t[900] - 0.15,  # inside empty bins
+                raw_t[900],
+                raw_t[965],  # inside all-None bin
+                raw_t[1015],  # inside constant plateau bin
+                raw_t[1050],  # duplicate timestamp
+                t_end - 0.8,
+                t_end - 0.35,
+                t_end - 0.05,
+                t_end,
+                t_end + 1.0,
+            ]
+            for dirty_t in probes:
+                tail_t, tail_v = events.decimate_minmax_anchored_tail(
+                    times_in, vals_in, max_pts, t_start, t_end, dirty_t_start=dirty_t
+                )
+                f_idx = max(0, bisect_left(full_t, dirty_t) - 2)
+                t_idx = max(0, bisect_left(tail_t, dirty_t) - 2)
+                self.assertEqual(list(tail_t[t_idx:]), list(full_t[f_idx:]))
+                self.assertEqual(list(tail_v[t_idx:]), list(full_v[f_idx:]))
+                if dirty_t >= t_end - 0.4:
+                    self.assertLess(len(tail_t), len(full_t) // 4)
+
+        # Negative timestamps and raw pass-through (n <= max_points) also match identically.
+        neg_t = array("d", (-15.0 + i * 0.025 for i in range(1200)))
+        neg_v = array("d", (math.cos(i * 0.11) * 10.0 for i in range(1200)))
+        nf_t, nf_v = events.decimate_minmax_anchored(neg_t, neg_v, 300, -15.0, 15.0)
+        for dirty_t in (-5.03, -0.05, 0.0, 14.5):
+            nt_t, nt_v = events.decimate_minmax_anchored_tail(
+                neg_t, neg_v, 300, -15.0, 15.0, dirty_t_start=dirty_t
+            )
+            f_idx = max(0, bisect_left(nf_t, dirty_t) - 2)
+            t_idx = max(0, bisect_left(nt_t, dirty_t) - 2)
+            self.assertEqual(list(nt_t[t_idx:]), list(nf_t[f_idx:]))
+            self.assertEqual(list(nt_v[t_idx:]), list(nf_v[f_idx:]))
+
+        short_t = array("d", (i * 0.1 for i in range(20)))
+        short_v = array("d", (float(i) for i in range(20)))
+        st_t, st_v = events.decimate_minmax_anchored_tail(
+            short_t, short_v, 100, 0.0, 2.0, dirty_t_start=1.5
+        )
+        self.assertEqual(list(st_t), list(short_t[13:]))
+        self.assertEqual(list(st_v), list(short_v[13:]))
+        self.assertEqual(
+            events.decimate_minmax_anchored_tail((), (), 100, 0.0, 1.0, dirty_t_start=0.5),
+            ((), ()),
+        )
+
+    def test_series_minmax_array_and_tuple_edge_cases(self):
+        lo, hi = events.series_minmax(array("d"))
+        self.assertFalse(math.isfinite(lo) or math.isfinite(hi))
+        self.assertEqual(events.series_minmax(array("d", (3.0, -1.5, 7.25))), (-1.5, 7.25))
+        # Interior NaN still hits the C-level min/max fast path accurately.
+        self.assertEqual(
+            events.series_minmax(array("d", (3.0, math.nan, -2.0, math.nan, 5.0))),
+            (-2.0, 5.0),
+        )
+        # Leading NaN and +/-inf fall back to the finite scan cleanly.
+        self.assertEqual(
+            events.series_minmax(array("d", (math.nan, 4.0, -3.5, math.nan))),
+            (-3.5, 4.0),
+        )
+        self.assertEqual(
+            events.series_minmax(array("d", (1.0, math.inf, -math.inf, 9.0))),
+            (1.0, 9.0),
+        )
+        lo_nan, hi_nan = events.series_minmax(array("d", (math.nan, math.nan)))
+        self.assertFalse(math.isfinite(lo_nan) or math.isfinite(hi_nan))
+        self.assertEqual(events.series_minmax((None, 2.5, math.nan, -4.0, 8.0)), (-4.0, 8.0))
+
+    def test_time_series_buffer_array_storage_compaction_and_incremental_sparkline_parity(self):
+        buf = events.TimeSeriesBuffer(window_seconds=30.0, max_samples=1200)
+        t = 0.0
+        for i in range(1800):
+            # Inject one gap at i == 1100 and introduce late channel "boost" at i == 600.
+            t += 0.75 if i == 1100 else 0.03
+            sample: dict[str, float] = {
+                "rpm": 1000.0 + math.sin(i * 0.13) * 800.0 + (400.0 if i % 41 == 0 else 0.0),
+            }
+            if i >= 600 and i % 19 != 0:
+                sample["boost"] = -5.0 + math.cos(i * 0.09) * 18.0
+            buf.append(t, sample)
+            # Periodically exercise sparkline incremental bin updates across prunes & compaction.
+            if i in (400, 900, 1250, 1500, 1799):
+                w_start = t - 30.0
+                win = buf.query(("rpm", "boost", "missing"), w_start, t)
+                self.assertIsInstance(win.times, array)
+                self.assertIsInstance(win.series["rpm"], array)
+                if i >= 600:
+                    self.assertIsInstance(win.series["boost"], array)
+                else:
+                    self.assertEqual(win.series["boost"], (None,) * len(win.times))
+                self.assertEqual(win.series["missing"], (None,) * len(win.times))
+                sp = buf.sparkline_windows(("rpm", "boost", "missing"), w_start, t, max_points=128)
+                self.assertEqual(sp["missing"].values, ())
+                checked_keys = ("rpm", "boost") if i >= 600 else ("rpm",)
+                for key in checked_keys:
+                    ref_t, ref_v = events.decimate_minmax_anchored(
+                        win.times, win.series[key], 128, w_start, t
+                    )
+                    self.assertEqual(list(sp[key].times), list(ref_t))
+                    self.assertEqual(list(sp[key].values), list(ref_v))
+
+        # Verify partial mid-window and single-bin queries match full decimation identically.
+        latest = buf.latest_time
+        assert latest is not None
+        for sub_lo, sub_hi, max_pts in (
+            (latest - 18.37, latest - 4.13, 64),
+            (latest - 10.12, latest - 9.95, 16),
+            (latest - 25.0, latest, 48),
+        ):
+            sub_win = buf.query(("rpm", "boost"), sub_lo, sub_hi)
+            sub_sp = buf.sparkline_windows(("rpm", "boost"), sub_lo, sub_hi, max_points=max_pts)
+            for key in ("rpm", "boost"):
+                ref_t, ref_v = events.decimate_minmax_anchored(
+                    sub_win.times, sub_win.series[key], max_pts, sub_lo, sub_hi
+                )
+                self.assertEqual(list(sub_sp[key].times), list(ref_t))
+                got_norm = [None if (v is None or math.isnan(v)) else v for v in sub_sp[key].values]
+                ref_norm = [None if (v is None or math.isnan(v)) else v for v in ref_v]
+                self.assertEqual(got_norm, ref_norm)
+
+        # Verify stats & set_gap_threshold remain exact after head advance and compaction.
+        st = buf.stats(("rpm", "boost"), latest - 30.0, latest)
+        self.assertGreater(st["rpm"].count, 900)
+        self.assertGreater(st["boost"].count, 800)
+        buf.set_gap_threshold(0.6)
+        win_gaps = buf.query(("rpm",), latest - 30.0, latest).gaps
+        self.assertEqual(len(win_gaps), 1)
+        buf.set_gap_threshold(1.0)
+        self.assertEqual(buf.query(("rpm",), latest - 30.0, latest).gaps, ())
+
+    def test_convert_series_window_preserves_arrays_and_controller_events_signature(self):
+        times = array("d", (0.0, 1.0, 2.0))
+        rpm_arr = array("d", (1000.0, 2000.0, 3000.0))
+        temp_arr = array("f", (0.0, math.nan, 100.0))
+        missing_tup: tuple[float | None, ...] = (None, None, None)
+        raw_win = events.SeriesWindow(
+            times=times,
+            series={"engine_rpm": rpm_arr, "coolant_temp_c": temp_arr, "missing": missing_tup},
+            gaps=(),
+            t_start=0.0,
+            t_end=2.0,
+        )
+        converted = events.convert_series_window(
+            raw_win,
+            {"coolant_temp_c": lambda c: c * 1.8 + 32.0, "missing": lambda x: x + 1.0},
+        )
+        # Unconverted array column is reused without copying to tuple.
+        self.assertIs(converted.series["engine_rpm"], rpm_arr)
+        # Converted array('f') promotes to array('d') and preserves NaN for series_minmax fast path.
+        conv_temp = converted.series["coolant_temp_c"]
+        self.assertIsInstance(conv_temp, array)
+        assert isinstance(conv_temp, array)
+        self.assertEqual(conv_temp.typecode, "d")
+        self.assertAlmostEqual(conv_temp[0], 32.0, places=5)
+        self.assertTrue(math.isnan(conv_temp[1]))
+        self.assertAlmostEqual(conv_temp[2], 212.0, places=5)
+        self.assertEqual(events.series_minmax(conv_temp), (32.0, 212.0))
+        # Tuple column with None stays a tuple with None.
+        self.assertEqual(converted.series["missing"], (None, None, None))
+
+        # End-to-end DashboardController.series_window & sparkline_windows under Imperial units,
+        # plus controller.events_signature() invalidation on marker add/rename/reset.
+        with tempfile.TemporaryDirectory() as directory:
+            clock = FakeClock()
+            ctrl = controller.DashboardController(
+                clock=clock,
+                settings=settings.Settings(record_trc=False, unit_system="imperial"),
+                plugin_host=create_plugin_host(include_entry_points=False, plugin_dirs=()),
+            )
+            ctrl.history.append(0.0, {"engine_rpm": 1500.0, "coolant_temp_c": 0.0})
+            ctrl.history.append(1.0, {"engine_rpm": 2500.0})
+            ctrl.history.append(2.0, {"engine_rpm": 3500.0, "coolant_temp_c": 100.0})
+            win = ctrl.series_window(("engine_rpm", "coolant_temp_c", "no_such"), 0.0, 2.0)
+            self.assertIsInstance(win.series["engine_rpm"], array)
+            self.assertIsInstance(win.series["coolant_temp_c"], array)
+            self.assertAlmostEqual(float(win.series["coolant_temp_c"][0] or 0.0), 32.0, places=5)
+            self.assertTrue(math.isnan(float(win.series["coolant_temp_c"][1] or 0.0)))
+            self.assertAlmostEqual(float(win.series["coolant_temp_c"][2] or 0.0), 212.0, places=5)
+            self.assertEqual(win.series["no_such"], (None, None, None))
+            sp = ctrl.sparkline_windows(("engine_rpm", "coolant_temp_c"), 0.0, 2.0, max_points=16)
+            self.assertIsInstance(sp["coolant_temp_c"].values, array)
+            self.assertAlmostEqual(float(sp["coolant_temp_c"].values[0] or 0.0), 32.0, places=5)
+
+            sig0 = ctrl.events_signature()
+            self.assertTrue(ctrl.start_recording(Path(directory) / "sig.mlg"))
+            sig1 = ctrl.events_signature()
+            self.assertNotEqual(sig1, sig0)
+            m1 = ctrl.mark_now("First")
+            m2 = ctrl.mark_now("Second")
+            assert m1 is not None and m2 is not None
+            sig2 = ctrl.events_signature()
+            self.assertNotEqual(sig2, sig1)
+            # Renaming a non-last marker changes events_signature() via _live_markers_revision.
+            self.assertIsNotNone(ctrl.rename_marker(m1, "First Renamed"))
+            sig3 = ctrl.events_signature()
+            self.assertNotEqual(sig3, sig2)
+            ctrl.stop_recording()
+            ctrl.new_model()
+            self.assertNotEqual(ctrl.events_signature(), sig3)
 
 
 if __name__ == "__main__":

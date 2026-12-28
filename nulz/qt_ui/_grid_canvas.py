@@ -281,6 +281,50 @@ class WorkspaceGridCanvas(QWidget):
                 continue
             card.refresh(ctx)
 
+    def has_due_card_refresh(self, now_mono: float, *, visible_only: bool = True) -> bool:
+        """Return True if any visible card has a deferred or wall-clock refresh due."""
+        vis_rect: QRect | None = None
+        vis_resolved = not visible_only
+        for card in self._cards.values():
+            if card.is_collapsed:
+                continue
+            due = card.pending_refresh_deadline()
+            if due is None or due > now_mono:
+                continue
+            if not vis_resolved:
+                vis_rect = self.visible_viewport_rect()
+                vis_resolved = True
+            if vis_rect is not None and not card.geometry().intersects(vis_rect):
+                continue
+            return True
+        return False
+
+    def refresh_due(
+        self,
+        ctx: WidgetRenderContext,
+        now_mono: float,
+        *,
+        visible_only: bool = True,
+    ) -> int:
+        """Refresh only visible non-collapsed cards whose deferred or wall-clock deadline is due."""
+        vis_rect: QRect | None = None
+        vis_resolved = not visible_only
+        refreshed = 0
+        for card in self._cards.values():
+            if card.is_collapsed:
+                continue
+            due = card.pending_refresh_deadline()
+            if due is None or due > now_mono:
+                continue
+            if not vis_resolved:
+                vis_rect = self.visible_viewport_rect()
+                vis_resolved = True
+            if vis_rect is not None and not card.geometry().intersects(vis_rect):
+                continue
+            card.refresh(ctx)
+            refreshed += 1
+        return refreshed
+
     def _rect_to_px(self, rect: GridRect) -> QRect:
         cw = self._cell_w()
         rh = self._row_h()

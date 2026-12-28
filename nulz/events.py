@@ -30,11 +30,15 @@ from nulz._events_timeseries import (
     TimeSeriesBuffer,
     _snap_bin_dt,
     compute_stats,
+    convert_series_values,
+    convert_series_window,
     decimate_minmax,
     decimate_minmax_anchored,
+    decimate_minmax_anchored_tail,
     decimate_minmax_by_bin,
     decimate_minmax_values,
     detect_gaps,
+    series_minmax,
 )
 
 if TYPE_CHECKING:
@@ -59,8 +63,11 @@ __all__ = [
     "TimeSeriesBuffer",
     "_snap_bin_dt",
     "compute_stats",
+    "convert_series_values",
+    "convert_series_window",
     "decimate_minmax",
     "decimate_minmax_anchored",
+    "decimate_minmax_anchored_tail",
     "decimate_minmax_by_bin",
     "decimate_minmax_values",
     "detect_gaps",
@@ -68,6 +75,7 @@ __all__ = [
     "marker_key",
     "merge_events",
     "save_sidecar",
+    "series_minmax",
     "sidecar_path",
 ]
 

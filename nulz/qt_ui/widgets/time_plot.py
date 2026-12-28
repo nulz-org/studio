@@ -42,7 +42,7 @@ class TimePlotWidgetCard(WidgetCardBase):
         self._last_win_key: tuple[object, ...] | None = None
         self._last_refresh_at: float = -1.0
         self._cached_window: SeriesWindow | None = None
-        self._manual_markers_key: tuple[int, int] | None = None
+        self._manual_markers_key: tuple[object, ...] | None = None
         self._manual_markers_cache: tuple[EventRecord, ...] = ()
         layout = QVBoxLayout(self.body)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -54,6 +54,9 @@ class TimePlotWidgetCard(WidgetCardBase):
     def set_theme(self, theme: ThemeTokens) -> None:
         super().set_theme(theme)
         self._canvas.set_theme(theme)
+
+    def pending_refresh_deadline(self) -> float | None:
+        return self._canvas.pending_hysteresis_deadline()
 
     def extra_menu_actions(self, menu: QMenu) -> None:
         multi = len(self.spec.ids) >= 2
@@ -198,11 +201,10 @@ class TimePlotWidgetCard(WidgetCardBase):
         loop_in = player.loop_in if player is not None else None
         loop_out = player.loop_out if player is not None else None
         loop_enabled = bool(player is not None and player.loop)
-        all_events = ctrl.events()
-        ev_cache_key = (id(all_events), len(all_events))
+        ev_cache_key = ctrl.events_signature()
         if ev_cache_key != self._manual_markers_key:
             self._manual_markers_key = ev_cache_key
-            self._manual_markers_cache = tuple(ev for ev in all_events if ev.is_manual)
+            self._manual_markers_cache = tuple(ev for ev in ctrl.events() if ev.is_manual)
         self._canvas.set_state(
             window=window,
             panes=panes,

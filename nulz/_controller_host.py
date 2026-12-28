@@ -240,6 +240,7 @@ class _ControllerHost:
         _live_events_owned_by_recording: bool
         live_events: list[EventRecord]
         _live_manual_markers: list[EventRecord]
+        _live_markers_revision: int
         _live_marker_renames: dict[str, str]
         _live_mlg_path: Path | None
         _live_trc_path: Path | None
@@ -438,6 +439,7 @@ class _ControllerHost:
             is_seek: bool = False,
         ) -> None: ...
         def _display_unit_conversion(self, key: str) -> dashboard_units.UnitConversion | None: ...
+        def events_signature(self) -> tuple[object, ...]: ...
         def metric_value(
             self,
             key: str,
