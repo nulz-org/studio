@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -245,7 +246,7 @@ def _poll_ssm_live_trims(
     ][:8]
     if not interesting:
         return summary, notes
-    prev_sel = list(session._selected_keys)  # noqa: SLF001
+    prev_sel = session.selected_parameters()
     try:
         session.select_parameters([p.key for p in interesting])
         sample = session.poll_once(timeout_s=timeout_s)
@@ -261,7 +262,7 @@ def _poll_ssm_live_trims(
         else:
             raise
     finally:
-        session._selected_keys = prev_sel  # noqa: SLF001
+        session.select_parameters(prev_sel)
     return summary, notes
 
 
@@ -341,6 +342,124 @@ def _poll_ltv_entries(
     return summary
 
 
+def _parse_ltv_fields(items: object) -> tuple[LtvField, ...]:
+    out: list[LtvField] = []
+    if not isinstance(items, (tuple, list)):
+        return ()
+    for item in items:
+        if isinstance(item, LtvField):
+            out.append(item)
+        elif isinstance(item, Mapping):
+            val = item.get("value")
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+                out.append(
+                    LtvField(
+                        label=str(item.get("label") or ""),
+                        value=float(val),
+                        unit=str(item.get("unit") or ""),
+                        digits=int(item.get("digits", 2)),
+                    )
+                )
+    return tuple(out)
+
+
+def _parse_ltv_bands(items: object) -> tuple[LtvBand, ...]:
+    out: list[LtvBand] = []
+    if not isinstance(items, (tuple, list)):
+        return ()
+    for item in items:
+        if isinstance(item, LtvBand):
+            out.append(item)
+        elif isinstance(item, Mapping):
+            val = item.get("value")
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+                out.append(
+                    LtvBand(
+                        band_label=str(item.get("band_label") or ""),
+                        range_label=str(item.get("range_label") or ""),
+                        value=float(val),
+                        unit=str(item.get("unit") or "%"),
+                    )
+                )
+    return tuple(out)
+
+
+def _parse_ltv_grid(raw: object) -> LtvGrid | None:
+    if isinstance(raw, LtvGrid):
+        return raw
+    if not isinstance(raw, Mapping):
+        return None
+    raw_vals = raw.get("values")
+    if not isinstance(raw_vals, (tuple, list)) or not raw_vals:
+        return None
+    matrix: list[tuple[float, ...]] = []
+    for row in raw_vals:
+        if not isinstance(row, (tuple, list)):
+            return None
+        matrix.append(tuple(float(v) for v in row))
+    x_bp = raw.get("x_breakpoints", ())
+    y_bp = raw.get("y_breakpoints", ())
+    return LtvGrid(
+        title=str(raw.get("title") or "Knock Learning"),
+        unit=str(raw.get("unit") or "deg"),
+        x_label=str(raw.get("x_label") or "Load"),
+        y_label=str(raw.get("y_label") or "RPM"),
+        x_breakpoints=tuple(float(v) for v in x_bp) if isinstance(x_bp, (tuple, list)) else (),
+        y_breakpoints=tuple(float(v) for v in y_bp) if isinstance(y_bp, (tuple, list)) else (),
+        values=tuple(matrix),
+    )
+
+
+def _coerce_custom_ltv_snapshot(
+    protocol_id: str,
+    raw: object,
+) -> LearningTableSnapshot | None:
+    if isinstance(raw, LearningTableSnapshot):
+        return raw
+    if not isinstance(raw, Mapping):
+        return None
+    return LearningTableSnapshot(
+        protocol_id=str(raw.get("protocol_id") or protocol_id),
+        ecu_id=str(raw.get("ecu_id") or ""),
+        summary_fields=_parse_ltv_fields(raw.get("summary_fields", ())),
+        af_bands=_parse_ltv_bands(raw.get("af_bands", ())),
+        knock_grid=_parse_ltv_grid(raw.get("knock_grid")),
+        note=str(raw.get("note") or ""),
+    )
+
+
+def _default_reset_ecu(session: ProtocolSession, norm_mode: str, *, timeout_s: float) -> str:
+    if norm_mode not in ("learned", "hard", "soft"):
+        raise ProtocolError(
+            f"Protocol {session.protocol_id!r} does not support {norm_mode!r} ECU reset"
+        )
+    if isinstance(session, SsmSession):
+        session.clear_dtcs(timeout_s=timeout_s)
+        return "SSM2 ECU Reset / Learned Values cleared (0xB8 0x000060 = 0x40)"
+    if isinstance(session, UdsSession):
+        if norm_mode == "hard":
+            session.ecu_reset(0x01, timeout_s=timeout_s)
+            return "UDS Hard Reset (0x11 0x01) completed"
+        if norm_mode == "soft":
+            session.ecu_reset(0x03, timeout_s=timeout_s)
+            return "UDS Soft Reset (0x11 0x03) completed"
+        session.clear_dtcs(timeout_s=timeout_s)
+        return "UDS Clear Diagnostic / Learned Values (0x14) completed"
+    if isinstance(session, Obd2Session):
+        if norm_mode in ("hard", "soft"):
+            raise ProtocolError(
+                "Standard SAE J1979 OBD-II only supports Mode 04 learned/DTC reset (mode='learned')"
+            )
+        session.clear_dtcs(timeout_s=timeout_s)
+        return "OBD-II Mode 04 Learned Fuel Trim & DTC Reset completed"
+    if norm_mode in ("hard", "soft"):
+        raise ProtocolError(
+            f"Protocol {session.protocol_id!r} does not support {norm_mode!r} ECU reset"
+        )
+    session.clear_dtcs(timeout_s=timeout_s)
+    return f"{session.protocol_id} learned reset completed"
+
+
 class EcuToolsProvider:
     """ECU Identification, operator-confirmed ECU Reset / Learned Value Reset, and LTV reader."""
 
@@ -354,6 +473,30 @@ class EcuToolsProvider:
     def read_ecu_info(self, *, timeout_s: float = 1.0) -> EcuInfo:
         session = _require_open_tx_session(self.session, "read ECU info")
         return session.read_ecu_info(timeout_s=timeout_s)
+
+    def probe_capabilities(self, *, timeout_s: float = 2.0) -> dict[str, str]:
+        session = _require_open_tx_session(self.session, "probe ECU capabilities")
+        probe_fn = getattr(session, "probe_capabilities", None)
+        if not callable(probe_fn):
+            return {}
+        raw = probe_fn(timeout_s=timeout_s)
+        if not isinstance(raw, Mapping):
+            return {}
+        return {str(k): str(v) for k, v in raw.items() if str(k).strip()}
+
+    def supported_reset_modes(self) -> tuple[tuple[str, str], ...]:
+        if self.session is None:
+            return (("learned", "Reset Learned Values / Clear DTCs"),)
+        modes_fn = getattr(self.session, "supported_reset_modes", None)
+        if callable(modes_fn):
+            raw = modes_fn()
+            if isinstance(raw, (tuple, list)):
+                parsed = tuple(
+                    (str(m).strip().lower(), str(lbl).strip()) for m, lbl in raw if str(m).strip()
+                )
+                if parsed:
+                    return parsed
+        return (("learned", "Reset Learned Values / Clear DTCs"),)
 
     def reset_ecu(
         self,
@@ -378,69 +521,82 @@ class EcuToolsProvider:
         session = _require_open_tx_session(self.session, "reset ECU")
 
         norm_mode = (mode or "learned").strip().lower()
-        if norm_mode not in ("learned", "hard", "soft"):
+        if not norm_mode:
             raise ValueError(f"unsupported ECU reset mode {mode!r}")
 
-        if isinstance(session, SsmSession):
-            session.clear_dtcs(timeout_s=timeout_s)
-            return "SSM2 ECU Reset / Learned Values cleared (0xB8 0x000060 = 0x40)"
-
-        if isinstance(session, UdsSession):
-            if norm_mode == "hard":
-                session.ecu_reset(0x01, timeout_s=timeout_s)
-                return "UDS Hard Reset (0x11 0x01) completed"
-            if norm_mode == "soft":
-                session.ecu_reset(0x03, timeout_s=timeout_s)
-                return "UDS Soft Reset (0x11 0x03) completed"
-            session.clear_dtcs(timeout_s=timeout_s)
-            return "UDS Clear Diagnostic / Learned Values (0x14) completed"
-
-        if isinstance(session, Obd2Session):
-            if norm_mode in ("hard", "soft"):
-                raise ProtocolError(
-                    "Standard SAE J1979 OBD-II only supports Mode 04 learned/DTC reset "
-                    "(mode='learned')"
-                )
-            session.clear_dtcs(timeout_s=timeout_s)
-            return "OBD-II Mode 04 Learned Fuel Trim & DTC Reset completed"
-
-        if norm_mode in ("hard", "soft"):
+        supported_ids = {m for m, _lbl in self.supported_reset_modes()}
+        if norm_mode not in supported_ids:
             raise ProtocolError(
                 f"Protocol {session.protocol_id!r} does not support {norm_mode!r} ECU reset"
             )
-        session.clear_dtcs(timeout_s=timeout_s)
-        return f"{session.protocol_id} learned reset completed"
+
+        custom_reset_fn = getattr(session, "perform_ecu_reset", None)
+        if callable(custom_reset_fn):
+            custom_msg = custom_reset_fn(mode=norm_mode, timeout_s=timeout_s)
+            if isinstance(custom_msg, str) and custom_msg.strip():
+                return custom_msg
+
+        return _default_reset_ecu(session, norm_mode, timeout_s=timeout_s)
+
+    def _read_active_session_ltv(
+        self,
+        session: ProtocolSession,
+        *,
+        ssm_profile: SsmLtvProfile | None,
+        timeout_s: float,
+    ) -> LearningTableSnapshot | None:
+        custom_ltv_fn = getattr(session, "read_learning_table_values", None)
+        if callable(custom_ltv_fn):
+            coerced = _coerce_custom_ltv_snapshot(
+                session.protocol_id, custom_ltv_fn(timeout_s=timeout_s)
+            )
+            if coerced is not None:
+                return coerced
+        if isinstance(session, SsmSession):
+            return self._read_ssm_ltv(session, ssm_profile=ssm_profile, timeout_s=timeout_s)
+        if isinstance(session, UdsSession):
+            return self._read_uds_ltv(session, timeout_s=timeout_s)
+        if isinstance(session, Obd2Session):
+            return self._read_obd2_ltv(session, timeout_s=timeout_s)
+        return None
 
     def read_learning_table_values(
         self,
         *,
         ssm_profile: SsmLtvProfile | None = None,
         model: object = None,
+        allow_model_fallback: bool = True,
         timeout_s: float = 1.0,
     ) -> LearningTableSnapshot:
         """Read Learning Table Values (A/F trims & knock learning grid) from session or model."""
-        if self.session is not None and (self.is_listen_only or not _session_is_open(self.session)):
-            if model is not None:
+        session = self.session
+        if session is not None and (self.is_listen_only or not _session_is_open(session)):
+            if allow_model_fallback and model is not None:
                 return self.from_model(model)
-            if not _session_is_open(self.session):
+            if not _session_is_open(session):
                 raise ProtocolError("Cannot read Learning Table Values: protocol session is closed")
             raise ProtocolError(
                 "Cannot read Learning Table Values while transport is in listen-only mode"
             )
-        if isinstance(self.session, SsmSession):
-            return self._read_ssm_ltv(self.session, ssm_profile=ssm_profile, timeout_s=timeout_s)
-        if isinstance(self.session, UdsSession):
-            return self._read_uds_ltv(self.session, timeout_s=timeout_s)
-        if isinstance(self.session, Obd2Session):
-            return self._read_obd2_ltv(self.session, timeout_s=timeout_s)
-        if model is not None:
+        if session is not None:
+            snap = self._read_active_session_ltv(
+                session, ssm_profile=ssm_profile, timeout_s=timeout_s
+            )
+            if snap is not None:
+                return snap
+        if allow_model_fallback and model is not None:
             return self.from_model(model)
-        return LearningTableSnapshot(
-            protocol_id="none",
-            note=(
+        note = (
+            "Learning Table Values (LTV) are not supported for this module."
+            if session is not None
+            else (
                 "Connect a diagnostic protocol session (OBD-II, UDS, or plugin protocol) "
                 "or live telemetry to view LTV"
-            ),
+            )
+        )
+        return LearningTableSnapshot(
+            protocol_id=session.protocol_id if session is not None else "none",
+            note=note,
         )
 
     def _read_ssm_ltv(

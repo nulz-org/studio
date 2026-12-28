@@ -288,6 +288,30 @@ def decimate_minmax(
     return tuple(out_t), tuple(out_v)
 
 
+def adaptive_gap_threshold(
+    times: Sequence[float],
+    base_threshold: float = GAP_THRESHOLD_SECONDS,
+) -> float:
+    """Scale gap threshold above the nominal cadence for sparse (< 2 Hz) streams."""
+    base = max(GAP_THRESHOLD_SECONDS, float(base_threshold))
+    n = len(times)
+    if n < 3:
+        return base
+    deltas: list[float] = []
+    limit = min(n, 513)
+    for index in range(1, limit):
+        dt = times[index] - times[index - 1]
+        if math.isfinite(dt) and dt > 0.0:
+            deltas.append(dt)
+    if len(deltas) < 2:
+        return base
+    deltas.sort()
+    median_dt = deltas[len(deltas) // 2]
+    if median_dt > base * 0.4:
+        return max(base, median_dt * 3.0)
+    return base
+
+
 def detect_gaps(
     times: Sequence[float],
     threshold: float = GAP_THRESHOLD_SECONDS,
@@ -320,9 +344,11 @@ class TimeSeriesBuffer:
         *,
         window_seconds: float = DEFAULT_HISTORY_WINDOW_SECONDS,
         max_samples: int = DEFAULT_HISTORY_MAX_SAMPLES,
+        gap_threshold: float = GAP_THRESHOLD_SECONDS,
     ) -> None:
         self.window_seconds = float(window_seconds)
         self.max_samples = int(max_samples)
+        self._gap_threshold = max(GAP_THRESHOLD_SECONDS, float(gap_threshold))
         self._times: deque[float] = deque()
         self._columns: dict[str, deque[float | None]] = {}
         self._gaps: deque[tuple[float, float]] = deque()
@@ -331,6 +357,26 @@ class TimeSeriesBuffer:
         self._cached_times: list[float] = []
         self._cached_cols: dict[str, list[float | None]] = {}
         self._cached_gaps: tuple[tuple[float, float], ...] = ()
+
+    @property
+    def gap_threshold(self) -> float:
+        return self._gap_threshold
+
+    def set_gap_threshold(self, threshold: float) -> None:
+        """Update live gap-detection threshold and recompute buffered gap bands if changed."""
+        new_thr = max(GAP_THRESHOLD_SECONDS, float(threshold))
+        if abs(new_thr - self._gap_threshold) < 1e-6:
+            return
+        self._gap_threshold = new_thr
+        rebuilt: deque[tuple[float, float]] = deque()
+        prev_t: float | None = None
+        for t in self._times:
+            if prev_t is not None and t - prev_t > new_thr:
+                rebuilt.append((prev_t, t))
+            prev_t = t
+        self._gaps = rebuilt
+        self._version += 1
+        self._cache_version = -1
 
     @property
     def version(self) -> int:
@@ -412,7 +458,7 @@ class TimeSeriesBuffer:
             prev_t = times[-1]
             if t < prev_t:
                 self.clear()
-            elif t - prev_t > GAP_THRESHOLD_SECONDS:
+            elif t - prev_t > self._gap_threshold:
                 self._gaps.append((prev_t, t))
         prev_len = len(times)
         times.append(t)

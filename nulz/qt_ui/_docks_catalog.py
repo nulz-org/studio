@@ -123,6 +123,7 @@ class ChannelCatalogDock(QFrame):
 
     channel_add_requested = Signal(str)
     virtuals_requested = Signal()
+    poll_params_requested = Signal()
     close_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -173,25 +174,58 @@ class ChannelCatalogDock(QFrame):
         self.tree.customContextMenuRequested.connect(self._open_channel_context_menu)
         inner.addWidget(self.tree, 1)
 
-        actions = QVBoxLayout()
-        actions.setSpacing(4)
-        self.virtuals_btn = QPushButton("fx Virtual Parameters...")
-        self.virtuals_btn.setToolTip("Create and edit virtual (fx) parameters (Alt+Shift+V)")
-        self.virtuals_btn.clicked.connect(self.virtuals_requested.emit)
-        actions.addWidget(self.virtuals_btn)
-        inner.addLayout(actions)
+        inner.addLayout(self._build_action_buttons())
         layout.addLayout(inner, 1)
         set_ui_ids(
             (
                 (self, "dock.channels"),
                 (self.search_input, "dock.channels.search"),
                 (self.tree, "dock.channels.tree"),
+                (self.poll_params_btn, "dock.channels.poll_params_btn"),
                 (self.virtuals_btn, "dock.channels.virtuals_btn"),
                 (self.close_btn, "dock.channels.close_btn"),
             )
         )
 
         self.set_theme(DARK_THEME)
+
+    def _build_action_buttons(self) -> QVBoxLayout:
+        actions = QVBoxLayout()
+        actions.setSpacing(4)
+        self.poll_params_btn = QPushButton("Poll Parameters...")
+        self.poll_params_btn.setToolTip(
+            "Choose which ECU parameters to poll in the active diagnostic session"
+        )
+        self.poll_params_btn.clicked.connect(self.poll_params_requested.emit)
+        self.poll_params_btn.hide()
+        actions.addWidget(self.poll_params_btn)
+        self.virtuals_btn = QPushButton("fx Virtual Parameters...")
+        self.virtuals_btn.setToolTip("Create and edit virtual (fx) parameters (Alt+Shift+V)")
+        self.virtuals_btn.clicked.connect(self.virtuals_requested.emit)
+        actions.addWidget(self.virtuals_btn)
+        return actions
+
+    def set_protocol_poll_summary(
+        self,
+        *,
+        active: bool,
+        selected_count: int = 0,
+        total_count: int = 0,
+        enabled: bool = True,
+    ) -> None:
+        """Show or hide the Poll Parameters button in the Channels dock during protocol polling."""
+        if not active:
+            self.poll_params_btn.hide()
+            return
+        lbl = (
+            f"Poll Parameters ({selected_count} / {total_count})..."
+            if total_count > 0
+            else "Poll Parameters..."
+        )
+        if self.poll_params_btn.text() != lbl:
+            self.poll_params_btn.setText(lbl)
+        self.poll_params_btn.setEnabled(bool(enabled))
+        self.poll_params_btn.show()
 
     def _open_channel_context_menu(self, pos: QPoint) -> None:
         item = self.tree.itemAt(pos)

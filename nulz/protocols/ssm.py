@@ -291,7 +291,8 @@ class SsmSession(ProtocolSession):
         with self._lock:
             resp = self._exchange(bytes([SSM_CMD_ECU_INIT]), timeout_s=timeout_s)
             info = parse_ssm_init_payload(resp)
-            self._init_info = info
+            with self._state_lock:
+                self._init_info = info
             return info
 
     def read_addresses(
@@ -390,18 +391,23 @@ class SsmSession(ProtocolSession):
             return resp[1]
 
     def available_parameters(self) -> tuple[ProtocolParameter, ...]:
-        with self._lock:
-            if self.logger_def is None:
-                return ()
-            # RomRaider ecubyteindex is relative to ecuInitBytes (payload[1:] after 0xFF).
-            init_bytes = self._init_info.raw[1:] if self._init_info is not None else None
-            return self.logger_def.parameters_for_ecu(
-                ecu_id=self.ecu_id or None,
-                capability_bytes=init_bytes,
-                protocol_prefix="ssm",
-                unit_system=self.unit_system,
-                target_mask=self.target_mask,
-            )
+        with self._state_lock:
+            logger_def = self.logger_def
+            init_info = self._init_info
+            ecu_id = self.ecu_id
+            unit_system = self.unit_system
+            target_mask = self.target_mask
+        if logger_def is None:
+            return ()
+        # RomRaider ecubyteindex is relative to ecuInitBytes (payload[1:] after 0xFF).
+        init_bytes = init_info.raw[1:] if init_info is not None else None
+        return logger_def.parameters_for_ecu(
+            ecu_id=ecu_id or None,
+            capability_bytes=init_bytes,
+            protocol_prefix="ssm",
+            unit_system=unit_system,
+            target_mask=target_mask,
+        )
 
     def discover_parameters(self) -> tuple[ProtocolParameter, ...]:
         self.ecu_init()
@@ -470,6 +476,60 @@ class SsmSession(ProtocolSession):
         with self._lock:
             self.write_address(SSM_RESET_ADDR, SSM_RESET_VALUE, timeout_s=timeout_s)
             return True
+
+    def default_poll_keys(self) -> tuple[str, ...]:
+        avail = self.available_parameters()
+        if not avail:
+            return ()
+        preferred_lps = (
+            "P1",
+            "P2",
+            "P3",
+            "P4",
+            "P5",
+            "P6",
+            "P7",
+            "P8",
+            "P9",
+            "P10",
+            "P11",
+            "P12",
+            "P13",
+            "P17",
+            "P18",
+        )
+        by_lp = {p.logparam: p.key for p in avail if p.logparam is not None and p.logparam}
+        preferred = tuple(by_lp[lp] for lp in preferred_lps if lp in by_lp)
+        if preferred:
+            return preferred
+        return tuple(p.key for p in avail[:16])
+
+    def probe_capabilities(self, *, timeout_s: float = 2.0) -> dict[str, str]:
+        with self._lock:
+            self._require_active_tx("probe SSM2 capabilities")
+            info = self._init_info
+            if info is None:
+                info = self.ecu_init(timeout_s=timeout_s)
+            cap_bytes = info.raw[1:] if len(info.raw) > 1 else b""
+            avail = self.available_parameters()
+            out: dict[str, str] = {
+                "SSM ECU ID": info.ecu_id or "--",
+                "SSM Transport": self.transport_mode.upper(),
+                "Capability Bitmap": (
+                    f"{len(cap_bytes)} bytes ({cap_bytes[:16].hex(' ').upper()})"
+                    if cap_bytes
+                    else "none"
+                ),
+                "Logger Parameters": (
+                    f"{len(avail)} resolved"
+                    if self.logger_def is not None
+                    else "no logger.xml loaded"
+                ),
+            }
+            return out
+
+    def supported_reset_modes(self) -> tuple[tuple[str, str], ...]:
+        return (("learned", "SSM2 Reset Learned Values & Clear DTCs"),)
 
     def _build_poll_chunks(
         self,
@@ -575,9 +635,10 @@ class SsmSession(ProtocolSession):
                 target_mask=self.target_mask,
             )
             avail = {p.key: (p, defn) for p, defn in resolved_list}
+            sel_keys = self.selected_parameters()
             selected = (
-                [k for k in self._selected_keys if k in avail]
-                if self._selected_keys
+                [k for k in sel_keys if k in avail]
+                if sel_keys
                 else [p.key for p, _d in resolved_list[:16]]
             )
             chunks = self._build_poll_chunks(selected, avail) if selected else []
@@ -589,6 +650,8 @@ class SsmSession(ProtocolSession):
             values: dict[str, float] = {}
             logparam_values: dict[str, float] = {}
             for chunk_addrs, chunk_params in chunks:
+                if self._stop_event.is_set():
+                    break
                 raw_bytes = self.read_addresses(chunk_addrs, timeout_s=timeout_s)
                 for param, defn, indices in chunk_params:
                     chunk = bytes(raw_bytes[i] for i in indices)
@@ -621,6 +684,9 @@ class SsmProtocol(ProtocolProvider):
         read_memory=True,
         supported_transports=("can", "iso15765", "kline", "ssm"),
     )
+
+    def supported_reset_modes(self) -> tuple[tuple[str, str], ...]:
+        return (("learned", "SSM2 Reset Learned Values & Clear DTCs"),)
 
     def create_session(
         self,

@@ -1,0 +1,429 @@
+"""On-demand transport execution, cooperative borrow, and async workers for EcuToolsDialog."""
+
+from __future__ import annotations
+
+import contextlib
+import itertools
+from typing import TYPE_CHECKING, TypeVar
+
+from PySide6.QtCore import QObject, Signal
+
+from nulz.diagnostics import (
+    DiagnosticTargetSpec,
+    EcuToolsProvider,
+    LearningTableSnapshot,
+    format_diagnostic_error,
+)
+from nulz.protocols.ssm import SsmSession
+from nulz.qt_ui.dialogs._dtc_dialog_transport import (
+    create_target_session,
+    open_target_connection,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping
+
+    from nulz.protocols.base import EcuInfo, ProtocolSession
+    from nulz.qt_ui.dialogs._dtc_dialog_ui import _AdapterSnapshot
+    from nulz.qt_ui.dialogs.ecu_tools_dialog import EcuToolsDialog
+
+_T = TypeVar("_T")
+_ECU_TOOLS_LEASE_SEQ = itertools.count(1)
+
+
+class _EcuToolsWorkerSignals(QObject):
+    info_finished = Signal(int, object, str, str, str)
+    probe_finished = Signal(int, object, str, str, str)
+    ltv_finished = Signal(int, object, str, str, str)
+    reset_finished = Signal(int, bool, str, str, str)
+
+
+def capture_session_id(controller: object, session: ProtocolSession) -> str | None:
+    """Resolve ``session``'s registered ID on ``controller`` on the caller thread."""
+    sid_fn = getattr(controller, "protocol_session_id_for", None)
+    if not callable(sid_fn):
+        return None
+    raw = sid_fn(session)
+    return raw if isinstance(raw, str) and raw else None
+
+
+def run_with_borrowed_session(
+    controller: object,
+    session: ProtocolSession,
+    fn: Callable[[ProtocolSession], _T],
+    *,
+    mutating: bool = False,
+    session_id: str | None = None,
+) -> _T:
+    """Borrow ``session`` cooperatively when registered on ``controller``, else run directly."""
+    borrow_fn = getattr(controller, "borrow_protocol_session", None)
+    sid = session_id if session_id is not None else capture_session_id(controller, session)
+    if sid is not None and callable(borrow_fn):
+        with borrow_fn(sid, mutating=mutating) as borrowed:
+            return fn(borrowed)
+    return fn(session)
+
+
+def run_ecu_tools_on_target(
+    dlg: EcuToolsDialog,
+    target: DiagnosticTargetSpec,
+    adapter: _AdapterSnapshot,
+    fn: Callable[[EcuToolsProvider], _T],
+) -> _T:
+    """Open an on-demand transport connection for ``target`` and run ``fn`` on its provider."""
+    owner = f"ecu_tools:{next(_ECU_TOOLS_LEASE_SEQ)}"
+    acquire_fn = getattr(dlg.controller, "acquire_bus_exclusive", None)
+    release_fn = getattr(dlg.controller, "release_bus_exclusive", None)
+    lease_held = False
+    if callable(acquire_fn):
+        acquire_fn(owner)
+        lease_held = True
+    try:
+        conn, owns = open_target_connection(dlg, target, adapter)
+        try:
+            sess = create_target_session(dlg, target, conn)
+            if isinstance(sess, SsmSession) and sess.logger_def is None:
+                logger_def = getattr(dlg.controller, "logger_xml_definition", None)
+                if logger_def is not None:
+                    sess.logger_def = logger_def
+            with sess:
+                return fn(EcuToolsProvider(sess))
+        finally:
+            if owns:
+                with contextlib.suppress(Exception):
+                    conn.close()
+    finally:
+        if lease_held and callable(release_fn):
+            with contextlib.suppress(Exception):
+                release_fn(owner)
+
+
+def format_ecu_info_clipboard(
+    *,
+    vin: str,
+    cal: str,
+    ecu_id: str,
+    part_number: str,
+    extra_rows: Mapping[str, str],
+) -> str:
+    lines = [
+        f"VIN: {vin}",
+        f"Calibration ID / CVN: {cal}",
+        f"ECU ID: {ecu_id}",
+        f"Part Number: {part_number}",
+    ]
+    for k, v in extra_rows.items():
+        lines.append(f"{k}: {v}")
+    return "\n".join(lines)
+
+
+def emit_ecu_reset_lifecycle(controller: object) -> None:
+    emit_fn = getattr(controller, "emit_bus_lifecycle", None)
+    if callable(emit_fn):
+        with contextlib.suppress(Exception):
+            emit_fn("ecu_reset")
+
+
+def start_read_info_worker(dlg: EcuToolsDialog) -> None:
+    sess = dlg.current_session()
+    if sess is not None:
+        sid = capture_session_id(dlg.controller, sess)
+
+        def _run_sess(op_id: int) -> None:
+            try:
+                info = run_with_borrowed_session(
+                    dlg.controller,
+                    sess,
+                    lambda s: EcuToolsProvider(s).read_ecu_info(),
+                    session_id=sid,
+                )
+                msg = f"ECU identification loaded ({info.protocol_id})."
+                dlg._signals.info_finished.emit(op_id, info, msg, "", "")  # noqa: SLF001
+            except Exception as exc:  # noqa: BLE001
+                u_msg, tech = format_diagnostic_error(exc, action="Read ECU Info")
+                dlg._signals.info_finished.emit(op_id, None, "", u_msg, tech)  # noqa: SLF001
+
+        dlg._start_worker(_run_sess, initial_status=f"Reading ECU Info ({sess.protocol_id})...")  # noqa: SLF001
+        return
+
+    tgt = dlg.current_target()
+    if tgt is None:
+        dlg._set_status("Select an active session or module to read ECU info.")  # noqa: SLF001
+        return
+    if not dlg._ensure_bus_available():  # noqa: SLF001
+        return
+    adapter = dlg._adapter_snapshot()  # noqa: SLF001
+
+    def _run_tgt(op_id: int) -> None:
+        try:
+            info = run_ecu_tools_on_target(dlg, tgt, adapter, lambda p: p.read_ecu_info())
+            msg = f"ECU identification loaded ({tgt.name})."
+            dlg._signals.info_finished.emit(op_id, info, msg, "", "")  # noqa: SLF001
+        except Exception as exc:  # noqa: BLE001
+            u_msg, tech = format_diagnostic_error(exc, action="Read ECU Info", target_name=tgt.name)
+            dlg._signals.info_finished.emit(op_id, None, "", u_msg, tech)  # noqa: SLF001
+
+    dlg._start_worker(_run_tgt, initial_status=f"Reading ECU Info from {tgt.name}...")  # noqa: SLF001
+
+
+def start_probe_capabilities_worker(dlg: EcuToolsDialog) -> None:
+    sess = dlg.current_session()
+    if sess is not None:
+        sid = capture_session_id(dlg.controller, sess)
+
+        def _run_sess(op_id: int) -> None:
+            try:
+                caps = run_with_borrowed_session(
+                    dlg.controller,
+                    sess,
+                    lambda s: EcuToolsProvider(s).probe_capabilities(),
+                    session_id=sid,
+                )
+                msg = (
+                    f"Probed {len(caps)} capability row(s) ({sess.protocol_id})."
+                    if caps
+                    else f"No capability metadata reported ({sess.protocol_id})."
+                )
+                dlg._signals.probe_finished.emit(op_id, caps, msg, "", "")  # noqa: SLF001
+            except Exception as exc:  # noqa: BLE001
+                u_msg, tech = format_diagnostic_error(exc, action="Probe Capabilities")
+                dlg._signals.probe_finished.emit(op_id, None, "", u_msg, tech)  # noqa: SLF001
+
+        dlg._start_worker(_run_sess, initial_status=f"Probing capabilities ({sess.protocol_id})...")  # noqa: SLF001
+        return
+
+    tgt = dlg.current_target()
+    if tgt is None:
+        dlg._set_status("Select an active session or module to probe capabilities.")  # noqa: SLF001
+        return
+    if not dlg._ensure_bus_available():  # noqa: SLF001
+        return
+    adapter = dlg._adapter_snapshot()  # noqa: SLF001
+
+    def _run_tgt(op_id: int) -> None:
+        try:
+            caps = run_ecu_tools_on_target(dlg, tgt, adapter, lambda p: p.probe_capabilities())
+            msg = (
+                f"Probed {len(caps)} capability row(s) from {tgt.name}."
+                if caps
+                else f"No capability metadata reported by {tgt.name}."
+            )
+            dlg._signals.probe_finished.emit(op_id, caps, msg, "", "")  # noqa: SLF001
+        except Exception as exc:  # noqa: BLE001
+            u_msg, tech = format_diagnostic_error(
+                exc, action="Probe Capabilities", target_name=tgt.name
+            )
+            dlg._signals.probe_finished.emit(op_id, None, "", u_msg, tech)  # noqa: SLF001
+
+    dlg._start_worker(_run_tgt, initial_status=f"Probing capabilities on {tgt.name}...")  # noqa: SLF001
+
+
+def start_refresh_ltv_worker(dlg: EcuToolsDialog) -> None:
+    sess = dlg.current_session()
+    model = getattr(dlg.controller, "model", None)
+    ssm_profile = dlg._ssm_profile  # noqa: SLF001
+    if sess is not None:
+        sid = capture_session_id(dlg.controller, sess)
+
+        def _run_sess(op_id: int) -> None:
+            try:
+                snap = run_with_borrowed_session(
+                    dlg.controller,
+                    sess,
+                    lambda s: EcuToolsProvider(s).read_learning_table_values(
+                        ssm_profile=ssm_profile,
+                        model=None,
+                        allow_model_fallback=False,
+                    ),
+                    session_id=sid,
+                )
+                msg = snap.note or f"LTV updated ({snap.protocol_id})."
+                dlg._signals.ltv_finished.emit(op_id, snap, msg, "", "")  # noqa: SLF001
+            except Exception as exc:  # noqa: BLE001
+                u_msg, tech = format_diagnostic_error(exc, action="Refresh LTV")
+                dlg._signals.ltv_finished.emit(op_id, None, "", u_msg, tech)  # noqa: SLF001
+
+        dlg._start_worker(_run_sess, initial_status=f"Reading LTV ({sess.protocol_id})...")  # noqa: SLF001
+        return
+
+    tgt = dlg.current_target()
+    if tgt is None:
+        snap = EcuToolsProvider(None).read_learning_table_values(model=model)
+        dlg._apply_ltv_snapshot(snap, snap.note or f"LTV updated ({snap.protocol_id}).")  # noqa: SLF001
+        return
+    if not dlg._ensure_bus_available():  # noqa: SLF001
+        return
+    adapter = dlg._adapter_snapshot()  # noqa: SLF001
+
+    def _run_tgt(op_id: int) -> None:
+        try:
+            snap = run_ecu_tools_on_target(
+                dlg,
+                tgt,
+                adapter,
+                lambda p: p.read_learning_table_values(
+                    ssm_profile=ssm_profile,
+                    model=None,
+                    allow_model_fallback=False,
+                ),
+            )
+            msg = snap.note or f"LTV updated ({tgt.name})."
+            dlg._signals.ltv_finished.emit(op_id, snap, msg, "", "")  # noqa: SLF001
+        except Exception as exc:  # noqa: BLE001
+            u_msg, tech = format_diagnostic_error(exc, action="Refresh LTV", target_name=tgt.name)
+            dlg._signals.ltv_finished.emit(op_id, None, "", u_msg, tech)  # noqa: SLF001
+
+    dlg._start_worker(_run_tgt, initial_status=f"Reading LTV from {tgt.name}...")  # noqa: SLF001
+
+
+def start_reset_worker(dlg: EcuToolsDialog) -> None:
+    mode = str(dlg.reset_mode_combo.currentData() or "learned")
+    mode_label = dlg.reset_mode_combo.currentText()
+    sess = dlg.current_session()
+    if sess is not None:
+        if not dlg._confirm_reset_prompt(mode_label, f"ECU ({sess.protocol_id})"):  # noqa: SLF001
+            return
+        sid = capture_session_id(dlg.controller, sess)
+
+        def _run_sess(op_id: int) -> None:
+            try:
+                detail = run_with_borrowed_session(
+                    dlg.controller,
+                    sess,
+                    lambda s: EcuToolsProvider(s).reset_ecu(mode=mode, confirmed=True),
+                    mutating=True,
+                    session_id=sid,
+                )
+                emit_ecu_reset_lifecycle(dlg.controller)
+                dlg._signals.reset_finished.emit(op_id, True, detail, "", "")  # noqa: FBT003, SLF001
+            except Exception as exc:  # noqa: BLE001
+                u_msg, tech = format_diagnostic_error(exc, action="ECU Reset")
+                dlg._signals.reset_finished.emit(op_id, False, "", u_msg, tech)  # noqa: FBT003, SLF001
+
+        dlg._start_worker(_run_sess, initial_status=f"Executing reset ({sess.protocol_id})...")  # noqa: SLF001
+        return
+
+    tgt = dlg.current_target()
+    if tgt is None:
+        dlg._set_status("Select an active session or module to execute reset.")  # noqa: SLF001
+        return
+    if not dlg._confirm_reset_prompt(mode_label, tgt.name) or not dlg._ensure_bus_available():  # noqa: SLF001
+        return
+    adapter = dlg._adapter_snapshot()  # noqa: SLF001
+
+    def _run_tgt(op_id: int) -> None:
+        try:
+            detail = run_ecu_tools_on_target(
+                dlg, tgt, adapter, lambda p: p.reset_ecu(mode=mode, confirmed=True)
+            )
+            emit_ecu_reset_lifecycle(dlg.controller)
+            dlg._signals.reset_finished.emit(op_id, True, detail, "", "")  # noqa: FBT003, SLF001
+        except Exception as exc:  # noqa: BLE001
+            u_msg, tech = format_diagnostic_error(exc, action="ECU Reset", target_name=tgt.name)
+            dlg._signals.reset_finished.emit(op_id, False, "", u_msg, tech)  # noqa: FBT003, SLF001
+
+    dlg._start_worker(_run_tgt, initial_status=f"Executing reset on {tgt.name}...")  # noqa: SLF001
+
+
+def _sync_exec_info(dlg: EcuToolsDialog) -> EcuInfo | None:
+    sess = dlg.current_session()
+    if sess is not None:
+        return run_with_borrowed_session(
+            dlg.controller, sess, lambda s: EcuToolsProvider(s).read_ecu_info()
+        )
+    tgt = dlg.current_target()
+    if tgt is None or not dlg._ensure_bus_available():  # noqa: SLF001
+        return None
+    return run_ecu_tools_on_target(dlg, tgt, dlg._adapter_snapshot(), lambda p: p.read_ecu_info())  # noqa: SLF001
+
+
+def _sync_exec_probe(dlg: EcuToolsDialog) -> dict[str, str] | None:
+    sess = dlg.current_session()
+    if sess is not None:
+        return run_with_borrowed_session(
+            dlg.controller, sess, lambda s: EcuToolsProvider(s).probe_capabilities()
+        )
+    tgt = dlg.current_target()
+    if tgt is None or not dlg._ensure_bus_available():  # noqa: SLF001
+        return None
+    return run_ecu_tools_on_target(
+        dlg,
+        tgt,
+        dlg._adapter_snapshot(),  # noqa: SLF001
+        lambda p: p.probe_capabilities(),
+    )
+
+
+def _sync_exec_ltv(dlg: EcuToolsDialog) -> LearningTableSnapshot | None:
+    sess = dlg.current_session()
+    model = getattr(dlg.controller, "model", None)
+    ssm_profile = dlg._ssm_profile  # noqa: SLF001
+    if sess is not None:
+        return run_with_borrowed_session(
+            dlg.controller,
+            sess,
+            lambda s: EcuToolsProvider(s).read_learning_table_values(
+                ssm_profile=ssm_profile,
+                model=None,
+                allow_model_fallback=False,
+            ),
+        )
+    tgt = dlg.current_target()
+    if tgt is None:
+        return EcuToolsProvider(None).read_learning_table_values(model=model)
+    if not dlg._ensure_bus_available():  # noqa: SLF001
+        return None
+    return run_ecu_tools_on_target(
+        dlg,
+        tgt,
+        dlg._adapter_snapshot(),  # noqa: SLF001
+        lambda p: p.read_learning_table_values(
+            ssm_profile=ssm_profile, model=None, allow_model_fallback=False
+        ),
+    )
+
+
+def _sync_exec_reset(dlg: EcuToolsDialog, mode: str, mode_label: str) -> tuple[bool, str]:
+    sess = dlg.current_session()
+    if sess is not None:
+        if not dlg._confirm_reset_prompt(mode_label, f"ECU ({sess.protocol_id})"):  # noqa: SLF001
+            return False, "ECU Reset cancelled by operator."
+        detail = run_with_borrowed_session(
+            dlg.controller,
+            sess,
+            lambda s: EcuToolsProvider(s).reset_ecu(mode=mode, confirmed=True),
+            mutating=True,
+        )
+        return True, detail
+    tgt = dlg.current_target()
+    if tgt is None:
+        return False, "No active diagnostic session."
+    if not dlg._confirm_reset_prompt(mode_label, tgt.name):  # noqa: SLF001
+        return False, "ECU Reset cancelled by operator."
+    if not dlg._ensure_bus_available():  # noqa: SLF001
+        return False, ""
+    detail = run_ecu_tools_on_target(
+        dlg,
+        tgt,
+        dlg._adapter_snapshot(),  # noqa: SLF001
+        lambda p: p.reset_ecu(mode=mode, confirmed=True),
+    )
+    return True, detail
+
+
+__all__ = [
+    "_EcuToolsWorkerSignals",
+    "_sync_exec_info",
+    "_sync_exec_ltv",
+    "_sync_exec_probe",
+    "_sync_exec_reset",
+    "capture_session_id",
+    "emit_ecu_reset_lifecycle",
+    "format_ecu_info_clipboard",
+    "run_ecu_tools_on_target",
+    "run_with_borrowed_session",
+    "start_probe_capabilities_worker",
+    "start_read_info_worker",
+    "start_refresh_ltv_worker",
+    "start_reset_worker",
+]

@@ -333,6 +333,7 @@ class _ShellLayoutMixin:
         self.channel_dock = ChannelCatalogDock(self)
         self.channel_dock.channel_add_requested.connect(self.add_channel_widget)
         self.channel_dock.virtuals_requested.connect(self.open_virtuals_dialog)
+        self.channel_dock.poll_params_requested.connect(self.open_protocol_parameters_dialog)
         self.channel_dock.close_requested.connect(self._hide_channel_catalog)
         self.dock_host.register_dock_widget("channels", self.channel_dock, visible=False)
         main_layout.addWidget(self.dock_host, 1)

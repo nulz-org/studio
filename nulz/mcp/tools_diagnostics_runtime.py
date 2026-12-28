@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from nulz.diagnostics import (
@@ -50,6 +50,8 @@ class _DiagnosticsSnapshot:
     proto_reg: ProtocolRegistry | None
     catalog: DtcDescriptionCatalog
     diag_reg: DiagnosticsRegistry | None = None
+    session_meta: Mapping[str, Any] = field(default_factory=dict)
+    controller: object = None
 
 
 def _opt_int(options: Mapping[str, object] | None, key: str, default: int = -1) -> int:
@@ -101,8 +103,13 @@ def _build_adapter_info(
     worker_name = getattr(worker, "name", "")
     source_is_active_fn = getattr(ctrl, "source_is_active", None)
     source_active = bool(source_is_active_fn()) if callable(source_is_active_fn) else False
+    has_proto_fn = getattr(ctrl, "has_primary_protocol_session", None)
+    has_primary_proto = bool(has_proto_fn()) if callable(has_proto_fn) else False
+    proto_connecting_fn = getattr(ctrl, "is_primary_protocol_connecting", None)
+    proto_connecting = bool(proto_connecting_fn()) if callable(proto_connecting_fn) else False
     live_can = bool(
         source_active
+        and not has_primary_proto
         and getattr(ctrl, "player", None) is None
         and getattr(ctrl, "replay_loading", None) is None
         and worker_name != "replay-loader"
@@ -114,7 +121,13 @@ def _build_adapter_info(
     bus_rec_active = bool(bus_rec.is_active()) if bus_rec is not None else False
 
     busy_parts: list[str] = []
-    if live_can:
+    if proto_connecting:
+        busy_parts.append("diagnostic protocol polling session is connecting")
+    elif has_primary_proto:
+        p_label = provider_id or "protocol"
+        c_label = channel or "adapter"
+        busy_parts.append(f"live diagnostic protocol session active on {p_label} ({c_label})")
+    elif live_can:
         p_label = provider_id or "can"
         i_label = interface or "can"
         c_label = channel or "adapter"
@@ -183,12 +196,18 @@ def _snapshot_diagnostics_context(bridge: WorkbenchBridge) -> _DiagnosticsSnapsh
     targets = _collect_targets(proto_reg, diag_reg)
 
     active_sessions: dict[str, ProtocolSession] = {}
+    session_meta: dict[str, Any] = {}
     raw_sessions = getattr(ctrl, "_protocol_sessions", None)
+    meta_fn = getattr(ctrl, "protocol_session_meta", None)
     if isinstance(raw_sessions, Mapping):
         for sid, entry in raw_sessions.items():
             sess = entry[0] if isinstance(entry, tuple) and entry else entry
             if isinstance(sess, ProtocolSession):
-                active_sessions[str(sid)] = sess
+                sid_str = str(sid)
+                active_sessions[sid_str] = sess
+                meta = meta_fn(sid_str) if callable(meta_fn) else None
+                if meta is not None:
+                    session_meta[sid_str] = meta
 
     providers = diag_reg.providers() if diag_reg is not None else ()
     catalog = DtcDescriptionCatalog(
@@ -204,6 +223,8 @@ def _snapshot_diagnostics_context(bridge: WorkbenchBridge) -> _DiagnosticsSnapsh
         proto_reg=proto_reg,
         catalog=catalog,
         diag_reg=diag_reg,
+        session_meta=session_meta,
+        controller=ctrl,
     )
 
 
@@ -402,9 +423,37 @@ def _session_can_tx(sess: ProtocolSession) -> bool:
     )
 
 
+def _resolved_session_target_id(sid: str, snap: _DiagnosticsSnapshot) -> str:
+    meta = snap.session_meta.get(sid)
+    meta_tid = str(getattr(meta, "target_id", "") or "").strip() if meta is not None else ""
+    return meta_tid or sid
+
+
+def _resolved_session_module_name(sid: str, snap: _DiagnosticsSnapshot) -> str:
+    meta = snap.session_meta.get(sid)
+    meta_name = str(getattr(meta, "display_name", "") or "").strip() if meta is not None else ""
+    return meta_name or sid
+
+
+def _run_with_mcp_borrowed_session(
+    snap: _DiagnosticsSnapshot,
+    sid: str,
+    sess: ProtocolSession,
+    fn: Callable[[ProtocolSession], T],
+    *,
+    mutating: bool = False,
+) -> T:
+    borrow_fn = getattr(snap.controller, "borrow_protocol_session", None)
+    if callable(borrow_fn):
+        with borrow_fn(sid, mutating=mutating) as borrowed:
+            return fn(borrowed)
+    return fn(sess)
+
+
 def _find_matching_session(
     target_id: str,
     active_sessions: Mapping[str, ProtocolSession],
+    session_meta: Mapping[str, Any] | None = None,
 ) -> tuple[str, ProtocolSession] | None:
     if not active_sessions:
         return None
@@ -412,7 +461,17 @@ def _find_matching_session(
     if tid in active_sessions:
         return tid, active_sessions[tid]
     for sid, sess in active_sessions.items():
-        if sid.lower() == tid or (sess.protocol_id or "").strip().lower() == tid:
+        if sid.lower() == tid:
+            return sid, sess
+        meta = session_meta.get(sid) if isinstance(session_meta, Mapping) else None
+        meta_tid = (
+            str(getattr(meta, "target_id", "") or "").strip().lower() if meta is not None else ""
+        )
+        if meta_tid:
+            if meta_tid == tid:
+                return sid, sess
+            continue
+        if (sess.protocol_id or "").strip().lower() == tid:
             return sid, sess
     return None
 
@@ -506,3 +565,32 @@ def _format_diag_tool_error(exc: Exception, *, action: str, target_name: str) ->
     u_msg, tech = format_diagnostic_error(exc, action=action, target_name=target_name)
     msg = f"{u_msg} [{tech}]" if tech and tech not in u_msg else u_msg
     return McpToolError(msg)
+
+
+def _resolve_clear_target(
+    snap: _DiagnosticsSnapshot, target_id: str
+) -> tuple[DiagnosticTargetSpec | None, tuple[str, ProtocolSession] | None, str, str]:
+    by_id = {t.target_id.lower(): t for t in snap.targets}
+    matched_sess = _find_matching_session(target_id, snap.active_sessions, snap.session_meta)
+    tgt = by_id.get(target_id.lower())
+    if matched_sess is not None:
+        if tgt is not None and not tgt.supports_clear:
+            raise McpToolError(f"{tgt.name} does not support clearing DTCs.")
+        if not _session_can_tx(matched_sess[1]):
+            raise McpToolError(
+                f"Active session {matched_sess[0]!r} is closed or in listen-only mode."
+            )
+        eff_tid = (
+            tgt.target_id if tgt is not None else _resolved_session_target_id(matched_sess[0], snap)
+        )
+        mod_name = (
+            tgt.name if tgt is not None else _resolved_session_module_name(matched_sess[0], snap)
+        )
+        return None, matched_sess, mod_name, eff_tid
+    if tgt is not None:
+        if not tgt.supports_clear:
+            raise McpToolError(f"{tgt.name} does not support clearing DTCs.")
+        _preflight_target(tgt, snap)
+        return tgt, None, tgt.name, tgt.target_id
+    avail = ", ".join(t.target_id for t in snap.targets) or "(none)"
+    raise McpToolError(f"Unknown target_id {target_id!r}. Available: {avail}")

@@ -23,7 +23,11 @@ from nulz.mcp.tools_diagnostics_runtime import (
     _parse_frame_number,
     _parse_timeout,
     _preflight_target,
+    _resolve_clear_target,
+    _resolved_session_module_name,
+    _resolved_session_target_id,
     _run_on_target,
+    _run_with_mcp_borrowed_session,
     _serialize_dtc,
     _session_can_tx,
     _snapshot_diagnostics_context,
@@ -69,6 +73,7 @@ def _handle_list_diagnostic_targets(bridge: WorkbenchBridge) -> dict[str, Any]:
                 "transport_hint": tgt.transport_hint,
                 "supports_clear": bool(tgt.supports_clear),
                 "supports_freeze_frame": bool(tgt.supports_freeze_frame),
+                "supports_live_polling": bool(getattr(tgt, "supports_live_polling", False)),
                 "description": tgt.description,
                 "compatible": not reason,
                 "compatibility_reason": reason,
@@ -81,6 +86,7 @@ def _handle_list_diagnostic_targets(bridge: WorkbenchBridge) -> dict[str, Any]:
         sessions_out.append(
             {
                 "session_id": sid,
+                "target_id": _resolved_session_target_id(sid, snap),
                 "protocol_id": sess.protocol_id,
                 "is_open": bool(getattr(sess, "is_open", False)),
                 "listen_only": bool(getattr(cfg, "listen_only", True)),
@@ -274,13 +280,15 @@ def _read_dtcs_from_session(
     params: _ReadDtcsParams,
 ) -> dict[str, Any]:
     sid, sess = matched_sess
+    eff_tid = _resolved_session_target_id(sid, snap)
+    mod_name = _resolved_session_module_name(sid, snap)
     if not _session_can_tx(sess):
         raise McpToolError(f"Active session {sid!r} is closed or in listen-only mode.")
     approved, detail, _used = _confirm_diagnostic_tx(
         bridge,
-        action=f"Read DTCs on {sid}",
+        action=f"Read DTCs on {mod_name}",
         rationale=params.custom_rationale
-        or f"Read diagnostic trouble codes via active session {sid}",
+        or f"Read diagnostic trouble codes via active session {mod_name}",
         adapter=snap.adapter,
         tx_ids=_tx_ids_for_session(sess),
         allow_session_grant=True,
@@ -288,29 +296,34 @@ def _read_dtcs_from_session(
     if not approved:
         return {
             "scan_all": False,
-            "target_id": sid,
-            "module": sid,
+            "target_id": eff_tid,
+            "module": mod_name,
             "approved": False,
             "reason": detail,
             "count": 0,
             "dtcs": [],
         }
     _require_bus_free(bridge)
-    dprov = _make_diag_provider(sess, snap, target_id=sid)
+    dprov = _make_diag_provider(sess, snap, target_id=eff_tid)
     try:
-        entries = dprov.read_dtcs(
-            include_pending=params.include_pending,
-            include_permanent=params.include_permanent,
-            timeout_s=params.timeout_s,
+        entries = _run_with_mcp_borrowed_session(
+            snap,
+            sid,
+            sess,
+            lambda _s: dprov.read_dtcs(
+                include_pending=params.include_pending,
+                include_permanent=params.include_permanent,
+                timeout_s=params.timeout_s,
+            ),
         )
     except Exception as exc:
-        raise _format_diag_tool_error(exc, action="Read DTCs", target_name=sid) from exc
-    dtcs_out = [_serialize_dtc(e, module_name=sid, target_id=sid) for e in entries]
+        raise _format_diag_tool_error(exc, action="Read DTCs", target_name=mod_name) from exc
+    dtcs_out = [_serialize_dtc(e, module_name=mod_name, target_id=eff_tid) for e in entries]
     return {
         "scan_all": False,
         "approved": True,
-        "target_id": sid,
-        "module": sid,
+        "target_id": eff_tid,
+        "module": mod_name,
         "protocol_id": sess.protocol_id,
         "count": len(dtcs_out),
         "dtcs": dtcs_out,
@@ -389,11 +402,11 @@ def _handle_read_dtcs(bridge: WorkbenchBridge, args: dict[str, Any]) -> dict[str
 
     by_id = {t.target_id.lower(): t for t in snap.targets}
     matched_sess = (
-        _find_matching_session(target_id, snap.active_sessions)
+        _find_matching_session(target_id, snap.active_sessions, snap.session_meta)
         if target_id
         else _default_tx_session(snap.active_sessions)
     )
-    if matched_sess is not None and (not target_id or target_id.lower() not in by_id):
+    if matched_sess is not None:
         return _read_dtcs_from_session(bridge, snap, matched_sess, params)
 
     if target_id:
@@ -427,31 +440,41 @@ def _read_freeze_frame_from_session(
     params: _FreezeFrameParams,
 ) -> dict[str, Any]:
     sid, sess = matched_sess
+    eff_tid = _resolved_session_target_id(sid, snap)
+    mod_name = _resolved_session_module_name(sid, snap)
     if not _session_can_tx(sess):
         raise McpToolError(f"Active session {sid!r} is closed or in listen-only mode.")
     approved, detail, _used = _confirm_diagnostic_tx(
         bridge,
-        action=f"Read Freeze Frame on {sid}",
-        rationale=params.custom_rationale or f"Read freeze frame snapshot via active session {sid}",
+        action=f"Read Freeze Frame on {mod_name}",
+        rationale=params.custom_rationale
+        or f"Read freeze frame snapshot via active session {mod_name}",
         adapter=snap.adapter,
         tx_ids=_tx_ids_for_session(sess),
         allow_session_grant=True,
     )
     if not approved:
-        return {"target_id": sid, "approved": False, "reason": detail, "fields": []}
+        return {"target_id": eff_tid, "approved": False, "reason": detail, "fields": []}
     _require_bus_free(bridge)
-    dprov = _make_diag_provider(sess, snap, target_id=sid)
+    dprov = _make_diag_provider(sess, snap, target_id=eff_tid)
     try:
-        ff = dprov.read_freeze_frame(
-            dtc_entry=params.dtc_entry,
-            frame_number=params.frame_number,
-            timeout_s=params.timeout_s,
+        ff = _run_with_mcp_borrowed_session(
+            snap,
+            sid,
+            sess,
+            lambda _s: dprov.read_freeze_frame(
+                dtc_entry=params.dtc_entry,
+                frame_number=params.frame_number,
+                timeout_s=params.timeout_s,
+            ),
         )
     except Exception as exc:
-        raise _format_diag_tool_error(exc, action="Read Freeze Frame", target_name=sid) from exc
+        raise _format_diag_tool_error(
+            exc, action="Read Freeze Frame", target_name=mod_name
+        ) from exc
     return {
         "approved": True,
-        "target_id": sid,
+        "target_id": eff_tid,
         "protocol_id": ff.protocol_id,
         "dtc_code": ff.dtc_code,
         "frame_number": params.frame_number,
@@ -538,11 +561,11 @@ def _handle_read_freeze_frame(bridge: WorkbenchBridge, args: dict[str, Any]) -> 
     snap = bridge.invoke(lambda: _snapshot_diagnostics_context(bridge))
     by_id = {t.target_id.lower(): t for t in snap.targets}
     matched_sess = (
-        _find_matching_session(target_id, snap.active_sessions)
+        _find_matching_session(target_id, snap.active_sessions, snap.session_meta)
         if target_id
         else _default_tx_session(snap.active_sessions)
     )
-    if matched_sess is not None and (not target_id or target_id.lower() not in by_id):
+    if matched_sess is not None:
         return _read_freeze_frame_from_session(bridge, snap, matched_sess, params)
 
     eff_tid = target_id.lower() if target_id else BUILTIN_OBD2_TARGET.target_id
@@ -551,27 +574,6 @@ def _handle_read_freeze_frame(bridge: WorkbenchBridge, args: dict[str, Any]) -> 
         avail = ", ".join(t.target_id for t in snap.targets) or "(none)"
         raise McpToolError(f"Unknown target_id {target_id or eff_tid!r}. Available: {avail}")
     return _read_freeze_frame_from_target(bridge, snap, tgt, params)
-
-
-def _resolve_clear_target(
-    snap: _DiagnosticsSnapshot, target_id: str
-) -> tuple[DiagnosticTargetSpec | None, tuple[str, ProtocolSession] | None, str, str]:
-    by_id = {t.target_id.lower(): t for t in snap.targets}
-    matched_sess = _find_matching_session(target_id, snap.active_sessions)
-    tgt = by_id.get(target_id.lower())
-    if tgt is not None:
-        if not tgt.supports_clear:
-            raise McpToolError(f"{tgt.name} does not support clearing DTCs.")
-        _preflight_target(tgt, snap)
-        return tgt, matched_sess, tgt.name, tgt.target_id
-    if matched_sess is not None:
-        if not _session_can_tx(matched_sess[1]):
-            raise McpToolError(
-                f"Active session {matched_sess[0]!r} is closed or in listen-only mode."
-            )
-        return None, matched_sess, matched_sess[0], target_id
-    avail = ", ".join(t.target_id for t in snap.targets) or "(none)"
-    raise McpToolError(f"Unknown target_id {target_id!r}. Available: {avail}")
 
 
 def _handle_clear_dtcs(bridge: WorkbenchBridge, args: dict[str, Any]) -> dict[str, Any]:
@@ -609,8 +611,15 @@ def _handle_clear_dtcs(bridge: WorkbenchBridge, args: dict[str, Any]) -> dict[st
 
     try:
         if tgt is None and matched_sess is not None:
-            dprov = _make_diag_provider(matched_sess[1], snap, target_id=matched_sess[0])
-            dprov.clear_dtcs(confirmed=True, timeout_s=timeout_s)
+            sid, sess = matched_sess
+            dprov = _make_diag_provider(sess, snap, target_id=resolved_id)
+            _run_with_mcp_borrowed_session(
+                snap,
+                sid,
+                sess,
+                lambda _s: dprov.clear_dtcs(confirmed=True, timeout_s=timeout_s),
+                mutating=True,
+            )
         elif tgt is not None:
             _run_on_target(
                 tgt,

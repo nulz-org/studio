@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from PySide6.QtCore import QSignalBlocker
-from PySide6.QtWidgets import QCheckBox, QComboBox, QFormLayout, QLabel, QLineEdit, QWidget
+from PySide6.QtWidgets import QCheckBox, QComboBox, QFormLayout, QLineEdit, QWidget
 
 from nulz.model import (
     DEFAULT_BITRATE,
@@ -15,9 +15,10 @@ from nulz.model import (
     is_valid_live_can_bitrate,
 )
 from nulz.transport import DiscoveredDevice, format_sm2_channel_label
+from nulz.transport.python_can import _INTERFACE_DEFAULT_CHANNELS
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Mapping
 
     from nulz.qt_ui.dialogs.settings_dialog import SettingsDialog
 
@@ -375,21 +376,36 @@ def sync_provider_options_ui(
         _sync_sm2_termination_state(dlg)
 
 
+def _sync_passive_can_copy(dlg: SettingsDialog, *, hw_listen_only: bool) -> None:
+    if hw_listen_only:
+        dlg.passive_can_check.setText("Passive CAN mode (listen-only \u00b7 no ACK / no TX)")
+        dlg.passive_can_check.setToolTip(
+            "Open CAN adapter in hardware listen-only mode without sending frames or ACK "
+            "bits. Safe for passive bus sniffing; leave unchecked for bench or active "
+            "sessions."
+        )
+        return
+    dlg.passive_can_check.setText("Passive CAN mode (TX disabled \u00b7 adapter still sends ACK)")
+    dlg.passive_can_check.setToolTip(
+        "Blocks CAN transmit requests in software. This adapter/interface does not "
+        "enforce hardware silent mode and may still ACK frames on the bus."
+    )
+
+
 def sync_connection_mode_ui(dlg: SettingsDialog) -> None:
-    """Update adapter placeholders, backend visibility, and live CAN telemetry controls."""
+    """Update adapter placeholders, backend visibility, live CAN options, and Telemetry page."""
     pid = dlg._selected_provider_id()  # noqa: SLF001
     form = dlg._conn_form  # noqa: SLF001
     dlg.browse_dll_btn.setVisible(pid == "j2534")
     le = dlg.channel_combo.lineEdit()
     if le is not None:
-        if pid == "j2534":
-            le.setPlaceholderText(r"e.g. C:\Program Files (x86)\Scanmatik\smj2534.dll")
-        elif pid in {"sm2", "gs_usb"}:
-            le.setPlaceholderText("e.g. 0 or 20:5 (USB bus:addr)")
-        elif pid == "serial-kline":
-            le.setPlaceholderText("e.g. COM4 or /dev/ttyUSB0")
-        else:
-            le.setPlaceholderText("e.g. PCAN_USBBUS1")
+        placeholders = {
+            "j2534": r"e.g. C:\Program Files (x86)\Scanmatik\smj2534.dll",
+            "sm2": "e.g. 0 or 20:5 (USB bus:addr)",
+            "gs_usb": "e.g. 0 or 20:5 (USB bus:addr)",
+            "serial-kline": "e.g. COM4 or /dev/ttyUSB0",
+        }
+        le.setPlaceholderText(placeholders.get(pid, "e.g. PCAN_USBBUS1"))
 
     set_form_row_visible(form, dlg.interface_combo, provider_shows_backend_selector(dlg))
 
@@ -399,21 +415,13 @@ def sync_connection_mode_ui(dlg: SettingsDialog) -> None:
     set_form_row_visible(form, dlg.passive_can_check, live_can)
     dlg.passive_can_check.setEnabled(live_can)
     if live_can:
-        if hw_listen_only:
-            dlg.passive_can_check.setText("Passive CAN mode (listen-only \u00b7 no ACK / no TX)")
-            dlg.passive_can_check.setToolTip(
-                "Open CAN adapter in hardware listen-only mode without sending frames or ACK "
-                "bits. Safe for passive bus sniffing; leave unchecked for bench or active "
-                "sessions."
-            )
-        else:
-            dlg.passive_can_check.setText(
-                "Passive CAN mode (TX disabled \u00b7 adapter still sends ACK)"
-            )
-            dlg.passive_can_check.setToolTip(
-                "Blocks CAN transmit requests in software. This adapter/interface does not "
-                "enforce hardware silent mode and may still ACK frames on the bus."
-            )
+        _sync_passive_can_copy(dlg, hw_listen_only=hw_listen_only)
+
+    from nulz.qt_ui.dialogs._settings_dialog_telemetry import (  # noqa: PLC0415
+        sync_telemetry_source_ui,
+    )
+
+    sync_telemetry_source_ui(dlg)
 
 
 def _is_placeholder_channel(pid: str, cur_channel: str) -> bool:
@@ -466,22 +474,15 @@ def repopulate_discovered_channels(
             dlg.channel_combo.setCurrentText(cur_text)
 
 
-def build_connection_mode_rows(  # noqa: PLR0913
+def build_connection_mode_rows(
     dlg: SettingsDialog,
     conn_tab: QWidget,
     form: QFormLayout,
     *,
     ack: bool,
-    demo: bool,
-    demo_source: str,
-    demo_source_options: Sequence[tuple[str, str]],
     auto_connect: bool,
 ) -> None:
-    """Append Live CAN Telemetry settings: CAN bitrate, Passive CAN, DEMO, and Auto-connect."""
-    dlg._live_can_header = QLabel("Live CAN Telemetry", conn_tab)  # noqa: SLF001
-    dlg._live_can_header.setStyleSheet("font-weight: 600; padding-top: 6px;")  # noqa: SLF001
-    form.addRow(dlg._live_can_header)  # noqa: SLF001
-
+    """Append CAN bus parameters and startup auto-connect rows to Connection page."""
     dlg.bitrate_combo = QComboBox(conn_tab)
     dlg.bitrate_combo.setEditable(True)
     form.addRow("CAN bitrate:", dlg.bitrate_combo)
@@ -496,33 +497,65 @@ def build_connection_mode_rows(  # noqa: PLR0913
     dlg.passive_can_check.setChecked(not bool(ack))
     form.addRow("", dlg.passive_can_check)
 
-    dlg.demo_check = QCheckBox("DEMO \u00b7 synthetic software source", conn_tab)
-    dlg.demo_check.setChecked(bool(demo))
-    form.addRow("", dlg.demo_check)
-
-    dlg.demo_source_combo = QComboBox(conn_tab)
-    dlg.demo_source_combo.setToolTip(
-        "Session-only synthetic demo source (never persisted to settings.json)."
-    )
-    choices = tuple(demo_source_options) or (
-        ("auto", "Auto (Universal Semantic Demo)"),
-        ("universal", "Universal Semantic Demo"),
-    )
-    sel_demo = str(demo_source or "auto").strip().lower() or "auto"
-    matched_demo_idx = -1
-    for idx, (sid, lbl) in enumerate(choices):
-        dlg.demo_source_combo.addItem(lbl, sid)
-        if sid == sel_demo:
-            matched_demo_idx = idx
-    if matched_demo_idx < 0:
-        matched_demo_idx = dlg.demo_source_combo.count()
-        dlg.demo_source_combo.addItem(f"{sel_demo} (unavailable)", sel_demo)
-    dlg.demo_source_combo.setCurrentIndex(matched_demo_idx)
-    form.addRow("Demo source:", dlg.demo_source_combo)
-
     dlg.auto_connect_check = QCheckBox("Auto-connect to adapter on startup", conn_tab)
     dlg.auto_connect_check.setChecked(bool(auto_connect))
     form.addRow("", dlg.auto_connect_check)
+
+
+def handle_interface_changed(dlg: SettingsDialog) -> None:
+    """Sync mode UI and update default python-can channel when interface changes."""
+    sync_connection_mode_ui(dlg)
+    pid = dlg._selected_provider_id()  # noqa: SLF001
+    iface = dlg._selected_interface_id()  # noqa: SLF001
+    if pid != "python-can":
+        return
+    default_ch = _INTERFACE_DEFAULT_CHANNELS.get(iface)
+    if default_ch is None or not default_ch:
+        return
+    cur = dlg.channel_combo.currentText().strip()
+    cur_data = dlg._current_channel_item_data()  # noqa: SLF001
+    stale_discovered = (
+        isinstance(cur_data, DiscoveredDevice)
+        and bool(cur_data.interface)
+        and cur_data.interface.strip().lower() != iface
+    )
+    known_defaults = {
+        "PCAN_USBBUS1",
+        "PCAN_USBBUS2",
+        "PCAN_USBBUS3",
+        "PCAN_USBBUS4",
+        *set(_INTERFACE_DEFAULT_CHANNELS.values()),
+    }
+    if not cur or cur in known_defaults or stale_discovered:
+        with QSignalBlocker(dlg.channel_combo):
+            dlg.channel_combo.setCurrentIndex(-1)
+            dlg.channel_combo.setCurrentText(default_ch)
+
+
+def handle_provider_changed(dlg: SettingsDialog) -> None:
+    """Reset channel list, sync interfaces/options/mode UI, and auto-scan on provider switch."""
+    pid = dlg._selected_provider_id()  # noqa: SLF001
+    dlg._discovered_devices = []  # noqa: SLF001
+    populate_interfaces_for_provider(dlg)
+    with QSignalBlocker(dlg.channel_combo):
+        dlg.channel_combo.clear()
+        if pid == "sm2":
+            friendly, sm2_dev = make_sm2_channel_device(
+                "0",
+                interface=dlg._selected_interface_id(),  # noqa: SLF001
+            )
+            dlg.channel_combo.addItem(friendly, sm2_dev)
+            dlg.channel_combo.setItemData(0, "0", role=3)
+            dlg.channel_combo.setCurrentIndex(0)
+        elif pid == "gs_usb":
+            dlg.channel_combo.setCurrentText("0")
+        else:
+            dlg.channel_combo.setCurrentText("")
+    sync_bitrate_options_ui(dlg)
+    dlg.scan_status_label.hide()
+    sync_connection_mode_ui(dlg)
+    sync_provider_options_ui(dlg)
+    dlg._auto_scan_selected_provider()  # noqa: SLF001
 
 
 def collect_provider_options(dlg: SettingsDialog) -> dict[str, Any]:

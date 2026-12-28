@@ -108,13 +108,25 @@ class UdsSession(ProtocolSession):
         """Register an additional DID or RAM parameter on this session."""
         with self._lock:
             param = spec.to_parameter(prefix="uds")
-            self._specs_by_key[param.key] = (spec, param)
+            with self._state_lock:
+                self._specs_by_key[param.key] = (spec, param)
             self._dddi_configured_sig = ()
             return param
 
     def available_parameters(self) -> tuple[ProtocolParameter, ...]:
-        with self._lock:
+        with self._state_lock:
             return tuple(pair[1] for pair in self._specs_by_key.values())
+
+    def default_poll_keys(self) -> tuple[str, ...]:
+        with self._state_lock:
+            return tuple(list(self._specs_by_key.keys())[:8])
+
+    def supported_reset_modes(self) -> tuple[tuple[str, str], ...]:
+        return (
+            ("learned", "Clear Diagnostic / Learned Values"),
+            ("soft", "Soft ECU Reset"),
+            ("hard", "Hard ECU Reset"),
+        )
 
     def uds_request(
         self,
@@ -641,6 +653,8 @@ class UdsSession(ProtocolSession):
             did_specs = []
 
         for key, did, sp in did_specs:
+            if self._stop_event.is_set():
+                break
             if key in out:
                 continue
             body = self.read_data_by_identifier([did], timeout_s=timeout_s)
@@ -649,6 +663,8 @@ class UdsSession(ProtocolSession):
             out[key] = sp.decode(body[2 : 2 + sp.length])
 
         for key, ram_address, sp in mem_specs:
+            if self._stop_event.is_set():
+                break
             raw = self.read_memory_by_address(ram_address, sp.length, timeout_s=timeout_s)
             out[key] = sp.decode(raw)
 
@@ -658,14 +674,15 @@ class UdsSession(ProtocolSession):
         """Poll selected parameters using DDDI fast-poll (0x2C) or direct 0x22/0x23 reads."""
         with self._lock:
             self.maybe_send_tester_present(timeout_s=min(0.5, timeout_s))
-            selected = (
-                list(self._selected_keys)
-                if self._selected_keys
-                else list(self._specs_by_key.keys())[:8]
-            )
-            specs: list[tuple[str, UdsDidSpec]] = [
-                (k, self._specs_by_key[k][0]) for k in selected if k in self._specs_by_key
-            ]
+            with self._state_lock:
+                selected = (
+                    list(self._selected_keys)
+                    if self._selected_keys
+                    else list(self._specs_by_key.keys())[:8]
+                )
+                specs: list[tuple[str, UdsDidSpec]] = [
+                    (k, self._specs_by_key[k][0]) for k in selected if k in self._specs_by_key
+                ]
             if not specs:
                 return ProtocolSample(
                     protocol_id=self.protocol_id, timestamp=self._clock(), values={}
@@ -720,6 +737,13 @@ class UdsProtocol(ProtocolProvider):
         work_support=False,
         supported_transports=("can", "iso15765"),
     )
+
+    def supported_reset_modes(self) -> tuple[tuple[str, str], ...]:
+        return (
+            ("learned", "Clear Diagnostic / Learned Values"),
+            ("soft", "Soft ECU Reset"),
+            ("hard", "Hard ECU Reset"),
+        )
 
     def create_session(
         self,

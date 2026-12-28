@@ -126,7 +126,19 @@ def _apply_menu_action_states(  # noqa: PLR0913
     _set_action_text(actions, "conn.connect", "Disconnect" if connected else "Connect")
     _set_action_enabled(actions, "conn.connect", val=not in_replay and not flashing)
     _set_action_enabled(actions, "conn.settings", val=not flashing)
-    live_can = window.live_can_mode_selected
+    in_protocol_mode = (
+        window.controller.connection_mode() == "protocol"
+        if hasattr(window.controller, "connection_mode")
+        else False
+    )
+    has_active_proto = bool(window.controller.active_protocol_sessions())
+    _set_action_enabled(actions, "conn.poll_params", val=has_active_proto and not flashing)
+    from nulz.qt_ui._shell_protocol_menu import (  # noqa: PLC0415
+        sync_connect_tooltip_and_channels_dock,
+    )
+
+    sync_connect_tooltip_and_channels_dock(window, connected=connected, flashing=flashing)
+    live_can = window.live_can_mode_selected and not in_protocol_mode
     hw_listen_only = window.hardware_listen_only_supported
     ack_act = actions.get("conn.ack")
     if ack_act is not None and ack_act.isVisible() != live_can:
@@ -245,6 +257,10 @@ def sync_menu_states(window: DashboardMainWindow, *, force: bool = False) -> Non
         window.channel_name,
         window.ack_enabled,
         window.live_can_mode_selected,
+        window.controller.connection_mode()
+        if hasattr(window.controller, "connection_mode")
+        else "idle",
+        bool(window.controller.active_protocol_sessions()),
         window.hardware_listen_only_supported,
         window.demo_enabled,
         getattr(window, "demo_source_selection", "auto"),

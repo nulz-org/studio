@@ -108,7 +108,9 @@ class _ShellUpdatesMixin:
             and not self.controller.demo_source
         )
         retiring_live = bool(getattr(self.controller, "active_retiring_live_workers", tuple)())
-        live_protocols = bool(self.controller.active_protocol_sessions())
+        live_protocols = bool(self.controller.active_protocol_sessions()) or bool(
+            getattr(self.controller, "has_primary_protocol_session", lambda: False)()
+        )
         live_sensors = bool(self.controller.active_external_sensors())
 
         rom_plugin = getattr(self, "rom_plugin", None)

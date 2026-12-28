@@ -16,6 +16,11 @@ from nulz import logfile as dashboard_log
 from nulz import presentation as dashboard_presentation
 from nulz import settings as dashboard_settings
 from nulz._controller_catalog import _ControllerCatalogMixin
+from nulz._controller_protocol_live import (
+    ConnectionMode,
+    ProtocolSessionMeta,
+    _ControllerProtocolLiveMixin,
+)
 from nulz._controller_pump import _ControllerPumpMixin
 from nulz._controller_sessions import _ControllerSessionsMixin
 from nulz._controller_sources import _ControllerSourcesMixin, _SourceCapture
@@ -114,11 +119,13 @@ __all__ = [
     "RUN_METRICS",
     "ChannelStats",
     "Clock",
+    "ConnectionMode",
     "DashboardController",
     "DashboardModel",
     "HealthCounters",
     "MlgMarker",
     "MlgRow",
+    "ProtocolSessionMeta",
     "PumpBudget",
     "PumpResult",
     "RecordingPreflight",
@@ -168,6 +175,7 @@ class DashboardController(
     _ControllerReplayMixin,
     _ControllerRecordingMixin,
     _ControllerCatalogMixin,
+    _ControllerProtocolLiveMixin,
     _ControllerSessionsMixin,
     _ControllerSourcesMixin,
     _ControllerPumpMixin,
@@ -357,6 +365,7 @@ class DashboardController(
         self._protocol_channel_defs: dict[str, ProtocolParameter] = {}
         self._logger_xml_def: LoggerXmlDefinition | None = None
         self._protocol_seq = 0
+        self._init_protocol_live_state()
 
     def _init_recording_and_replay_state(self) -> None:
         self.player: ReplayPlayer | None = None
@@ -481,7 +490,11 @@ class DashboardController(
 
     def source_is_active(self, *, has_player: bool | None = None) -> bool:
         player_active = self.player is not None if has_player is None else has_player
-        return player_active or (self.worker is not None and self.worker.is_alive())
+        return (
+            player_active
+            or (self.worker is not None and self.worker.is_alive())
+            or self.has_primary_protocol_session()
+        )
 
     def _retire_previous_worker(
         self,
@@ -531,6 +544,7 @@ class DashboardController(
         else:
             self.stop_recording()
         self._reset_replay_state_on_stop(on_clear_player)
+        was_primary_proto = self._stop_primary_protocol_session()
         prev_generation = self.generation
         self.generation += 1
         if self.active_source_port is not None:
@@ -538,7 +552,8 @@ class DashboardController(
             self.active_source_port = None
         self._publish_source_gate(stop_requested=True)
         was_active = (
-            self.worker is not None
+            was_primary_proto
+            or self.worker is not None
             or self.control_requests is not None
             or self.source_state in {"connected", "connecting"}
         )

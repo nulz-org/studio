@@ -27,15 +27,10 @@ if TYPE_CHECKING:
 class _ControllerRecordingMixin(_ControllerHost):
     """Recording lifecycle, manual markers, and history query methods for DashboardController."""
 
-    def preflight_recording(
-        self,
-        output: Path,
-        *,
-        interactive: bool,
-    ) -> RecordingPreflight:
+    def preflight_recording(self, output: Path, *, interactive: bool) -> RecordingPreflight:
         """Check destination conflicts before opening a recording."""
         target = Path(output)
-        record_trc = self.settings.record_trc
+        record_trc = self.effective_record_trc()
         raw_output = target.with_suffix(".trc")
         if record_trc and (raw_output == target or raw_output.exists()):
             self._set_record_status(f"Recording error: raw destination unavailable: {raw_output}")
@@ -148,11 +143,14 @@ class _ControllerRecordingMixin(_ControllerHost):
     def start_recording(self, output: Path, *, force: bool = False) -> bool:
         if self.recorder is not None:
             return False
+        if self.is_primary_protocol_connecting():
+            self._set_record_status("Waiting for ECU connection before recording")
+            return False
         target = Path(output)
         if target.suffix.lower() in (".csv", ".tsv"):
             delim = "\t" if target.suffix.lower() == ".tsv" else ","
             return self.start_csv_recording(target, delimiter=delim, force=force)
-        record_trc = self.settings.record_trc
+        record_trc = self.effective_record_trc()
         raw_output = target.with_suffix(".trc")
         if record_trc and (raw_output == target or raw_output.exists()):
             self._set_record_status(f"Recording error: raw destination unavailable: {raw_output}")
@@ -532,16 +530,14 @@ class _ControllerRecordingMixin(_ControllerHost):
         return updated
 
     def add_snapshot_listener(
-        self,
-        listener: Callable[[dict[str, float], float, bool], None],
+        self, listener: Callable[[dict[str, float], float, bool], None]
     ) -> None:
         """Register a toolkit-free listener invoked on live snapshots, replay steps, and seeks."""
         if listener not in self._snapshot_listeners:
             self._snapshot_listeners.append(listener)
 
     def remove_snapshot_listener(
-        self,
-        listener: Callable[[dict[str, float], float, bool], None],
+        self, listener: Callable[[dict[str, float], float, bool], None]
     ) -> None:
         if listener in self._snapshot_listeners:
             self._snapshot_listeners.remove(listener)

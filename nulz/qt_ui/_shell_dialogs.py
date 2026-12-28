@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -69,13 +70,15 @@ class _ShellDialogsMixin:
 
     def _current_connection_snapshot(
         self: DashboardMainWindow,
-    ) -> tuple[str, str, str, int, bool, tuple[tuple[str, object], ...]]:
+    ) -> tuple[object, ...]:
         return (
             self._transport_provider,
             self._effective_live_interface(),
             self._channel,
             self._bitrate,
             self._ack,
+            self._connect_mode,
+            self._connect_target_id,
             tuple(sorted(self._transport_options.items())),
         )
 
@@ -92,6 +95,8 @@ class _ShellDialogsMixin:
         self._bitrate = conn.bitrate
         self._ack = conn.ack
         self._demo = conn.demo
+        self._connect_mode = conn.connect_mode
+        self._connect_target_id = conn.connect_target_id
         self._demo_source = self.controller.set_demo_source_selection(conn.demo_source)
 
         if self._active_flash_dialog is not None:
@@ -107,6 +112,17 @@ class _ShellDialogsMixin:
             except RuntimeError:
                 self._active_flash_dialog = None
 
+        prev_conn = self.controller.settings.connection
+        saved_mode = (
+            prev_conn.connect_mode
+            if conn.demo
+            else (conn.connect_mode if conn.connect_mode in {"can", "protocol"} else "can")
+        )
+        saved_tid = (
+            prev_conn.connect_target_id
+            if conn.demo
+            else (conn.connect_target_id if saved_mode == "protocol" else "")
+        )
         return {
             "auto_connect": conn.auto_connect,
             "connection": dashboard_settings.ConnectionSettings(
@@ -117,6 +133,8 @@ class _ShellDialogsMixin:
                 bitrate=conn.bitrate,
                 listen_only=not conn.ack,
                 options=dict(conn.transport_options),
+                connect_mode=saved_mode,
+                connect_target_id=saved_tid,
             ),
         }
 
@@ -224,7 +242,7 @@ class _ShellDialogsMixin:
         res: SettingsDialogResult,
         *,
         prev_demo: bool,
-        prev_conn: tuple[str, str, str, int, bool, tuple[tuple[str, object], ...]],
+        prev_conn: tuple[object, ...],
         prev_demo_source: str | None = None,
     ) -> None:
         eff_prev_demo_source = self._demo_source if prev_demo_source is None else prev_demo_source
@@ -276,33 +294,18 @@ class _ShellDialogsMixin:
         *,
         prev_demo: bool,
         prev_demo_source: str,
-        prev_conn: tuple[str, str, str, int, bool, tuple[tuple[str, object], ...]],
+        prev_conn: tuple[object, ...],
     ) -> None:
-        if self._demo != prev_demo:
-            if self._demo:
-                self._start_demo_checked()
-            else:
-                self.controller.stop_source()
-            return
-        if self._demo and self._demo_source != prev_demo_source and self.controller.player is None:
-            self._start_demo_checked()
-            return
-        live_iface = self._effective_live_interface()
-        cur_conn = self._current_connection_snapshot()
-        if (
-            cur_conn != prev_conn
-            and self.controller.source_is_active()
-            and not self._demo
-            and self.controller.player is None
-        ):
-            ok_live, _err_live, _np, _ni = self.controller.validate_live_can_transport(
-                self._transport_provider,
-                live_iface,
-            )
-            if ok_live:
-                self._start_live_transport()
-            else:
-                self.controller.stop_source()
+        from nulz.qt_ui._shell_protocol_menu import (  # noqa: PLC0415
+            reconnect_after_settings_change,
+        )
+
+        reconnect_after_settings_change(
+            self,
+            prev_demo=prev_demo,
+            prev_demo_source=prev_demo_source,
+            prev_conn=prev_conn,
+        )
 
     def _reveal_active_settings_dialog(
         self: DashboardMainWindow,
@@ -393,6 +396,10 @@ class _ShellDialogsMixin:
             bitrate=self._bitrate,
             transport_options=dict(self._transport_options),
             auto_connect=bool(self.controller.settings.auto_connect),
+            connect_mode=self._connect_mode,
+            connect_target_id=self._connect_target_id,
+            live_polling_targets=self.controller.live_polling_targets(),
+            validate_protocol_target=self.controller.validate_protocol_target_transport,
             transport_registry=self.controller.transport_registry,
             ui_rate=self.controller.settings.ui_rate,
             ui_scale=prev_ui_scale,
@@ -438,9 +445,12 @@ class _ShellDialogsMixin:
 
     def _exec_diag_transport_dialog(
         self: DashboardMainWindow,
-        factory: Callable[[dict[str, Any]], DtcManagerDialog | ServiceFunctionsDialog],
+        factory: Callable[
+            [dict[str, Any]],
+            DtcManagerDialog | EcuToolsDialog | ServiceFunctionsDialog,
+        ],
     ) -> None:
-        dlg_ref: list[DtcManagerDialog | ServiceFunctionsDialog] = []
+        dlg_ref: list[DtcManagerDialog | EcuToolsDialog | ServiceFunctionsDialog] = []
 
         def _open_conn_settings() -> bool:
             changed = self.open_settings_dialog(
@@ -489,11 +499,7 @@ class _ShellDialogsMixin:
 
     def open_ecu_tools_dialog(self: DashboardMainWindow) -> None:
         if not self.bus_exclusive_active:
-            dlg = EcuToolsDialog(self.controller, parent=self)
-            try:
-                dlg.exec()
-            finally:
-                dlg.deleteLater()
+            self._exec_diag_transport_dialog(lambda kw: EcuToolsDialog(self.controller, **kw))
 
     def open_service_functions_dialog(self: DashboardMainWindow) -> None:
         if self.bus_exclusive_active:
@@ -712,14 +718,7 @@ class _ShellDialogsMixin:
         )
         if dlg.exec() != dlg.DialogCode.Accepted or dlg.result_virtuals is None:
             return
-        ws = Workspace(
-            version=self._workspace.version,
-            tabs=self._workspace.tabs,
-            active_tab_id=self._workspace.active_tab_id,
-            virtuals=dlg.result_virtuals,
-            colors=dict(self._workspace.colors),
-            color_mode=self._workspace.color_mode,
-        )
+        ws = replace(self._workspace, virtuals=dlg.result_virtuals)
         self.commit_workspace(ws, notice=f"Updated virtual parameters ({len(dlg.result_virtuals)})")
         dashboard_analytics.track(
             "virtual_channel_saved",
@@ -741,14 +740,7 @@ class _ShellDialogsMixin:
         )
         if dlg.exec() != dlg.DialogCode.Accepted:
             return
-        ws = Workspace(
-            version=self._workspace.version,
-            tabs=self._workspace.tabs,
-            active_tab_id=self._workspace.active_tab_id,
-            virtuals=self._workspace.virtuals,
-            colors=dict(dlg.overrides),
-            color_mode=dlg.color_mode,
-        )
+        ws = replace(self._workspace, colors=dict(dlg.overrides), color_mode=dlg.color_mode)
         self.commit_workspace(ws, notice="Updated channel colors")
 
     def open_channel_color_picker(self: DashboardMainWindow, channel_key: str) -> None:
@@ -788,12 +780,5 @@ class _ShellDialogsMixin:
             updated_colors.pop(channel_key, None)
         elif dlg.chosen_override is not None:
             updated_colors[channel_key] = dlg.chosen_override
-        ws = Workspace(
-            version=self._workspace.version,
-            tabs=self._workspace.tabs,
-            active_tab_id=self._workspace.active_tab_id,
-            virtuals=self._workspace.virtuals,
-            colors=updated_colors,
-            color_mode=self._workspace.color_mode,
-        )
+        ws = replace(self._workspace, colors=updated_colors)
         self.commit_workspace(ws)

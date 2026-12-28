@@ -112,6 +112,10 @@ class DashboardMainWindow(
         self._bitrate: int = int(plan.bitrate)
         self._ack: bool = not plan.listen_only
         self._demo: bool = bool(plan.demo)
+        self._connect_mode: str = "can"
+        self._connect_target_id: str = ""
+        self._pending_record_path: Path | None = None
+        self._diag_polling_menu: QMenu | None = None
         raw_demo_src = getattr(plan, "demo_source", None)
         self._demo_source: str = (
             str(raw_demo_src).strip().lower() or "auto" if raw_demo_src is not None else "auto"
@@ -277,6 +281,18 @@ class DashboardMainWindow(
             self._transport_options = dict(saved_conn.options)
         if not plan.listen_only:
             self._ack = not bool(saved_conn.listen_only)
+        self._restore_saved_connect_mode(saved_conn)
+
+    def _restore_saved_connect_mode(
+        self,
+        saved_conn: dashboard_settings.ConnectionSettings,
+    ) -> None:
+        if saved_conn.connect_mode == "protocol":
+            self._connect_mode = "protocol"
+            self._connect_target_id = saved_conn.connect_target_id
+        else:
+            self._connect_mode = "can"
+            self._connect_target_id = ""
 
     def _resolve_default_transport_interface(self) -> None:
         """Fill a missing transport interface from the active provider in the registry."""
@@ -588,7 +604,8 @@ class DashboardMainWindow(
 
     @property
     def bus_exclusive_active(self) -> bool:
-        return bool(self._flashing_active or self._service_action_active)
+        ctrl_excl = bool(getattr(self.controller, "bus_exclusive_active", False))
+        return bool(ctrl_excl or self._flashing_active or self._service_action_active)
 
     @property
     def replay_bar_open(self) -> bool:

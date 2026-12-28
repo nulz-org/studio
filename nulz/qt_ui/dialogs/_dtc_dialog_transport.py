@@ -31,11 +31,14 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from nulz.qt_ui.dialogs.dtc_manager_dialog import DtcManagerDialog
+    from nulz.qt_ui.dialogs.ecu_tools_dialog import EcuToolsDialog
+
+    _DiagTransportDialog = DtcManagerDialog | EcuToolsDialog
 
 _T = TypeVar("_T")
 
 
-def available_targets(dlg: DtcManagerDialog) -> list[DiagnosticTargetSpec]:
+def available_targets(dlg: _DiagTransportDialog) -> list[DiagnosticTargetSpec]:
     if dlg._protocol_registry is None:  # noqa: SLF001
         return []
     registered = {
@@ -58,7 +61,7 @@ def available_targets(dlg: DtcManagerDialog) -> list[DiagnosticTargetSpec]:
     return targets
 
 
-def target_bus_mismatch_tag(dlg: DtcManagerDialog, target: DiagnosticTargetSpec) -> str:
+def target_bus_mismatch_tag(dlg: _DiagTransportDialog, target: DiagnosticTargetSpec) -> str:
     """Return 'CAN' / 'K-Line' when the selected provider cannot speak target's bus, else ''."""
     if dlg._connection_factory is not None or dlg._transport_registry is None:  # noqa: SLF001
         return ""
@@ -77,7 +80,7 @@ def target_bus_mismatch_tag(dlg: DtcManagerDialog, target: DiagnosticTargetSpec)
     return ""
 
 
-def target_compatibility_reason(dlg: DtcManagerDialog, target: DiagnosticTargetSpec) -> str:
+def target_compatibility_reason(dlg: _DiagTransportDialog, target: DiagnosticTargetSpec) -> str:
     """Return empty string if current adapter can open ``target``, else human-readable reason."""
     reason = ""
     if dlg._connection_factory is not None:  # noqa: SLF001
@@ -154,7 +157,7 @@ def _build_target_transport_config(
 
 
 def open_target_connection(
-    dlg: DtcManagerDialog,
+    dlg: _DiagTransportDialog,
     target: DiagnosticTargetSpec,
     adapter: _AdapterSnapshot | None = None,
 ) -> tuple[TransportConnection, bool]:
@@ -191,7 +194,7 @@ def can_share_scan_connection(
 
 
 def create_target_session(
-    dlg: DtcManagerDialog,
+    dlg: _DiagTransportDialog,
     target: DiagnosticTargetSpec,
     conn: TransportConnection,
 ) -> ProtocolSession:

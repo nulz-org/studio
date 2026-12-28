@@ -9,6 +9,7 @@ from nulz.diagnostics import (
     DiagnosticTargetSpec,
     format_diagnostic_error,
 )
+from nulz.qt_ui.dialogs._ecu_tools_ops import capture_session_id, run_with_borrowed_session
 
 if TYPE_CHECKING:
     import threading
@@ -25,6 +26,15 @@ def _emit_clear_error(dlg: DtcManagerDialog, op_id: int, err: str, err_tip: str)
     dlg._signals.clear_finished.emit(op_id, False, "", err, err_tip)  # noqa: FBT003, SLF001
 
 
+def _session_display_label(dlg: DtcManagerDialog, prov: DiagnosticsProvider) -> str:
+    sid_fn = getattr(dlg.controller, "protocol_session_id_for", None)
+    meta_fn = getattr(dlg.controller, "protocol_session_meta", None)
+    sid = sid_fn(prov.session) if callable(sid_fn) else None
+    meta = meta_fn(sid) if (sid is not None and callable(meta_fn)) else None
+    name = str(getattr(meta, "display_name", "") or "").strip() if meta is not None else ""
+    return name or prov.protocol_id
+
+
 def _start_read_session(
     dlg: DtcManagerDialog,
     prov: DiagnosticsProvider,
@@ -32,17 +42,25 @@ def _start_read_session(
     include_pending: bool,
     include_permanent: bool,
 ) -> None:
+    label = _session_display_label(dlg, prov)
+    sid = capture_session_id(dlg.controller, prov.session)
+
     def _run_sess(op_id: int, _cancel: threading.Event) -> None:
         try:
-            entries = prov.read_dtcs(
-                include_pending=include_pending,
-                include_permanent=include_permanent,
+            entries = run_with_borrowed_session(
+                dlg.controller,
+                prov.session,
+                lambda _s: prov.read_dtcs(
+                    include_pending=include_pending,
+                    include_permanent=include_permanent,
+                ),
+                session_id=sid,
             )
-            rows = [(prov.protocol_id, prov.protocol_id, e) for e in entries]
+            rows = [(label, prov.protocol_id, e) for e in entries]
             msg = (
-                f"Read {len(entries)} DTC(s) via {prov.protocol_id}."
+                f"Read {len(entries)} DTC(s) from {label}."
                 if entries
-                else f"No DTCs stored ({prov.protocol_id})."
+                else f"No DTCs stored in {label}."
             )
             dlg._signals.read_finished.emit(op_id, rows, msg, "", "")  # noqa: SLF001
         except Exception as exc:  # noqa: BLE001
@@ -51,7 +69,7 @@ def _start_read_session(
 
     dlg._start_worker(  # noqa: SLF001
         _run_sess,
-        initial_status=f"Reading DTCs ({prov.protocol_id})...",
+        initial_status=f"Reading DTCs from {label}...",
     )
 
 
@@ -154,10 +172,16 @@ def on_freeze_clicked(dlg: DtcManagerDialog) -> None:
     prov = dlg._provider()  # noqa: SLF001
     if prov is not None:
         active_prov = prov
+        sid = capture_session_id(dlg.controller, active_prov.session)
 
         def _run_sess_ff(op_id: int, _cancel: threading.Event) -> None:
             try:
-                snap = active_prov.read_freeze_frame(dtc_entry=selected)
+                snap = run_with_borrowed_session(
+                    dlg.controller,
+                    active_prov.session,
+                    lambda _s: active_prov.read_freeze_frame(dtc_entry=selected),
+                    session_id=sid,
+                )
                 dlg._signals.freeze_finished.emit(op_id, snap, "", "")  # noqa: SLF001
             except Exception as exc:  # noqa: BLE001
                 u_msg, tech = format_diagnostic_error(exc, action="Read Freeze Frame")
@@ -196,10 +220,17 @@ def on_freeze_clicked(dlg: DtcManagerDialog) -> None:
 def _start_clear_session(dlg: DtcManagerDialog, prov: DiagnosticsProvider) -> None:
     if not dlg._confirm_clear_prompt(f"ECU ({prov.protocol_id})"):  # noqa: SLF001
         return
+    sid = capture_session_id(dlg.controller, prov.session)
 
     def _run_sess_clr(op_id: int, _cancel: threading.Event) -> None:
         try:
-            prov.clear_dtcs(confirmed=True)
+            run_with_borrowed_session(
+                dlg.controller,
+                prov.session,
+                lambda _s: prov.clear_dtcs(confirmed=True),
+                mutating=True,
+                session_id=sid,
+            )
             _emit_clear_ok(dlg, op_id, f"DTCs cleared via {prov.protocol_id}.")
         except Exception as exc:  # noqa: BLE001
             u_msg, tech = format_diagnostic_error(exc, action="Clear DTCs")
@@ -256,20 +287,21 @@ def _read_dtcs_sync_session(
 ) -> list[DtcEntry]:
     try:
         with dlg._busy():  # noqa: SLF001
-            entries = prov.read_dtcs(
-                include_pending=include_pending,
-                include_permanent=include_permanent,
+            entries = run_with_borrowed_session(
+                dlg.controller,
+                prov.session,
+                lambda _s: prov.read_dtcs(
+                    include_pending=include_pending,
+                    include_permanent=include_permanent,
+                ),
             )
     except Exception as exc:  # noqa: BLE001
         u_msg, tech = format_diagnostic_error(exc, action="Read DTCs")
         dlg._set_status(u_msg, tech)  # noqa: SLF001
         return []
-    msg = (
-        f"Read {len(entries)} DTC(s) via {prov.protocol_id}."
-        if entries
-        else f"No DTCs stored ({prov.protocol_id})."
-    )
-    dlg._apply_read_result([(prov.protocol_id, prov.protocol_id, e) for e in entries], msg)  # noqa: SLF001
+    label = _session_display_label(dlg, prov)
+    msg = f"Read {len(entries)} DTC(s) from {label}." if entries else f"No DTCs stored in {label}."
+    dlg._apply_read_result([(label, prov.protocol_id, e) for e in entries], msg)  # noqa: SLF001
     return list(entries)
 
 
@@ -338,7 +370,11 @@ def read_freeze_frame_sync(dlg: DtcManagerDialog) -> None:
     if prov is not None:
         try:
             with dlg._busy():  # noqa: SLF001
-                snap = prov.read_freeze_frame(dtc_entry=selected)
+                snap = run_with_borrowed_session(
+                    dlg.controller,
+                    prov.session,
+                    lambda _s: prov.read_freeze_frame(dtc_entry=selected),
+                )
         except Exception as exc:  # noqa: BLE001
             u_msg, tech = format_diagnostic_error(exc, action="Read Freeze Frame")
             dlg._set_status(u_msg, tech)  # noqa: SLF001
@@ -374,7 +410,12 @@ def _clear_dtcs_sync_session(dlg: DtcManagerDialog, prov: DiagnosticsProvider) -
         return False
     try:
         with dlg._busy():  # noqa: SLF001
-            prov.clear_dtcs(confirmed=True)
+            run_with_borrowed_session(
+                dlg.controller,
+                prov.session,
+                lambda _s: prov.clear_dtcs(confirmed=True),
+                mutating=True,
+            )
     except Exception as exc:  # noqa: BLE001
         u_msg, tech = format_diagnostic_error(exc, action="Clear DTCs")
         dlg._set_status(u_msg, tech)  # noqa: SLF001

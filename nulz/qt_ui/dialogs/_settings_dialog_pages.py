@@ -70,7 +70,7 @@ from nulz.settings import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable
 
     from nulz.qt_ui.dialogs.settings_dialog import SettingsDialog
 
@@ -141,6 +141,8 @@ class SettingsDialogResult:
     log_level: str = DEFAULT_LOG_LEVEL
     telemetry_enabled: bool = True
     demo_source: str = "auto"
+    connect_mode: str = "can"
+    connect_target_id: str = ""
     connection_updated: bool = True
 
 
@@ -500,9 +502,6 @@ def build_connection_page(  # noqa: PLR0913
     channel_label: str,
     bitrate: int,
     ack: bool,
-    demo: bool,
-    demo_source: str = "auto",
-    demo_source_options: Sequence[tuple[str, str]] = (),
     auto_connect: bool,
 ) -> QWidget:
     if (provider_id or "python-can").strip().lower() in {"", "python-can"} and (
@@ -546,9 +545,6 @@ def build_connection_page(  # noqa: PLR0913
         conn_tab,
         form,
         ack=ack,
-        demo=demo,
-        demo_source=demo_source,
-        demo_source_options=demo_source_options,
         auto_connect=auto_connect,
     )
 

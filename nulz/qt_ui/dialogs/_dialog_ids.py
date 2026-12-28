@@ -48,9 +48,13 @@ def attach_settings_ui_ids(dlg: SettingsDialog) -> None:
             (dlg.browse_dll_btn, "dialog.settings.browse_dll_btn"),
             (dlg.bitrate_combo, "dialog.settings.bitrate"),
             (dlg.passive_can_check, "dialog.settings.passive_can_check"),
+            (dlg.auto_connect_check, "dialog.settings.auto_connect_check"),
+            # Telemetry
+            (dlg.source_can_radio, "dialog.settings.source_can_radio"),
+            (dlg.source_protocol_radio, "dialog.settings.source_protocol_radio"),
+            (dlg.protocol_target_combo, "dialog.settings.protocol_target"),
             (dlg.demo_check, "dialog.settings.demo_check"),
             (dlg.demo_source_combo, "dialog.settings.demo_source"),
-            (dlg.auto_connect_check, "dialog.settings.auto_connect_check"),
             # Recording
             (dlg.logs_dir_edit, "dialog.settings.logs_dir"),
             (dlg.browse_logs_btn, "dialog.settings.browse_logs_btn"),

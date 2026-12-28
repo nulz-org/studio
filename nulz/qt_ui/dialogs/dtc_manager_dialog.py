@@ -335,11 +335,18 @@ class DtcManagerDialog(QDialog):
                 self._explicit_session,
             )
         sessions = getattr(self.controller, "_protocol_sessions", {})
+        meta_fn = getattr(self.controller, "protocol_session_meta", None)
         for sid, entry in sessions.items():
             sess = entry[0]
             if sess is self._explicit_session:
                 continue
-            self.session_combo.addItem(f"{sid} ({sess.protocol_id})", sess)
+            meta = meta_fn(sid) if callable(meta_fn) else None
+            lbl = (
+                f"{meta.display_name} (active)"
+                if meta is not None and meta.display_name
+                else f"{sid} ({sess.protocol_id})"
+            )
+            self.session_combo.addItem(lbl, sess)
 
         if self._transport_registry is not None or self._connection_factory is not None:
             targets = self._available_targets()
@@ -386,15 +393,25 @@ class DtcManagerDialog(QDialog):
             providers=providers,
         )
 
+    def _active_session_target_id(self, sess: ProtocolSession) -> str:
+        sid_fn = getattr(self.controller, "protocol_session_id_for", None)
+        meta_fn = getattr(self.controller, "protocol_session_meta", None)
+        sid = sid_fn(sess) if callable(sid_fn) else None
+        meta = meta_fn(sid) if (sid is not None and callable(meta_fn)) else None
+        if meta is not None and meta.target_id:
+            return str(meta.target_id)
+        return sess.protocol_id
+
     def _provider(self) -> DiagnosticsProvider | None:
         sess = self.current_session()
         if sess is None:
             return None
         tgt = self.current_target()
+        eff_target_id = tgt.target_id if tgt is not None else self._active_session_target_id(sess)
         return DiagnosticsProvider.for_session(
             sess,
             catalog=self._build_catalog(sess),
-            target_id=tgt.target_id if tgt is not None else sess.protocol_id,
+            target_id=eff_target_id,
             diagnostics_registry=self._diagnostics_registry,
         )
 
@@ -476,11 +493,16 @@ class DtcManagerDialog(QDialog):
         if not ok:
             self._set_status("Operation cancelled while live telemetry stream is active.")
             return False
+        prev_key = self._current_selection_key()
         try:
             self._on_disconnect_live_bus()
         except Exception as exc:  # noqa: BLE001
             self._set_status(f"Could not disconnect live stream: {exc}")
             return False
+        with QSignalBlocker(self.session_combo):
+            self._populate_sessions()
+            self._restore_selection_key(prev_key)
+        self._sync_controls()
         remaining = (
             (self._live_bus_conflict_provider() or "").strip()
             if callable(self._live_bus_conflict_provider)

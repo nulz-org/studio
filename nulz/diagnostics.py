@@ -82,6 +82,7 @@ BUILTIN_OBD2_TARGET = DiagnosticTargetSpec(
     protocol_options={"tx_id": 0x7E0, "rx_id": 0x7E8},
     supports_clear=True,
     supports_freeze_frame=True,
+    supports_live_polling=True,
     description="Generic SAE J1979 OBD-II engine diagnostics",
     order=10,
 )

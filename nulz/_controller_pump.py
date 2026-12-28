@@ -33,7 +33,6 @@ from nulz.inbox import (
     WriterSaved,
 )
 from nulz.model import FrameClock, FrameRecord, SnapshotRecord
-from nulz.protocols import ProtocolSample
 from nulz.replay import MAX_ITEMS_PER_STEP, ReplayLoaded, ReplayProgress
 from nulz.sources import ControlStatus, EcuIdentity, SourceStatus
 from nulz.transport import ExternalSensorSample
@@ -121,6 +120,13 @@ class _ControllerPumpMixin(_ControllerHost):
                 detail=event.detail,
             )
 
+    def _protocol_stale_badge(self, age: float) -> StatusBadge:
+        if self.is_protocol_session_borrowed(self._primary_protocol_session_id):
+            return StatusBadge("LIVE", "green")
+        if age > self.protocol_stale_threshold_s():
+            return StatusBadge(f"STALE {age:.1f}s", "red")
+        return StatusBadge("LIVE", "green")
+
     def _compute_status_badge(self, age: float | None) -> StatusBadge:
         if self.source_state == "error":
             badge = StatusBadge("ERROR", "red")
@@ -130,6 +136,8 @@ class _ControllerPumpMixin(_ControllerHost):
             badge = StatusBadge("PAUSED", "amber")
         elif age is None:
             badge = StatusBadge("WAITING FOR DATA", "amber")
+        elif self.has_primary_protocol_session():
+            badge = self._protocol_stale_badge(age)
         elif age > 0.5:
             badge = StatusBadge(f"STALE {age:.1f}s", "red")
         elif self.player is not None and getattr(self.player.timeline, "kind", "") == "CSV":
@@ -403,36 +411,7 @@ class _ControllerPumpMixin(_ControllerHost):
         return False
 
     def _pump_protocol_envelope(self, envelope: Envelope) -> bool:
-        sid = self._protocol_by_origin.get(envelope.origin)
-        if sid is None:
-            return False
-        if isinstance(envelope.event, WorkerExited):
-            detail = str(envelope.event.detail or "").strip()
-            self.detach_protocol_session(sid)
-            if detail:
-                self._emit_notice(
-                    origin_sequence=envelope.sequence,
-                    origin=envelope.origin,
-                    kind="protocol",
-                    severity="warning",
-                    detail=f"Protocol session {sid} stopped: {detail}",
-                )
-            return False
-        if isinstance(envelope.event, ProtocolSample):
-            entry = self._protocol_sessions.get(sid)
-            known_keys = self._protocol_keys.get(sid, set())
-            extra_defs = (
-                entry[0].channel_defs()
-                if entry is not None and any(k not in known_keys for k in envelope.event.values)
-                else ()
-            )
-            return self.ingest_protocol_sample(
-                envelope.event,
-                channels=extra_defs,
-                session_id=sid,
-                now=envelope.accepted_at,
-            )
-        return False
+        return self._handle_protocol_live_envelope(envelope)
 
     def _feed_frame_to_external_sensors(self, event: FrameRecord, frame_now: float) -> bool:
         updated = False

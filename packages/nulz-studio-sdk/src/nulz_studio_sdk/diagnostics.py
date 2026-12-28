@@ -22,6 +22,7 @@ class DiagnosticTargetSpec:
     protocol_options: Mapping[str, Any] = field(default_factory=dict)
     supports_clear: bool = True
     supports_freeze_frame: bool = False
+    supports_live_polling: bool = False
     description: str = ""
     order: int = 100
 

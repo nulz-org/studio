@@ -414,12 +414,12 @@ def test_plugin_host_and_verify_contract_api_10_and_11_and_12() -> None:
         def register_core(self, ctx: PluginContext) -> None:
             ctx.register_service_action(_MockServiceActionProvider())
 
-    class _V12Plugin:
+    class _V13Plugin:
         manifest = PluginManifest(
-            plugin_id="acme.v12.future",
-            name="Acme V12 Future",
-            version="1.2.0",
-            api_version="1.2",
+            plugin_id="acme.v13.future",
+            name="Acme V13 Future",
+            version="1.3.0",
+            api_version="1.3",
             capabilities=(),
         )
 
@@ -431,9 +431,9 @@ def test_plugin_host_and_verify_contract_api_10_and_11_and_12() -> None:
     rep11 = verify_plugin_contract(_V11Plugin())
     assert rep11.passed, rep11.issues
     assert "service_action" in rep11.owned_capabilities
-    rep12 = verify_plugin_contract(_V12Plugin())
-    assert not rep12.passed
-    assert any(issue.code == "api_incompatible" for issue in rep12.issues)
+    rep13 = verify_plugin_contract(_V13Plugin())
+    assert not rep13.passed
+    assert any(issue.code == "api_incompatible" for issue in rep13.issues)
 
     # Install safety state blocks updates while service action is active.
     reasons = check_install_safety(InstallSafetyState(service_action_active=True))

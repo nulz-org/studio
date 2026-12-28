@@ -172,6 +172,32 @@ QStatusBar {
 QFrame#ChannelCatalogDock, QFrame#RomTreeDock, QFrame#AgentChatDock {
     background-color: #161616;
 }
+QTabWidget::pane {
+    background-color: #191919;
+    border: 1px solid #2e2e2e;
+    border-radius: 3px;
+    top: -1px;
+}
+QTabWidget > QTabBar::tab {
+    background-color: #151515;
+    color: #969696;
+    border: 1px solid #2a2a2a;
+    border-bottom: none;
+    border-top-left-radius: 3px;
+    border-top-right-radius: 3px;
+    padding: 5px 12px;
+    margin-right: 2px;
+}
+QTabWidget > QTabBar::tab:hover:!selected {
+    background-color: #212121;
+    color: #d8d8d8;
+}
+QTabWidget > QTabBar::tab:selected {
+    background-color: #191919;
+    color: #f0f0f0;
+    border-color: #2e2e2e;
+    border-bottom: 1px solid #191919;
+}
 """
         if t.is_dark
         else """
@@ -197,6 +223,32 @@ QStatusBar {
 }
 QFrame#ChannelCatalogDock, QFrame#RomTreeDock, QFrame#AgentChatDock {
     background-color: #f2f2f2;
+}
+QTabWidget::pane {
+    background-color: #f6f6f6;
+    border: 1px solid #d0d0d0;
+    border-radius: 3px;
+    top: -1px;
+}
+QTabWidget > QTabBar::tab {
+    background-color: #e9e9e9;
+    color: #5e5e5e;
+    border: 1px solid #d0d0d0;
+    border-bottom: none;
+    border-top-left-radius: 3px;
+    border-top-right-radius: 3px;
+    padding: 5px 12px;
+    margin-right: 2px;
+}
+QTabWidget > QTabBar::tab:hover:!selected {
+    background-color: #efefef;
+    color: #141414;
+}
+QTabWidget > QTabBar::tab:selected {
+    background-color: #f6f6f6;
+    color: #141414;
+    border-color: #d0d0d0;
+    border-bottom: 1px solid #f6f6f6;
 }
 """
     )
