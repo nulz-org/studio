@@ -83,13 +83,14 @@ def _write_plugin_dir(
 
 class StandaloneSdkSurfaceTest(unittest.TestCase):
     def test_public_surface_exports_and_version_parity(self) -> None:
-        self.assertEqual(PLUGIN_API_VERSION, "1.2")
-        self.assertEqual(parse_api_version(PLUGIN_API_VERSION), (1, 2))
-        self.assertTrue(is_api_compatible("1.0", "1.2"))
-        self.assertTrue(is_api_compatible("1.1", "1.2"))
-        self.assertTrue(is_api_compatible("1.2", "1.2"))
-        self.assertFalse(is_api_compatible("1.3", "1.2"))
-        self.assertFalse(is_api_compatible("2.0", "1.2"))
+        self.assertEqual(PLUGIN_API_VERSION, "1.3")
+        self.assertEqual(parse_api_version(PLUGIN_API_VERSION), (1, 3))
+        self.assertTrue(is_api_compatible("1.0", "1.3"))
+        self.assertTrue(is_api_compatible("1.1", "1.3"))
+        self.assertTrue(is_api_compatible("1.2", "1.3"))
+        self.assertTrue(is_api_compatible("1.3", "1.3"))
+        self.assertFalse(is_api_compatible("1.4", "1.3"))
+        self.assertFalse(is_api_compatible("2.0", "1.3"))
         self.assertEqual(DEFAULT_ENTRY_POINT_GROUP, "nulz.plugins")
         major_minor = ".".join(sdk.__version__.split(".", 2)[:2])
         self.assertEqual(major_minor, PLUGIN_API_VERSION)
@@ -514,6 +515,127 @@ class VerifyPluginContractBoundariesTest(unittest.TestCase):
             ):
                 _verify_ast._read_zip_member_bounded(fake_archive, spoofed_info, 100)
             self.assertEqual(stream.read_total, 101)
+
+    def test_ui_scoped_bus_and_audio_hooks(self) -> None:
+        from nulz_studio_sdk import PluginHost
+
+        # UiPluginContext scoped CAN RX, bus lifecycle, and audio cue hooks + atomic rollback.
+        win_rx_log: list[tuple[Any, ...]] = []
+        win_lc_log: list[tuple[Any, ...]] = []
+        pump_rx_log: list[tuple[Any, ...]] = []
+        raw_rx_log: list[tuple[Any, ...]] = []
+        raw_lc_log: list[tuple[Any, ...]] = []
+        cues: list[str] = []
+
+        class _FakeCtrl:
+            def add_can_rx_listener(
+                self, arb_id: int | None, cb: Any, *, live_only: bool = False
+            ) -> None:
+                raw_rx_log.append(("add", arb_id, cb, live_only))
+
+            def remove_can_rx_listener(self, cb: Any) -> None:
+                raw_rx_log.append(("remove", cb))
+
+            def add_pump_can_rx_listener(
+                self, arb_id: int | None, cb: Any, *, live_only: bool = True
+            ) -> None:
+                pump_rx_log.append(("add", arb_id, cb, live_only))
+
+            def remove_pump_can_rx_listener(self, cb: Any) -> None:
+                pump_rx_log.append(("remove", cb))
+
+            def add_bus_lifecycle_listener(self, cb: Any) -> None:
+                raw_lc_log.append(("add", cb))
+
+            def remove_bus_lifecycle_listener(self, cb: Any) -> None:
+                raw_lc_log.append(("remove", cb))
+
+        class _BridgeWin:
+            def __init__(self) -> None:
+                self.controller = _FakeCtrl()
+
+            def register_can_rx_listener(
+                self, arb_id: int | None, cb: Any, *, live_only: bool = True
+            ) -> None:
+                win_rx_log.append(("add", arb_id, cb, live_only))
+
+            def unregister_can_rx_listener(self, cb: Any) -> None:
+                win_rx_log.append(("remove", cb))
+
+            def register_bus_lifecycle_listener(self, cb: Any) -> None:
+                win_lc_log.append(("add", cb))
+
+            def unregister_bus_lifecycle_listener(self, cb: Any) -> None:
+                win_lc_log.append(("remove", cb))
+
+            def play_audio_cue(self, cue_id: str) -> None:
+                cues.append(cue_id)
+
+        class _HeadlessWin:
+            def __init__(self) -> None:
+                self.controller = _FakeCtrl()
+
+            def play_audio_cue(self, cue_id: str) -> None:
+                cues.append(cue_id)
+
+        def _on_rx(_arb: int, _data: bytes) -> None:
+            pass
+
+        def _on_lc(_ev: str) -> None:
+            pass
+
+        test_case = self
+
+        class _UiHookPlugin:
+            manifest = PluginManifest(
+                plugin_id="acme.ui_hooks",
+                name="Acme UI Hooks",
+                version="1.0.0",
+                api_version=PLUGIN_API_VERSION,
+                capabilities=(),
+            )
+
+            def register_core(self, ctx: PluginContext) -> None:
+                del ctx
+
+            def register_ui(self, ctx: Any) -> None:
+                ctx.register_can_rx_listener(0x6F8, _on_rx)
+                ctx.register_bus_lifecycle_listener(_on_lc)
+                ctx.play_audio_cue("stream_start")
+                with test_case.assertRaises(TypeError):
+                    ctx.register_can_rx_listener(True, _on_rx)
+
+        # 1. Window bridge path (standard Qt shell).
+        host = PluginHost()
+        host.register_builtin(_UiHookPlugin())
+        host.load_core(include_entry_points=False, plugin_dirs=())
+        host.load_ui(_BridgeWin())
+
+        self.assertEqual(win_rx_log, [("add", 0x6F8, _on_rx, True)])
+        self.assertEqual(win_lc_log, [("add", _on_lc)])
+        self.assertEqual(raw_rx_log, [])
+        self.assertEqual(raw_lc_log, [])
+        self.assertEqual(cues, ["stream_start"])
+
+        host.unload_plugin("acme.ui_hooks")
+        self.assertEqual(win_rx_log[-1], ("remove", _on_rx))
+        self.assertEqual(win_lc_log[-1], ("remove", _on_lc))
+
+        # 2. Fallback path without window bridge: CAN RX falls back strictly to
+        #    controller pump-thread dispatch, and bus lifecycle never attaches
+        #    unmarshaled to controller.add_bus_lifecycle_listener.
+        host2 = PluginHost()
+        host2.register_builtin(_UiHookPlugin())
+        host2.load_core(include_entry_points=False, plugin_dirs=())
+        host2.load_ui(_HeadlessWin())
+
+        self.assertEqual(pump_rx_log, [("add", 0x6F8, _on_rx, True)])
+        self.assertEqual(raw_rx_log, [])
+        self.assertEqual(raw_lc_log, [])
+
+        host2.unload_plugin("acme.ui_hooks")
+        self.assertEqual(pump_rx_log[-1], ("remove", _on_rx))
+        self.assertEqual(raw_lc_log, [])
 
 
 if __name__ == "__main__":

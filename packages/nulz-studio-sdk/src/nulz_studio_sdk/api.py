@@ -92,7 +92,7 @@ from nulz_studio_sdk.transport import TransportProvider, TransportRegistry
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
-PLUGIN_API_VERSION = "1.2"
+PLUGIN_API_VERSION = "1.3"
 
 _API_VERSION_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
 _PLUGIN_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")

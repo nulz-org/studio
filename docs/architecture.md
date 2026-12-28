@@ -36,7 +36,7 @@ This document describes the internal architecture, concurrency guarantees, exten
                    \                    |               /
                     v                   v              v
 +-----------------------------------------------------------------------+
-|  nulz/plugins/   (PluginHost, Plugin API v1.0, SDK, Catalog Updater)  |
+|  nulz/plugins/   (PluginHost, Plugin API v1.3, SDK, Catalog Updater)  |
 |  - Built-in Core, Opt-in Built-ins (subaru), External Catalog / ZIPs  |
 +-----------------------------------------------------------------------+
 ```
@@ -72,13 +72,13 @@ To eliminate stale-frame races across source switches (for example, switching fr
 
 ## 4. PluginHost & Atomic Rollback Architecture
 
-`nulz/plugins/host.py` manages the complete lifecycle of built-in and external plugins under frozen **Plugin API v1.0** (`PLUGIN_API_VERSION = "1.0"`):
+`nulz/plugins/host.py` manages the complete lifecycle of built-in and external plugins under **Plugin API v1.3** (`PLUGIN_API_VERSION = "1.3"`, backwards-compatible with `"1.0"`, `"1.1"`, and `"1.2"`):
 
 - **Split Core / UI Loading**:
   1. `load_core()` discovers built-in plugins, entry-point plugins (`nulz.plugins`), and directory/ZIP plugins from configured plugin directories. It validates manifests, checks `is_api_compatible(required, host)`, resolves effective enable/disable state (honoring `default_enabled = false` for opt-in plugins), and invokes `register_core(PluginContext)`.
   2. `load_ui(window)` runs only in desktop Qt sessions and invokes optional `register_ui(UiPluginContext)`.
 - **`_ScopedOwnership` Atomic Rollback**:
-  - Every registration made through `PluginContext` or `UiPluginContext` (transports, protocols, CAN decoders, ROM formats, checksums, log formats, diagnostics, presets, dyno presets, logparam aliases, event rules, axis bindings, MCP extensions, flashers, live tuning, widgets, docks, menus, toolbars, status pills, status bar contributors, protocol info contributors, settings sections, and custom cleanup hooks) records an inverse undo callback inside a per-plugin `_ScopedOwnership` ledger.
+  - Every registration made through `PluginContext` or `UiPluginContext` (transports, protocols, CAN decoders, demo sources, dynamic watch providers, service actions, ROM formats, checksums, log formats, diagnostics, presets, dyno presets, logparam aliases, event rules, axis bindings, MCP extensions, flashers, live tuning, widgets, docks, menus, toolbars, status pills, status bar contributors, protocol info contributors, settings sections, scoped CAN RX and bus lifecycle listeners, and custom cleanup hooks) records an inverse undo callback inside a per-plugin `_ScopedOwnership` ledger.
   - If `register_core()` or `register_ui()` raises an exception midway through, or when `unload_plugin(plugin_id)` is called, `_ScopedOwnership.rollback()` replays every undo callback in reverse LIFO order.
   - Faulty or API-incompatible plugins are isolated into `state = "failed"` or `state = "incompatible"` without leaving dangling registrations or crashing workbench startup.
 - **Package Import Hygiene**:

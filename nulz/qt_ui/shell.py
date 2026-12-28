@@ -16,6 +16,7 @@ from nulz._github_releases import ReleaseETagCache
 from nulz.audio import AudioCuePlayer
 from nulz.controller import DashboardController, ViewSnapshot
 from nulz.plugins import PluginHost, create_plugin_host
+from nulz.qt_ui._shell_bus_hooks import UiBusHooks
 from nulz.qt_ui._shell_dialogs import _ShellDialogsMixin
 from nulz.qt_ui._shell_flash import _ShellFlashMixin
 from nulz.qt_ui._shell_layout import _ShellLayoutMixin
@@ -470,6 +471,7 @@ class DashboardMainWindow(
         self._mounted_plugin_widget_factories: set[str] = set()
         self._mounted_plugin_widget_factory_refs: dict[str, object] = {}
         self._last_plugin_menu_sig: tuple[object, ...] | None = None
+        self._ui_bus_hooks = UiBusHooks(self)
 
     def _init_runtime_state(self, plan: LaunchDashboard) -> None:
         self._workspace: Workspace = dashboard_settings.effective_workspace(
@@ -528,7 +530,6 @@ class DashboardMainWindow(
         )
         self.notifier = DesktopNotifier(self)
         self._last_audio_connected: bool | None = None
-        self._last_audio_streaming: bool | None = None
         self._release_etag_cache = ReleaseETagCache()
         self._available_update: UpdateCheckResult | None = None
         self._available_plugin_updates: dict[str, PluginUpdateInfo] = {}
@@ -666,10 +667,29 @@ class DashboardMainWindow(
     def completed_groups(self) -> int:
         return self.controller.completed_groups()
 
+    def register_can_rx_listener(
+        self,
+        arb_id: int | None,
+        callback: Callable[[int, bytes], None],
+        *,
+        live_only: bool = True,
+    ) -> None:
+        self._ui_bus_hooks.register_can_rx_listener(arb_id, callback, live_only=live_only)
+
+    def unregister_can_rx_listener(self, callback: Callable[[int, bytes], None]) -> None:
+        self._ui_bus_hooks.unregister_can_rx_listener(callback)
+
+    def register_bus_lifecycle_listener(self, callback: Callable[[str], None]) -> None:
+        self._ui_bus_hooks.register_bus_lifecycle_listener(callback)
+
+    def unregister_bus_lifecycle_listener(self, callback: Callable[[str], None]) -> None:
+        self._ui_bus_hooks.unregister_bus_lifecycle_listener(callback)
+
     def shutdown(self) -> None:
         if self.closed:
             return
         self.closed = True
+        self._ui_bus_hooks.shutdown()
         app = QApplication.instance()
         if app is not None:
             app.removeEventFilter(self)

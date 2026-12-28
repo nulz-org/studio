@@ -398,19 +398,17 @@ class _ShellRuntimeMixin:
         self.act_flasher.setEnabled(not bus_busy)
         self.act_settings.setEnabled(not bus_busy)
 
+    def play_audio_cue(self: DashboardMainWindow, cue_id: str) -> None:
+        """Play a workbench audio cue if the window is still open and audio cues are enabled."""
+        norm = str(cue_id or "").strip()
+        if not norm or self.closed:
+            return
+        self.audio.play(norm)
+
     def _sync_audio_cues(self: DashboardMainWindow, *, connected: bool) -> None:
-        streaming = connected and getattr(self.controller, "stream_command", "") == "stop"
         if self._last_audio_connected is not None and connected != self._last_audio_connected:
             self.audio.play("connect" if connected else "disconnect")
-        elif (
-            self._last_audio_streaming is not None
-            and connected
-            and self._last_audio_connected is True
-            and streaming != self._last_audio_streaming
-        ):
-            self.audio.play("stream_start" if streaming else "stream_stop")
         self._last_audio_connected = connected
-        self._last_audio_streaming = streaming
 
     def _resolve_source_badge_spec(
         self: DashboardMainWindow,

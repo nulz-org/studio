@@ -484,6 +484,7 @@ class _ControllerPumpMixin(_ControllerHost):
             else False
         )
         self._dispatch_can_rx(event, from_capture=False)
+        self._dispatch_pump_can_rx(event)
         decoded_updated = self.model.ingest_frame(event, now=frame_now, record_snapshot=False)
         if decoded_updated or tap_updated:
             self._can_coalescer.record_frame(event, frame_now, decoded=bool(decoded_updated))
@@ -550,7 +551,7 @@ class _ControllerPumpMixin(_ControllerHost):
             pass
         elif isinstance(event, ControlStatus):
             sent = event.state == "sent"
-            if sent and event.command in {"live_tuning", "dynamic_watch"}:
+            if sent and event.command in {"live_tuning", "dynamic_watch", "plugin_can"}:
                 self.log.debug("control %s: %s", event.command, event.detail)
             else:
                 prefix = "Control" if sent else "Control error"

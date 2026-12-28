@@ -1,7 +1,7 @@
-# nulz Plugin SDK (Plugin API v1.1)
+# nulz Plugin SDK (Plugin API v1.3)
 
-This document defines **Plugin API v1.1** (`PLUGIN_API_VERSION = "1.1"`, backwards-compatible
-with `"1.0"` plugins) for extending the `nulz` universal ECU workbench without modifying
+This document defines **Plugin API v1.3** (`PLUGIN_API_VERSION = "1.3"`, backwards-compatible
+with `"1.0"`, `"1.1"`, and `"1.2"` plugins) for extending the `nulz` universal ECU workbench without modifying
 core modules.
 
 Plugin authors should install **`nulz-studio-sdk`** (`uv add --dev nulz-studio-sdk`)
@@ -11,7 +11,15 @@ standalone toolkit-free package **`nulz_studio_sdk`**.
 ## 1. Compatibility & Versioning
 
 - Every plugin declares `api_version` in `PluginManifest` and `plugin.toml`
-  using strict `major.minor` format (current host: `"1.1"`; `"1.0"` plugins remain fully compatible).
+  using strict `major.minor` format (current host: `"1.3"`; `"1.0"`, `"1.1"`, and `"1.2"` plugins remain fully compatible).
+- Plugin API v1.2 adds first-class live `ProtocolSession` polling hooks
+  (`default_poll_keys`, `request_stop`/`clear_stop`, `probe_capabilities`,
+  `supported_reset_modes`/`perform_ecu_reset`, `read_learning_table_values`)
+  and `StudioDynamicWatchProvider` (`register_dynamic_watch`).
+- Plugin API v1.3 adds scoped `UiPluginContext` GUI-thread CAN RX
+  (`live_only=True`) and bus lifecycle listeners plus `play_audio_cue()`, and
+  per-release catalog compatibility rules (`release_api_versions` under
+  `schema_version = "1.0"`).
 - Plugins whose ROM definitions rely on Plugin API v1.1 multi-address
   `BitwiseSwitch` controls (per-bit `address` and `description`, plus
   `TableDefProtocol.is_multi_address_bitwise` / `bitwise_regions` /
@@ -123,6 +131,7 @@ class MyPlugin:
 | `register_logparam_aliases(mapping)` | `logparam_alias` | External logger parameter ID -> canonical channel key map |
 | `register_diagnostics(provider)` | `diagnostics` | Target-scoped DTC catalogs (`dtc_descriptions_for_target`), diagnostic targets, and `create_provider(session)` hooks |
 | `register_service_action(provider)` | `service_action` | Active Tests, Work Support, and Routine Control procedures with host-managed keepalive, confirmation gates, and cleanup (`ServiceActionRunner`) |
+| `register_dynamic_watch(provider)` | `dynamic_watch` | Live CAN or protocol-backed dynamic RAM watch catalog, planner, and decoder |
 | `data_pack()` | - | Validated plugin `data/pack.toml` manifest with `[pack.assets]` support across directory and `.zip` packages |
 | `register_preset(provider)` | `preset` | Starter workspaces, virtuals, descriptions, aliases |
 | `register_dyno_preset(id, profile)` | `dyno_preset` / `preset` | Vehicle Road Dyno profile (`VehicleDynoProfile`) |
@@ -151,6 +160,9 @@ class MyPlugin:
 | `register_chrome_sync_listener(fn)` | *(listener)* | Window chrome refresh listener |
 | `register_theme_listener(fn)` | *(listener)* | Theme-change listener |
 | `register_menu_state_listener(fn)` | *(listener)* | Menu enable/check state listener |
+| `register_can_rx_listener(arb_id, fn, *, live_only=True)` | *(listener)* | Scoped GUI-thread CAN RX frame listener auto-unsubscribed on unload and detached before window shutdown (`live_only=True` skips Demo/Replay frames) |
+| `register_bus_lifecycle_listener(fn)` | *(listener)* | Scoped GUI-thread bus lifecycle listener (`disconnected`, `ecu_reset`) marshaled onto the Qt main thread, auto-unsubscribed on unload, and detached before window shutdown |
+| `play_audio_cue(cue_id)` | *(audio)* | Trigger a standard workbench audio cue (for example `stream_start` / `stream_stop`) |
 | `register_settings_section(spec)` | `settings_section` | Custom section in `Settings` dialog (`validate` + `on_apply`) |
 | `add_cleanup(callback)` | *(internal)* | Idempotent teardown callback run on unload/rollback |
 
@@ -181,6 +193,17 @@ with `If-None-Match` / HTTP `304` and a source-version-gated disk cache):
   `PluginApplyTransaction` that commits only after `PluginHost` reaches
   `state == "loaded"` with no `ui_error`, rolling back cleanly otherwise.
   Startup also recovers orphaned `.plugin_backup_*` directories.
+- **Per-release API compatibility (`release_api_versions`)**: under existing
+  `schema_version = "1.0"`, a catalog entry may declare optional
+  `release_api_versions: [{"min_version": "<semver>", "api_version": "<major.minor>"}]`
+  rules so hosts on Plugin API `>= 1.3` (`resolve_plugin_releases()` and
+  `refresh_catalog_from_github_releases()`) select the newest release
+  compatible with the running Studio host API version without overlaying
+  incompatible remote entries onto compatible bundled entries. Note that
+  raising a catalog entry's top-level `api_version` to `"1.3"` under
+  `schema_version = "1.0"` causes frozen API `1.1` (`v1.0.0-rc.22`) and API
+  `1.2` (`v1.0.0-rc.23`) hosts to mark that entry `incompatible` fail-closed
+  upon refresh instead of downloading an incompatible archive.
 - **Safety gate**: blocks live plugin swaps while a live CAN/ECU connection,
   recording, flash, armed live tuning session, or Settings dialog with active
   plugin sections is open.

@@ -303,7 +303,10 @@ class DashboardController(
         self._request_id_lock = threading.Lock()
         self._next_request_id = 0
         self._can_rx_lock = threading.Lock()
-        self._can_rx_listeners: list[tuple[int | None, Callable[[int, bytes], None]]] = []
+        self._can_rx_listeners: list[tuple[int | None, Callable[[int, bytes], None], bool]] = []
+        self._pump_can_rx_listeners: list[
+            tuple[int | None, Callable[[int, bytes], None], bool]
+        ] = []
         self._can_rx_capture_seen: dict[int, FrameRecord] = {}
         self._bus_lifecycle_lock = threading.Lock()
         self._bus_lifecycle_listeners: list[Callable[[str], None]] = []

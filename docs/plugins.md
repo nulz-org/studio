@@ -1,6 +1,6 @@
 # nulz Plugin Ecosystem & Developer Guide
 
-`nulz` is built around a frozen, versioned **Plugin API v1.0** (`PLUGIN_API_VERSION = "1.0"`). Core workbench capabilities remain completely vendor-neutral while ECU protocols, CAN frame decoders, checksums, flashers, DTC catalogs, dyno presets, and custom UI views ship as isolated plugins.
+`nulz` is built around a versioned **Plugin API v1.3** (`PLUGIN_API_VERSION = "1.3"`, backwards-compatible with `"1.0"`, `"1.1"`, and `"1.2"` plugins). Core workbench capabilities remain completely vendor-neutral while ECU protocols, CAN frame decoders, checksums, flashers, DTC catalogs, dyno presets, and custom UI views ship as isolated plugins.
 
 ---
 
@@ -16,11 +16,12 @@ Manage installed, built-in, and catalog plugins via **Tools -> Plugins...** or C
 
 ---
 
-## 2. Plugin API v1.0 Compatibility & `nulz-studio-sdk`
+## 2. Plugin API v1.3 Compatibility & `nulz-studio-sdk`
 
 ### API Compatibility Rules
 
-- Every plugin declares `api_version` in `PluginManifest` and `plugin.toml` using strict `major.minor` format (current host: `"1.0"`).
+- Every plugin declares `api_version` in `PluginManifest` and `plugin.toml` using strict `major.minor` format (current host: `"1.3"`; `"1.0"`, `"1.1"`, and `"1.2"` plugins remain compatible).
+- In `plugin-catalog.json` (under `schema_version = "1.0"`), each catalog entry may declare optional `release_api_versions: [{"min_version": "<semver>", "api_version": "<major.minor>"}]` rules so hosts on Plugin API `>= 1.3` (`resolve_plugin_releases()` and `refresh_catalog_from_github_releases()`) select the newest host-compatible release per host API version. Raising an entry's top-level `api_version` to `"1.3"` under `schema_version = "1.0"` causes frozen API `1.1` (`v1.0.0-rc.22`) and API `1.2` (`v1.0.0-rc.23`) hosts to mark that catalog entry `incompatible` fail-closed after refresh instead of attempting to download an incompatible archive.
 - Compatibility rule (`is_api_compatible(required, host)`):
   - `required.major == host.major`
   - `required.minor <= host.minor`
@@ -117,6 +118,8 @@ Installed Python packages can also expose plugins automatically via `pyproject.t
 | `ctx.register_checksum(provider)` | `checksum` | Register a `ChecksumProvider` for ROM checksum verification and recalculation. |
 | `ctx.register_log_format(provider)` | `log_format` | Register a `LogFormatProvider` for custom log readers/writers. |
 | `ctx.register_diagnostics(provider)` | `diagnostics` | Register a `DiagnosticsExtensionProvider` contributing DTC tables and routines. |
+| `ctx.register_service_action(provider)` | `service_action` | Register a `ServiceActionProvider` for exclusive Active Tests, Work Support, and Routine Control procedures. |
+| `ctx.register_dynamic_watch(provider)` | `dynamic_watch` | Register a `StudioDynamicWatchProvider` for live CAN or protocol-backed RAM watch channels. |
 | `ctx.register_preset(provider)` | `preset` | Register a `PresetProvider` contributing starter workspaces, virtuals, channel descriptions, and aliases. |
 | `ctx.register_dyno_preset(preset_id, profile)` | `dyno_preset` | Register a `VehicleDynoProfile` for Road Dyno calculations. |
 | `ctx.register_logparam_aliases(mapping)` | `logparam_alias` | Map external logger parameter IDs (for example, RomRaider logparams) to canonical channel keys. |
@@ -138,11 +141,14 @@ Installed Python packages can also expose plugins automatically via `pyproject.t
 | `ctx.register_dock(spec)` | `dock` | Custom dockable side panel (`left`, `right`, or `bottom`). |
 | `ctx.register_menu(contribution)` | `menu` | Top-level menu, submenu, or inline core menu items with Qt action handlers. |
 | `ctx.register_toolbar_item(spec)` | `toolbar_item` | Compact action widget on the top bar or tab bar. |
-| `ctx.register_toolbar(toolbar_id, title, factory)` | `toolbar` | Dedicated plugin toolbar managed by the workbench shell. |
-| `ctx.register_status_pill(spec)` | `status_pill` | Compact live status indicator pill in the top bar. |
+| `ctx.register_toolbar(toolbar_id, title, factory)` | `toolbar` | Dedicated movable plugin toolbar managed by the workbench shell (auto-removed on unload). |
+| `ctx.register_status_pill(spec)` | `status_pill` | Compact live status indicator pill (auto-mounted inside matching plugin toolbar when `pill_id` starts with `<toolbar_id>.`). |
 | `ctx.register_status_bar_contributor(id, fn)` | `status_bar_contributor` | Dynamic status bar segment contributor. |
 | `ctx.register_protocol_info_contributor(id, fn)` | `protocol_info_contributor` | Custom metadata rows in the Protocol Info dialog. |
 | `ctx.register_settings_section(spec)` | `settings_section` | Custom tab/section inside the Settings dialog (`validate` + `on_apply`). |
+| `ctx.register_can_rx_listener(arb_id, fn, *, live_only=True)` | *(listener)* | Scoped GUI-thread CAN RX frame listener auto-unsubscribed on unload and detached before window shutdown (`live_only=True` excludes synthetic Demo and Replay frames). |
+| `ctx.register_bus_lifecycle_listener(fn)` | *(listener)* | Scoped GUI-thread bus lifecycle listener (`disconnected`, `ecu_reset`, etc.) marshaled onto the Qt main thread, auto-unsubscribed on unload, and detached before window shutdown. |
+| `ctx.play_audio_cue(cue_id)` | *(audio)* | Play a standard workbench audio cue (for example `stream_start` / `stream_stop`). |
 | `ctx.add_cleanup(callback)` | *(internal)* | Idempotent teardown callback run on unload or partial-failure rollback. |
 
 ---

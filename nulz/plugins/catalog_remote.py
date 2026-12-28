@@ -17,6 +17,7 @@ from nulz import GITHUB_REPO, PLUGIN_CATALOG_ASSET_NAME, __version__
 from nulz._github_downloads import ensure_private_dir
 from nulz._updater_checksums import default_staging_root
 from nulz._updater_types import DEFAULT_RELEASES_PER_PAGE, _published_sort_key
+from nulz.plugins.api import PLUGIN_API_VERSION
 from nulz.plugins.catalog_models import (
     CatalogEntry,
     _parse_catalog_payload,
@@ -75,10 +76,20 @@ class _CatalogReleaseCandidate:
 def _merge_catalog_entries(
     bundled: Sequence[CatalogEntry],
     remote: Sequence[CatalogEntry],
+    *,
+    host_api_version: str | None = None,
 ) -> tuple[CatalogEntry, ...]:
     merged: dict[str, CatalogEntry] = {entry.plugin_id: entry for entry in bundled}
     order = [entry.plugin_id for entry in bundled]
     for entry in remote:
+        existing = merged.get(entry.plugin_id)
+        if (
+            host_api_version is not None
+            and existing is not None
+            and existing.has_compatible_api_version(host_api_version)
+            and not entry.has_compatible_api_version(host_api_version)
+        ):
+            continue
         if entry.plugin_id not in merged:
             order.append(entry.plugin_id)
         merged[entry.plugin_id] = entry
@@ -177,6 +188,7 @@ def load_cached_catalog(
     *,
     current_app_version: str | None = None,
     include_prereleases: bool = False,
+    host_api_version: str = PLUGIN_API_VERSION,
 ) -> tuple[CatalogEntry, ...]:
     """Load bundled catalog merged with any fresh local disk cache (strictly local, non-blocking).
 
@@ -193,7 +205,7 @@ def load_cached_catalog(
         include_prereleases=include_prereleases,
     ):
         return bundled
-    return _merge_catalog_entries(bundled, doc.entries)
+    return _merge_catalog_entries(bundled, doc.entries, host_api_version=host_api_version)
 
 
 def save_catalog_cache(
@@ -339,6 +351,7 @@ def fetch_remote_catalog(  # noqa: PLR0913
     opener_factory: Callable[[Callable[[str], bool]], Any] | None = None,
     cancel_event: threading.Event | None = None,
     etag_cache: ReleaseETagCache | None = None,
+    host_api_version: str = PLUGIN_API_VERSION,
 ) -> tuple[CatalogEntry, ...]:
     """Fetch a remote catalog JSON over HTTPS and merge cleanly with the bundled catalog.
 
@@ -377,7 +390,7 @@ def fetch_remote_catalog(  # noqa: PLR0913
     ):
         return bundled
 
-    return _merge_catalog_entries(bundled, remote_entries)
+    return _merge_catalog_entries(bundled, remote_entries, host_api_version=host_api_version)
 
 
 def refresh_remote_catalog_cache(  # noqa: PLR0913
@@ -391,6 +404,7 @@ def refresh_remote_catalog_cache(  # noqa: PLR0913
     etag_cache: ReleaseETagCache | None = None,
     current_app_version: str | None = None,
     source_version: str = "",
+    host_api_version: str = PLUGIN_API_VERSION,
 ) -> tuple[CatalogEntry, ...]:
     """Refresh catalog from an explicit HTTPS URL, persist version-gated cache, or fall back."""
     bundled = load_bundled_catalog()
@@ -401,7 +415,11 @@ def refresh_remote_catalog_cache(  # noqa: PLR0913
         source_version,
         current_app_version=current_app_version,
     ):
-        return load_cached_catalog(cache_path, current_app_version=current_app_version)
+        return load_cached_catalog(
+            cache_path,
+            current_app_version=current_app_version,
+            host_api_version=host_api_version,
+        )
     try:
         payload = _fetch_bytes(
             validated,
@@ -428,11 +446,15 @@ def refresh_remote_catalog_cache(  # noqa: PLR0913
         ValueError,
         PluginCatalogError,
     ):
-        return load_cached_catalog(cache_path, current_app_version=current_app_version)
+        return load_cached_catalog(
+            cache_path,
+            current_app_version=current_app_version,
+            host_api_version=host_api_version,
+        )
 
     app_sv = _resolve_app_semver(current_app_version)
     stamped_version = source_version.strip() or (app_sv.canonical if app_sv is not None else "")
-    merged = _merge_catalog_entries(bundled, remote_entries)
+    merged = _merge_catalog_entries(bundled, remote_entries, host_api_version=host_api_version)
     with suppress(OSError, PluginCatalogError):
         save_catalog_cache(
             remote_entries,
@@ -519,6 +541,7 @@ def refresh_catalog_from_github_releases(  # noqa: PLR0913
     cancel_event: threading.Event | None = None,
     etag_cache: ReleaseETagCache | None = None,
     current_app_version: str | None = None,
+    host_api_version: str = PLUGIN_API_VERSION,
 ) -> tuple[CatalogEntry, ...]:
     """Resolve and refresh ``plugin-catalog.json`` via channel-aware GitHub Releases API.
 
@@ -537,6 +560,7 @@ def refresh_catalog_from_github_releases(  # noqa: PLR0913
             cache_path,
             current_app_version=current_app_version,
             include_prereleases=effective_pre,
+            host_api_version=host_api_version,
         )
 
     try:
@@ -589,7 +613,7 @@ def refresh_catalog_from_github_releases(  # noqa: PLR0913
         current_app_version=current_app_version,
         include_prereleases=effective_pre,
     ):
-        return _merge_catalog_entries(bundled, doc.entries)
+        return _merge_catalog_entries(bundled, doc.entries, host_api_version=host_api_version)
 
     try:
         expected_sha256 = _resolve_catalog_expected_sha256(
@@ -614,7 +638,7 @@ def refresh_catalog_from_github_releases(  # noqa: PLR0913
             )
             and hmac.compare_digest(doc.source_sha256, expected_sha256)
         ):
-            return _merge_catalog_entries(bundled, doc.entries)
+            return _merge_catalog_entries(bundled, doc.entries, host_api_version=host_api_version)
         payload = _fetch_bytes(
             candidate.download_url,
             max_bytes=MAX_API_RESPONSE_BYTES,
@@ -650,7 +674,7 @@ def refresh_catalog_from_github_releases(  # noqa: PLR0913
         return _fallback()
 
     actual_sha = hashlib.sha256(payload).hexdigest().lower()
-    merged = _merge_catalog_entries(bundled, remote_entries)
+    merged = _merge_catalog_entries(bundled, remote_entries, host_api_version=host_api_version)
     with suppress(OSError, PluginCatalogError):
         save_catalog_cache(
             remote_entries,
