@@ -8,7 +8,7 @@ import math
 import os
 import tempfile
 import time
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import SupportsFloat
@@ -17,6 +17,7 @@ from nulz.formats import mlvlg
 
 MAX_GAP_SECONDS = 0.3
 SYNC_RECORD_INTERVAL = 500
+DEFAULT_FSYNC_INTERVAL_S = 3.0
 CHANNELS_SIDECAR_VERSION = 1
 _MAX_FIELD_NAME_LEN = mlvlg.MLG_FIELD_NAME_SIZE - 1
 _MAX_UNITS_LEN = mlvlg.MLG_FIELD_UNITS_SIZE - 1
@@ -154,13 +155,31 @@ def _binding_from_object(
     return FieldBinding(key=key, spec=spec, source_kind=source_kind)
 
 
+def _extract_item_key(item: object) -> str:
+    if isinstance(item, FieldBinding):
+        return str(item.key).strip()
+    if isinstance(item, mlvlg.FieldSpec):
+        return str(item.name).strip()
+    if isinstance(item, str):
+        return item.strip()
+    return str(getattr(item, "key", "") or "").strip()
+
+
 def _coerce_binding(
     item: object,
     *,
     source_kind: str,
     used_keys: set[str],
     used_names: set[str],
+    allowed_watch: frozenset[str] | None = None,
 ) -> FieldBinding | None:
+    candidate_key = _extract_item_key(item)
+    if (
+        allowed_watch is not None
+        and candidate_key.startswith("watch:")
+        and candidate_key not in allowed_watch
+    ):
+        return None
     binding: FieldBinding | None = None
     if isinstance(item, FieldBinding):
         key = str(item.key).strip()
@@ -207,8 +226,18 @@ def build_bindings(
     *,
     external_channels: Iterable[object] = (),
     protocol_channels: Iterable[object] = (),
+    active_watch_keys: Iterable[str] | None = None,
 ) -> tuple[FieldBinding, ...]:
-    """Build ordered MLVLG v2 field bindings starting with ``Date`` and ``Elapsed``."""
+    """Build ordered MLVLG v2 field bindings starting with ``Date`` and ``Elapsed``.
+
+    When ``active_watch_keys`` is provided (including an empty iterable), any
+    dynamic ``watch:*`` channel not present in ``active_watch_keys`` is excluded.
+    """
+    allowed_watch: frozenset[str] | None = (
+        None
+        if active_watch_keys is None
+        else frozenset(str(k).strip() for k in active_watch_keys if str(k).strip())
+    )
     used_keys: set[str] = {"__date__", "__elapsed__", "date", "elapsed"}
     used_names: set[str] = {"date", "elapsed"}
     bindings: list[FieldBinding] = [
@@ -244,21 +273,33 @@ def build_bindings(
 
     for item in channels or ():
         binding = _coerce_binding(
-            item, source_kind="model", used_keys=used_keys, used_names=used_names
+            item,
+            source_kind="model",
+            used_keys=used_keys,
+            used_names=used_names,
+            allowed_watch=allowed_watch,
         )
         if binding is not None:
             bindings.append(binding)
 
     for item in external_channels or ():
         binding = _coerce_binding(
-            item, source_kind="external", used_keys=used_keys, used_names=used_names
+            item,
+            source_kind="external",
+            used_keys=used_keys,
+            used_names=used_names,
+            allowed_watch=allowed_watch,
         )
         if binding is not None:
             bindings.append(binding)
 
     for item in protocol_channels or ():
         binding = _coerce_binding(
-            item, source_kind="protocol", used_keys=used_keys, used_names=used_names
+            item,
+            source_kind="protocol",
+            used_keys=used_keys,
+            used_names=used_names,
+            allowed_watch=allowed_watch,
         )
         if binding is not None:
             bindings.append(binding)
@@ -266,16 +307,7 @@ def build_bindings(
     return tuple(bindings)
 
 
-def _lookup_numeric(model: object, key: str) -> float:
-    if isinstance(model, Mapping):
-        raw: object = model.get(key)
-    else:
-        val_fn = getattr(model, "value", None)
-        if callable(val_fn):
-            raw = val_fn(key)
-        else:
-            raw_values = getattr(model, "values", None)
-            raw = raw_values.get(key) if isinstance(raw_values, Mapping) else None
+def _coerce_finite_float(raw: object) -> float:
     if raw is None or isinstance(raw, bool):
         return math.nan
     if isinstance(raw, (int, float)):
@@ -299,6 +331,15 @@ def capture_row_values(
     """Capture one MLVLG data row from ``model`` according to ``bindings``."""
     elapsed_f = max(0.0, float(elapsed))
     epoch_u32 = max(0, min(0xFFFFFFFF, int(float(start_epoch) + elapsed_f)))
+    if isinstance(model, Mapping):
+        getter: Callable[[str], object] = model.get
+    else:
+        val_fn = getattr(model, "value", None)
+        if callable(val_fn):
+            getter = val_fn
+        else:
+            raw_values = getattr(model, "values", None)
+            getter = raw_values.get if isinstance(raw_values, Mapping) else lambda _k: None
     row: list[int | float] = []
     for binding in bindings:
         if binding.source_kind == "date":
@@ -306,9 +347,9 @@ def capture_row_values(
         elif binding.source_kind == "elapsed":
             row.append(elapsed_f)
         elif binding.spec.field_type == mlvlg.MLG_F32:
-            row.append(_lookup_numeric(model, binding.key))
+            row.append(_coerce_finite_float(getter(binding.key)))
         else:
-            val = _lookup_numeric(model, binding.key)
+            val = _coerce_finite_float(getter(binding.key))
             row.append(round(val) if math.isfinite(val) else 0)
     return tuple(row)
 
@@ -325,13 +366,20 @@ class TelemetryMlgRecorder:
         channels: Iterable[object] = (),
         external_channels: Iterable[object] = (),
         protocol_channels: Iterable[object] = (),
+        active_watch_keys: Iterable[str] | None = None,
         bindings: Sequence[FieldBinding] | None = None,
         sync_interval: int = SYNC_RECORD_INTERVAL,
+        fsync_interval_s: float | None = DEFAULT_FSYNC_INTERVAL_S,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.output = Path(output)
         self.start_epoch = time.time() if start_epoch is None else float(start_epoch)
         self.force = bool(force)
         self.sync_interval = max(1, int(sync_interval))
+        self.fsync_interval_s: float | None = (
+            None if fsync_interval_s is None else max(0.0, float(fsync_interval_s))
+        )
+        self._clock = clock
         self.bindings: tuple[FieldBinding, ...] = (
             tuple(bindings)
             if bindings is not None
@@ -339,6 +387,7 @@ class TelemetryMlgRecorder:
                 channels,
                 external_channels=external_channels,
                 protocol_channels=protocol_channels,
+                active_watch_keys=active_watch_keys,
             )
         )
         self.fields: tuple[mlvlg.FieldSpec, ...] = tuple(b.spec for b in self.bindings)
@@ -350,6 +399,7 @@ class TelemetryMlgRecorder:
         self._last_elapsed: float | None = None
         self._last_values: tuple[int | float, ...] | None = None
         self._since_sync: int = 0
+        self._last_fsync_at: float = float(self._clock())
 
         if self.output.exists() and not self.force:
             raise FileExistsError(f"recording output already exists: {self.output}")
@@ -378,6 +428,27 @@ class TelemetryMlgRecorder:
         with contextlib.suppress(OSError):
             os.fsync(self._stream.fileno())
         self._since_sync = 0
+        self._last_fsync_at = float(self._clock())
+
+    def _after_record_written(self) -> None:
+        self._since_sync += 1
+        need_flush = self._since_sync >= self.sync_interval
+        need_fsync = False
+        now: float | None = None
+        if self.fsync_interval_s is not None:
+            if self.fsync_interval_s <= 0.0:
+                need_fsync = need_flush
+            else:
+                now = float(self._clock())
+                if (now - self._last_fsync_at) >= self.fsync_interval_s:
+                    need_fsync = True
+        if need_flush or need_fsync:
+            self._writer.flush()
+            self._since_sync = 0
+        if need_fsync:
+            with contextlib.suppress(OSError):
+                os.fsync(self._stream.fileno())
+            self._last_fsync_at = float(self._clock()) if now is None else now
 
     def _maybe_bridge_gap(self, elapsed: float) -> None:
         if self._last_elapsed is None or self._last_values is None:
@@ -395,9 +466,7 @@ class TelemetryMlgRecorder:
                     bridged[idx] = cursor
             self._writer.write(bridged, cursor)
             self.bridge_records += 1
-            self._since_sync += 1
-            if self._since_sync >= self.sync_interval:
-                self._sync_stream()
+            self._after_record_written()
             cursor += MAX_GAP_SECONDS
 
     def append_values(
@@ -417,9 +486,7 @@ class TelemetryMlgRecorder:
         self.event_records += 1
         self._last_elapsed = elapsed_f
         self._last_values = row_tuple
-        self._since_sync += 1
-        if self._since_sync >= self.sync_interval:
-            self._sync_stream()
+        self._after_record_written()
 
     def append(self, model: object, elapsed: float) -> None:
         """Capture a row from ``model`` and append it at ``elapsed`` seconds."""
@@ -436,9 +503,7 @@ class TelemetryMlgRecorder:
         self._writer.write_marker(str(message), elapsed_f)
         self.marker_records += 1
         self._last_elapsed = elapsed_f
-        self._since_sync += 1
-        if self._since_sync >= self.sync_interval:
-            self._sync_stream()
+        self._after_record_written()
 
     def close(self) -> RecordingSummary:
         """Finalize, validate, and atomically publish the MLG recording."""
@@ -663,6 +728,7 @@ def recover_recording(
 
 __all__ = [
     "CHANNELS_SIDECAR_VERSION",
+    "DEFAULT_FSYNC_INTERVAL_S",
     "MAX_GAP_SECONDS",
     "SYNC_RECORD_INTERVAL",
     "FieldBinding",

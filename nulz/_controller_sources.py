@@ -28,7 +28,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
     from nulz.inbox import ProducerPort
-    from nulz.model import FrameRecord
+    from nulz.model import FrameRecord, PendingCanSnapshot, SnapshotRecord
     from nulz.transport import TransportConfig
 
 
@@ -544,3 +544,58 @@ class _ControllerSourcesMixin(_ControllerHost):
         if result != "accepted":
             return False, f"CAN transmit queue rejected batch ({result})", None
         return True, f"queued {len(batch)} raw CAN frame(s)", req_id
+
+    def _clamp_live_snapshot_mono(self, now: float) -> float:
+        live_now = float(now)
+        if self._last_live_snapshot_mono is not None and live_now < self._last_live_snapshot_mono:
+            return self._last_live_snapshot_mono
+        self._last_live_snapshot_mono = live_now
+        return live_now
+
+    def _feed_frame_to_protocol_taps(self, event: FrameRecord, frame_now: float) -> bool:
+        tap_updated = False
+        for tid, (tap_fn, _tap_channels) in tuple(self._can_protocol_taps.items()):
+            try:
+                tap_sample = tap_fn(event, frame_now)
+            except Exception as exc:  # noqa: BLE001
+                self.log.warning("CAN protocol tap %s error: %s", tid, exc)
+                continue
+            if tap_sample is not None and self.ingest_protocol_sample(
+                tap_sample,
+                channels=(),
+                session_id=tid,
+                now=frame_now,
+                record=False,
+                emit_snapshot=False,
+            ):
+                tap_updated = True
+        return tap_updated
+
+    def _emit_coalesced_can_snapshot(
+        self,
+        pending: PendingCanSnapshot,
+        record_snapshot_fn: Callable[[FrameRecord | SnapshotRecord | None, float], None],
+    ) -> None:
+        live_now = self._clamp_live_snapshot_mono(pending.frame_now)
+        record_arrival = getattr(self.model, "record_snapshot_arrival", None)
+        if callable(record_arrival):
+            record_arrival(live_now, pending.sample_ts)
+        self._record_live_sample(live_now)
+        if pending.decoded or self.recorder is not None:
+            record_snapshot_fn(pending.frame, pending.frame_now)
+
+    def _flush_due_can_snapshot(
+        self,
+        now: float,
+        record_snapshot_fn: Callable[[FrameRecord | SnapshotRecord | None, float], None],
+    ) -> bool:
+        due = self._can_coalescer.flush_if_due(now=now)
+        if due is None:
+            return False
+        self._emit_coalesced_can_snapshot(due, record_snapshot_fn)
+        return True
+
+    def _flush_pending_can_snapshot_for_stop(self) -> None:
+        pending = self._can_coalescer.flush_for_stop()
+        if pending is not None:
+            self._emit_coalesced_can_snapshot(pending, self.record_snapshot)

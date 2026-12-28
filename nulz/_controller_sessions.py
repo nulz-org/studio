@@ -608,7 +608,7 @@ class _ControllerSessionsMixin(_ControllerHost):
         for sid in sids:
             self.detach_protocol_session(sid)
 
-    def ingest_protocol_sample(
+    def ingest_protocol_sample(  # noqa: PLR0913
         self,
         sample: ProtocolSample,
         *,
@@ -616,6 +616,7 @@ class _ControllerSessionsMixin(_ControllerHost):
         session_id: str | None = None,
         now: float | None = None,
         record: bool = True,
+        emit_snapshot: bool = True,
     ) -> bool:
         """Merge one diagnostic protocol sample onto the live model, timeline, and tracker."""
         if self.player is not None or self.replay_loading is not None:
@@ -631,8 +632,9 @@ class _ControllerSessionsMixin(_ControllerHost):
             timestamp=sample_ts if isinstance(sample_ts, (int, float)) else ts,
             received_monotonic=ts,
             logparam_values=sample.logparam_values,
+            record_snapshot=emit_snapshot,
         )
-        if updated:
+        if updated and emit_snapshot:
             self._record_live_sample(ts)
             if (
                 record

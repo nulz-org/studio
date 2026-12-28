@@ -1087,6 +1087,7 @@ VAL_ 384 IgnTiming 0 "TDC" ;
                     )
                 )
                 ctrl.pump_step(
+                    now=ctrl.clock.monotonic() + 0.02,
                     on_record_snapshot=lambda item, now: recorded_csv.append((item, now)),
                 )
                 # Exactly ONE call via on_record_snapshot (no duplicate record_snapshot(None, ts)).
@@ -1106,6 +1107,7 @@ VAL_ 384 IgnTiming 0 "TDC" ;
                     )
                 )
                 ctrl.pump_step(
+                    now=ctrl.clock.monotonic() + 0.04,
                     on_record_snapshot=lambda item, now: recorded_mlg.append((item, now)),
                 )
                 self.assertEqual(len(recorded_mlg), 1)

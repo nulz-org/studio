@@ -115,10 +115,36 @@ class AsyncMlgWriter:
     def try_put_marker(self, marker: MlgMarker) -> TryOffer:
         return self.try_put(marker)
 
-    def request_finish(self) -> None:
+    def put_blocking(self, row: MlgRow | MlgMarker) -> Literal["accepted", "full", "closed"]:
+        """Acquire the queue lock (never held across disk I/O) and enqueue one item."""
         with self._lock:
+            if self._closed or self._finish_requested or self._abort_requested:
+                return "closed"
+            if len(self._rows) >= self._backlog:
+                return "full"
+            self._rows.append(row)
+            self._wakeup.notify()
+            return "accepted"
+
+    def finish_with_items(self, items: Sequence[MlgRow | MlgMarker]) -> None:
+        """Atomically enqueue trailing items and request clean writer finalization."""
+        with self._lock:
+            if self._closed or self._finish_requested or self._abort_requested:
+                return
+            for item in items:
+                if item.recording_id != self.recording_id:
+                    continue
+                if len(self._rows) >= self._backlog:
+                    self._abort_requested = True
+                    self._abort_reason = "MLG backlog exhausted; capture is incomplete"
+                    self._wakeup.notify()
+                    return
+                self._rows.append(item)
             self._finish_requested = True
             self._wakeup.notify()
+
+    def request_finish(self) -> None:
+        self.finish_with_items(())
 
     def request_abort(self, reason: str) -> None:
         with self._lock:

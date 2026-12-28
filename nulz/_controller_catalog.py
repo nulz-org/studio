@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from collections import deque
+from collections.abc import Mapping
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
@@ -19,7 +20,8 @@ from nulz.acceleration import DEFAULT_RANGES
 from nulz.controller_types import HERO_HISTORY_LIMIT, RUN_METRICS
 from nulz.events import EVENT_KINDS, EventDetector
 from nulz.inbox import Origin
-from nulz.recording import build_bindings
+from nulz.model import _finite
+from nulz.recording import FieldBinding, build_bindings
 from nulz.runtime import AsyncSettingsWriter
 from nulz.telemetry import (
     ChannelDef,
@@ -28,9 +30,10 @@ from nulz.telemetry import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping, Sequence
+    from collections.abc import Iterable, Sequence
 
     from nulz.protocols import ProtocolParameter
+    from nulz.transport import ExternalChannelDef
 
 
 def _spec_from_decoder_item(
@@ -287,6 +290,54 @@ class _ControllerCatalogMixin(_ControllerHost):
             base_cat = base_cat.with_logparam_aliases(self._replay_logparam_aliases)
         return base_cat
 
+    def _active_watch_keys(self) -> frozenset[str]:
+        """Return currently subscribed or live-decoded ``watch:*`` channel keys."""
+        if hasattr(self, "watch_manager"):
+            self.watch_manager.drain_pending_model_purge()
+            active_specs = self.watch_manager.active_channel_specs()
+            if active_specs:
+                return frozenset(spec.key for spec in active_specs if spec.key.startswith("watch:"))
+        active: set[str] = set()
+        if self.player is not None:
+            active.update(k for k in self._replay_channel_defs if k.startswith("watch:"))
+        model = self.model
+        for attr in ("values", "raw", "protocol_values"):
+            mapping = getattr(model, attr, None)
+            if isinstance(mapping, Mapping):
+                for key, val in mapping.items():
+                    if isinstance(key, str) and key.startswith("watch:") and _finite(val):
+                        active.add(key)
+        return frozenset(active)
+
+    def _recording_bindings(
+        self,
+    ) -> tuple[
+        tuple[ExternalChannelDef, ...],
+        tuple[ProtocolParameter, ...],
+        tuple[FieldBinding, ...],
+    ]:
+        ext_channels = tuple(self._external_channel_defs.values())
+        proto_channels = tuple(self._protocol_channel_defs.values())
+        base_cat = self.base_catalog()
+        bindings = build_bindings(
+            tuple(base_cat),
+            external_channels=ext_channels,
+            protocol_channels=proto_channels,
+            active_watch_keys=self._active_watch_keys(),
+        )
+        return ext_channels, proto_channels, bindings
+
+    def _csv_recording_channels(
+        self,
+        base_cat: dashboard_channels.ChannelCatalog,
+    ) -> tuple[str, ...]:
+        active_watch = self._active_watch_keys()
+        return tuple(
+            spec.key
+            for spec in base_cat
+            if spec.numeric and (not spec.key.startswith("watch:") or spec.key in active_watch)
+        )
+
     def sync_workspace_runtime(self) -> None:
         """Rebuild channel catalog, virtual engine, and custom timer ranges from settings."""
         if hasattr(self, "watch_manager"):
@@ -333,6 +384,7 @@ class _ControllerCatalogMixin(_ControllerHost):
                 tuple(base_cat),
                 external_channels=ext_channels,
                 protocol_channels=proto_channels,
+                active_watch_keys=self._active_watch_keys(),
             )
         rules_sig = tuple(self.plugin_host.event_rules.providers())
         if rules_sig != getattr(self, "_event_rules_sig", None):

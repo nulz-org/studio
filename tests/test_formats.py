@@ -5,6 +5,7 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any, cast
 
 from nulz import csv_log
 from nulz.formats import (
@@ -52,6 +53,59 @@ class CoreMlvlgFormatTests(unittest.TestCase):
             self.assertEqual(prefix.validation, summary)
             self.assertEqual(prefix.valid_bytes, len(raw))
             self.assertIsNotNone(prefix.tail_error)
+
+    def test_stream_writer_precompiled_packing_matches_reference_and_preserves_fallback(
+        self,
+    ) -> None:
+        import io
+        import math
+
+        fields = (
+            mlvlg.FieldSpec("U08", "", "T", mlvlg.MLG_U08, digits=0),
+            mlvlg.FieldSpec("S08", "", "T", mlvlg.MLG_S08, digits=0),
+            mlvlg.FieldSpec("U16", "", "T", mlvlg.MLG_U16, digits=0),
+            mlvlg.FieldSpec("S16", "", "T", mlvlg.MLG_S16, digits=0),
+            mlvlg.FieldSpec("U32", "", "T", mlvlg.MLG_U32, digits=0),
+            mlvlg.FieldSpec("S32", "", "T", mlvlg.MLG_S32, digits=0),
+            mlvlg.FieldSpec("S64", "", "T", mlvlg.MLG_S64, digits=0),
+            mlvlg.FieldSpec("F32", "", "T", mlvlg.MLG_F32, digits=3),
+        )
+        row_int = (255, -120, 65000, -30000, 1_776_000_000, -100_000, -(1 << 40), 14.7)
+        row_float_int = (
+            255.0,
+            -120.0,
+            65000.0,
+            -30000.0,
+            1_776_000_000.0,
+            -100_000.0,
+            42.0,
+            math.nan,
+        )
+
+        buf = io.BytesIO()
+        writer = mlvlg.StreamWriter(buf, fields, start_timestamp=1_776_000_000)
+        header_len = buf.tell()
+        writer.write(row_int, 0.0)
+        # Integral floats on integer fields must fall back cleanly instead of raising struct.error.
+        writer.write(row_float_int, 0.05)
+
+        expected = mlvlg.encode_data_block(fields, row_int, 0, 0.0) + mlvlg.encode_data_block(
+            fields, row_float_int, 1, 0.05
+        )
+        self.assertEqual(buf.getvalue()[header_len:], expected)
+
+        # Invalid values must raise MlvlgError (ValueError subclass), never raw struct.error.
+        bad_rows = [
+            (1.5, 0, 0, 0, 0, 0, 0, 0.0),  # non-integer float in U08
+            (-1, 0, 0, 0, 0, 0, 0, 0.0),  # out-of-range U08
+            (0, 0, 0, 0, 0, 0, 0, 1e300),  # float32 overflow
+            (0, 0, 0),  # wrong length
+            (0, 0, 0, 0, 0, 0, 0, "not-a-number"),  # type error
+        ]
+        for bad in bad_rows:
+            with self.subTest(bad=bad), self.assertRaises(mlvlg.MlvlgError) as ctx:
+                writer.write(cast("Any", bad), 0.1)
+            self.assertIsInstance(ctx.exception, ValueError)
 
 
 class CorePeakTrcFormatTests(unittest.TestCase):

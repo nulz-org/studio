@@ -12,15 +12,19 @@ from typing import TYPE_CHECKING, Any
 from nulz._model_core import (
     BASE_TICK_SECONDS,
     DEFAULT_BITRATE,
+    DEFAULT_CAN_SNAPSHOT_INTERVAL_S,
     FRAME_CLOCK_TOLERANCE_SECONDS,
     LEGACY_KLINE_BAUDRATES,
     MAX_CAN_BITRATE,
     MIN_CAN_BITRATE,
     RATE_WINDOW_SECONDS,
+    CanSnapshotCoalescer,
+    CanTimeDomain,
     DriveObserver,
     FrameClock,
     FrameRecord,
     LiveStats,
+    PendingCanSnapshot,
     SnapshotRecord,
     _finite,
     _trim_window,
@@ -177,23 +181,39 @@ class TelemetryModel:
             if derived:
                 self.values.update(derived)
 
+    def _touch_snapshot_timestamps(
+        self,
+        mono: float,
+        timestamp: float | None = None,
+    ) -> None:
+        self._last_snapshot_monotonic = mono
+        if timestamp is not None and _finite(timestamp):
+            self._last_sample_timestamp = float(timestamp)
+
     def _record_snapshot_arrival(
         self,
         mono: float,
         timestamp: float | None = None,
     ) -> None:
         self._completed_groups += 1
-        self._last_snapshot_monotonic = mono
-        if timestamp is not None and _finite(timestamp):
-            self._last_sample_timestamp = float(timestamp)
+        self._touch_snapshot_timestamps(mono, timestamp)
         self._snapshot_times.append(mono)
         _trim_window(self._snapshot_times, mono)
+
+    def record_snapshot_arrival(
+        self,
+        mono: float,
+        timestamp: float | None = None,
+    ) -> None:
+        """Record one completed telemetry snapshot for rate and group counters."""
+        self._record_snapshot_arrival(mono, timestamp)
 
     def ingest_frame(
         self,
         frame: FrameRecord,
         *,
         now: float | None = None,
+        record_snapshot: bool = True,
     ) -> bool:
         """Ingest one raw CAN frame and dispatch it through registered decoders."""
         mono = (
@@ -235,7 +255,10 @@ class TelemetryModel:
             updated = True
         if updated:
             self._update_drive_from_values(decoded, sample_ts)
-            self._record_snapshot_arrival(mono, sample_ts)
+            if record_snapshot:
+                self._record_snapshot_arrival(mono, sample_ts)
+            else:
+                self._touch_snapshot_timestamps(mono, sample_ts)
         return updated
 
     def ingest_protocol_sample(
@@ -245,6 +268,7 @@ class TelemetryModel:
         timestamp: float | None = None,
         received_monotonic: float | None = None,
         logparam_values: Mapping[str, Any] | None = None,
+        record_snapshot: bool = True,
     ) -> bool:
         """Ingest decoded values from an active diagnostic protocol session."""
         if not values:
@@ -268,7 +292,10 @@ class TelemetryModel:
                     self.logparam_values[str(lp_key)] = lp_val
         if updated:
             self._update_drive_from_values(values, sample_ts)
-            self._record_snapshot_arrival(mono, sample_ts)
+            if record_snapshot:
+                self._record_snapshot_arrival(mono, sample_ts)
+            else:
+                self._touch_snapshot_timestamps(mono, sample_ts)
         return updated
 
     def ingest_external_sample(
@@ -507,18 +534,22 @@ DashboardModel = TelemetryModel
 __all__ = [
     "BASE_TICK_SECONDS",
     "DEFAULT_BITRATE",
+    "DEFAULT_CAN_SNAPSHOT_INTERVAL_S",
     "DEMO_CHANNEL_KEYS",
     "FRAME_CLOCK_TOLERANCE_SECONDS",
     "LEGACY_KLINE_BAUDRATES",
     "MAX_CAN_BITRATE",
     "MIN_CAN_BITRATE",
     "RATE_WINDOW_SECONDS",
+    "CanSnapshotCoalescer",
+    "CanTimeDomain",
     "DashboardModel",
     "DemoGenerator",
     "DriveObserver",
     "FrameClock",
     "FrameRecord",
     "LiveStats",
+    "PendingCanSnapshot",
     "SnapshotRecord",
     "TelemetryModel",
     "_finite",
