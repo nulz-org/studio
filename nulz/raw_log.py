@@ -24,16 +24,22 @@ IO_BUFFER_BYTES = 65536
 _TRC_EPOCH_UNIX_DAYS = 25569.0
 
 
-def header(start_epoch: float) -> str:
+def header(start_epoch: float, *, timestamp_source: str | None = None) -> str:
     local = datetime.fromtimestamp(start_epoch, tz=UTC).astimezone()
     offset_s = (local.utcoffset() or timedelta()).total_seconds()
     days = (start_epoch + offset_s) / 86400.0 + _TRC_EPOCH_UNIX_DAYS
     local_str = local.replace(tzinfo=None).isoformat(timespec="microseconds")
+    ts_line = (
+        f"; Timestamp source: {timestamp_source}\n"
+        if timestamp_source is not None and timestamp_source != ""
+        else ""
+    )
     return (
         ";$FILEVERSION=1.1\n"
         f";$STARTTIME={days:.12f}\n"
         f"; Start time: {local_str} (local time)\n"
         f"; Unix start seconds: {start_epoch:.9f}\n"
+        f"{ts_line}"
         "; Offset milliseconds / 1000 equals the paired MLG Elapsed channel.\n"
         "; Number) Offset(ms) Type ID DLC Data\n"
     )
@@ -64,10 +70,12 @@ class RawLogWriter:
         start_epoch: float,
         *,
         backlog: int = BACKLOG_FRAMES,
+        timestamp_source: str | None = None,
         on_complete: Callable[[RawLogWriter], object] | None = None,
     ) -> None:
         self.output = Path(output)
         self.start_epoch = start_epoch
+        self._timestamp_source = timestamp_source
         self._backlog = backlog
         self._lock = threading.Lock()
         self._wakeup = threading.Condition(self._lock)
@@ -138,7 +146,7 @@ class RawLogWriter:
                 newline="",
                 buffering=IO_BUFFER_BYTES,
             ) as stream:
-                stream.write(header(self.start_epoch))
+                stream.write(header(self.start_epoch, timestamp_source=self._timestamp_source))
                 stream.flush()
                 since_flush = 0
                 while True:
@@ -182,6 +190,13 @@ class BusRecording:
         self.clock: FrameClock | None = None
         self.writer: RawLogWriter | None = None
         self.retiring: list[RawLogWriter] = []
+        self._timestamp_source: str | None = None
+
+    def set_timestamp_source(self, source: str | None) -> None:
+        """Record active transport timestamp-source metadata for new TRC headers."""
+        with self._lock:
+            cleaned = str(source).strip() if source is not None else ""
+            self._timestamp_source = cleaned or None
 
     def start(
         self,
@@ -189,6 +204,7 @@ class BusRecording:
         start_epoch: float,
         started: float,
         *,
+        timestamp_source: str | None = None,
         on_complete: Callable[[RawLogWriter], object] | None = None,
     ) -> FrameClock:
         with self._lock:
@@ -198,8 +214,14 @@ class BusRecording:
                     self.retiring = [w for w in self.retiring if not w.done.is_set()] + [
                         w for w in self.retiring if w.done.is_set()
                     ][-2:]
+            eff_source = self._timestamp_source if timestamp_source is None else timestamp_source
             self.clock = FrameClock(started)
-            self.writer = RawLogWriter(output, start_epoch, on_complete=on_complete)
+            self.writer = RawLogWriter(
+                output,
+                start_epoch,
+                timestamp_source=eff_source,
+                on_complete=on_complete,
+            )
             return self.clock
 
     def capture(self, frame: FrameRecord, *, stamp: bool = True) -> FrameRecord:

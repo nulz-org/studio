@@ -4,15 +4,23 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from nulz.model import FrameRecord
 from nulz.transport.base import TransportError, UnsupportedProtocolError
 from nulz.transport.isotp import IsoTpError, IsoTpTimeoutError
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Mapping, Sequence
 
 SM2_USB_VID = 0x20A2
 SM2_USB_PID = 0x0001
 SM2_DEFAULT_KLINE_BAUDRATE = 10_400
+SM2_CAN_RX_QUEUE_MAXLEN = 16_384
+SM2_TIMESTAMP_SOURCE = (
+    "host_monotonic_interpolated (SM2 wire protocol carries no hardware CAN timestamps)"
+)
+_SM2_MAX_BATCH_SPREAD_S = 0.5
+_SM2_FIRST_BATCH_SPREAD_CAP_S = 0.05
+_SM2_NOMINAL_CAN_FRAME_BITS = 120.0
 
 SM2_CAN_PIN_PAIR_CHOICES: tuple[tuple[str, str], ...] = (
     ("6 / 14 (Standard OBD CAN)", "6/14"),
@@ -204,11 +212,38 @@ def _is_sm2_timeout(exc: Exception) -> bool:
     return type(exc).__name__ == "Sm2TimeoutError"
 
 
+def _is_sm2_usb_io_error(exc: Exception) -> bool:
+    sm2 = _load_sm2()
+    io_cls = getattr(sm2, "Sm2UsbIoError", None) if sm2 is not None else None
+    if isinstance(io_cls, type) and isinstance(exc, io_cls):
+        return True
+    return type(exc).__name__ == "Sm2UsbIoError"
+
+
+def _is_sm2_recoverable_io_error(exc: Exception) -> bool:
+    return _is_sm2_usb_io_error(exc) and bool(getattr(exc, "recovered", False))
+
+
+def _is_sm2_transient_exception(exc: Exception) -> bool:
+    return _is_sm2_timeout(exc) or _is_sm2_recoverable_io_error(exc)
+
+
 def _is_sm2_protocol_error(exc: Exception) -> bool:
     sm2 = _load_sm2()
     if sm2 is not None and isinstance(exc, sm2.Sm2ProtocolError):
         return True
     return type(exc).__name__ == "Sm2ProtocolError"
+
+
+def _format_sm2_error_detail(exc: Exception) -> str:
+    text = str(exc)
+    low = text.lower()
+    if ("errno 5" in low or "input/output error" in low) and "reconnect" not in low:
+        return (
+            f"{text}. Transient USB bulk I/O error; verify the USB cable and "
+            "12V OBD power on pin 16, then reconnect the adapter."
+        )
+    return text
 
 
 def _translate_sm2_error(exc: Exception, *, isotp: bool = False) -> Exception:
@@ -218,7 +253,158 @@ def _translate_sm2_error(exc: Exception, *, isotp: bool = False) -> Exception:
         return IsoTpTimeoutError(str(exc)) if isotp else TransportError(str(exc))
     if isotp and _is_sm2_protocol_error(exc):
         return IsoTpError(str(exc))
-    return TransportError(str(exc))
+    return TransportError(_format_sm2_error_detail(exc))
+
+
+def _pace_interval(floor: float, end: float, count: int) -> list[float]:
+    dt = end - floor
+    if dt <= 0.0:
+        return [end] * count
+    step = dt / count
+    return [end if idx == count - 1 else floor + step * (idx + 1) for idx in range(count)]
+
+
+def _compute_legacy_batch_monos(
+    count: int,
+    *,
+    prev_poll_mono: float | None,
+    last_emitted_mono: float | None,
+    end: float,
+    bitrate: int,
+) -> list[float]:
+    if prev_poll_mono is not None and 0.0 < (end - prev_poll_mono) <= _SM2_MAX_BATCH_SPREAD_S:
+        floor = (
+            prev_poll_mono if last_emitted_mono is None else max(prev_poll_mono, last_emitted_mono)
+        )
+        return _pace_interval(floor, end, count)
+    nominal = _SM2_NOMINAL_CAN_FRAME_BITS / max(10_000, int(bitrate))
+    max_span = _SM2_FIRST_BATCH_SPREAD_CAP_S
+    if prev_poll_mono is not None:
+        max_span = min(max_span, max(0.0, end - prev_poll_mono))
+    if last_emitted_mono is not None:
+        max_span = min(max_span, max(0.0, end - last_emitted_mono))
+    span = min(nominal * (count - 1), max_span)
+    if span <= 0.0:
+        return [end] * count
+    if last_emitted_mono is not None and (end - span) <= last_emitted_mono:
+        return _pace_interval(last_emitted_mono, end, count)
+    start = end - span
+    step = span / (count - 1)
+    return [end if idx == count - 1 else start + step * idx for idx in range(count)]
+
+
+def _pace_batch_timestamps(
+    frames: Sequence[Any],
+    *,
+    prev_poll_mono: float | None,
+    last_emitted_mono: float | None,
+    now_mono: float,
+    bitrate: int,
+) -> tuple[list[tuple[float, float]], float, float]:
+    """Resolve per-frame ``(timestamp_s, received_monotonic)`` without batch quantization."""
+    count = len(frames)
+    if count == 0:
+        end = max(now_mono, last_emitted_mono) if last_emitted_mono is not None else now_mono
+        return [], end, end if last_emitted_mono is None else max(last_emitted_mono, end)
+
+    parsed_monos: list[float] = []
+    for frame in frames:
+        raw_m = getattr(frame, "monotonic_s", None)
+        if not isinstance(raw_m, (int, float)) or isinstance(raw_m, bool):
+            parsed_monos.clear()
+            break
+        parsed_monos.append(float(raw_m))
+    if len(parsed_monos) == count:
+        floor = last_emitted_mono
+        resolved: list[tuple[float, float]] = []
+        for frame, mono_val in zip(frames, parsed_monos, strict=True):
+            clamped = floor if floor is not None and mono_val < floor else mono_val
+            floor = clamped
+            ts_val = float(getattr(frame, "timestamp_s", 0.0) or 0.0)
+            resolved.append((ts_val, clamped))
+        end_mono = resolved[-1][1]
+        return resolved, end_mono, end_mono
+
+    end = max(now_mono, last_emitted_mono) if last_emitted_mono is not None else now_mono
+    if count == 1:
+        ts0 = float(getattr(frames[0], "timestamp_s", 0.0) or 0.0)
+        return [(ts0, end)], end, end
+
+    monos = _compute_legacy_batch_monos(
+        count,
+        prev_poll_mono=prev_poll_mono,
+        last_emitted_mono=last_emitted_mono,
+        end=end,
+        bitrate=bitrate,
+    )
+    raw_ts = [float(getattr(frame, "timestamp_s", 0.0) or 0.0) for frame in frames]
+    all_same_ts = len(set(raw_ts)) == 1 and raw_ts[0] > 0.0
+    pairs = [
+        ((ts_val - (end - mono_val)) if all_same_ts else ts_val, mono_val)
+        for ts_val, mono_val in zip(raw_ts, monos, strict=True)
+    ]
+    return pairs, end, end
+
+
+def _sm2_frames_to_records(
+    frames: Sequence[Any],
+    *,
+    prev_poll_mono: float | None,
+    last_emitted_mono: float | None,
+    now_mono: float,
+    bitrate: int,
+) -> tuple[list[FrameRecord], float | None, float | None]:
+    """Convert raw SM2 CAN frames (filtering status events) to paced ``FrameRecord`` objects."""
+    bus_frames = [f for f in frames if not getattr(f, "is_status_event", False)]
+    if not bus_frames:
+        return [], prev_poll_mono, last_emitted_mono
+    pairs, batch_mono, emitted_mono = _pace_batch_timestamps(
+        bus_frames,
+        prev_poll_mono=prev_poll_mono,
+        last_emitted_mono=last_emitted_mono,
+        now_mono=now_mono,
+        bitrate=bitrate,
+    )
+    records = [
+        FrameRecord(
+            arbitration_id=int(frame.arbitration_id),
+            data=(payload := bytes(frame.data)),
+            timestamp=ts,
+            received_monotonic=mono,
+            is_extended_id=bool(getattr(frame, "is_extended_id", False)),
+            is_remote_frame=False,
+            is_error_frame=False,
+            dlc=len(payload),
+        )
+        for frame, (ts, mono) in zip(bus_frames, pairs, strict=True)
+    ]
+    return records, batch_mono, emitted_mono
+
+
+def _build_sm2_tx_frame(  # noqa: PLR0913
+    can_id: int,
+    data: bytes,
+    *,
+    is_extended_id: bool,
+    is_remote_frame: bool,
+    fd_data_bitrate: int,
+    bus_idx: int,
+) -> Any:  # noqa: ANN401
+    if is_remote_frame:
+        raise TransportError("SM2 CAN does not support remote frames")
+    sm2 = _require_sm2()
+    raw = bytes(data)
+    is_fd = fd_data_bitrate > 0
+    if not is_fd and len(raw) > 8:
+        raise TransportError(f"classic CAN payload length {len(raw)} exceeds 8 bytes")
+    return sm2.Sm2CanFrame(
+        arbitration_id=int(can_id),
+        data=raw,
+        is_extended_id=bool(is_extended_id),
+        is_fd=is_fd,
+        bitrate_switch=is_fd,
+        bus_idx=bus_idx,
+    )
 
 
 def _build_hw_can_filters(raw_filters: Any) -> list[Any] | None:  # noqa: ANN401
@@ -271,17 +457,24 @@ def _build_hw_can_filters(raw_filters: Any) -> list[Any] | None:  # noqa: ANN401
 
 __all__ = [
     "SM2_CAN_PIN_PAIR_CHOICES",
+    "SM2_CAN_RX_QUEUE_MAXLEN",
     "SM2_DEFAULT_KLINE_BAUDRATE",
     "SM2_KLINE_PIN_CHOICES",
+    "SM2_TIMESTAMP_SOURCE",
     "SM2_USB_PID",
     "SM2_USB_VID",
     "_KLINE_PROTOCOLS",
     "_build_hw_can_filters",
+    "_build_sm2_tx_frame",
+    "_is_sm2_recoverable_io_error",
     "_is_sm2_timeout",
+    "_is_sm2_transient_exception",
     "_load_sm2",
+    "_pace_batch_timestamps",
     "_parse_int_option",
     "_require_sm2",
     "_resolve_sm2_protocol",
+    "_sm2_frames_to_records",
     "_translate_sm2_error",
     "format_sm2_channel_label",
     "parse_sm2_can_pins",
