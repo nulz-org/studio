@@ -2,26 +2,36 @@
 
 from __future__ import annotations
 
+import itertools
+import tempfile
+import threading
+import time
 import types
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, cast
 
 import nulz_sm2
 import pytest
 
-from nulz import package_macos, package_windows, settings
+from nulz import package_macos, package_windows, settings, sources
 from nulz.diagnostics import BUILTIN_OBD2_TARGET
 from nulz.flashing.helpers import _probe_battery_voltage, _probe_live_vbat
+from nulz.formats import trc as peak_trc
+from nulz.inbox import Inbox, Origin
 from nulz.mcp.tools_can import _execute_can_connect, _ValidatedConnectParams
 from nulz.mcp.tools_diagnostics_runtime import _build_adapter_info, _build_target_transport_config
+from nulz.model import FrameClock
 from nulz.plugins.builtins import create_plugin_host
 from nulz.plugins.flashers.uds_flash import UdsFlashConfig, UdsFlashProvider
 from nulz.protocols.base import IsoTpRequestClient, NegativeResponseError, ProtocolError
+from nulz.raw_log import BusRecording
 from nulz.transport import (
     Sm2Connection,
     Sm2Transport,
     TransportConfig,
     TransportError,
+    TransportRegistry,
     default_transport_registry,
 )
 from nulz.transport import sm2_defs as sm2_defs_mod
@@ -1028,3 +1038,294 @@ def test_sm2_bulk_isotp_session_and_max_pdu_size() -> None:
     can_client = IsoTpRequestClient(can_conn, tx_id=0x7E0, rx_id=0x7E8)
     assert can_client.hardware_isotp_max_pdu_size is None
     can_conn.close()
+
+
+class _FakeCanStream:
+    def __init__(self, bus_idx: int) -> None:
+        self.bus_idx = bus_idx
+        self.batches: list[list[Any] | Exception] = []
+        self.sent_batches: list[list[Any]] = []
+        self.flush_calls = 0
+        self.closed = False
+
+    def recv_batch(self, *, max_frames: int = 256, timeout_s: float = 0.1) -> list[Any]:
+        del max_frames, timeout_s
+        if not self.batches:
+            return []
+        item = self.batches.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    def send(self, frames: list[Any], *, timeout_s: float = 1.0) -> None:
+        del timeout_s
+        self.sent_batches.append(list(frames))
+
+    def flush(self) -> None:
+        self.flush_calls += 1
+        self.batches.clear()
+
+    def stats(self) -> dict[str, int]:
+        return {"sent": len(self.sent_batches)}
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _StreamingFakeSm2Device(_FakeSm2Device):
+    def __init__(self) -> None:
+        super().__init__()
+        self.streams: list[_FakeCanStream] = []
+        self.close_order: list[str] = []
+
+    def open_can_stream(self, bus_idx: int) -> _FakeCanStream:
+        stream = _FakeCanStream(bus_idx)
+        orig_close = stream.close
+
+        def _tracked_close() -> None:
+            self.close_order.append(f"stream:{len(self.streams)}")
+            orig_close()
+
+        stream.close = _tracked_close  # type: ignore[method-assign]
+        self.streams.append(stream)
+        return stream
+
+    def close(self) -> None:
+        self.close_order.append("device")
+        super().close()
+
+
+def test_sm2_can_stream_lifecycle_filters_flush_and_tx_rx() -> None:
+    dev = _StreamingFakeSm2Device()
+    conn = Sm2Connection(
+        TransportConfig(provider_id="sm2", interface="can", channel="0"),
+        device_factory=lambda _kw: dev,
+    )
+    conn.open()
+    assert conn.has_hardware_timestamps is False
+    assert "host_monotonic_interpolated" in conn.timestamp_source
+    assert len(dev.streams) == 1
+    stream1 = dev.streams[0]
+    assert conn.can_stream_stats == {"sent": 0}
+
+    stream1.batches.append(
+        [
+            types.SimpleNamespace(
+                arbitration_id=0x180,
+                data=b"\x01\x02\x03\x04",
+                timestamp_s=1700000000.001,
+                monotonic_s=100.001,
+                is_extended_id=False,
+                is_status_event=False,
+            ),
+            types.SimpleNamespace(
+                arbitration_id=0x181,
+                data=b"\x05\x06\x07\x08",
+                timestamp_s=1700000000.002,
+                monotonic_s=100.002,
+                is_extended_id=False,
+                is_status_event=False,
+            ),
+        ]
+    )
+    f1 = conn.recv_frame(timeout_s=0.1)
+    f2 = conn.recv_frame(timeout_s=0.0)
+    assert f1 is not None
+    assert f2 is not None
+    assert (f1.arbitration_id, f1.received_monotonic) == (0x180, pytest.approx(100.001))
+    assert (f2.arbitration_id, f2.received_monotonic) == (0x181, pytest.approx(100.002))
+    assert conn.recv_frame(timeout_s=0.0) is None
+
+    conn.send_frame(0x7E0, b"\x02\x3e\x00")
+    assert len(stream1.sent_batches) == 1
+    assert stream1.sent_batches[0][0].arbitration_id == 0x7E0
+    assert conn.can_stream_stats == {"sent": 1}
+
+    conn.flush()
+    assert stream1.flush_calls == 1
+
+    # Reconfiguring filters stops the old stream and starts a fresh stream.
+    conn.set_can_filters([{"can_id": 0x180, "can_mask": 0x7FF, "extended": False}])
+    assert stream1.closed is True
+    assert len(dev.streams) == 2
+    stream2 = dev.streams[1]
+    assert stream2.closed is False
+
+    # Closing connection shuts down stream BEFORE closing underlying device.
+    conn.close()
+    assert stream2.closed is True
+    assert dev.close_order[-2:] == ["stream:2", "device"]
+
+
+def test_sm2_batch_timestamp_pacing_and_frame_clock_monotonicity() -> None:
+    dev = _FakeSm2Device()
+    conn = Sm2Connection(
+        TransportConfig(provider_id="sm2", interface="can", channel="0", bitrate=500_000),
+        device_factory=lambda _kw: dev,
+    )
+    conn.open()
+
+    # Legacy batch with 20 frames sharing one quantized wall timestamp and no monotonic_s.
+    base_ts = 1_700_000_000.010
+    dev.rx_can_batches.append(
+        [
+            nulz_sm2.Sm2CanFrame(arbitration_id=0x180, data=bytes([i]) * 8, timestamp_s=base_ts)
+            for i in range(20)
+        ]
+    )
+    records = []
+    for _ in range(20):
+        rec = conn.recv_frame(timeout_s=0.05)
+        assert rec is not None
+        records.append(rec)
+
+    monos = [float(r.received_monotonic or 0.0) for r in records]
+    ts_vals = [float(r.timestamp or 0.0) for r in records]
+    assert len(set(monos)) == 20
+    assert len(set(ts_vals)) == 20
+    assert all(b > a for a, b in itertools.pairwise(monos))
+    assert all(b > a for a, b in itertools.pairwise(ts_vals))
+    assert ts_vals[-1] == pytest.approx(base_ts)
+
+    clock = FrameClock(started=monos[0] - 0.001)
+    elapsed_vals = [clock.elapsed(rec) for rec in records]
+    assert all(val is not None for val in elapsed_vals)
+    numeric = [float(val) for val in elapsed_vals if val is not None]
+    assert len(set(numeric)) == 20
+    assert all(b > a for a, b in itertools.pairwise(numeric))
+    conn.close()
+
+
+def test_sm2_errno5_usb_io_error_classification_and_recovery_guidance() -> None:
+    class _FakeRecoveredIoError(Exception):
+        recovered = True
+
+    _FakeRecoveredIoError.__name__ = "Sm2UsbIoError"
+
+    class _FakeUnrecoveredIoError(Exception):
+        recovered = False
+
+    _FakeUnrecoveredIoError.__name__ = "Sm2UsbIoError"
+
+    conn = Sm2Connection(
+        TransportConfig(provider_id="sm2", interface="can", channel="0"),
+        device_factory=lambda _kw: _FakeSm2Device(),
+    )
+
+    rec_wrapped = TransportError("recovered pipe")
+    rec_wrapped.__cause__ = _FakeRecoveredIoError("SM2 USB bulk OUT failed: [Errno 5]")
+    assert conn.is_transient_error(rec_wrapped) is True
+
+    unrec_wrapped = TransportError("unrecovered pipe")
+    unrec_wrapped.__cause__ = _FakeUnrecoveredIoError("SM2 USB bulk OUT failed: [Errno 5]")
+    assert conn.is_transient_error(unrec_wrapped) is False
+
+    raw_errno5 = nulz_sm2.Sm2Error("SM2 USB bulk OUT failed: [Errno 5] Input/Output Error")
+    translated = sm2_defs_mod._translate_sm2_error(raw_errno5)
+    assert isinstance(translated, TransportError)
+    assert "USB cable" in str(translated)
+    assert "reconnect" in str(translated)
+    assert conn.is_transient_error(translated) is False
+
+
+def test_sm2_run_transport_trc_metadata_concurrent_tx_and_recovered_io_error() -> None:
+    class _FakeRecoveredIoError(Exception):
+        recovered = True
+
+    _FakeRecoveredIoError.__name__ = "Sm2UsbIoError"
+
+    dev = _StreamingFakeSm2Device()
+    prov = Sm2Transport(device_factory=lambda _kw: dev)
+    reg = TransportRegistry()
+    reg.register(prov)
+
+    stop_event = threading.Event()
+    inbox = Inbox(frame_limit=1000)
+    port = inbox.producer(Origin("source", 1, generation=1))
+    mailbox = sources.ControlMailbox(capacity=16)
+    mailbox.put_nowait(
+        sources.ControlRequest(command="live_tuning", can_id=0x7E0, payload=b"\x23" + b"\x00" * 7)
+    )
+
+    start_mono = time.monotonic() - 0.05
+    with tempfile.TemporaryDirectory() as tmpdir:
+        trc_path = Path(tmpdir) / "sm2_capture.trc"
+        recording = BusRecording()
+
+        orig_open = dev.open_can_stream
+
+        def _seeded_open(bus_idx: int) -> _FakeCanStream:
+            stream = orig_open(bus_idx)
+            base_m = time.monotonic()
+            stream.batches.extend(
+                [
+                    [
+                        types.SimpleNamespace(
+                            arbitration_id=0x180,
+                            data=bytes([i]) * 8,
+                            timestamp_s=1_700_000_000.0 + i * 0.0004,
+                            monotonic_s=base_m + i * 0.0004,
+                            is_extended_id=False,
+                            is_status_event=False,
+                        )
+                        for i in range(10)
+                    ],
+                    _FakeRecoveredIoError("transient Errno 5 recovered"),
+                    [
+                        types.SimpleNamespace(
+                            arbitration_id=0x181,
+                            data=bytes([10 + i]) * 8,
+                            timestamp_s=1_700_000_000.0 + (10 + i) * 0.0004,
+                            monotonic_s=base_m + (10 + i) * 0.0004,
+                            is_extended_id=False,
+                            is_status_event=False,
+                        )
+                        for i in range(10)
+                    ],
+                ]
+            )
+            orig_recv = stream.recv_batch
+
+            def _recv_then_stop(*, max_frames: int = 256, timeout_s: float = 0.1) -> list[Any]:
+                if recording.clock is None:
+                    recording.start(trc_path, 1_700_000_000.0, start_mono)
+                if not stream.batches:
+                    stop_event.set()
+                    return []
+                return orig_recv(max_frames=max_frames, timeout_s=timeout_s)
+
+            stream.recv_batch = _recv_then_stop  # type: ignore[method-assign]
+            return stream
+
+        dev.open_can_stream = _seeded_open  # type: ignore[method-assign]
+        cfg = sources.PcanConfiguration(
+            channel="0",
+            bitrate=500_000,
+            listen_only=False,
+            provider_id="sm2",
+            interface="can",
+            protocol="can",
+        )
+        sources.run_transport(
+            cfg,
+            stop_event,
+            cast("Any", port),
+            control_requests=mailbox,
+            capture=recording.capture,
+            registry=reg,
+        )
+        recording.stop()
+        assert recording.writer is not None
+        assert recording.writer.done.wait(timeout=5.0)
+        assert recording.writer.error is None
+        assert recording._timestamp_source is None
+
+        raw_text = trc_path.read_text(encoding="ascii")
+        assert "; Timestamp source: host_monotonic_interpolated" in raw_text
+        trace = peak_trc.load_trace(trc_path)
+        assert len(trace.frames) == 20
+        offsets = [f.offset_ms for f in trace.frames]
+        assert len(set(offsets)) == 20
+        assert all(b > a for a, b in itertools.pairwise(offsets))
+        assert len(dev.streams[0].sent_batches) == 1
+        assert dev.streams[0].sent_batches[0][0].arbitration_id == 0x7E0

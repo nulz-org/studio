@@ -17,13 +17,18 @@ from nulz.model import DEFAULT_BITRATE, FrameRecord
 from nulz.transport.base import TransportConfig, TransportConnection, TransportError
 from nulz.transport.sm2_defs import (
     _KLINE_PROTOCOLS,
+    SM2_CAN_RX_QUEUE_MAXLEN,
     SM2_DEFAULT_KLINE_BAUDRATE,
+    SM2_TIMESTAMP_SOURCE,
     _build_hw_can_filters,
+    _build_sm2_tx_frame,
     _is_sm2_timeout,
+    _is_sm2_transient_exception,
     _load_sm2,
     _parse_int_option,
     _require_sm2,
     _resolve_sm2_protocol,
+    _sm2_frames_to_records,
     _translate_sm2_error,
     parse_sm2_can_pins,
     parse_sm2_channel,
@@ -38,6 +43,8 @@ class Sm2Connection(TransportConnection):
     """Active Scanmatik 2 / 2 Pro connection over ``nulz-sm2``."""
 
     supports_non_intrusive_vbatt: bool = True
+    has_hardware_timestamps: bool = False
+    timestamp_source: str = SM2_TIMESTAMP_SOURCE
 
     def __init__(
         self,
@@ -57,7 +64,10 @@ class Sm2Connection(TransportConnection):
         self._termination_120_ohm: bool = False
         self._fd_data_bitrate: int = 0
         self._can_bitrate: int = DEFAULT_BITRATE
-        self._can_rx_queue: deque[FrameRecord] = deque(maxlen=4096)
+        self._can_rx_queue: deque[FrameRecord] = deque(maxlen=SM2_CAN_RX_QUEUE_MAXLEN)
+        self._can_stream: Any = None
+        self._last_batch_mono: float | None = None
+        self._last_emitted_mono: float | None = None
         self._isotp_channel: Any = None
         self._isotp_active_pair: tuple[int, int, bool] | None = None
         self._isotp_mode: str = "j2534_hw_fc"
@@ -99,11 +109,30 @@ class Sm2Connection(TransportConnection):
         return self._protocol in _KLINE_PROTOCOLS and not self._kline_no_checksum
 
     def is_transient_error(self, error: Exception) -> bool:
-        """Treat single USB/bus timeouts as recoverable, never device disconnects."""
-        if _is_sm2_timeout(error):
+        """Treat single USB/bus timeouts and recovered USB I/O glitches as recoverable."""
+        if _is_sm2_transient_exception(error):
             return True
         cause = getattr(error, "__cause__", None)
-        return isinstance(cause, Exception) and _is_sm2_timeout(cause)
+        return isinstance(cause, Exception) and _is_sm2_transient_exception(cause)
+
+    @property
+    def can_stream_stats(self) -> Any:  # noqa: ANN401
+        """Return live ``Sm2CanStreamStats`` when background CAN streaming is active."""
+        stream = self._can_stream
+        return stream.stats() if stream is not None and hasattr(stream, "stats") else None
+
+    def _start_can_stream(self, dev: Any) -> None:  # noqa: ANN401
+        self._stop_can_stream()
+        open_stream = getattr(dev, "open_can_stream", None)
+        if callable(open_stream):
+            self._can_stream = open_stream(self._bus_idx)
+
+    def _stop_can_stream(self) -> None:
+        stream = self._can_stream
+        self._can_stream = None
+        if stream is not None:
+            with contextlib.suppress(Exception):
+                stream.close()
 
     def _require_device(self) -> Any:  # noqa: ANN401
         if not self._open or self._device is None:
@@ -143,6 +172,9 @@ class Sm2Connection(TransportConnection):
                 filters=hw_filters,
             )
         )
+        self._last_batch_mono = None
+        self._last_emitted_mono = None
+        self._start_can_stream(dev)
 
     def _open_isotp_channel(
         self,
@@ -274,6 +306,7 @@ class Sm2Connection(TransportConnection):
             raise _translate_sm2_error(exc, isotp=(self._protocol == "iso15765")) from exc
 
     def close(self) -> None:
+        self._stop_can_stream()
         dev = self._device
         owns = self._owns_device
         was_vprog = self._vprog_used
@@ -287,6 +320,8 @@ class Sm2Connection(TransportConnection):
         self._isotp_mode = "j2534_hw_fc"
         self._kline_channel = None
         self._can_rx_queue.clear()
+        self._last_batch_mono = None
+        self._last_emitted_mono = None
         self._kline_rx_buf.clear()
         self._vprog_used = False
         self._termination_120_ohm = False
@@ -312,7 +347,12 @@ class Sm2Connection(TransportConnection):
 
     def flush(self) -> None:
         self._can_rx_queue.clear()
+        self._last_batch_mono = None
         self._kline_rx_buf.clear()
+        if self._can_stream is not None:
+            with contextlib.suppress(Exception):
+                self._can_stream.flush()
+            return
         dev = self._device
         if dev is None:
             return
@@ -342,6 +382,7 @@ class Sm2Connection(TransportConnection):
         if self._protocol != "can":
             raise TransportError("set_can_filters requires SM2 CAN protocol")
         hw_filters = _build_hw_can_filters(filters)
+        self._stop_can_stream()
         try:
             self._bus_idx = int(
                 dev.configure_can(
@@ -354,28 +395,41 @@ class Sm2Connection(TransportConnection):
                 )
             )
             self._can_rx_queue.clear()
+            self._last_batch_mono = None
+            self._start_can_stream(dev)
         except Exception as exc:
             raise _translate_sm2_error(exc) from exc
 
     def _enqueue_sm2_frames(self, frames: Sequence[Any]) -> None:
-        now_mono = time.monotonic()
-        for frame in frames:
-            if getattr(frame, "is_status_event", False):
-                continue
-            payload = bytes(frame.data)
-            ts = float(getattr(frame, "timestamp_s", 0.0) or 0.0)
-            self._can_rx_queue.append(
-                FrameRecord(
-                    arbitration_id=int(frame.arbitration_id),
-                    data=payload,
-                    timestamp=ts,
-                    received_monotonic=now_mono,
-                    is_extended_id=bool(getattr(frame, "is_extended_id", False)),
-                    is_remote_frame=False,
-                    is_error_frame=False,
-                    dlc=len(payload),
-                )
-            )
+        records, batch_mono, emitted_mono = _sm2_frames_to_records(
+            frames,
+            prev_poll_mono=self._last_batch_mono,
+            last_emitted_mono=self._last_emitted_mono,
+            now_mono=time.monotonic(),
+            bitrate=self._can_bitrate,
+        )
+        if not records:
+            return
+        self._last_batch_mono = batch_mono
+        self._last_emitted_mono = emitted_mono
+        self._can_rx_queue.extend(records)
+
+    def _recv_frame_legacy(self, dev: Any, timeout_val: float) -> FrameRecord | None:  # noqa: ANN401
+        deadline = time.monotonic() + timeout_val
+        while True:
+            rem = 0.0 if timeout_val == 0.0 else max(0.0, deadline - time.monotonic())
+            try:
+                polled = dev.recv_can_frames(self._bus_idx, max_frames=256, timeout_s=rem)
+            except Exception as exc:
+                raise _translate_sm2_error(exc) from exc
+            if polled:
+                self._enqueue_sm2_frames(polled)
+                if self._can_rx_queue:
+                    return self._can_rx_queue.popleft()
+            else:
+                self._last_batch_mono = time.monotonic()
+            if timeout_val == 0.0 or time.monotonic() >= deadline or not polled:
+                return None
 
     def recv_frame(self, timeout_s: float = 0.1) -> FrameRecord | None:
         dev = self._require_device()
@@ -384,25 +438,18 @@ class Sm2Connection(TransportConnection):
         if self._can_rx_queue:
             return self._can_rx_queue.popleft()
         timeout_val = max(0.0, float(timeout_s))
-        deadline = time.monotonic() + timeout_val
-        while True:
-            rem = 0.0 if timeout_val == 0.0 else max(0.0, deadline - time.monotonic())
-            try:
-                polled = dev.recv_can_frames(
-                    self._bus_idx,
-                    max_frames=256,
-                    timeout_s=rem,
-                )
-            except Exception as exc:
-                raise _translate_sm2_error(exc) from exc
-            if polled:
-                self._enqueue_sm2_frames(polled)
-                if self._can_rx_queue:
-                    return self._can_rx_queue.popleft()
-            if timeout_val == 0.0 or time.monotonic() >= deadline:
-                return None
-            if not polled:
-                return None
+        stream = self._can_stream
+        if stream is None:
+            return self._recv_frame_legacy(dev, timeout_val)
+        try:
+            polled = stream.recv_batch(max_frames=256, timeout_s=timeout_val)
+        except Exception as exc:
+            raise _translate_sm2_error(exc) from exc
+        if polled:
+            self._enqueue_sm2_frames(polled)
+            if self._can_rx_queue:
+                return self._can_rx_queue.popleft()
+        return None
 
     def send_frame(
         self,
@@ -418,22 +465,19 @@ class Sm2Connection(TransportConnection):
             raise TransportError("cannot transmit in listen-only mode")
         if self._protocol != "can":
             raise TransportError("send_frame requires SM2 CAN protocol")
-        if is_remote_frame:
-            raise TransportError("SM2 CAN does not support remote frames")
-        sm2 = _require_sm2()
-        raw = bytes(data)
-        is_fd = self._fd_data_bitrate > 0
-        if not is_fd and len(raw) > 8:
-            raise TransportError(f"classic CAN payload length {len(raw)} exceeds 8 bytes")
-        frame = sm2.Sm2CanFrame(
-            arbitration_id=int(can_id),
-            data=raw,
-            is_extended_id=bool(is_extended_id),
-            is_fd=is_fd,
-            bitrate_switch=is_fd,
+        frame = _build_sm2_tx_frame(
+            can_id,
+            data,
+            is_extended_id=is_extended_id,
+            is_remote_frame=is_remote_frame,
+            fd_data_bitrate=self._fd_data_bitrate,
             bus_idx=self._bus_idx,
         )
+        stream = self._can_stream
         try:
+            if stream is not None:
+                stream.send([frame], timeout_s=max(0.5, float(timeout_s)))
+                return
             rx = dev.send_can_frames(
                 self._bus_idx,
                 [frame],

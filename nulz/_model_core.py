@@ -80,7 +80,13 @@ def _window_rate(
 
 
 class FrameClock:
-    """Monotonic recording clock that preserves driver timestamps when consistent."""
+    """Monotonic recording clock that preserves driver timestamps when consistent.
+
+    Adapters without hardware CAN timestamps (such as Scanmatik 2 / 2 Pro over
+    ``0x1C``) supply monotonic host-paced sub-batch timestamps; ``FrameClock``
+    anchors them to ``started`` while enforcing non-decreasing elapsed time and
+    guarding against clock steps beyond ``FRAME_CLOCK_TOLERANCE_SECONDS``.
+    """
 
     def __init__(self, started: float) -> None:
         self.started = float(started)

@@ -468,6 +468,16 @@ def _transport_recv_loop(
     return None
 
 
+def _resolve_bus_recording(capture: object) -> BusRecording | None:
+    if isinstance(capture, BusRecording):
+        return capture
+    owner = getattr(capture, "__self__", None)
+    if isinstance(owner, BusRecording):
+        return owner
+    nested = getattr(capture, "bus_recording", None)
+    return nested if isinstance(nested, BusRecording) else None
+
+
 def _run_transport(  # noqa: PLR0913, PLR0917
     config: object,
     stop_event: threading.Event,
@@ -491,6 +501,10 @@ def _run_transport(  # noqa: PLR0913, PLR0917
     else:
         mode = "active/ACK"
     terminal_error: str | None = None
+    bus_recording = _resolve_bus_recording(capture)
+    if bus_recording is not None:
+        ts_source = getattr(conn, "timestamp_source", None)
+        bus_recording.set_timestamp_source(str(ts_source) if ts_source else None)
     helper = _ReceiveHelper(
         emit=emit,
         capture=capture,
@@ -510,6 +524,8 @@ def _run_transport(  # noqa: PLR0913, PLR0917
             conn, config, helper, gate_holder=gate_holder, label=label
         )
     finally:
+        if bus_recording is not None:
+            bus_recording.set_timestamp_source(None)
         helper.cancel_pending_on_close(f"{label} channel closed")
         try:
             conn.close()
