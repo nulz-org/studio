@@ -90,7 +90,7 @@ class _ControllerRecordingMixin(_ControllerHost):
             return False
         self._next_recording_id += 1
         recording_id = self._next_recording_id
-        started_mono = self.clock.monotonic()
+        started_mono = self.bus_recording.monotonic_now(self.clock)
         self.recorder = recorder
         self._active_recording_id = recording_id
         self._active_recording_start_epoch = self.clock.wall_time()
@@ -160,7 +160,7 @@ class _ControllerRecordingMixin(_ControllerHost):
         self._next_recording_id += 1
         recording_id = self._next_recording_id
         start_epoch = self.clock.wall_time()
-        started_mono = self.clock.monotonic()
+        started_mono = self.bus_recording.monotonic_now(self.clock)
         ext_channels = tuple(self._external_channel_defs.values())
         proto_channels = tuple(self._protocol_channel_defs.values())
         base_cat = self.base_catalog()
@@ -391,7 +391,7 @@ class _ControllerRecordingMixin(_ControllerHost):
         """Insert a manual recording marker into the active MLG stream."""
         if self.recorder is None or self.player is not None:
             return None
-        current = self.clock.monotonic() if now is None else now
+        current = self.bus_recording.monotonic_now(self.clock) if now is None else now
         if self.recording_clock is not None:
             elapsed = max(self._last_recording_elapsed, 0.0, current - self.recording_clock.started)
         else:

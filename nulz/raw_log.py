@@ -7,12 +7,17 @@ import threading
 from collections import deque
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 
 from nulz.model import FrameClock, FrameRecord
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+
+class _MonotonicClockLike(Protocol):
+    def monotonic(self) -> float: ...
+
 
 LOG = logging.getLogger(__name__)
 # This bounds pending memory, not the length of a capture. Exhaustion ends the
@@ -191,12 +196,50 @@ class BusRecording:
         self.writer: RawLogWriter | None = None
         self.retiring: list[RawLogWriter] = []
         self._timestamp_source: str | None = None
+        self._timestamp_source_owner: object | None = None
+        self._monotonic_clock: Callable[[], float] | None = None
 
-    def set_timestamp_source(self, source: str | None) -> None:
-        """Record active transport timestamp-source metadata for new TRC headers."""
+    def set_timestamp_source(
+        self,
+        source: str | None,
+        *,
+        owner: object | None = None,
+        monotonic_clock: Callable[[], float] | None = None,
+    ) -> None:
+        """Record active transport timestamp-source metadata and optional monotonic clock."""
         with self._lock:
             cleaned = str(source).strip() if source is not None else ""
-            self._timestamp_source = cleaned or None
+            if cleaned or monotonic_clock is not None:
+                self._timestamp_source = cleaned or None
+                self._monotonic_clock = monotonic_clock
+                self._timestamp_source_owner = owner
+            elif owner is None:
+                self._timestamp_source = None
+                self._monotonic_clock = None
+                self._timestamp_source_owner = None
+            else:
+                # Claiming ownership for a transport with no custom source/clock clears
+                # stale metadata left by a retiring transport while keeping owner fenced.
+                self._timestamp_source = None
+                self._monotonic_clock = None
+                self._timestamp_source_owner = owner
+
+    def clear_timestamp_source(self, *, owner: object | None = None) -> None:
+        """Clear timestamp metadata if unowned or still owned by ``owner``."""
+        with self._lock:
+            if owner is None or owner is self._timestamp_source_owner:
+                self._timestamp_source = None
+                self._monotonic_clock = None
+                self._timestamp_source_owner = None
+
+    def monotonic_now(self, clock: _MonotonicClockLike) -> float:
+        """Sample the active transport clock for a live SystemClock, else ``clock.monotonic()``."""
+        if getattr(clock, "is_system_clock", False):
+            with self._lock:
+                active_clock = self._monotonic_clock
+            if active_clock is not None:
+                return float(active_clock())
+        return float(clock.monotonic())
 
     def start(
         self,

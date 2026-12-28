@@ -551,6 +551,7 @@ class DashboardController(
         if self.stop_event is not None:
             self.stop_event.set()
         self.stop_event = None
+        self.bus_recording.clear_timestamp_source()
         self._retire_previous_worker(self.worker, was_demo=was_demo)
         self.worker = None
         self.control_requests = None

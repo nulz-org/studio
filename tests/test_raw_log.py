@@ -12,8 +12,9 @@ from pathlib import Path
 from unittest import mock
 
 from nulz.channels import ChannelCatalog
+from nulz.controller_types import SystemClock
 from nulz.formats import mlvlg, trc
-from nulz.model import FrameRecord, TelemetryModel
+from nulz.model import FrameClock, FrameRecord, TelemetryModel
 from nulz.raw_log import LOG as RAW_LOG_LOGGER
 from nulz.raw_log import BusRecording, RawLogWriter, row
 from nulz.recording import TelemetryMlgRecorder
@@ -245,3 +246,192 @@ class RawLogTest(unittest.TestCase):
             trace = trc.load_trace(path)
             self.assertEqual(len(trace.frames), total)
             self.assertEqual(trace.frames[-1].data, bytes([(total - 1) & 0xFF]) * 8)
+
+    def test_timestamp_source_owner_fencing_prevents_retiring_worker_clobber(self):
+        capture = BusRecording()
+        owner1 = object()
+        owner2 = object()
+        owner3 = object()
+        clk1 = lambda: 10.0  # noqa: E731
+        clk2 = lambda: 20.0  # noqa: E731
+
+        capture.set_timestamp_source("sm2_old", owner=owner1, monotonic_clock=clk1)
+        self.assertEqual(capture._timestamp_source, "sm2_old")
+        self.assertIs(capture._monotonic_clock, clk1)
+
+        # New transport claims ownership before old worker finishes closing.
+        capture.set_timestamp_source("sm2_new", owner=owner2, monotonic_clock=clk2)
+        capture.clear_timestamp_source(owner=owner1)
+        self.assertEqual(capture._timestamp_source, "sm2_new")
+        self.assertIs(capture._monotonic_clock, clk2)
+
+        # Switching to a transport with no custom source/clock clears stale SM2 metadata.
+        capture.set_timestamp_source(None, owner=owner3)
+        self.assertIsNone(capture._timestamp_source)
+        self.assertIsNone(capture._monotonic_clock)
+        capture.clear_timestamp_source(owner=owner2)
+        self.assertIs(capture._timestamp_source_owner, owner3)
+        capture.clear_timestamp_source(owner=owner3)
+        self.assertIsNone(capture._timestamp_source_owner)
+
+    def test_monotonic_now_aligns_system_clock_with_transport_clock_and_preserves_fake_clock(self):
+        capture = BusRecording()
+        sm2_now = [100.002]
+        owner = object()
+        capture.set_timestamp_source(
+            "host_monotonic",
+            owner=owner,
+            monotonic_clock=lambda: sm2_now[0],
+        )
+
+        # Even if raw time.monotonic() jumped ahead by a 15.625 ms Windows tick,
+        # SystemClock samples the active SM2 clock so post-start frames are not dropped.
+        with mock.patch("nulz.controller_types.time.monotonic", return_value=100.015625):
+            started = capture.monotonic_now(SystemClock())
+        self.assertAlmostEqual(started, 100.002)
+
+        frame_clock = FrameClock(started)
+        self.assertIsNone(
+            frame_clock.elapsed(
+                FrameRecord(0x180, b"\x00", timestamp=1700000000.001, received_monotonic=100.001)
+            )
+        )
+        elapsed = frame_clock.elapsed(
+            FrameRecord(0x180, b"\x01", timestamp=1700000000.003, received_monotonic=100.003)
+        )
+        assert elapsed is not None
+        self.assertAlmostEqual(elapsed, 0.001, places=6)
+
+        class _FakeClock:
+            def monotonic(self) -> float:
+                return 555.0
+
+        self.assertAlmostEqual(capture.monotonic_now(_FakeClock()), 555.0)
+        capture.clear_timestamp_source(owner=owner)
+        with mock.patch("nulz.controller_types.time.monotonic", return_value=100.015625):
+            self.assertAlmostEqual(capture.monotonic_now(SystemClock()), 100.015625)
+
+    def test_run_transport_retiring_worker_does_not_clobber_active_timestamp_source(self):
+        from nulz import sources
+        from nulz.transport.base import (
+            TransportCapabilities,
+            TransportConfig,
+            TransportConnection,
+            TransportProvider,
+            TransportRegistry,
+        )
+
+        old_in_recv = threading.Event()
+        release_old_recv = threading.Event()
+        new_connected = threading.Event()
+        new_clock = lambda: 777.0  # noqa: E731
+
+        class _Conn(TransportConnection):
+            def __init__(self, cfg: TransportConfig, label: str, *, is_old: bool) -> None:
+                super().__init__(cfg)
+                self.timestamp_source = label
+                self.monotonic_clock = (lambda: 111.0) if is_old else new_clock
+                self._is_old = is_old
+
+            def open(self) -> None:
+                self._open = True
+
+            def close(self) -> None:
+                self._open = False
+
+            def recv_frame(self, timeout_s: float = 0.1) -> FrameRecord | None:
+                if self._is_old:
+                    old_in_recv.set()
+                    release_old_recv.wait(timeout=3.0)
+                    return None
+                new_connected.set()
+                time.sleep(min(0.01, max(0.0, timeout_s)))
+                return None
+
+            def send_frame(
+                self,
+                can_id: int,
+                data: bytes,
+                *,
+                is_extended_id: bool = False,
+                is_remote_frame: bool = False,
+                timeout_s: float = 0.1,
+            ) -> None:
+                del can_id, data, is_extended_id, is_remote_frame, timeout_s
+
+        class _Prov(TransportProvider):
+            provider_id = "mock_race"
+            display_name = "Mock Race"
+            capabilities = TransportCapabilities(can_frames=True)
+            supported_protocols = ("can",)
+
+            def live_can_interfaces(self) -> tuple[str, ...]:
+                return ("can",)
+
+            def list_devices(self) -> list[object]:
+                return []
+
+            def open(self, config: TransportConfig) -> TransportConnection:
+                conn = _Conn(config, f"src_{config.channel}", is_old=(config.channel == "old"))
+                conn.open()
+                return conn
+
+        reg = TransportRegistry()
+        reg.register(_Prov())
+        capture = BusRecording()
+        stop_old = threading.Event()
+        stop_new = threading.Event()
+        cfg_old = sources.PcanConfiguration(
+            channel="old", bitrate=500_000, provider_id="mock_race", interface="can", protocol="can"
+        )
+        cfg_new = sources.PcanConfiguration(
+            channel="new", bitrate=500_000, provider_id="mock_race", interface="can", protocol="can"
+        )
+        t_old = threading.Thread(
+            target=sources._run_transport,
+            args=(cfg_old, stop_old, lambda _e: None, None, capture.capture),
+            kwargs={"registry": reg},
+            daemon=True,
+        )
+        t_new = threading.Thread(
+            target=sources._run_transport,
+            args=(cfg_new, stop_new, lambda _e: None, None, capture.capture),
+            kwargs={"registry": reg},
+            daemon=True,
+        )
+        try:
+            t_old.start()
+            self.assertTrue(old_in_recv.wait(timeout=2.0))
+            self.assertEqual(capture._timestamp_source, "src_old")
+
+            # Retiring worker is still blocked in recv_frame while new worker starts and claims
+            # ownership; releasing old worker runs its finally clear_timestamp_source().
+            stop_old.set()
+            t_new.start()
+            self.assertTrue(new_connected.wait(timeout=2.0))
+            self.assertEqual(capture._timestamp_source, "src_new")
+
+            release_old_recv.set()
+            t_old.join(timeout=2.0)
+            self.assertEqual(capture._timestamp_source, "src_new")
+            self.assertAlmostEqual(capture.monotonic_now(SystemClock()), 777.0)
+
+            # Already-stopped worker opening late does not overwrite active worker.
+            stop_late = threading.Event()
+            stop_late.set()
+            sources._run_transport(
+                cfg_old, stop_late, lambda _e: None, None, capture.capture, registry=reg
+            )
+            self.assertEqual(capture._timestamp_source, "src_new")
+
+            stop_new.set()
+            t_new.join(timeout=2.0)
+            self.assertIsNone(capture._timestamp_source)
+        finally:
+            stop_old.set()
+            release_old_recv.set()
+            stop_new.set()
+            if t_old.is_alive():
+                t_old.join(timeout=2.0)
+            if t_new.is_alive():
+                t_new.join(timeout=2.0)
