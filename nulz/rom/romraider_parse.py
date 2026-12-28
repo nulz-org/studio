@@ -281,6 +281,7 @@ class _RawRom:
     tables: list[_RawTable]
     source_path: Path | None = None
     id_addr_offset: int | None = None
+    memmodel_endian: str | None = None
 
     @property
     def effective_scaling_bases(self) -> dict[str, dict[str, str]]:
@@ -319,6 +320,8 @@ def _register_file_raw_roms(
                 checksums=raw.checksums,
                 tables=raw.tables,
                 source_path=raw.source_path,
+                id_addr_offset=raw.id_addr_offset,
+                memmodel_endian=raw.memmodel_endian,
             )
             raw_by_key[key] = raw
             claimed_local.add(key)

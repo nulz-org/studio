@@ -529,6 +529,7 @@ def _build_root_raw_rom(raw: _RawRom) -> _RawRom:
         id_addr_offset=(
             root_offset if raw.romid_fields.get("internalidaddress", "").strip() else None
         ),
+        memmodel_endian=raw.memmodel_endian,
     )
 
 
@@ -618,6 +619,9 @@ def _resolve_raw_rom(
             }
         )
         merged_romid.update(raw.romid_fields)
+        merged_memmodel_endian = (
+            raw.memmodel_endian if raw.memmodel_endian is not None else parent.memmodel_endian
+        )
         child_offset = _parse_signed_hex_int(merged_romid.get("offset")) or 0
         id_addr_offset: int | None = (
             child_offset
@@ -652,6 +656,7 @@ def _resolve_raw_rom(
             tables=out_tables,
             source_path=raw.source_path,
             id_addr_offset=id_addr_offset,
+            memmodel_endian=merged_memmodel_endian,
         )
 
     return resolved_cache[key]

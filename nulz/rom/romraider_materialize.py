@@ -51,7 +51,8 @@ class _AxisContext:
     scaling_bases: Mapping[str, Mapping[str, str]]
     rom_offset: int = 0
     extra_logparam_aliases: Mapping[str, str] | None = None
-    explicit_rom_endian: str | None = None
+    memmodel_endian: str | None = None
+    romid_endian: str | None = None
 
 
 def _resolve_element_endian(
@@ -59,22 +60,23 @@ def _resolve_element_endian(
     *,
     storage_type: str | None,
     default_endian: str,
-    explicit_rom_endian: str | None,
+    memmodel_endian: str | None,
+    romid_endian: str | None,
 ) -> str:
     """Resolve effective table/axis endianness following RomRaider semantics.
 
-    When the ROM declares an explicit ``<memmodel endian="...">`` or
-    ``<romid><endian>``, honor it. When ROM/memmodel endianness is unspecified,
-    honor table/axis ``endian`` for non-float types, while treating
-    ``storagetype="float"`` with ``endian="little"`` as ``"big"`` (matching
-    RomRaider's ``RomAttributeParser`` / ``DOMRomUnmarshaller`` convention).
+    ``<memmodel endian="...">`` overrides byte order for all tables and axes
+    (matching RomRaider's ``TableScaleUnmarshaller`` / ``RomAttributeParser``).
+    Otherwise, ``storagetype="float"`` honors ``<romid><endian>`` when declared
+    and defaults to ``"big"`` when unspecified (so legacy ``endian="little"``
+    float tables remain big-endian), while non-float types honor per-table and
+    per-axis ``endian`` attributes with fallback to ``default_endian``.
     """
-    if explicit_rom_endian is not None:
-        return explicit_rom_endian
-    parsed = _parse_endian(raw_endian, default=default_endian)
-    if storage_type == "float" and parsed == "little":
-        return "big"
-    return parsed
+    if memmodel_endian is not None:
+        return memmodel_endian
+    if storage_type == "float":
+        return romid_endian if romid_endian is not None else "big"
+    return _parse_endian(raw_endian, default=default_endian)
 
 
 def _materialize_scaling(
@@ -225,7 +227,8 @@ def _materialize_axis(
         raw_ax.attrs.get("endian") or first_scaling_attrs.get("endian"),
         storage_type=storage_type,
         default_endian=ctx.default_endian,
-        explicit_rom_endian=ctx.explicit_rom_endian,
+        memmodel_endian=ctx.memmodel_endian,
+        romid_endian=ctx.romid_endian,
     )
     length = (
         _parse_int_auto(
@@ -536,14 +539,16 @@ def _materialize_table(
         raw.attrs.get("endian") or first_scaling_attrs.get("endian"),
         storage_type=storage_type,
         default_endian=ctx.default_endian,
-        explicit_rom_endian=ctx.explicit_rom_endian,
+        memmodel_endian=ctx.memmodel_endian,
+        romid_endian=ctx.romid_endian,
     )
     table_ctx = _AxisContext(
         default_endian=endian,
         scaling_bases=ctx.scaling_bases,
         rom_offset=ctx.rom_offset,
         extra_logparam_aliases=ctx.extra_logparam_aliases,
-        explicit_rom_endian=ctx.explicit_rom_endian,
+        memmodel_endian=ctx.memmodel_endian,
+        romid_endian=ctx.romid_endian,
     )
     states = _materialize_states(raw)
     bits = _materialize_bits(raw, storage_type)
@@ -600,8 +605,9 @@ def _materialize_rom(
     if (not internal_id_string and not internal_id_hex) or raw_id_address is None:
         return None
 
-    explicit_rom_endian = _parse_explicit_endian(rf.get("endian"))
-    rom_endian = explicit_rom_endian if explicit_rom_endian is not None else "big"
+    memmodel_endian = _parse_explicit_endian(resolved.memmodel_endian)
+    romid_endian = _parse_explicit_endian(rf.get("endian"))
+    rom_endian = memmodel_endian or romid_endian or "big"
     file_size = _parse_filesize(rf.get("filesize"))
     offset = _parse_signed_hex_int(rf.get("offset")) or 0
     eff_id_offset = resolved.id_addr_offset if resolved.id_addr_offset is not None else offset
@@ -640,7 +646,8 @@ def _materialize_rom(
         scaling_bases=eff_bases,
         rom_offset=offset,
         extra_logparam_aliases=extra_logparam_aliases,
-        explicit_rom_endian=explicit_rom_endian,
+        memmodel_endian=memmodel_endian,
+        romid_endian=romid_endian,
     )
     tables: list[TableDef] = []
     for raw_tbl in resolved.tables:

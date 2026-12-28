@@ -194,7 +194,7 @@ def _extract_memmodel_endian(elem: ET.Element) -> str | None:
     return None
 
 
-def _parse_romid_elem(elem: ET.Element) -> dict[str, str]:
+def _parse_romid_elem(elem: ET.Element) -> tuple[dict[str, str], str | None]:
     fields: dict[str, str] = {}
     memmodel_endian: str | None = None
     for field_elem in elem:
@@ -210,9 +210,7 @@ def _parse_romid_elem(elem: ET.Element) -> dict[str, str]:
             parsed_mm = _extract_memmodel_endian(field_elem)
             if parsed_mm is not None:
                 memmodel_endian = parsed_mm
-    if memmodel_endian is not None and "endian" not in fields:
-        fields["endian"] = memmodel_endian
-    return fields
+    return fields, memmodel_endian
 
 
 def _parse_rom_elem(
@@ -223,6 +221,7 @@ def _parse_rom_elem(
     rom_attrs = {k.lower(): v for k, v in rom_elem.attrib.items()}
     base_id = rom_attrs.get("base", "").strip() or None
     romid_fields: dict[str, str] = {}
+    memmodel_endian: str | None = None
     rom_bases: dict[str, dict[str, str]] = {}
     checksums: list[XmlChecksumDef] = []
     tables: list[_RawTable] = []
@@ -230,7 +229,10 @@ def _parse_rom_elem(
     for child in rom_elem:
         ctag = _strip_ns(child.tag)
         if ctag == "romid":
-            romid_fields.update(_parse_romid_elem(child))
+            parsed_fields, parsed_mm_endian = _parse_romid_elem(child)
+            romid_fields.update(parsed_fields)
+            if parsed_mm_endian is not None:
+                memmodel_endian = parsed_mm_endian
         elif ctag == "scalingbase":
             sb_attrs = {k.lower(): v for k, v in child.attrib.items()}
             sb_name = sb_attrs.get("name", "").strip()
@@ -259,6 +261,7 @@ def _parse_rom_elem(
         checksums=checksums,
         tables=tables,
         source_path=source_path,
+        memmodel_endian=memmodel_endian,
     )
 
 
