@@ -49,6 +49,7 @@ class _ControllerRecordingMixin(_ControllerHost):
         self._live_events_owned_by_recording = True
         self.live_events = []
         self._live_manual_markers = []
+        self._live_markers_revision += 1
         self._live_marker_renames = {}
 
     def _release_recording_event_ownership(self) -> None:
@@ -418,6 +419,7 @@ class _ControllerRecordingMixin(_ControllerHost):
         elif not self._write_sync_marker(self.recorder, text, elapsed):
             return None
         self._live_manual_markers.append(record)
+        self._live_markers_revision += 1
         self.live_events.append(record)
         if (
             isinstance(self.recorder, dashboard_csv.CsvLogRecorder)
@@ -439,6 +441,14 @@ class _ControllerRecordingMixin(_ControllerHost):
         if self.player is not None:
             return self.player.timeline.events
         return tuple(self.live_events)
+
+    def events_signature(self) -> tuple[object, ...]:
+        """Return a lightweight signature changing whenever ``events()`` changes."""
+        if self.player is not None:
+            tl = self.player.timeline
+            return ("replay", id(tl), tl.events_revision)
+        last = self.live_events[-1] if self.live_events else None
+        return ("live", len(self.live_events), last, self._live_markers_revision)
 
     def add_replay_marker(
         self,
@@ -525,6 +535,7 @@ class _ControllerRecordingMixin(_ControllerHost):
             if abs(item.time - event.time) <= 1e-6 and item.rename_key == event.rename_key:
                 self._live_manual_markers[idx] = updated
                 break
+        self._live_markers_revision += 1
         if updated.source == "sidecar":
             self._live_marker_renames.pop(event.rename_key, None)
         else:
@@ -624,27 +635,11 @@ class _ControllerRecordingMixin(_ControllerHost):
 
     def _convert_series_window(self, win: SeriesWindow) -> SeriesWindow:
         convs = {
-            key: conv
+            key: conv.apply
             for key in win.series
             if (conv := self._display_unit_conversion(key)) is not None
         }
-        if not convs:
-            return win
-        converted_series = {
-            key: (
-                tuple(vals)
-                if (conv := convs.get(key)) is None
-                else tuple(None if v is None else conv.apply(v) for v in vals)
-            )
-            for key, vals in win.series.items()
-        }
-        return SeriesWindow(
-            times=win.times,
-            series=converted_series,
-            gaps=win.gaps,
-            t_start=win.t_start,
-            t_end=win.t_end,
-        )
+        return dashboard_events.convert_series_window(win, convs) if convs else win
 
     def _resolve_window_bounds(
         self,
@@ -761,7 +756,7 @@ class _ControllerRecordingMixin(_ControllerHost):
             else:
                 out[key] = SparklineData(
                     times=data.times,
-                    values=tuple(None if v is None else conv.apply(v) for v in data.values),
+                    values=dashboard_events.convert_series_values(data.values, conv.apply),
                     t_start=data.t_start,
                     t_end=data.t_end,
                 )

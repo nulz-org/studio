@@ -32,6 +32,13 @@ from nulz.qt_ui.widgets.time_plot import (
 if TYPE_CHECKING:
     from nulz.workspace import WidgetSpec
 
+_SPARK_HYSTERESIS_SECONDS = 2.5
+_SPARKLINE_MIN_INTERVAL_S = 1.0 / 12.0
+
+
+def _norm_sig_val(val: float | None) -> float | None:
+    return None if (val is None or math.isnan(val)) else val
+
 
 @lru_cache(maxsize=128)
 def _mono_font(px: int, *, bold: bool = False) -> QFont:
@@ -142,6 +149,16 @@ class _NumberScaleCanvas(QWidget):
         self._spark_key: tuple[object, ...] | None = None
         self._now_mono: float | None = None
 
+    def pending_hysteresis_deadline(self) -> float | None:
+        held = self._held_spark_bounds
+        if held is not None and held[2] is not None:
+            return held[2] + _SPARK_HYSTERESIS_SECONDS
+        return None
+
+    def has_expired_hysteresis(self, now_mono: float) -> bool:
+        due = self.pending_hysteresis_deadline()
+        return due is not None and now_mono >= due
+
     def set_theme(self, theme: ThemeTokens) -> None:
         self._theme = theme
         self._last_render_sig = None
@@ -176,19 +193,21 @@ class _NumberScaleCanvas(QWidget):
                 self._seen_min = numeric
             if self._seen_max is None or numeric > self._seen_max:
                 self._seen_max = numeric
+        if not show_sparkline or inactive_page is not None:
+            self._held_spark_bounds = None
         if isinstance(series, SparklineData):
             series_sig: tuple[object, ...] = (
                 len(series.values),
                 round(series.t_start, 3),
                 round(series.t_end, 3),
-                series.values[0] if series.values else None,
-                series.values[-1] if series.values else None,
+                _norm_sig_val(series.values[0]) if series.values else None,
+                _norm_sig_val(series.values[-1]) if series.values else None,
             )
         else:
             series_sig = (
                 len(series),
-                series[0] if series else None,
-                series[-1] if series else None,
+                _norm_sig_val(series[0]) if series else None,
+                _norm_sig_val(series[-1]) if series else None,
             )
         sig: tuple[object, ...] = (
             value_text,
@@ -203,9 +222,17 @@ class _NumberScaleCanvas(QWidget):
             max_val,
             series_sig,
         )
+        hysteresis_due = self.has_expired_hysteresis(
+            time.monotonic() if now_mono is None else now_mono
+        )
         if sig == self._last_render_sig:
+            if hysteresis_due:
+                self._spark_key = None
+                self.update()
             return
         self._last_render_sig = sig
+        if hysteresis_due:
+            self._spark_key = None
         self._value_text = value_text
         self._numeric = numeric
         self._unit = unit
@@ -295,6 +322,8 @@ class _NumberScaleCanvas(QWidget):
         w, h = self.width(), self.height()
         painter.fillRect(self.rect(), QColor(t.cell))
         if w <= 4 or h <= 4:
+            if self._mode == "number":
+                self._held_spark_bounds = None
             painter.end()
             return
 
@@ -318,6 +347,8 @@ class _NumberScaleCanvas(QWidget):
             spark_top = float(math.ceil(max(top_h, baseline_y + 3.0)))
             spark_h = max(10.0, float(int(h - spark_top - 3.0)))
             self._paint_sparkline(painter, QRectF(3.0, spark_top, max(12.0, float(w - 6)), spark_h))
+        elif self._mode == "number":
+            self._held_spark_bounds = None
         painter.end()
 
     def _resolve_spark_bounds(self, lo: float, hi: float) -> tuple[float, float]:
@@ -346,10 +377,10 @@ class _NumberScaleCanvas(QWidget):
         cur_span = max(1e-9, cur_hi - cur_lo)
         target_span = max(1e-9, t_hi - t_lo)
         if target_span < cur_span * 0.65:
-            if shrink_since is None:
+            if shrink_since is None or now_mono < shrink_since:
                 self._held_spark_bounds = (cur_lo, cur_hi, now_mono)
                 return (cur_lo, cur_hi)
-            if now_mono - shrink_since >= 2.5:
+            if now_mono >= shrink_since + _SPARK_HYSTERESIS_SECONDS:
                 self._held_spark_bounds = (t_lo, t_hi, None)
                 return (t_lo, t_hi)
             return (cur_lo, cur_hi)
@@ -383,6 +414,7 @@ class _NumberScaleCanvas(QWidget):
                 hi = max(hi, v)
                 cnt += 1
         if cnt < 2:
+            self._held_spark_bounds = None
             sp.setPen(QPen(QColor(t.thin), 0.8))
             sp.drawLine(QPointF(0.0, ah - 2.0), QPointF(float(aw), ah - 2.0))
         else:
@@ -417,11 +449,16 @@ class _NumberScaleCanvas(QWidget):
                 len(vals),
                 round(series.t_start, 3),
                 round(series.t_end, 3),
-                vals[0] if vals else None,
-                vals[-1] if vals else None,
+                _norm_sig_val(vals[0]) if vals else None,
+                _norm_sig_val(vals[-1]) if vals else None,
             )
         else:
-            s_sig = (id(series), len(vals), vals[0] if vals else None, vals[-1] if vals else None)
+            s_sig = (
+                id(series),
+                len(vals),
+                _norm_sig_val(vals[0]) if vals else None,
+                _norm_sig_val(vals[-1]) if vals else None,
+            )
         s_key: tuple[object, ...] = (
             aw,
             ah,
@@ -489,6 +526,8 @@ class NumberWidgetCard(WidgetCardBase):
         self._last_spark_at: float = -1.0
         self._last_refresh_bucket: int = -1
         self._last_cfg_sig: tuple[object, ...] | None = None
+        self._bucket_deferred_at: float | None = None
+        self._spark_deferred_at: float | None = None
         self._phase_offset: float = (zlib.crc32(spec.id.encode("utf-8")) % 2) * 0.0167
         self._cached_series: SparklineData | tuple[float | None, ...] = ()
         layout = QVBoxLayout(self.body)
@@ -500,6 +539,18 @@ class NumberWidgetCard(WidgetCardBase):
         super().set_theme(theme)
         self._last_cfg_sig = None
         self._canvas.set_theme(theme)
+
+    def pending_refresh_deadline(self) -> float | None:
+        deadlines = (
+            d
+            for d in (
+                self._bucket_deferred_at,
+                self._spark_deferred_at,
+                self._canvas.pending_hysteresis_deadline(),
+            )
+            if d is not None
+        )
+        return min(deadlines, default=None)
 
     def extra_menu_actions(self, menu: QMenu) -> None:
         num_act = menu.addAction("Number + trend")
@@ -542,10 +593,20 @@ class NumberWidgetCard(WidgetCardBase):
             paused_pos,
         )
         now_mono = controller_monotonic(ctrl)
-        # Stagger card refreshes across 2 phases at ~30 Hz for smooth sparklines.
+        # Stagger card refreshes across 2 phases at ~30 Hz for smooth readouts.
         bucket = int((now_mono + self._phase_offset) * 30.0)
-        if streaming and cfg_sig == self._last_cfg_sig and bucket == self._last_refresh_bucket:
+        due_sub = (
+            self._spark_deferred_at is not None and now_mono >= self._spark_deferred_at
+        ) or self._canvas.has_expired_hysteresis(now_mono)
+        if (
+            not due_sub
+            and streaming
+            and cfg_sig == self._last_cfg_sig
+            and bucket == self._last_refresh_bucket
+        ):
+            self._bucket_deferred_at = (bucket + 1) / 30.0 - self._phase_offset + 1e-4
             return
+        self._bucket_deferred_at = None
         self._last_cfg_sig = cfg_sig
         self._last_refresh_bucket = bucket
 
@@ -570,12 +631,33 @@ class NumberWidgetCard(WidgetCardBase):
                 spec.unit if spec is not None else "",
             )
             spark_key: tuple[object, ...] = (key, hist_ver, replay_pos, ctx.replay_active, unit_sig)
-            if hist_ver is None or spark_key != self._last_spark_key:
+            spark_changed = hist_ver is None or spark_key != self._last_spark_key
+            spark_meta_changed = (
+                self._last_spark_key is None
+                or self._last_spark_key[0] != key
+                or self._last_spark_key[3] != ctx.replay_active
+                or self._last_spark_key[4] != unit_sig
+            )
+            spark_due = (
+                self._last_spark_at < 0.0
+                or spark_meta_changed
+                or now_mono < self._last_spark_at
+                or (ctx.replay_active and not replay_playing)
+                or now_mono >= self._last_spark_at + _SPARKLINE_MIN_INTERVAL_S
+            )
+            if spark_changed and spark_due:
                 windows = ctrl.sparkline_windows((key,), window_seconds=30.0, max_points=128)
                 self._cached_series = windows.get(key, ())
                 self._last_spark_key = spark_key
                 self._last_spark_at = now_mono
+                self._spark_deferred_at = None
+            elif spark_changed:
+                self._spark_deferred_at = self._last_spark_at + _SPARKLINE_MIN_INTERVAL_S
+            else:
+                self._spark_deferred_at = None
             series = self._cached_series
+        else:
+            self._spark_deferred_at = None
         color = ctx.theme.trace_color(ctx.colors.get(key))
         self.set_title_color(color.name())
         self._canvas.set_data(
@@ -598,6 +680,7 @@ class ScaleWidgetCard(WidgetCardBase):
         super().__init__(spec, parent)
         self._last_refresh_bucket: int = -1
         self._last_cfg_sig: tuple[object, ...] | None = None
+        self._deferred_refresh_at: float | None = None
         layout = QVBoxLayout(self.body)
         layout.setContentsMargins(0, 0, 0, 0)
         self._canvas = _NumberScaleCanvas(mode="scale", parent=self.body)
@@ -607,6 +690,9 @@ class ScaleWidgetCard(WidgetCardBase):
         super().set_theme(theme)
         self._last_cfg_sig = None
         self._canvas.set_theme(theme)
+
+    def pending_refresh_deadline(self) -> float | None:
+        return self._deferred_refresh_at
 
     def extra_menu_actions(self, menu: QMenu) -> None:
         num_act = menu.addAction("Number + trend")
@@ -653,7 +739,9 @@ class ScaleWidgetCard(WidgetCardBase):
         now_mono = controller_monotonic(ctrl)
         bucket = int(now_mono * 7.5)
         if streaming and cfg_sig == self._last_cfg_sig and bucket == self._last_refresh_bucket:
+            self._deferred_refresh_at = (bucket + 1) / 7.5 + 1e-4
             return
+        self._deferred_refresh_at = None
         self._last_cfg_sig = cfg_sig
         self._last_refresh_bucket = bucket
         spec = ctx.catalog.get(key) if ctx.catalog is not None else None

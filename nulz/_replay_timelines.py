@@ -52,6 +52,7 @@ class Timeline:
         self.sidecar_renames: dict[str, str] = {}
         self.auto_events: tuple[EventRecord, ...] = ()
         self.events: tuple[EventRecord, ...] = ()
+        self.events_revision: int = 0
         self.series: ReplaySeries | None = None
         self.channel_defs: tuple[object, ...] = ()
         self.logparam_to_key: dict[str, str] = {}
@@ -152,6 +153,7 @@ class Timeline:
             auto_events=self.auto_events,
             renames=self.sidecar_renames,
         )
+        self.events_revision += 1
         return self.events
 
     def _persist_sidecar(self) -> None:

@@ -82,8 +82,13 @@ class RomLiveTracker:
         self._catalog_ref: _CatalogLike | None = None
         self._bp_cache_rev: int = -1
         self._bp_cache: dict[tuple[str, str], tuple[float, ...] | None] = {}
+        self._revision: int = 0
         if session is not None:
             self.set_session(session)
+
+    @property
+    def revision(self) -> int:
+        return self._revision
 
     @property
     def session(self) -> RomSession | None:
@@ -123,6 +128,7 @@ class RomLiveTracker:
             self._controller_subscribed = False
 
     def set_session(self, session: RomSession | None) -> None:
+        self._revision += 1
         self._session = session
         self._states.clear()
         self._tracked_tables.clear()
@@ -287,12 +293,14 @@ class RomLiveTracker:
             st.reset_hits()
             if new_x != cur.x_channel or new_y != cur.y_channel:
                 st.clear_position()
+        self._revision += 1
         return updated
 
     def set_trail_length(self, length: int) -> None:
         self._trail_length = max(1, int(length))
         for state in self._states.values():
             state.resize_trail(self._trail_length)
+        self._revision += 1
 
     def set_hit_mode(self, mode: HitMode, *, interval_s: float | None = None) -> None:
         self._hit_mode = mode
@@ -301,6 +309,7 @@ class RomLiveTracker:
             if not math.isfinite(iv):
                 raise ValueError(f"interval_s must be finite, got {interval_s!r}")
             self._hit_interval_s = max(0.0, iv)
+        self._revision += 1
 
     def state_for(self, table_id: str) -> MapTrackingState:
         state = self._states.get(table_id)
@@ -593,6 +602,7 @@ class RomLiveTracker:
                 state.reset_trail()
             if scope in ("hits", "all"):
                 state.reset_hits()
+        self._revision += 1
 
 
 __all__ = [

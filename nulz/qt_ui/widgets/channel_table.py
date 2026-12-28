@@ -69,10 +69,14 @@ class ChannelTableWidgetCard(WidgetCardBase):
     def __init__(self, spec: WidgetSpec, parent: QWidget | None = None) -> None:
         super().__init__(spec, parent)
         self._last_stats_at: float = -1.0
+        self._last_stats_key: tuple[object, ...] | None = None
         self._last_spark_at: float = -1.0
         self._last_spark_sig: tuple[object, ...] | None = None
         self._spark_cache: dict[str, SparklineData | tuple[float | None, ...]] = {}
         self._last_refresh_bucket: int = -1
+        self._bucket_deferred_at: float | None = None
+        self._stats_deferred_at: float | None = None
+        self._spark_deferred_at: float | None = None
         self._phase_offset: float = (zlib.crc32(spec.id.encode("utf-8")) % 5) * 0.033
         self._last_refresh_at: float = -1.0
         self._last_refresh_sig: tuple[object, ...] | None = None
@@ -186,6 +190,18 @@ class ChannelTableWidgetCard(WidgetCardBase):
         self._last_refresh_sig = None
         self._last_refresh_bucket = -1
         self.table.viewport().update()
+
+    def pending_refresh_deadline(self) -> float | None:
+        deadlines = (
+            d
+            for d in (
+                self._bucket_deferred_at,
+                self._stats_deferred_at,
+                self._spark_deferred_at,
+            )
+            if d is not None
+        )
+        return min(deadlines, default=None)
 
     def _flag_enabled(self, primary: str, *aliases: str) -> bool:
         opts = self.spec.options
@@ -407,6 +423,51 @@ class ChannelTableWidgetCard(WidgetCardBase):
                     self._fit_signal_col_width()
         return True
 
+    def _refresh_stats_cache(
+        self,
+        ctx: WidgetRenderContext,
+        *,
+        show_stats: bool,
+        cfg_changed: bool,
+        now: float,
+        meta: tuple[int, str, int],
+    ) -> None:
+        if not show_stats:
+            self._stats_deferred_at = None
+            return
+        ctrl = as_controller(ctx.controller)
+        data_epoch, unit_system, cat_id = meta
+        hist_ver = getattr(ctrl.history, "version", None)
+        player = getattr(ctrl, "player", None)
+        replay_pos = player.position if (ctx.replay_active and player is not None) else None
+        replay_playing = bool(ctx.replay_active and player is not None and player.playing)
+        stats_key: tuple[object, ...] = (
+            self.spec.ids,
+            data_epoch,
+            unit_system,
+            cat_id,
+            hist_ver,
+            replay_pos,
+            ctx.replay_active,
+        )
+        stats_changed = hist_ver is None or stats_key != self._last_stats_key
+        stats_due = (
+            self._last_stats_at < 0
+            or cfg_changed
+            or now < self._last_stats_at
+            or (ctx.replay_active and not replay_playing)
+            or now >= self._last_stats_at + STATS_CACHE_SECONDS
+        )
+        if stats_due and (stats_changed or cfg_changed or self._last_stats_at < 0):
+            self._stats_cache = ctrl.range_stats(self.spec.ids, window_seconds=30.0)
+            self._last_stats_at = now
+            self._last_stats_key = stats_key
+            self._stats_deferred_at = None
+        elif stats_changed:
+            self._stats_deferred_at = self._last_stats_at + STATS_CACHE_SECONDS
+        else:
+            self._stats_deferred_at = None
+
     def _refresh_spark_cache(
         self,
         ctx: WidgetRenderContext,
@@ -418,6 +479,7 @@ class ChannelTableWidgetCard(WidgetCardBase):
         if not show_spark or not self.spec.ids:
             self._spark_cache = {}
             self._last_spark_sig = None
+            self._spark_deferred_at = None
             return {}
         ctrl = as_controller(ctx.controller)
         data_epoch, unit_system, cat_id = meta
@@ -434,18 +496,25 @@ class ChannelTableWidgetCard(WidgetCardBase):
             replay_pos,
             ctx.replay_active,
         )
+        spark_changed = hist_ver is None or sp_sig_key != self._last_spark_sig
         spark_due = (
             self._last_spark_at < 0
+            or now < self._last_spark_at
             or self._last_spark_sig is None
             or self._last_spark_sig[:4] != sp_sig_key[:4]
             or (ctx.replay_active and not replay_playing and sp_sig_key != self._last_spark_sig)
-            or (now - self._last_spark_at) >= SPARK_CACHE_SECONDS
+            or now >= self._last_spark_at + SPARK_CACHE_SECONDS
         )
-        if spark_due and (hist_ver is None or sp_sig_key != self._last_spark_sig):
+        if spark_due and spark_changed:
             raw_sparks = ctrl.sparkline_windows(self.spec.ids, window_seconds=30.0, max_points=48)
             self._spark_cache = dict(raw_sparks)
             self._last_spark_sig = sp_sig_key
             self._last_spark_at = now
+            self._spark_deferred_at = None
+        elif spark_changed:
+            self._spark_deferred_at = self._last_spark_at + SPARK_CACHE_SECONDS
+        else:
+            self._spark_deferred_at = None
         return self._spark_cache
 
     def _render_paired_cell(
@@ -664,8 +733,13 @@ class ChannelTableWidgetCard(WidgetCardBase):
         )
         cfg_changed = cfg_sig != self._last_refresh_sig
         bucket = int((now + self._phase_offset) * 5.0)
-        if not cfg_changed and streaming and bucket == self._last_refresh_bucket:
+        due_sub = (self._stats_deferred_at is not None and now >= self._stats_deferred_at) or (
+            self._spark_deferred_at is not None and now >= self._spark_deferred_at
+        )
+        if not cfg_changed and not due_sub and streaming and bucket == self._last_refresh_bucket:
+            self._bucket_deferred_at = (bucket + 1) / 5.0 - self._phase_offset + 1e-4
             return
+        self._bucket_deferred_at = None
         self._last_refresh_sig = cfg_sig
         self._last_refresh_bucket = bucket
         self._last_refresh_at = now
@@ -675,13 +749,13 @@ class ChannelTableWidgetCard(WidgetCardBase):
         show_header = flags.paired or flags.show_minmax or flags.show_mean or flags.show_spark
         self._configure_columns(headers, show_header=show_header)
 
-        if (flags.show_minmax or flags.show_mean) and (
-            self._last_stats_at < 0
-            or cfg_changed
-            or (now - self._last_stats_at) >= STATS_CACHE_SECONDS
-        ):
-            self._stats_cache = ctrl.range_stats(self.spec.ids, window_seconds=30.0)
-            self._last_stats_at = now
+        self._refresh_stats_cache(
+            ctx,
+            show_stats=flags.show_minmax or flags.show_mean,
+            cfg_changed=cfg_changed,
+            now=now,
+            meta=(data_epoch, unit_system, cat_id),
+        )
 
         spark_series_map = self._refresh_spark_cache(
             ctx,
