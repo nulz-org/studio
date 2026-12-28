@@ -131,6 +131,15 @@ def sync_connect_tooltip_and_channels_dock(
     dock = getattr(window, "channel_dock", None)
     if dock is None or not hasattr(dock, "set_protocol_poll_summary"):
         return
+    if hasattr(dock, "set_dynamic_watch_summary"):
+        wm = getattr(window.controller, "watch_manager", None)
+        snap = wm.snapshot() if wm is not None else None
+        dock.set_dynamic_watch_summary(
+            available=bool(wm is not None and wm.has_providers()),
+            active=bool(snap is not None and snap.active),
+            signal_count=int(snap.signal_count) if snap is not None else 0,
+            enabled=not flashing,
+        )
     session = window.controller.primary_protocol_session()
     if session is None:
         sessions = getattr(window.controller, "_protocol_sessions", {})

@@ -77,12 +77,8 @@ from nulz.runtime import (
     MlgRow,
     run_source_with_exit,
 )
-from nulz.sources import (
-    ControlMailbox,
-    GateHolder,
-    SourceGate,
-    run_demo,
-)
+from nulz.sources import ControlMailbox, GateHolder, SourceGate, run_demo
+from nulz.telemetry.watch_manager import DynamicWatchManager
 
 if TYPE_CHECKING:
     import logging
@@ -366,6 +362,16 @@ class DashboardController(
         self._logger_xml_def: LoggerXmlDefinition | None = None
         self._protocol_seq = 0
         self._init_protocol_live_state()
+        self.watch_manager = DynamicWatchManager(self)
+        self._last_watch_runtime_rev = -1
+        add_pre_unload = getattr(self.plugin_host, "add_pre_unload_listener", None)
+        if callable(add_pre_unload):
+            add_pre_unload(self.watch_manager.on_plugin_unloading)
+
+    def on_plugins_reloaded(self) -> None:
+        """Reset transient plugin-backed managers after a live plugin reload."""
+        self.watch_manager.on_plugins_reloaded()
+        self.sync_workspace_runtime()
 
     def _init_recording_and_replay_state(self) -> None:
         self.player: ReplayPlayer | None = None

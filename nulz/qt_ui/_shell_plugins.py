@@ -666,6 +666,8 @@ class _ShellPluginsMixin:
             )
         )
         self._enabled_plugins_cache = effective_enabled
+        if hasattr(self.controller, "watch_manager"):
+            self.controller.watch_manager.on_plugins_reloaded()
         self.plugin_host.load_core(
             include_entry_points=True,
             plugin_dirs=self._plugin_dirs,
@@ -680,7 +682,10 @@ class _ShellPluginsMixin:
         refresh_defs = getattr(self.rom_plugin, "refresh_plugin_definitions", None)
         if callable(refresh_defs):
             refresh_defs()
-        self.controller.sync_workspace_runtime()
+        if hasattr(self.controller, "on_plugins_reloaded"):
+            self.controller.on_plugins_reloaded()
+        else:
+            self.controller.sync_workspace_runtime()
         if (
             self._demo
             and self.controller.demo_source
@@ -697,6 +702,7 @@ class _ShellPluginsMixin:
         if callable(on_reloaded):
             on_reloaded()
         self._sync_workspace_ui()
+        self._sync_menu_states(force=True)
 
     def open_plugins_dialog(
         self: DashboardMainWindow,

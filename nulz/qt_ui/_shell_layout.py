@@ -208,12 +208,14 @@ class _ShellLayoutMixin:
         self.brand_label.hide()
         self._topbar_ext_anchor_action: QAction | None = None
         self.ext_bar.hide()
+        self._init_watch_pill()
 
         self._apply_toolbar_button_style(self.controller.settings.toolbar_button_style)
         set_ui_ids(
             (
                 (self.top_bar, "shell.toolbar.main"),
                 (self.ext_bar, "shell.toolbar.ext"),
+                (self.watch_pill_btn, "shell.pill.watch"),
                 (self.connect_btn, "shell.btn.connect"),
                 (self.rec_btn, "shell.btn.record"),
                 (self.mark_btn, "shell.btn.mark"),
@@ -228,6 +230,19 @@ class _ShellLayoutMixin:
                 (self.clock_label, "shell.clock.value"),
             )
         )
+
+    def _init_watch_pill(self: DashboardMainWindow) -> None:
+        self.watch_pill_btn = QToolButton(self)
+        self.watch_pill_btn.setObjectName("WatchPillBtn")
+        self.watch_pill_btn.setAutoRaise(False)
+        self.watch_pill_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.watch_pill_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.watch_pill_btn.setIconSize(QSize(14, 14))
+        self.watch_pill_btn.setText("Watch: 0 ch")
+        self.watch_pill_btn.setToolTip("Dynamic Watch status (click to configure)")
+        self.watch_pill_btn.clicked.connect(self.open_dynamic_watch_dialog)
+        self.add_topbar_extension_widget(self.watch_pill_btn)
+        self.set_topbar_widget_visible(self.watch_pill_btn, False)  # noqa: FBT003
 
     def _build_replay_bar(self: DashboardMainWindow) -> None:
         self.replay_bar = ReplayTransportBar(self)
@@ -334,6 +349,7 @@ class _ShellLayoutMixin:
         self.channel_dock.channel_add_requested.connect(self.add_channel_widget)
         self.channel_dock.virtuals_requested.connect(self.open_virtuals_dialog)
         self.channel_dock.poll_params_requested.connect(self.open_protocol_parameters_dialog)
+        self.channel_dock.dynamic_watch_requested.connect(self.open_dynamic_watch_dialog)
         self.channel_dock.close_requested.connect(self._hide_channel_catalog)
         self.dock_host.register_dock_widget("channels", self.channel_dock, visible=False)
         main_layout.addWidget(self.dock_host, 1)

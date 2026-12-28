@@ -538,7 +538,7 @@ class _ControllerPumpMixin(_ControllerHost):
             pass
         elif isinstance(event, ControlStatus):
             sent = event.state == "sent"
-            if sent and event.command == "live_tuning":
+            if sent and event.command in {"live_tuning", "dynamic_watch"}:
                 self.log.debug("control %s: %s", event.command, event.detail)
             else:
                 prefix = "Control" if sent else "Control error"
@@ -693,6 +693,10 @@ class _ControllerPumpMixin(_ControllerHost):
         )
 
         self._sync_drop_stats()
+        if hasattr(self, "watch_manager"):
+            self.watch_manager.drain_pending_model_purge()
+            if self.watch_manager.revision != getattr(self, "_last_watch_runtime_rev", -1):
+                self.sync_workspace_runtime()
         consumed_replay = 0
         replay_more = False
         if on_advance_replay is not None:

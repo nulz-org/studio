@@ -262,6 +262,36 @@ def normalize_skipped_plugin_releases(raw: object) -> dict[str, str]:
     return out
 
 
+def normalize_dynamic_watch_selections(raw: object) -> dict[str, dict[str, Any]]:
+    """Normalize persisted UI dialog selections per watch provider (never auto-transmitted)."""
+    from collections.abc import Mapping as AbcMapping  # noqa: PLC0415
+
+    if not isinstance(raw, AbcMapping):
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for raw_pid, raw_entry in raw.items():
+        if len(out) >= 32 or not isinstance(raw_pid, str) or not isinstance(raw_entry, AbcMapping):
+            continue
+        pid = raw_pid.strip().lower()[:64]
+        if not pid or "\x00" in pid:
+            continue
+        raw_keys = raw_entry.get("signal_keys")
+        keys: list[str] = []
+        seen: set[str] = set()
+        if isinstance(raw_keys, (list, tuple)):
+            for item in raw_keys:
+                if len(keys) >= 64 or not isinstance(item, str):
+                    continue
+                cleaned = item.strip()[:128]
+                if cleaned and "\x00" not in cleaned and cleaned not in seen:
+                    seen.add(cleaned)
+                    keys.append(cleaned)
+        raw_div = raw_entry.get("divider", 1)
+        divider = raw_div if type(raw_div) is int and 1 <= raw_div <= 64 else 1
+        out[pid] = {"signal_keys": keys, "divider": divider}
+    return out
+
+
 def normalize_telemetry_id(raw: object) -> str:
     """Normalize persisted anonymous telemetry installation UUID."""
     if isinstance(raw, str):
@@ -331,6 +361,9 @@ def normalize(  # noqa: PLR0913
         enabled_plugins=normalize_enabled_plugins(doc.get("enabled_plugins")),
         plugin_dirs=normalize_plugin_dirs(doc.get("plugin_dirs")),
         plugin_settings=normalize_plugin_settings(doc.get("plugin_settings")),
+        dynamic_watch_selections=normalize_dynamic_watch_selections(
+            doc.get("dynamic_watch_selections")
+        ),
         toolbar_button_style=normalize_toolbar_button_style(doc.get("toolbar_button_style")),
         dock_layout_state=normalize_dock_layout_state(doc.get("dock_layout_state")),
         window_state=normalize_dock_layout_state(doc.get("window_state")),
@@ -469,6 +502,9 @@ def to_document(settings: Settings) -> dict[str, Any]:
         "enabled_plugins": list(normalize_enabled_plugins(settings.enabled_plugins)),
         "plugin_dirs": list(normalize_plugin_dirs(settings.plugin_dirs)),
         "plugin_settings": normalize_plugin_settings(settings.plugin_settings),
+        "dynamic_watch_selections": normalize_dynamic_watch_selections(
+            settings.dynamic_watch_selections
+        ),
         "toolbar_button_style": normalize_toolbar_button_style(settings.toolbar_button_style),
         "dock_layout_state": normalize_dock_layout_state(settings.dock_layout_state),
         "window_state": normalize_dock_layout_state(settings.window_state),

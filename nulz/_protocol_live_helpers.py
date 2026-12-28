@@ -5,10 +5,13 @@ from __future__ import annotations
 import contextlib
 import threading
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
-from nulz.protocols import EcuInfo, ProtocolError, ProtocolSession
+from nulz_studio_sdk.dynamic_watch import canonical_watch_key
+
+from nulz.protocols import EcuInfo, ProtocolError, ProtocolSample, ProtocolSession
 from nulz.sources import _PCAN_SESSION
 
 if TYPE_CHECKING:
@@ -164,6 +167,115 @@ def signal_session_detach(
         _request_session_stop(session)
 
 
+def _session_dynamic_watch_provider(session: ProtocolSession) -> Any | None:  # noqa: ANN401
+    state_lock = getattr(session, "_state_lock", None)
+    if state_lock is not None:
+        with state_lock:
+            return getattr(session, "_dynamic_watch_provider", None)
+    return getattr(session, "_dynamic_watch_provider", None)
+
+
+def _pop_session_dynamic_watch_provider(session: ProtocolSession) -> Any | None:  # noqa: ANN401
+    """Atomically detach and return the dynamic watch provider bound to ``session``."""
+    state_lock = getattr(session, "_state_lock", None)
+    if state_lock is not None:
+        with state_lock:
+            prov = getattr(session, "_dynamic_watch_provider", None)
+            if prov is not None:
+                session._dynamic_watch_provider = None  # noqa: SLF001
+            return prov
+    prov = getattr(session, "_dynamic_watch_provider", None)
+    if prov is not None:
+        session._dynamic_watch_provider = None  # noqa: SLF001
+    return prov
+
+
+def _resolve_active_watch_reader(
+    session: ProtocolSession,
+    sample: ProtocolSample,
+) -> tuple[Any, Callable[[object], Any]] | None:
+    if getattr(session, "_polls_dynamic_watch_in_poll_once", False):
+        return None
+    if any(k.startswith("watch:") for k in sample.values):
+        return None
+    watch_prov = _session_dynamic_watch_provider(session)
+    if watch_prov is None:
+        return None
+    read_fn = getattr(watch_prov, "read_sample", None)
+    if not callable(read_fn):
+        return None
+    status_fn = getattr(watch_prov, "status", None)
+    if callable(status_fn) and not getattr(status_fn(), "active", False):
+        return None
+    return watch_prov, read_fn
+
+
+def _watch_poll_still_valid(
+    session: ProtocolSession,
+    watch_prov: Any,  # noqa: ANN401
+    stop_ev: threading.Event,
+    sync: _ProtocolSessionSync,
+) -> bool:
+    return (
+        not stop_ev.is_set()
+        and not sync.is_closing()
+        and _session_dynamic_watch_provider(session) is watch_prov
+    )
+
+
+def _read_watch_sample_locked(
+    session: ProtocolSession,
+    watch_prov: Any,  # noqa: ANN401
+    read_fn: Callable[[object], Any],
+    stop_ev: threading.Event,
+    sync: _ProtocolSessionSync,
+) -> object:
+    # Strict lock order: session._lock is always outermost, session._state_lock inner.
+    io_lock = getattr(session, "_lock", None)
+    ctx = io_lock if io_lock is not None else contextlib.nullcontext()
+    with ctx:
+        if not _watch_poll_still_valid(session, watch_prov, stop_ev, sync):
+            return None
+        return read_fn(session)
+
+
+def _merge_protocol_watch_sample(
+    session: ProtocolSession,
+    sample: ProtocolSample,
+    *,
+    stop_ev: threading.Event,
+    sync: _ProtocolSessionSync,
+) -> ProtocolSample:
+    """Fallback poll for protocol-backed watch providers not polled inside ``poll_once``."""
+    if stop_ev.is_set() or sync.is_closing():
+        return sample
+    resolved = _resolve_active_watch_reader(session, sample)
+    if resolved is None:
+        return sample
+    watch_prov, read_fn = resolved
+    try:
+        raw_watch = _read_watch_sample_locked(session, watch_prov, read_fn, stop_ev, sync)
+    except Exception:  # noqa: BLE001
+        return sample
+    if (
+        not _watch_poll_still_valid(session, watch_prov, stop_ev, sync)
+        or not isinstance(raw_watch, Mapping)
+        or not raw_watch
+    ):
+        return sample
+    merged = dict(sample.values)
+    for rk, rv in raw_watch.items():
+        ck = canonical_watch_key(str(rk))
+        if ck:
+            merged[ck] = rv
+    return ProtocolSample(
+        protocol_id=sample.protocol_id,
+        timestamp=sample.timestamp,
+        values=merged,
+        logparam_values=dict(sample.logparam_values),
+    )
+
+
 def run_protocol_poll_loop(  # noqa: PLR0913
     *,
     session: ProtocolSession,
@@ -189,6 +301,7 @@ def run_protocol_poll_loop(  # noqa: PLR0913
         try:
             t0 = clock()
             sample = session.poll_once(timeout_s=poll_timeout_s)
+            sample = _merge_protocol_watch_sample(session, sample, stop_ev=stop_ev, sync=sync)
             cycle_dt = max(0.0, clock() - t0)
             if sample.values and not stop_ev.is_set() and not sync.is_closing():
                 if on_cycle_measured is not None:
@@ -228,7 +341,7 @@ def _cleanup_session_and_connection(
 ) -> None:
     if session is not None:
         if clear_watch:
-            watch_prov = getattr(session, "_dynamic_watch_provider", None)
+            watch_prov = _pop_session_dynamic_watch_provider(session)
             clear_fn = getattr(watch_prov, "clear", None)
             if callable(clear_fn) and getattr(session, "is_open", False):
                 cfg = getattr(getattr(session, "connection", None), "config", None)

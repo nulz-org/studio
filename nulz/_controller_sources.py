@@ -24,7 +24,7 @@ from nulz.sources import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
 
     from nulz.model import FrameRecord
     from nulz.transport import TransportConfig
@@ -147,35 +147,44 @@ class _ControllerSourcesMixin(_ControllerHost):
             except Exception:
                 self.log.exception("CAN RX listener failed for 0x%X", arb_id)
 
+    @staticmethod
+    def _validate_can_tx_id(arb_id: int, *, is_extended_id: bool) -> int:
+        if isinstance(arb_id, bool) or not isinstance(arb_id, int):
+            raise TypeError(f"arb_id must be an int, got {type(arb_id).__name__}")
+        max_id = 0x1FFFFFFF if is_extended_id else 0x7FF
+        if not (0 <= arb_id <= max_id):
+            raise ValueError(f"CAN arbitration ID 0x{arb_id:X} out of range 0..0x{max_id:X}")
+        return int(arb_id)
+
+    def _can_tx_ready(self) -> bool:
+        if self.bus_exclusive_active or self.player is not None or self.demo_source:
+            return False
+        if self.control_requests is None or not self.control_active:
+            return False
+        return not (self.worker is not None and not self.worker.is_alive())
+
     def send_can_frame(
         self,
         arb_id: int,
         payload: bytes,
         *,
         command: str = "live_tuning",
+        spacing_s: float = 0.0,
         is_extended_id: bool = False,
     ) -> bool:
-        """Submit a single 8-byte CAN frame onto an active ACK connection."""
+        """Submit a single 1..8 byte CAN frame onto an active ACK connection."""
         raw = bytes(payload)
-        if len(raw) != 8:
-            raise ValueError(f"CAN frame payload must be 8 bytes, got {len(raw)}")
-        if isinstance(arb_id, bool) or not isinstance(arb_id, int):
-            raise TypeError(f"arb_id must be an int, got {type(arb_id).__name__}")
-        max_id = 0x1FFFFFFF if is_extended_id else 0x7FF
-        if not (0 <= arb_id <= max_id):
-            raise ValueError(f"CAN arbitration ID 0x{arb_id:X} out of range 0..0x{max_id:X}")
-        if self.player is not None or self.demo_source:
-            return False
-        if self.control_requests is None or not self.control_active:
-            return False
-        if self.worker is not None and not self.worker.is_alive():
+        if not (1 <= len(raw) <= 8):
+            raise ValueError(f"CAN frame payload must be 1..8 bytes, got {len(raw)}")
+        can_id = self._validate_can_tx_id(arb_id, is_extended_id=is_extended_id)
+        if not self._can_tx_ready():
             return False
         req_id = self._allocate_request_id()
         req = ControlRequest(
             command=str(command or "live_tuning"),
-            can_id=int(arb_id),
+            can_id=can_id,
             payload=raw,
-            spacing=0.0,
+            spacing=max(0.0, float(spacing_s)),
             request_id=req_id,
             frame_index=0,
             final=True,
@@ -183,6 +192,57 @@ class _ControllerSourcesMixin(_ControllerHost):
         )
         for attempt in range(5):
             result = self._submit_control_batch((req,))
+            if result == "accepted":
+                return True
+            if result != "busy" or attempt == 4:
+                return False
+            time.sleep(0.001)
+        return False
+
+    def send_can_batch(
+        self,
+        arb_id: int,
+        payloads: Sequence[bytes],
+        *,
+        spacing_s: float = 0.0,
+        command: str = "dynamic_watch",
+        is_extended_id: bool = False,
+    ) -> bool:
+        """Atomically enqueue a paced sequence of 1..8 byte CAN frames on an active ACK bus."""
+        can_id = self._validate_can_tx_id(arb_id, is_extended_id=is_extended_id)
+        frames = tuple(bytes(p) for p in payloads)
+        if not frames:
+            return False
+        if len(frames) > CONTROL_QUEUE_SIZE:
+            raise ValueError(
+                f"CAN batch size {len(frames)} exceeds mailbox capacity {CONTROL_QUEUE_SIZE}"
+            )
+        for idx, raw in enumerate(frames):
+            if not (1 <= len(raw) <= 8):
+                raise ValueError(
+                    f"CAN batch frame {idx} payload must be 1..8 bytes, got {len(raw)}"
+                )
+        if not self._can_tx_ready():
+            return False
+        eff_spacing = max(0.0, float(spacing_s))
+        cmd = str(command or "dynamic_watch")
+        req_id = self._allocate_request_id()
+        last_idx = len(frames) - 1
+        batch = tuple(
+            ControlRequest(
+                command=cmd,
+                can_id=can_id,
+                payload=raw,
+                spacing=eff_spacing,
+                request_id=req_id,
+                frame_index=idx,
+                final=(idx == last_idx),
+                is_extended_id=bool(is_extended_id),
+            )
+            for idx, raw in enumerate(frames)
+        )
+        for attempt in range(5):
+            result = self._submit_control_batch(batch)
             if result == "accepted":
                 return True
             if result != "busy" or attempt == 4:
@@ -202,7 +262,13 @@ class _ControllerSourcesMixin(_ControllerHost):
             self._bus_lifecycle_listeners.remove(cb)
 
     def emit_bus_lifecycle(self, event: str) -> None:
-        """Emit a bus lifecycle event to all registered listeners."""
+        """Emit a bus lifecycle event to built-in managers and registered listeners."""
+        wm = getattr(self, "watch_manager", None)
+        if wm is not None:
+            try:
+                wm.on_bus_lifecycle(event)
+            except Exception:
+                self.log.exception("watch_manager bus lifecycle failed for %s", event)
         with self._bus_lifecycle_lock:
             listeners = tuple(self._bus_lifecycle_listeners)
         for cb in listeners:

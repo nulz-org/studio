@@ -39,7 +39,7 @@ class ProtocolInfoDialog(QDialog):
         ack: bool,
         hardware_listen_only: bool = True,
         bitrate: int | None = None,
-        on_open_settings: Callable[[], None] | None = None,
+        on_open_settings: Callable[[], object] | None = None,
         plugin_contributors: Sequence[ProtocolInfoContributor] = (),
         parent: QWidget | None = None,
     ) -> None:
@@ -177,6 +177,22 @@ class ProtocolInfoDialog(QDialog):
                 ("Last control status", ctrl.control_status),
             ]
         )
+        wm = getattr(ctrl, "watch_manager", None)
+        if wm is not None:
+            wsnap = wm.snapshot()
+            if wsnap.active:
+                wst = wsnap.status
+                hz_part = f" · {wst.effective_hz:.1f} Hz" if wst.effective_hz is not None else ""
+                conf = "confirmed" if wsnap.confirmed else "pending"
+                rows.append(
+                    (
+                        "Dynamic Watch",
+                        (
+                            f"{wsnap.provider_name} · {wsnap.signal_count} ch · "
+                            f"{wst.group_count} grp{hz_part} ({conf})"
+                        ),
+                    )
+                )
         self.table.setRowCount(len(rows))
         for idx, (label, value) in enumerate(rows):
             self.table.setItem(idx, 0, QTableWidgetItem(label))

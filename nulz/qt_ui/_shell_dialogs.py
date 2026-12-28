@@ -16,6 +16,7 @@ from nulz.qt_ui.dialogs import (
     ColorPickerDialog,
     ColorsDialog,
     DtcManagerDialog,
+    DynamicWatchDialog,
     EcuToolsDialog,
     EventsDialog,
     ExportLoopDialog,
@@ -516,20 +517,32 @@ class _ShellDialogsMixin:
         finally:
             self._set_service_action_active(False)  # noqa: FBT003
 
+    def open_dynamic_watch_dialog(self: DashboardMainWindow) -> None:
+        if self.bus_exclusive_active:
+            return
+        from nulz.qt_ui._shell_protocol_menu import start_protocol_target_checked  # noqa: PLC0415
+
+        dlg = DynamicWatchDialog(
+            self.controller,
+            on_connect_protocol_target=lambda tgt: start_protocol_target_checked(self, tgt),
+            on_watch_changed=self._on_dynamic_watch_changed,
+            parent=self,
+        )
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
+
     def open_protocol_info_dialog(self: DashboardMainWindow) -> None:
         if self.bus_exclusive_active:
             return
-
-        def _open_conn() -> None:
-            self.open_settings_dialog(section="connection")
-
         ProtocolInfoDialog(
             self.controller,
             channel=self._format_channel_display() or self._channel,
             ack=self._ack,
             hardware_listen_only=self.hardware_listen_only_supported,
             bitrate=self._bitrate,
-            on_open_settings=_open_conn,
+            on_open_settings=lambda: self.open_settings_dialog(section="connection"),
             plugin_contributors=tuple(self._protocol_info_contributors),
             parent=self,
         ).exec()

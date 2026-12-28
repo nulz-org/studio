@@ -102,7 +102,7 @@ class _ControllerReplayMixin(_ControllerHost):
                 replay_path,
                 port,
                 self.stop_event,
-                self.base_catalog(),
+                self.base_catalog(include_live_sessions=False),
                 self.plugin_host.can_decoders,
                 self.plugin_host.event_rules,
             ),

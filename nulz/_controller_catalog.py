@@ -265,6 +265,13 @@ class _ControllerCatalogMixin(_ControllerHost):
         decoder_channels = self._can_decoder_channels()
         if decoder_channels:
             base_cat = base_cat.with_channels(decoder_channels)
+        watch_channels = (
+            self.watch_manager.active_channel_specs()
+            if include_live_sessions and hasattr(self, "watch_manager")
+            else ()
+        )
+        if watch_channels:
+            base_cat = base_cat.with_channels(watch_channels)
         ext_channels = tuple(self._external_channel_defs.values())
         proto_channels = self._filtered_protocol_channels(
             include_replay=include_replay,
@@ -282,12 +289,19 @@ class _ControllerCatalogMixin(_ControllerHost):
 
     def sync_workspace_runtime(self) -> None:
         """Rebuild channel catalog, virtual engine, and custom timer ranges from settings."""
+        if hasattr(self, "watch_manager"):
+            self.watch_manager.drain_pending_model_purge()
         workspace = dashboard_settings.effective_workspace(
             self.settings,
             preset_registry=self.plugin_host.presets,
         )
         virtuals = workspace.virtuals
         decoder_channels = self._can_decoder_channels()
+        watch_rev = self.watch_manager.revision if hasattr(self, "watch_manager") else 0
+        self._last_watch_runtime_rev = watch_rev
+        watch_channels = (
+            self.watch_manager.active_channel_specs() if hasattr(self, "watch_manager") else ()
+        )
         ext_channels = tuple(self._external_channel_defs.values())
         proto_channels = tuple(self._protocol_channel_defs.values())
         unit_system = dashboard_units.normalize_unit_system(
@@ -297,6 +311,7 @@ class _ControllerCatalogMixin(_ControllerHost):
         catalog_sig = (
             virtuals,
             decoder_channels,
+            watch_channels,
             ext_channels,
             proto_channels,
             tuple(sorted(self._replay_logparam_aliases.items())),
