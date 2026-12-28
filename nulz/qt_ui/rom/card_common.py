@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import time
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal
 
@@ -40,6 +39,7 @@ from nulz.qt_ui.rom.ui_helpers import (
     safe_table_live_state,
 )
 from nulz.qt_ui.theme import MONO_CSS, ThemeTokens, current_ui_scale, scaled_px
+from nulz.qt_ui.widgets._common import controller_monotonic
 from nulz.rom.live_tuning import LiveSyncState, LiveTuningManagerProtocol
 from nulz.rom.ops import compare_table_availability
 
@@ -373,7 +373,7 @@ class _RomTableCardBase(WidgetCardBase):
         player = ctx.controller.player
         replay_playing = bool(ctx.replay_active and player is not None and player.playing)
         streaming = (not ctx.replay_active) or replay_playing
-        bucket = int(time.monotonic() * 10.0)
+        bucket = int(controller_monotonic(ctx.controller) * 10.0)
         static_changed = static_sig != self._last_static_sig
         if not static_changed and streaming and bucket == self._last_render_bucket:
             return True

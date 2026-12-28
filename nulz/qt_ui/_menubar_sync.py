@@ -13,15 +13,24 @@ if TYPE_CHECKING:
     from nulz.qt_ui.shell import DashboardMainWindow
 
 
-def _cached_last_rec_exists(window: DashboardMainWindow) -> tuple[bool, str]:
+def _cached_last_rec_exists(
+    window: DashboardMainWindow,
+    *,
+    now_mono: float | None = None,
+) -> tuple[bool, str]:
     last_rec = window.last_recording_path
-    now_mono = time.monotonic()
+    if now_mono is None:
+        clock = getattr(getattr(window, "controller", None), "clock", None)
+        mono_fn = getattr(clock, "monotonic", None)
+        now = float(mono_fn()) if callable(mono_fn) else time.monotonic()
+    else:
+        now = now_mono
     cached_rec = window.last_rec_exists_cache
-    if cached_rec is not None and cached_rec[0] == last_rec and (now_mono - cached_rec[2]) < 2.0:
+    if cached_rec is not None and cached_rec[0] == last_rec and (now - cached_rec[2]) < 2.0:
         exists = cached_rec[1]
     else:
         exists = bool(last_rec is not None and last_rec.exists())
-        window.last_rec_exists_cache = (last_rec, exists, now_mono)
+        window.last_rec_exists_cache = (last_rec, exists, now)
     return exists, (str(last_rec) if exists else "")
 
 
@@ -241,7 +250,12 @@ def _apply_menu_action_states(  # noqa: PLR0913
         _set_action_enabled(actions, key, val=not flashing)
 
 
-def sync_menu_states(window: DashboardMainWindow, *, force: bool = False) -> None:
+def sync_menu_states(
+    window: DashboardMainWindow,
+    *,
+    force: bool = False,
+    now_mono: float | None = None,
+) -> None:
     """Update dynamic labels, enabled flags, and checkmarks across all menus."""
     player = window.controller.player
     in_replay = player is not None
@@ -249,7 +263,7 @@ def sync_menu_states(window: DashboardMainWindow, *, force: bool = False) -> Non
     connected = window.controller.source_is_active() and not in_replay
     playing = bool(player is not None and player.playing)
     loop_on = bool(player is not None and player.loop)
-    has_last, last_rec_key = _cached_last_rec_exists(window)
+    has_last, last_rec_key = _cached_last_rec_exists(window, now_mono=now_mono)
     ch_vis = window.dock_host.is_dock_visible("channels")
     rom_session = window.rom_plugin.session if window.rom_plugin is not None else None
     rom_sig = (

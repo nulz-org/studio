@@ -23,7 +23,7 @@ from nulz.qt_ui.theme import (
     ThemeTokens,
     current_ui_scale,
 )
-from nulz.qt_ui.widgets._common import as_controller
+from nulz.qt_ui.widgets._common import as_controller, controller_monotonic
 from nulz.qt_ui.widgets.time_plot import (
     _draw_crisp_polyline,
     _min_span_for_units,
@@ -140,6 +140,7 @@ class _NumberScaleCanvas(QWidget):
         self._last_render_sig: tuple[object, ...] | None = None
         self._spark_pixmap: QPixmap | None = None
         self._spark_key: tuple[object, ...] | None = None
+        self._now_mono: float | None = None
 
     def set_theme(self, theme: ThemeTokens) -> None:
         self._theme = theme
@@ -161,7 +162,9 @@ class _NumberScaleCanvas(QWidget):
         min_val: float | None = None,
         max_val: float | None = None,
         alert_thresholds: tuple[float, ...] = (),
+        now_mono: float | None = None,
     ) -> None:
+        self._now_mono = now_mono
         if unit != self._last_spark_unit:
             self._last_spark_unit = unit
             self._seen_min = None
@@ -329,7 +332,7 @@ class _NumberScaleCanvas(QWidget):
             pad = raw_span * 0.08
             t_lo = lo - pad
             t_hi = hi + pad
-        now_mono = time.monotonic()
+        now_mono = time.monotonic() if self._now_mono is None else self._now_mono
         held = self._held_spark_bounds
         if held is None:
             self._held_spark_bounds = (t_lo, t_hi, None)
@@ -538,7 +541,7 @@ class NumberWidgetCard(WidgetCardBase):
             ctx.replay_active,
             paused_pos,
         )
-        now_mono = time.monotonic()
+        now_mono = controller_monotonic(ctrl)
         # Stagger card refreshes across 2 phases at ~30 Hz for smooth sparklines.
         bucket = int((now_mono + self._phase_offset) * 30.0)
         if streaming and cfg_sig == self._last_cfg_sig and bucket == self._last_refresh_bucket:
@@ -584,6 +587,7 @@ class NumberWidgetCard(WidgetCardBase):
             show_sparkline=bool(show_spark),
             inactive_page=None,
             alert_active=alert,
+            now_mono=now_mono,
         )
 
 
@@ -646,7 +650,7 @@ class ScaleWidgetCard(WidgetCardBase):
             ctx.replay_active,
             paused_pos,
         )
-        now_mono = time.monotonic()
+        now_mono = controller_monotonic(ctrl)
         bucket = int(now_mono * 7.5)
         if streaming and cfg_sig == self._last_cfg_sig and bucket == self._last_refresh_bucket:
             return
@@ -700,4 +704,5 @@ class ScaleWidgetCard(WidgetCardBase):
             min_val=min_v,
             max_val=max_v,
             alert_thresholds=alert_thresholds,
+            now_mono=now_mono,
         )

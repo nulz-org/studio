@@ -286,6 +286,7 @@ class DashboardController(
         self._settings_writer: AsyncSettingsWriter | None = None
         self.stop_event: threading.Event | None = None
         self.worker: threading.Thread | None = None
+        self._manual_source_active: bool = False
         self._retiring_workers: list[threading.Thread] = []
         self.control_requests: ControlMailbox | queue.Queue[object] | None = None
         self.control_active = False
@@ -498,6 +499,7 @@ class DashboardController(
         player_active = self.player is not None if has_player is None else has_player
         return (
             player_active
+            or self._manual_source_active
             or (self.worker is not None and self.worker.is_alive())
             or self.has_primary_protocol_session()
         )
@@ -559,11 +561,13 @@ class DashboardController(
         self._publish_source_gate(stop_requested=True)
         was_active = (
             was_primary_proto
+            or self._manual_source_active
             or self.worker is not None
             or self.control_requests is not None
             or self.source_state in {"connected", "connecting"}
         )
         was_demo = bool(self.demo_source)
+        self._manual_source_active = False
         self.demo_source = False
         self.active_demo_provider = None
         self.active_demo_source_id = None

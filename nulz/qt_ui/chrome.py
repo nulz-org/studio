@@ -303,11 +303,12 @@ class ProtocolFooter(QStatusBar):
         *,
         record_status: str,
         control_status: str,
+        now_mono: float | None = None,
     ) -> None:
-        now_mono = time.monotonic()
-        if (now_mono - self._last_health_update_mono) < 0.25 and self._last_health_text:
+        now = time.monotonic() if now_mono is None else now_mono
+        if (now - self._last_health_update_mono) < 0.25 and self._last_health_text:
             return
-        self._last_health_update_mono = now_mono
+        self._last_health_update_mono = now
         health_parts = [f"{k} {v}" for k, v in view.health.items()]
         health_parts.append(f"ctrl {control_status}")
         health_parts.append(f"{record_status}")
@@ -335,6 +336,7 @@ class ProtocolFooter(QStatusBar):
         protocol_mode: bool = False,
         is_kline: bool = False,
         plugin_segments: Sequence[tuple[str, str]] = (),
+        now_mono: float | None = None,
     ) -> None:
         del can_id, ui_rate, watch_label, protocol_version, schema_crc, raw_record_status
         t = self._theme
@@ -359,7 +361,7 @@ class ProtocolFooter(QStatusBar):
             self.status_badge.setText(badge_html)
 
         seg_tuple = tuple(plugin_segments)
-        now_mono = time.monotonic()
+        now = time.monotonic() if now_mono is None else now_mono
         static_sig: tuple[object, ...] = (
             t.name,
             short,
@@ -376,11 +378,11 @@ class ProtocolFooter(QStatusBar):
         if (
             static_sig == self._last_meta_static_sig
             and self._last_meta_html
-            and (now_mono - self._last_meta_update_mono) < 0.25
+            and (now - self._last_meta_update_mono) < 0.25
         ):
             return
         self._last_meta_static_sig = static_sig
-        self._last_meta_update_mono = now_mono
+        self._last_meta_update_mono = now
 
         health_map = dict(view.health.items())
         raw_err = health_map.get("errors", health_map.get("err", health_map.get("malformed", 0)))
@@ -417,6 +419,7 @@ class ProtocolFooter(QStatusBar):
                 view,
                 record_status=record_status,
                 control_status=control_status,
+                now_mono=now,
             )
 
 
@@ -433,6 +436,7 @@ class ToastStack(QWidget):
         set_ui_id(self, "toast.stack")
         self._interactive_count = 0
         self._keyed_removers: dict[str, Callable[[], None]] = {}
+        self._removers: list[Callable[[], None]] = []
         self._entries: list[tuple[QFrame, QLabel, QPushButton | None, QToolButton | None]] = []
         self._layout = QVBoxLayout(self)
         self._layout.setContentsMargins(0, 0, 0, 0)
@@ -451,6 +455,11 @@ class ToastStack(QWidget):
     def has_toast(self, toast_key: str) -> bool:
         """Return whether a keyed toast is currently displayed."""
         return toast_key in self._keyed_removers
+
+    def clear(self) -> None:
+        """Dismiss all active toasts through their lifecycle removers."""
+        for remove_fn in list(self._removers):
+            remove_fn()
 
     def _build_toast_frame(
         self,
@@ -517,6 +526,8 @@ class ToastStack(QWidget):
             if removed:
                 return
             removed = True
+            with contextlib.suppress(ValueError):
+                self._removers.remove(_remove)
             if active_key is not None and self._keyed_removers.get(active_key) is _remove:
                 self._keyed_removers.pop(active_key, None)
             if entry_box:
@@ -578,6 +589,7 @@ class ToastStack(QWidget):
             active_key=active_key,
             interactive=interactive,
         )
+        self._removers.append(remove_fn)
         if active_key is not None:
             self._keyed_removers[active_key] = remove_fn
         self._interactive_count += 1

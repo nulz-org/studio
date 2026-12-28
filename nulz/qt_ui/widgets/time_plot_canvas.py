@@ -111,6 +111,7 @@ class _TimePlotCanvas(QWidget):
         self._traces_layout_key: tuple[object, ...] | None = None
         self._traces_t_end: float | None = None
         self._last_state_sig: tuple[object, ...] | None = None
+        self._now_mono: float | None = None
 
     def set_theme(self, theme: ThemeTokens) -> None:
         self._theme = theme
@@ -140,7 +141,9 @@ class _TimePlotCanvas(QWidget):
         loop_out: float | None = None,
         loop_enabled: bool = False,
         markers: tuple[EventRecord, ...] = (),
+        now_mono: float | None = None,
     ) -> None:
+        self._now_mono = now_mono
         win_id = id(window)
         norm_y = y_mode if y_mode in ("auto", "dual", "normalized") else "auto"
         latest_dict = dict(latest or {})
@@ -230,7 +233,7 @@ class _TimePlotCanvas(QWidget):
         min_span: float,
     ) -> tuple[float, float]:
         target_lo, target_hi = _nice_bounds(raw_lo, raw_hi, min_span=min_span)
-        now_mono = time.monotonic()
+        now_mono = time.monotonic() if self._now_mono is None else self._now_mono
         held = self._held_bounds.get(keys)
         if held is None:
             self._held_bounds[keys] = (target_lo, target_hi, None)

@@ -695,12 +695,18 @@ class _ShellRuntimeMixin:
             protocol_mode=protocol_mode,
             is_kline=is_kline,
             plugin_segments=plugin_segments,
+            now_mono=now,
         )
         self._refresh_top_icons()
-        self._sync_menu_states()
+        self._sync_menu_states(now_mono=now)
 
-    def _sync_menu_states(self: DashboardMainWindow, *, force: bool = False) -> None:
-        sync_window_menu_states(self, force=force)
+    def _sync_menu_states(
+        self: DashboardMainWindow,
+        *,
+        force: bool = False,
+        now_mono: float | None = None,
+    ) -> None:
+        sync_window_menu_states(self, force=force, now_mono=now_mono)
 
     def _effective_colors(self: DashboardMainWindow) -> dict[str, str]:
         cat = self.controller.catalog
@@ -722,14 +728,14 @@ class _ShellRuntimeMixin:
     def _schedule_scroll_refresh(self: DashboardMainWindow) -> None:
         if self.closed or self._scroll_refresh_timer.isActive():
             return
-        elapsed_ms = (time.monotonic() - self._last_scroll_refresh_mono) * 1000.0
+        elapsed_ms = (self.controller.clock.monotonic() - self._last_scroll_refresh_mono) * 1000.0
         delay_ms = 0 if elapsed_ms >= 16.0 else max(1, int(16.0 - elapsed_ms))
         self._scroll_refresh_timer.start(delay_ms)
 
     def _flush_scroll_refresh(self: DashboardMainWindow) -> None:
         if self.closed or self.isMinimized():
             return
-        self._last_scroll_refresh_mono = time.monotonic()
+        self._last_scroll_refresh_mono = self.controller.clock.monotonic()
         self._last_widget_paint_sig = None
         self._paint_active_widgets()
 

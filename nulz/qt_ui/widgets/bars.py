@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import math
 import re
-import time
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import TYPE_CHECKING
@@ -32,7 +31,7 @@ from nulz.qt_ui.theme import (
     format_axis_value,
     scaled_px,
 )
-from nulz.qt_ui.widgets._common import as_controller
+from nulz.qt_ui.widgets._common import as_controller, controller_monotonic
 
 if TYPE_CHECKING:
     from nulz.workspace import WidgetSpec
@@ -580,7 +579,7 @@ class CombinedBarsWidgetCard(WidgetCardBase):
             ctx.replay_active,
             replay_pos,
         )
-        now_mono = time.monotonic()
+        now_mono = controller_monotonic(ctrl)
         bucket = int(now_mono * 7.5)
         if (
             streaming

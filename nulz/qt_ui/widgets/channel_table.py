@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-import time
 import zlib
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -30,7 +29,7 @@ from nulz.qt_ui.theme import (
     current_ui_scale,
     scaled_px,
 )
-from nulz.qt_ui.widgets._common import as_controller
+from nulz.qt_ui.widgets._common import as_controller, controller_monotonic
 from nulz.qt_ui.widgets.channel_table_delegate import (
     _clean_paired_label,
     _fmt,
@@ -637,7 +636,7 @@ class ChannelTableWidgetCard(WidgetCardBase):
             show_mean=self._flag_enabled("mean", "show_mean"),
             show_spark=self._flag_enabled("history", "sparkline", "show_sparkline"),
         )
-        now = time.monotonic()
+        now = controller_monotonic(ctrl)
         data_epoch = getattr(ctrl, "data_epoch", 0)
         player = getattr(ctrl, "player", None)
         replay_playing = bool(ctx.replay_active and player is not None and player.playing)
