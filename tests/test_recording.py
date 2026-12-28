@@ -248,6 +248,152 @@ class TelemetryMlgRecorderTest(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 recording.recover_recording(source, recovered_path)
 
+    def test_build_bindings_filters_inactive_watch_channels_when_active_set_provided(self):
+        watch_inactive_spec = ChannelSpec("watch:inactive_a", "Inactive A", "Watch", "V", 2)
+        watch_active_spec = ChannelSpec("watch:active_b", "Active B", "Watch", "V", 2)
+        watch_binding = recording.FieldBinding(
+            key="watch:inactive_binding",
+            spec=mlvlg.FieldSpec("watch:inactive_binding", "V", "Watch"),
+        )
+        watch_field_spec = mlvlg.FieldSpec("watch:inactive_fieldspec", "V", "Watch")
+
+        # Default (active_watch_keys=None) preserves backward-compatible inclusion.
+        unfiltered = recording.build_bindings(
+            (
+                ChannelSpec("engine_rpm", "RPM", "Engine", "RPM", 0),
+                watch_inactive_spec,
+                watch_active_spec,
+                watch_binding,
+                watch_field_spec,
+                "watch:inactive_str",
+            ),
+            protocol_channels=(ChannelSpec("watch:proto_inactive", "Proto", "Watch", "V", 2),),
+        )
+        unfiltered_keys = {b.key for b in unfiltered}
+        self.assertIn("watch:inactive_a", unfiltered_keys)
+        self.assertIn("watch:active_b", unfiltered_keys)
+        self.assertIn("watch:inactive_binding", unfiltered_keys)
+        self.assertIn("watch:inactive_fieldspec", unfiltered_keys)
+        self.assertIn("watch:inactive_str", unfiltered_keys)
+        self.assertIn("watch:proto_inactive", unfiltered_keys)
+
+        # Empty active_watch_keys excludes every watch:* channel across all inputs.
+        none_active = recording.build_bindings(
+            (
+                ChannelSpec("engine_rpm", "RPM", "Engine", "RPM", 0),
+                watch_inactive_spec,
+                watch_active_spec,
+                watch_binding,
+                watch_field_spec,
+                "watch:inactive_str",
+            ),
+            external_channels=(ChannelSpec("ext:wb_afr", "AFR", "External", "AFR", 2),),
+            protocol_channels=(
+                ChannelSpec("obd:ect", "ECT", "OBD", "degC", 1),
+                ChannelSpec("watch:proto_inactive", "Proto", "Watch", "V", 2),
+            ),
+            active_watch_keys=(),
+        )
+        none_active_keys = {b.key for b in none_active}
+        self.assertIn("engine_rpm", none_active_keys)
+        self.assertIn("ext:wb_afr", none_active_keys)
+        self.assertIn("obd:ect", none_active_keys)
+        self.assertFalse(any(k.startswith("watch:") for k in none_active_keys))
+
+        # Non-empty active_watch_keys includes only the subscribed watch:* keys.
+        selective = recording.build_bindings(
+            (
+                ChannelSpec("engine_rpm", "RPM", "Engine", "RPM", 0),
+                watch_inactive_spec,
+                watch_active_spec,
+            ),
+            protocol_channels=(
+                ChannelSpec("watch:proto_inactive", "Proto", "Watch", "V", 2),
+                ChannelSpec("watch:proto_active", "Proto Active", "Watch", "V", 2),
+            ),
+            active_watch_keys=("watch:active_b", "watch:proto_active"),
+        )
+        watch_keys = {b.key for b in selective if b.key.startswith("watch:")}
+        self.assertEqual(watch_keys, {"watch:active_b", "watch:proto_active"})
+
+    def test_periodic_flush_decoupled_from_time_based_fsync_and_final_close_sync(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "fsync_decoupled.mlg"
+            now = [100.0]
+            with mock.patch("nulz.recording.os.fsync") as mock_fsync:
+                recorder = recording.TelemetryMlgRecorder(
+                    output,
+                    1_776_000_000,
+                    channels=("engine_rpm",),
+                    sync_interval=500,
+                    fsync_interval_s=3.0,
+                    clock=lambda: now[0],
+                )
+                with mock.patch.object(
+                    recorder._writer, "flush", wraps=recorder._writer.flush
+                ) as mock_flush:
+                    # 1,200 rows within 1.2s: flushes at 500 & 1000, 0 fsync stalls.
+                    for idx in range(1200):
+                        now[0] = 100.0 + idx * 0.001
+                        recorder.append_values((1_776_000_000, idx * 0.001, 2000.0), idx * 0.001)
+                    self.assertEqual(mock_flush.call_count, 2)
+                    self.assertEqual(mock_fsync.call_count, 0)
+
+                    # Crossing 3.0s triggers 1 flush + 1 fsync.
+                    now[0] = 103.1
+                    recorder.append_values((1_776_000_003, 3.1, 2100.0), 3.1)
+                    self.assertEqual(mock_flush.call_count, 3)
+                    self.assertEqual(mock_fsync.call_count, 1)
+
+                    # Crossing 6.1s triggers another fsync.
+                    now[0] = 106.2
+                    recorder.append_values((1_776_000_006, 6.2, 2200.0), 6.2)
+                    self.assertEqual(mock_fsync.call_count, 2)
+
+                    summary = recorder.close()
+                    self.assertEqual(summary.event_records, 1202)
+                    # Final sync on close().
+                    self.assertEqual(mock_fsync.call_count, 3)
+            self.assertEqual(mlvlg.validate_mlg(output).data_records, summary.records)
+
+    def test_fsync_interval_zero_and_none_modes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            now = [10.0]
+            # fsync_interval_s=0.0 couples fsync back to sync_interval.
+            out_zero = Path(directory) / "sync_zero.mlg"
+            with mock.patch("nulz.recording.os.fsync") as mock_fsync:
+                rec = recording.TelemetryMlgRecorder(
+                    out_zero,
+                    1_776_000_000,
+                    channels=("engine_rpm",),
+                    sync_interval=5,
+                    fsync_interval_s=0.0,
+                    clock=lambda: now[0],
+                )
+                for idx in range(10):
+                    rec.append_values((1_776_000_000, idx * 0.01, 1500.0), idx * 0.01)
+                self.assertEqual(mock_fsync.call_count, 2)
+                rec.close()
+                self.assertEqual(mock_fsync.call_count, 3)
+
+            # fsync_interval_s=None skips periodic fsync and syncs only on close().
+            out_none = Path(directory) / "sync_none.mlg"
+            with mock.patch("nulz.recording.os.fsync") as mock_fsync:
+                rec = recording.TelemetryMlgRecorder(
+                    out_none,
+                    1_776_000_000,
+                    channels=("engine_rpm",),
+                    sync_interval=5,
+                    fsync_interval_s=None,
+                    clock=lambda: now[0],
+                )
+                for idx in range(10):
+                    now[0] += 10.0
+                    rec.append_values((1_776_000_000, idx * 0.01, 1500.0), idx * 0.01)
+                self.assertEqual(mock_fsync.call_count, 0)
+                rec.close()
+                self.assertEqual(mock_fsync.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

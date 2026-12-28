@@ -28,7 +28,14 @@ if TYPE_CHECKING:
     from nulz.diagnostics import DiagnosticTargetSpec
     from nulz.events import EventDetector, EventRecord, TimeSeriesBuffer
     from nulz.inbox import Envelope, Inbox, Notice, NoticeKind, NoticeSeverity, Origin, ProducerPort
-    from nulz.model import FrameClock, FrameRecord, SnapshotRecord, TelemetryModel
+    from nulz.model import (
+        CanSnapshotCoalescer,
+        FrameClock,
+        FrameRecord,
+        PendingCanSnapshot,
+        SnapshotRecord,
+        TelemetryModel,
+    )
     from nulz.plugins.api_runtime import DemoSourceProvider
     from nulz.plugins.host import PluginHost
     from nulz.protocols import (
@@ -99,6 +106,7 @@ class _ControllerHost:
 
         _timer_ranges: tuple[tuple[float, float], ...]
         model: TelemetryModel
+        _can_coalescer: CanSnapshotCoalescer
 
         _settings_writer: AsyncSettingsWriter | None
         stop_event: threading.Event | None
@@ -225,6 +233,7 @@ class _ControllerHost:
         _mlg_bindings: tuple[FieldBinding, ...]
         history: TimeSeriesBuffer
         _live_time_origin: float | None
+        _last_live_snapshot_mono: float | None
         _live_event_detector: EventDetector
         _event_rules_sig: tuple[object, ...]
         _live_events_owned_by_recording: bool
@@ -284,6 +293,32 @@ class _ControllerHost:
             include_replay: bool = True,
             include_live_sessions: bool = True,
         ) -> dashboard_channels.ChannelCatalog: ...
+
+        def _active_watch_keys(self) -> frozenset[str]: ...
+        def _recording_bindings(
+            self,
+        ) -> tuple[
+            tuple[ExternalChannelDef, ...],
+            tuple[ProtocolParameter, ...],
+            tuple[FieldBinding, ...],
+        ]: ...
+        def _csv_recording_channels(
+            self,
+            base_cat: dashboard_channels.ChannelCatalog,
+        ) -> tuple[str, ...]: ...
+        def _feed_frame_to_protocol_taps(self, event: FrameRecord, frame_now: float) -> bool: ...
+        def _clamp_live_snapshot_mono(self, now: float) -> float: ...
+        def _emit_coalesced_can_snapshot(
+            self,
+            pending: PendingCanSnapshot,
+            record_snapshot_fn: Callable[[FrameRecord | SnapshotRecord | None, float], None],
+        ) -> None: ...
+        def _flush_due_can_snapshot(
+            self,
+            now: float,
+            record_snapshot_fn: Callable[[FrameRecord | SnapshotRecord | None, float], None],
+        ) -> bool: ...
+        def _flush_pending_can_snapshot_for_stop(self) -> None: ...
 
         def sync_workspace_runtime(self) -> None: ...
         def ensure_timer_ranges(self, ranges: Iterable[tuple[float, float]]) -> bool: ...
@@ -364,7 +399,7 @@ class _ControllerHost:
             sensor_id: str | None = None,
             now: float | None = None,
         ) -> bool: ...
-        def ingest_protocol_sample(
+        def ingest_protocol_sample(  # noqa: PLR0913
             self,
             sample: ProtocolSample,
             *,
@@ -372,8 +407,9 @@ class _ControllerHost:
             session_id: str | None = None,
             now: float | None = None,
             record: bool = True,
+            emit_snapshot: bool = True,
         ) -> bool: ...
-        def _submit_mlg_row(self, row: MlgRow | MlgMarker) -> bool: ...
+        def _submit_mlg_row(self, row: MlgRow | MlgMarker, *, blocking: bool = False) -> bool: ...
         def _clear_active_recording_state(self) -> None: ...
         def _stash_async_recording_markers(self, recording_id: int, marker_count: int) -> None: ...
         def _finish_async_recording_analytics(

@@ -60,6 +60,7 @@ FIELD_STRUCTS = {
     MLG_S64: ">q",
     MLG_F32: ">f",
 }
+_DATA_BLOCK_HDR_STRUCT = struct.Struct(">BBH")
 
 
 class MlvlgError(ValueError):
@@ -315,9 +316,7 @@ def encode_payload_block(data: bytes, counter: int, elapsed_seconds: float) -> b
         raise MlvlgError(f"elapsed time must be finite and nonnegative: {elapsed_seconds!r}")
     timestamp = round(elapsed_seconds * TIMESTAMP_TICKS_PER_SECOND) & 0xFFFF
     return (
-        b"\x00"
-        + bytes((counter % BLOCK_COUNTER_MODULUS,))
-        + struct.pack(">H", timestamp)
+        _DATA_BLOCK_HDR_STRUCT.pack(0, counter % BLOCK_COUNTER_MODULUS, timestamp)
         + data
         + bytes((sum(data) & 0xFF,))
     )
@@ -374,16 +373,28 @@ class StreamWriter:
         self._last_elapsed: float | None = None
         destination.write(encode_header(self.fields, start_timestamp))
         destination.writelines(encode_field(field) for field in self.fields)
+        self._field_count = len(self.fields)
+        self._row_struct = struct.Struct(
+            ">" + "".join(FIELD_STRUCTS[field.field_type][1:] for field in self.fields)
+        )
+
+    def _pack_record_data(self, values: Sequence[float]) -> bytes:
+        if len(values) != self._field_count:
+            return encode_record_data(self.fields, values)
+        try:
+            return self._row_struct.pack(*values)
+        except (struct.error, TypeError, OverflowError):
+            return encode_record_data(self.fields, values)
 
     def write(self, values: Sequence[float], elapsed_seconds: float) -> None:
         if self._last_elapsed is not None and elapsed_seconds < self._last_elapsed:
             raise MlvlgError(
                 f"elapsed time decreased from {self._last_elapsed} to {elapsed_seconds}"
             )
+        payload = self._pack_record_data(values)
         self.destination.write(
-            encode_data_block(
-                self.fields,
-                values,
+            encode_payload_block(
+                payload,
                 self._counter,
                 elapsed_seconds,
             )

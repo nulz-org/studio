@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from nulz_studio_sdk.records import (
     DEFAULT_BITRATE,  # noqa: F401
@@ -24,6 +24,7 @@ LEGACY_KLINE_BAUDRATES: frozenset[int] = frozenset({4_800, 9_600, 10_400, 19_200
 FRAME_CLOCK_TOLERANCE_SECONDS = 1.0
 RATE_WINDOW_SECONDS = 2.0
 BASE_TICK_SECONDS = 0.01
+DEFAULT_CAN_SNAPSHOT_INTERVAL_S = 0.010
 
 
 def is_valid_live_can_bitrate(rate: int) -> bool:
@@ -132,6 +133,196 @@ class FrameClock:
         else:
             self._last_elapsed = chosen
         return chosen
+
+
+CanTimeDomain = Literal["recording_elapsed", "hw_ts", "mono"]
+
+
+@dataclass(frozen=True, slots=True)
+class PendingCanSnapshot:
+    """Deferred CAN frame state awaiting emission on the domain snapshot cadence."""
+
+    frame: FrameRecord
+    frame_now: float
+    sample_ts: float
+    domain_time: float
+    time_domain: CanTimeDomain
+    decoded: bool
+
+
+class CanSnapshotCoalescer:
+    """Coalesce frame-by-frame CAN updates onto a trailing-edge accumulation window.
+
+    Decoded CAN frames arriving within ``min_interval_s`` of the first frame in
+    the current window accumulate in ``TelemetryModel`` before any snapshot is
+    emitted, keeping multi-frame ECU bursts and USB RX batches coherent across
+    both batched and per-frame adapters regardless of inbox drain slice boundaries.
+    """
+
+    def __init__(self, min_interval_s: float = DEFAULT_CAN_SNAPSHOT_INTERVAL_S) -> None:
+        self._min_interval_s = max(0.0, float(min_interval_s))
+        self._pending: PendingCanSnapshot | None = None
+        self._window_start_time: float | None = None
+        self._window_start_mono: float | None = None
+        self._window_time_domain: CanTimeDomain | None = None
+        self._last_emit_time: float | None = None
+        self._last_emit_mono: float | None = None
+        self._last_emit_time_domain: CanTimeDomain | None = None
+        self._seen_nonzero_ts: bool = False
+
+    @property
+    def min_interval_s(self) -> float:
+        return self._min_interval_s
+
+    @min_interval_s.setter
+    def min_interval_s(self, value: float) -> None:
+        self._min_interval_s = max(0.0, float(value))
+
+    @property
+    def has_pending(self) -> bool:
+        return self._pending is not None
+
+    def _discard_pending(self) -> None:
+        self._pending = None
+        self._window_start_time = None
+        self._window_start_mono = None
+        self._window_time_domain = None
+
+    def reset(self) -> None:
+        """Clear pending state, cadence anchors, and clock source tracking."""
+        self.reset_cadence_anchor()
+        self._seen_nonzero_ts = False
+
+    def reset_cadence_anchor(self) -> None:
+        """Clear pending frame, active window, and last-emit anchor."""
+        self._discard_pending()
+        self._last_emit_time = None
+        self._last_emit_mono = None
+        self._last_emit_time_domain = None
+
+    def _resolve_frame_time(
+        self,
+        frame: FrameRecord,
+        frame_now: float,
+    ) -> tuple[float, float, CanTimeDomain]:
+        mono = float(frame_now)
+        if frame.recording_elapsed is not None and _finite(frame.recording_elapsed):
+            rec_t = float(frame.recording_elapsed)
+            return rec_t, rec_t, "recording_elapsed"
+        ts = frame.timestamp
+        if ts is not None and _finite(ts):
+            ts_f = float(ts)
+            if ts_f != 0.0:
+                self._seen_nonzero_ts = True
+                return ts_f, ts_f, "hw_ts"
+            if self._seen_nonzero_ts:
+                return ts_f, ts_f, "hw_ts"
+            return mono, mono, "mono"
+        return mono, mono, "mono"
+
+    def _window_threshold(self) -> float:
+        eps = min(1e-6, self._min_interval_s * 1e-3)
+        return self._min_interval_s - eps
+
+    def _is_due_since_last_emit(self, candidate: PendingCanSnapshot) -> bool:
+        if self._min_interval_s <= 0.0 or self._last_emit_time is None:
+            return True
+        threshold = self._window_threshold()
+        if candidate.time_domain != self._last_emit_time_domain:
+            if self._last_emit_mono is None:
+                return True
+            dt_mono = candidate.frame_now - self._last_emit_mono
+            return dt_mono < 0.0 or dt_mono >= threshold
+        dt = candidate.domain_time - self._last_emit_time
+        return dt < 0.0 or dt >= threshold
+
+    def _consume_pending(self) -> PendingCanSnapshot | None:
+        pending = self._pending
+        if pending is None:
+            return None
+        self._discard_pending()
+        self._last_emit_time = pending.domain_time
+        self._last_emit_mono = pending.frame_now
+        self._last_emit_time_domain = pending.time_domain
+        return pending
+
+    def before_frame(
+        self,
+        frame: FrameRecord,
+        frame_now: float,
+    ) -> PendingCanSnapshot | None:
+        """Flush the pending window before mutating the model when the next frame exits it."""
+        pending = self._pending
+        if pending is None:
+            return None
+        if self._min_interval_s <= 0.0:
+            return self._consume_pending()
+        domain_time, _sample_ts, time_domain = self._resolve_frame_time(frame, frame_now)
+        if time_domain != self._window_time_domain or self._window_start_time is None:
+            return self._consume_pending()
+        dt = domain_time - self._window_start_time
+        if dt < 0.0 or dt >= self._window_threshold():
+            return self._consume_pending()
+        return None
+
+    def record_frame(
+        self,
+        frame: FrameRecord,
+        frame_now: float,
+        *,
+        decoded: bool,
+    ) -> None:
+        """Record a decoded CAN frame into the active trailing-edge coalescing window."""
+        mono = float(frame_now)
+        domain_time, sample_ts, time_domain = self._resolve_frame_time(frame, mono)
+        prev = self._pending
+        if prev is None:
+            self._window_start_time = domain_time
+            self._window_start_mono = mono
+            self._window_time_domain = time_domain
+        self._pending = PendingCanSnapshot(
+            frame=frame,
+            frame_now=mono,
+            sample_ts=sample_ts,
+            domain_time=domain_time,
+            time_domain=time_domain,
+            decoded=decoded or (prev.decoded if prev is not None else False),
+        )
+
+    def flush_if_due(self, *, now: float | None = None) -> PendingCanSnapshot | None:
+        """Emit the pending snapshot once the accumulation window or fallback cadence elapses."""
+        pending = self._pending
+        if pending is None:
+            return None
+        if self._min_interval_s <= 0.0:
+            return self._consume_pending()
+        if now is None:
+            return self._consume_pending() if self._is_due_since_last_emit(pending) else None
+        now_f = float(now)
+        if not math.isfinite(now_f):
+            return None
+        due = (
+            self._window_start_mono is None
+            or (now_f - self._window_start_mono) >= self._window_threshold()
+        )
+        return self._consume_pending() if due else None
+
+    def flush_for_stop(self) -> PendingCanSnapshot | None:
+        """Flush trailing state on recording stop without emitting a dt = 0 duplicate."""
+        pending = self._pending
+        if pending is None:
+            return None
+        if self._last_emit_time is None:
+            return self._consume_pending()
+        if pending.time_domain != self._last_emit_time_domain:
+            if self._last_emit_mono is None or (pending.frame_now - self._last_emit_mono) > 1e-6:
+                return self._consume_pending()
+            self._discard_pending()
+            return None
+        if (pending.domain_time - self._last_emit_time) > 1e-6:
+            return self._consume_pending()
+        self._discard_pending()
+        return None
 
 
 @dataclass(frozen=True)

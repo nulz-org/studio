@@ -61,6 +61,8 @@ from nulz.events import (
 from nulz.inbox import Inbox, Notice, Origin, ProducerPort
 from nulz.model import (
     DEFAULT_BITRATE,
+    DEFAULT_CAN_SNAPSHOT_INTERVAL_S,
+    CanSnapshotCoalescer,
     DashboardModel,
     FrameClock,
     FrameRecord,
@@ -206,6 +208,7 @@ class DashboardController(
         on_replay_note: Callable[[str], None] | None = None,
         on_settings_error: Callable[[Path | None, str], None] | None = None,
         plugin_host: PluginHost | None = None,
+        can_snapshot_interval_s: float = DEFAULT_CAN_SNAPSHOT_INTERVAL_S,
     ) -> None:
         self.bitrate = int(bitrate)
         self.reset_channel = bool(reset_channel)
@@ -250,7 +253,11 @@ class DashboardController(
         if not self.settings.hero:
             self.settings = replace(self.settings, hero=self.presentation.default_hero)
 
-        self._init_runtime_state(inbox=inbox, model=model)
+        self._init_runtime_state(
+            inbox=inbox,
+            model=model,
+            can_snapshot_interval_s=can_snapshot_interval_s,
+        )
         self._init_session_registries()
         self._init_recording_and_replay_state()
         self.sync_workspace_runtime()
@@ -260,6 +267,7 @@ class DashboardController(
         *,
         inbox: Inbox | None,
         model: TelemetryModel | None,
+        can_snapshot_interval_s: float = DEFAULT_CAN_SNAPSHOT_INTERVAL_S,
     ) -> None:
         self.inbox = Inbox(self.clock) if inbox is None else inbox
         self.generation = 0
@@ -283,6 +291,7 @@ class DashboardController(
                 acceleration_ranges=self._timer_ranges,
             )
         )
+        self._can_coalescer = CanSnapshotCoalescer(can_snapshot_interval_s)
         self._settings_writer: AsyncSettingsWriter | None = None
         self.stop_event: threading.Event | None = None
         self.worker: threading.Thread | None = None
@@ -404,6 +413,7 @@ class DashboardController(
         self._mlg_bindings: tuple[FieldBinding, ...] = ()
         self.history = TimeSeriesBuffer()
         self._live_time_origin: float | None = None
+        self._last_live_snapshot_mono: float | None = None
         self._live_event_detector = EventDetector(rule_registry=self.plugin_host.event_rules)
         self._event_rules_sig: tuple[object, ...] = tuple(self.plugin_host.event_rules.providers())
         self._live_events_owned_by_recording: bool = False
@@ -453,6 +463,14 @@ class DashboardController(
         if self._on_replay_note is not None:
             self._on_replay_note(text)
 
+    @property
+    def can_snapshot_interval_s(self) -> float:
+        return self._can_coalescer.min_interval_s
+
+    @can_snapshot_interval_s.setter
+    def can_snapshot_interval_s(self, value: float) -> None:
+        self._can_coalescer.min_interval_s = value
+
     def new_model(self) -> None:
         """Reset the universal telemetry model while preserving attached sensor/protocol state."""
         prev_ext = dict(self.model.external_values) if self._external_sensors else {}
@@ -482,11 +500,13 @@ class DashboardController(
         self._live_events_owned_by_recording = False
         self._live_manual_markers.clear()
         self._live_time_origin = None
+        self._last_live_snapshot_mono = None
         self._live_event_detector = EventDetector(rule_registry=self.plugin_host.event_rules)
         self._event_rules_sig = tuple(self.plugin_host.event_rules.providers())
         self.data_epoch += 1
         self.last_ui_group = 0
         self.source_drops = 0
+        self._can_coalescer.reset()
         self.sync_workspace_runtime()
         self._publish_source_gate()
 
@@ -534,6 +554,8 @@ class DashboardController(
             on_stop_recording()
         else:
             self.stop_recording()
+        self._can_coalescer.reset()
+        self._last_live_snapshot_mono = None
         self._reset_replay_state_on_stop(on_clear_player)
         was_primary_proto = self._stop_primary_protocol_session()
         prev_generation = self.generation

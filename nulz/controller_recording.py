@@ -14,7 +14,7 @@ from nulz._controller_host import _ControllerHost
 from nulz.events import ChannelStats, EventRecord, SeriesWindow, SparklineData
 from nulz.inbox import Origin, WriterFailed, WriterSaved
 from nulz.model import FrameClock, FrameRecord, SnapshotRecord
-from nulz.recording import TelemetryMlgRecorder, build_bindings, capture_row_values
+from nulz.recording import TelemetryMlgRecorder, capture_row_values
 from nulz.runtime import AsyncMlgWriter, MlgMarker, MlgRow
 
 if TYPE_CHECKING:
@@ -70,11 +70,13 @@ class _ControllerRecordingMixin(_ControllerHost):
             return False
         target = Path(output)
         eff_units = self.settings.unit_system if unit_system is None else str(unit_system)
+        base_cat = self.base_catalog()
+        eff_channels = self._csv_recording_channels(base_cat) if channels is None else channels
         try:
             recorder = dashboard_csv.CsvLogRecorder(
                 target,
-                catalog=self.base_catalog(),
-                channels=channels,
+                catalog=base_cat,
+                channels=eff_channels,
                 delimiter=delimiter,
                 unit_system=eff_units,
                 channel_units=self.settings.channel_units,
@@ -91,6 +93,7 @@ class _ControllerRecordingMixin(_ControllerHost):
         self._active_recording_start_epoch = self.clock.wall_time()
         self._last_recording_elapsed = 0.0
         self._deferred_mlg_row = None
+        self._can_coalescer.reset_cadence_anchor()
         self._reset_recording_markers(target, None)
         self.recording_clock = FrameClock(started_mono)
         self._set_raw_record_status("TRC: off")
@@ -160,14 +163,7 @@ class _ControllerRecordingMixin(_ControllerHost):
         recording_id = self._next_recording_id
         start_epoch = self.clock.wall_time()
         started_mono = self.bus_recording.monotonic_now(self.clock)
-        ext_channels = tuple(self._external_channel_defs.values())
-        proto_channels = tuple(self._protocol_channel_defs.values())
-        base_cat = self.base_catalog()
-        bindings = build_bindings(
-            tuple(base_cat),
-            external_channels=ext_channels,
-            protocol_channels=proto_channels,
-        )
+        ext_channels, proto_channels, bindings = self._recording_bindings()
         self._mlg_bindings = bindings
 
         mlg_origin = Origin("mlg", recording_id, self.generation)
@@ -188,6 +184,7 @@ class _ControllerRecordingMixin(_ControllerHost):
         self._active_recording_start_epoch = start_epoch
         self._last_recording_elapsed = 0.0
         self._deferred_mlg_row = None
+        self._can_coalescer.reset_cadence_anchor()
         self._reset_recording_markers(target, raw_output if record_trc else None)
 
         if record_trc:
@@ -203,15 +200,20 @@ class _ControllerRecordingMixin(_ControllerHost):
         return True
 
     def stop_recording(self) -> None:
+        if self._deferred_mlg_row is not None:
+            self._submit_mlg_row(self._deferred_mlg_row, blocking=True)
+        if self.recorder is not None:
+            self._flush_pending_can_snapshot_for_stop()
         self.bus_recording.stop()
         if self.recorder is None:
             return
         recorder = self.recorder
         marker_count = len(self._live_manual_markers)
+        tail = (self._deferred_mlg_row,) if self._deferred_mlg_row is not None else ()
         self._clear_active_recording_state()
         if isinstance(recorder, AsyncMlgWriter):
             self._stash_async_recording_markers(recorder.recording_id, marker_count)
-            recorder.request_finish()
+            recorder.finish_with_items(tail)
             return
         try:
             summary = recorder.close()
@@ -270,13 +272,13 @@ class _ControllerRecordingMixin(_ControllerHost):
         if recorder.close_error is not None:
             self.log.error("recording stream close failed: %s", recorder.close_error)
 
-    def _submit_mlg_row(self, row: MlgRow | MlgMarker) -> bool:
+    def _submit_mlg_row(self, row: MlgRow | MlgMarker, *, blocking: bool = False) -> bool:
+        if blocking:
+            self._deferred_mlg_row = None
         recorder = self.recorder
-        if not isinstance(recorder, AsyncMlgWriter):
+        if not isinstance(recorder, AsyncMlgWriter) or recorder.recording_id != row.recording_id:
             return True
-        if recorder.recording_id != row.recording_id:
-            return True
-        outcome = recorder.try_put(row)
+        outcome = recorder.put_blocking(row) if blocking else recorder.try_put(row)
         if outcome == "accepted":
             return True
         if outcome == "busy":
@@ -579,9 +581,10 @@ class _ControllerRecordingMixin(_ControllerHost):
     def _record_live_sample(self, now: float) -> None:
         if self.player is not None or not hasattr(self.model, "numeric_values"):
             return
+        live_now = self._clamp_live_snapshot_mono(now)
         if self._live_time_origin is None:
-            self._live_time_origin = now
-        sample_time = max(0.0, now - self._live_time_origin)
+            self._live_time_origin = live_now
+        sample_time = max(0.0, live_now - self._live_time_origin)
         if self.recorder is None and not self._live_events_owned_by_recording:
             detected = self._live_event_detector.observe(sample_time, self.model)
             if detected:

@@ -32,7 +32,11 @@ from nulz.inbox import (
     WriterReady,
     WriterSaved,
 )
-from nulz.model import FrameClock, FrameRecord, SnapshotRecord
+from nulz.model import (
+    FrameClock,
+    FrameRecord,
+    SnapshotRecord,
+)
 from nulz.replay import MAX_ITEMS_PER_STEP, ReplayLoaded, ReplayProgress
 from nulz.sources import ControlStatus, EcuIdentity, SourceStatus
 from nulz.transport import ExternalSensorSample
@@ -461,50 +465,28 @@ class _ControllerPumpMixin(_ControllerHost):
                     updated = True
         return updated
 
-    def _feed_frame_to_protocol_taps(self, event: FrameRecord, frame_now: float) -> bool:
-        tap_updated = False
-        for tid, (tap_fn, _tap_channels) in tuple(self._can_protocol_taps.items()):
-            try:
-                tap_sample = tap_fn(event, frame_now)
-            except Exception as exc:  # noqa: BLE001
-                self.log.warning("CAN protocol tap %s error: %s", tid, exc)
-                continue
-            if tap_sample is not None and self.ingest_protocol_sample(
-                tap_sample,
-                channels=(),
-                session_id=tid,
-                now=frame_now,
-                record=False,
-            ):
-                tap_updated = True
-        return tap_updated
-
     def _pump_frame_event(
         self,
         event: FrameRecord,
         frame_now: float,
         record_snapshot_fn: Callable[[FrameRecord | SnapshotRecord | None, float], None],
     ) -> bool:
-        new_snapshot = (
-            self._feed_frame_to_external_sensors(event, frame_now)
-            if self._external_sensors
-            else False
-        )
+        new_snapshot = False
+        due = self._can_coalescer.before_frame(event, frame_now)
+        if due is not None:
+            self._emit_coalesced_can_snapshot(due, record_snapshot_fn)
+            new_snapshot = True
+        if self._external_sensors and self._feed_frame_to_external_sensors(event, frame_now):
+            new_snapshot = True
         tap_updated = (
             self._feed_frame_to_protocol_taps(event, frame_now)
             if self._can_protocol_taps
             else False
         )
-        if tap_updated:
-            new_snapshot = True
         self._dispatch_can_rx(event, from_capture=False)
-        decoded_updated = self.model.ingest_frame(event, now=frame_now)
-        if decoded_updated:
-            new_snapshot = True
-            self._record_live_sample(frame_now)
-            record_snapshot_fn(event, frame_now)
-        elif tap_updated and self.recorder is not None:
-            record_snapshot_fn(event, frame_now)
+        decoded_updated = self.model.ingest_frame(event, now=frame_now, record_snapshot=False)
+        if decoded_updated or tap_updated:
+            self._can_coalescer.record_frame(event, frame_now, decoded=bool(decoded_updated))
         return new_snapshot
 
     def _pump_source_status(
@@ -612,11 +594,13 @@ class _ControllerPumpMixin(_ControllerHost):
                 if event.received_monotonic is not None
                 else envelope.accepted_at
             )
+            flushed = self._flush_due_can_snapshot(snap_now, callbacks.record_snapshot)
             if self.model.ingest_snapshot(event, now=snap_now):
                 self._record_live_sample(snap_now)
                 callbacks.record_snapshot(event, snap_now)
                 return True
-        elif isinstance(event, FrameRecord):
+            return flushed
+        if isinstance(event, FrameRecord):
             frame_now = (
                 event.received_monotonic
                 if event.received_monotonic is not None
@@ -636,9 +620,11 @@ class _ControllerPumpMixin(_ControllerHost):
     ) -> bool:
         res = envelope.origin.resource
         if res == "external":
-            return self._pump_external_envelope(envelope)
+            flushed = self._flush_due_can_snapshot(envelope.accepted_at, callbacks.record_snapshot)
+            return self._pump_external_envelope(envelope) or flushed
         if res == "protocol":
-            return self._pump_protocol_envelope(envelope)
+            flushed = self._flush_due_can_snapshot(envelope.accepted_at, callbacks.record_snapshot)
+            return self._pump_protocol_envelope(envelope) or flushed
         if res != "source":
             self._handle_worker_event(envelope)
             return False
@@ -677,6 +663,8 @@ class _ControllerPumpMixin(_ControllerHost):
         else:
             if effective.max_events > 0:
                 inbox_more = True
+        if not inbox_more and self._flush_due_can_snapshot(current, callbacks.record_snapshot):
+            new_snapshot = True
         return new_snapshot, processed, inbox_more
 
     def pump_step(  # noqa: PLR0913
