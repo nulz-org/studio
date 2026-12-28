@@ -504,24 +504,6 @@ class DashboardController(
             or self.has_primary_protocol_session()
         )
 
-    def _retire_previous_worker(
-        self,
-        prev_worker: threading.Thread | None,
-        *,
-        was_demo: bool,
-    ) -> None:
-        if (
-            prev_worker is not None
-            and getattr(prev_worker, "is_alive", lambda: False)()
-            and getattr(prev_worker, "name", "") != "replay-loader"
-            and not was_demo
-        ):
-            self._retiring_workers = [
-                w for w in self._retiring_workers if getattr(w, "is_alive", lambda: False)()
-            ]
-            if prev_worker not in self._retiring_workers:
-                self._retiring_workers.append(prev_worker)
-
     def _reset_replay_state_on_stop(
         self,
         on_clear_player: Callable[[], None] | None,
@@ -603,20 +585,6 @@ class DashboardController(
                 cb()
             except Exception:
                 self.log.exception("source stop listener failed")
-
-    def active_retiring_live_workers(self) -> tuple[threading.Thread, ...]:
-        """Return previously stopped live transport workers whose threads have not exited yet."""
-        alive = [w for w in self._retiring_workers if getattr(w, "is_alive", lambda: False)()]
-        self._retiring_workers = alive
-        return tuple(alive)
-
-    def add_source_stop_listener(self, callback: Callable[[], None]) -> None:
-        if callback not in self._source_stop_callbacks:
-            self._source_stop_callbacks.append(callback)
-
-    def remove_source_stop_listener(self, callback: Callable[[], None]) -> None:
-        with contextlib.suppress(ValueError):
-            self._source_stop_callbacks.remove(callback)
 
     def _spawn_source_worker(
         self,
