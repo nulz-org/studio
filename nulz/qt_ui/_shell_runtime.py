@@ -10,7 +10,7 @@ from PySide6.QtWidgets import QApplication
 
 from nulz import logfile as dashboard_log
 from nulz.channels import assign_workspace_colors
-from nulz.controller import PumpBudget, PumpResult, ViewSnapshot
+from nulz.controller import PumpBudget, PumpResult, RunSummary, ViewSnapshot
 from nulz.controller_types import pump_continuation_delay_ms
 from nulz.qt_ui._shell_theme import _ShellThemeMixin
 from nulz.qt_ui.grid import WidgetRenderContext
@@ -165,7 +165,7 @@ class _ShellRuntimeMixin(_ShellThemeMixin):
             self._pump_timer.setInterval(target_pump_ms)
 
     def _build_widget_paint_sig(
-        self: DashboardMainWindow, view: ViewSnapshot
+        self: DashboardMainWindow, view: ViewSnapshot | None = None
     ) -> tuple[object, ...]:
         player = self.controller.player
         rom_session = self.rom_plugin.session if self.rom_plugin is not None else None
@@ -178,13 +178,30 @@ class _ShellRuntimeMixin(_ShellThemeMixin):
             else 0
         )
         ev_sig = self.controller.events_signature()
-        run_states = tuple((r.name, r.state) for r in self.controller.model.drive.acceleration.runs)
+        accel_runs = self.controller.model.drive.acceleration.runs
+        run_states = tuple((r.name, r.state) for r in accel_runs)
+        if view is not None:
+            completed_groups = view.completed_groups
+            source_active = bool(view.source_active)
+            runs = view.runs
+        else:
+            completed_groups = self.controller.completed_groups()
+            source_active = bool(self.controller.source_is_active())
+            runs = tuple(
+                RunSummary(
+                    name=run.name,
+                    elapsed=run.elapsed(),
+                    last=None if run.last is None else run.last.seconds,
+                    best=None if run.best is None else run.best.seconds,
+                )
+                for run in accel_runs
+            )
         rom_tracker = getattr(self.rom_plugin, "tracker", None)
         return (
-            view.completed_groups,
-            bool(view.source_active),
+            completed_groups,
+            source_active,
             getattr(self.controller.model, "last_snapshot_monotonic", None),
-            view.runs,
+            runs,
             run_states,
             ev_sig,
             self.controller.data_epoch,
@@ -628,7 +645,7 @@ class _ShellRuntimeMixin(_ShellThemeMixin):
         self._scroll_refresh_timer.start(delay_ms)
 
     def _flush_scroll_refresh(self: DashboardMainWindow) -> None:
-        if self.closed or self.isMinimized():
+        if self.closed or self.isMinimized() or not self.isVisible():
             return
         self._last_scroll_refresh_mono = self.controller.clock.monotonic()
         self._last_widget_paint_sig = None
@@ -649,7 +666,38 @@ class _ShellRuntimeMixin(_ShellThemeMixin):
     def _paint_due_widgets(self: DashboardMainWindow, now_mono: float) -> None:
         self.workspace_area.canvas.refresh_due(self._make_render_context(), now_mono)
 
-    def _sync_workspace_ui(self: DashboardMainWindow) -> None:
+    def _paint_active_widgets_now(
+        self: DashboardMainWindow,
+        *,
+        view: ViewSnapshot | None = None,
+    ) -> None:
+        if (
+            self.closed
+            or self.isMinimized()
+            or not self.isVisible()
+            or not hasattr(self, "_paint_timer")
+        ):
+            return
+        ws_layout = self.workspace_area.layout()
+        if ws_layout is not None:
+            ws_layout.activate()
+        for card in self.workspace_area.canvas.cards():
+            if card_layout := card.layout():
+                card_layout.activate()
+            if body_layout := card.body.layout():
+                body_layout.activate()
+        scroll_timer = getattr(self, "_scroll_refresh_timer", None)
+        if scroll_timer is not None and scroll_timer.isActive():
+            scroll_timer.stop()
+        paint_sig = self._build_widget_paint_sig(view)
+        self._last_widget_paint_sig = paint_sig
+        try:
+            self._paint_active_widgets()
+        except Exception:
+            self._last_widget_paint_sig = None
+            raise
+
+    def _sync_workspace_ui(self: DashboardMainWindow, *, paint: bool = True) -> None:
         self._cached_colors_key = None
         self._last_widget_paint_sig = None
         self.workspace_area.sync_workspace(self._workspace)
@@ -662,3 +710,5 @@ class _ShellRuntimeMixin(_ShellThemeMixin):
         if cat_sig != self._last_dock_catalog_sig:
             self._last_dock_catalog_sig = cat_sig
             self.channel_dock.set_catalog(cat)
+        if paint:
+            self._paint_active_widgets_now()

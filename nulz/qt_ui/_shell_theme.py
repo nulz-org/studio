@@ -68,8 +68,9 @@ class _ShellThemeMixin:
         self.toasts.reposition()
         if hasattr(self, "_paint_timer"):
             now = self.controller.clock.monotonic()
-            self._sync_chrome(self.controller.snapshot(now), now)
-            self._paint_active_widgets()
+            view = self.controller.snapshot(now)
+            self._sync_chrome(view, now)
+            self._paint_active_widgets_now(view=view)
         if prev_geom is not None:
             if self.geometry() != prev_geom:
                 self.setGeometry(prev_geom)

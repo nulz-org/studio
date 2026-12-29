@@ -819,8 +819,9 @@ class QtWorkbenchReplayAndWidgetsTest(unittest.TestCase):
                 self.assertIsNone(held_after[2])
                 self.assertIsNone(plot_card.pending_refresh_deadline())
 
-                # 5) _sync_workspace_ui resets _last_widget_paint_sig and non-last live marker
-                # renames invalidate paint_sig and TimePlotWidgetCard._manual_markers_cache.
+                # 5) _sync_workspace_ui paints immediately and keeps _last_widget_paint_sig
+                # synchronized (no redundant paint on the next idle tick), while non-last live
+                # marker renames invalidate paint_sig and TimePlotWidgetCard._manual_markers_cache.
                 from nulz.events import EventRecord
 
                 m1 = EventRecord(
@@ -841,8 +842,23 @@ class QtWorkbenchReplayAndWidgetsTest(unittest.TestCase):
                 self.assertEqual(
                     [m.label for m in plot_card._manual_markers_cache], ["Pull Start", "M2"]
                 )
+                all_before = all_calls[0]
                 win._sync_workspace_ui()
+                self.assertEqual(all_calls[0], all_before + 1)
+                self.assertIsNotNone(win._last_widget_paint_sig)
+                win._paint_tick()
+                self.assertEqual(all_calls[0], all_before + 1)
+
+                # When minimized, _sync_workspace_ui defers painting and leaves paint sig unset.
+                win.setWindowState(win.windowState() | Qt.WindowState.WindowMinimized)
+                self.assertTrue(win.isMinimized())
+                win._sync_workspace_ui()
+                self.assertEqual(all_calls[0], all_before + 1)
                 self.assertIsNone(win._last_widget_paint_sig)
+                win.setWindowState(Qt.WindowState.WindowNoState)
+                win._paint_tick()
+                self.assertEqual(all_calls[0], all_before + 2)
+                self.assertIsNotNone(win._last_widget_paint_sig)
             finally:
                 win.shutdown()
                 win.deleteLater()

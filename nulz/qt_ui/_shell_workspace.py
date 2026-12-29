@@ -70,6 +70,9 @@ class _ShellWorkspaceMixin:
                 if self._workspace.active_tab_id != tab.id:
                     self.select_tab(tab.id)
                 self.workspace_area.canvas.select_widget(widget_id, scroll_into_view=True)
+                scroll_timer = getattr(self, "_scroll_refresh_timer", None)
+                if scroll_timer is not None and scroll_timer.isActive():
+                    self._paint_active_widgets_now()
                 return True
         return False
 
@@ -542,8 +545,6 @@ class _ShellWorkspaceMixin:
         """Switch global display unit system ('metric' | 'imperial') across catalog and widgets."""
         self.controller.set_unit_system(unit_system)
         self._sync_workspace_ui()
-        self._last_widget_paint_sig = None
-        self._paint_active_widgets()
         self._sync_menu_states(force=True)
         label = "Imperial" if self.controller.settings.unit_system == "imperial" else "Metric"
         self.toasts.push(f"Display units \u00b7 {label}")
