@@ -152,8 +152,10 @@ class _AutoHeightBrowser(QTextBrowser):
         self._max_height = max_height
         self._fitting = False
         self._last_width: int = -1
+        self._fit_scheduled = False
         self._overflow_pad: int = 0
         self._overflow_scheduled = False
+        self._fit_scheduled = False
         self.setObjectName("AgentMarkdownView")
         self.setOpenLinks(False)
         self.setOpenExternalLinks(False)
@@ -180,15 +182,24 @@ class _AutoHeightBrowser(QTextBrowser):
             return
         super().wheelEvent(event)
 
+    def _schedule_fit_height(self) -> None:
+        if not self._fit_scheduled:
+            self._fit_scheduled = True
+            QTimer.singleShot(0, self, self._run_scheduled_fit)
+
+    def _run_scheduled_fit(self) -> None:
+        self._fit_scheduled = False
+        self._fit_height()
+
     def showEvent(self, event: QShowEvent) -> None:
         super().showEvent(event)
-        QTimer.singleShot(0, self, self._fit_height)
+        self._schedule_fit_height()
 
     def setHtml(self, text: str) -> None:
         self._overflow_pad = 0
         super().setHtml(text)
         self._fit_height()
-        QTimer.singleShot(0, self, self._fit_height)
+        self._schedule_fit_height()
 
     def _vertical_chrome(self) -> int:
         margins = self.contentsMargins()
@@ -286,6 +297,7 @@ class _HorizontalTableBrowser(QTextBrowser):
         super().__init__(parent)
         self._fitting = False
         self._last_width: int = -1
+        self._fit_scheduled = False
         self.setObjectName("AgentMarkdownView")
         self.setOpenLinks(False)
         self.setOpenExternalLinks(False)
@@ -316,14 +328,23 @@ class _HorizontalTableBrowser(QTextBrowser):
                 return
         event.ignore()
 
+    def _schedule_fit_height(self) -> None:
+        if not self._fit_scheduled:
+            self._fit_scheduled = True
+            QTimer.singleShot(0, self, self._run_scheduled_fit)
+
+    def _run_scheduled_fit(self) -> None:
+        self._fit_scheduled = False
+        self._fit_height()
+
     def showEvent(self, event: QShowEvent) -> None:
         super().showEvent(event)
-        QTimer.singleShot(0, self, self._fit_height)
+        self._schedule_fit_height()
 
     def setHtml(self, text: str) -> None:
         super().setHtml(text)
         self._fit_height()
-        QTimer.singleShot(0, self, self._fit_height)
+        self._schedule_fit_height()
 
     def _fit_height(self) -> None:
         if self._fitting:

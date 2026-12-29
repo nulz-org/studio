@@ -37,10 +37,14 @@ from nulz.qt_ui.agent.chat_dock_ui import (
     assemble_dock_layout,
     build_dock_chrome,
     build_session_menu,
+    cancel_layout_renders,
+    clear_feed_layout,
+    dispose_feed_widget,
     latest_assistant_preview,
     prompt_export_session,
     prompt_import_session,
     prompt_rename_session,
+    set_compact_btn_busy,
     sync_composer_buttons,
     sync_queue_bar,
     update_agreements_bar,
@@ -102,6 +106,7 @@ class AgentChatDock(QFrame):
         self._queue_paused = False
         self._follow_bottom = True
         self._programmatic_scroll = False
+        self._closed = False
         self._last_theme_sig: tuple[str, float] | None = None
 
         self._agent_event_signal.connect(
@@ -454,23 +459,12 @@ class AgentChatDock(QFrame):
             self.submit_prompt()
 
     def _on_compact_clicked(self) -> None:
-        self.compact_btn.setEnabled(False)
-        self.compact_btn.setText("Compacting...")
-        self.compact_btn.setProperty("busy", "true")
-        self.compact_btn.style().unpolish(self.compact_btn)
-        self.compact_btn.style().polish(self.compact_btn)
+        set_compact_btn_busy(self.compact_btn, busy=True)
         res = self.agent.send_message("/compact")
         if not res.get("accepted"):
-            self._reset_compact_btn()
+            set_compact_btn_busy(self.compact_btn, busy=False)
             reason = str(res.get("error") or "Cannot compact session right now.")
             self._main_window.toasts.push(reason)
-
-    def _reset_compact_btn(self) -> None:
-        self.compact_btn.setEnabled(True)
-        self.compact_btn.setText("Compact")
-        self.compact_btn.setProperty("busy", "false")
-        self.compact_btn.style().unpolish(self.compact_btn)
-        self.compact_btn.style().polish(self.compact_btn)
 
     def submit_prompt(self) -> None:
         text = self.prompt_edit.toPlainText().strip()
@@ -497,27 +491,25 @@ class AgentChatDock(QFrame):
                 return
         self._feed_layout.insertWidget(self._feed_layout.count() - 1, widget)
 
-    def _clear_active_turn_widgets(self) -> None:
-        for w in self._active_turn_widgets:
-            self._feed_layout.removeWidget(w)
-            w.hide()
-            w.setParent(None)
-            w.deleteLater()
+    def _flush_active_turn_renders(self) -> None:
+        if self._active_text_bubble is not None:
+            self._active_text_bubble.flush_pending_render()
+        if self._active_work_group is not None:
+            self._active_work_group.flush_pending_render()
+
+    def _reset_active_turn_refs(self) -> None:
         self._active_turn_widgets.clear()
         self._active_work_group = None
         self._active_text_bubble = None
 
+    def _clear_active_turn_widgets(self) -> None:
+        for w in self._active_turn_widgets:
+            dispose_feed_widget(self._feed_layout, w)
+        self._reset_active_turn_refs()
+
     def reload_active_session_view(self) -> None:
-        self._active_turn_widgets.clear()
-        self._active_work_group = None
-        self._active_text_bubble = None
-        while self._feed_layout.count() > 1:
-            item = self._feed_layout.takeAt(0)
-            if item is None:
-                break
-            widget = item.widget()
-            if widget is not None:
-                widget.deleteLater()
+        self._reset_active_turn_refs()
+        clear_feed_layout(self._feed_layout)
         meta = self.agent.active_metadata()
         for msg in self.agent.active_messages():
             self._append_message(msg)
@@ -570,6 +562,7 @@ class AgentChatDock(QFrame):
 
     def _ensure_active_work_group(self) -> _WorkGroupWidget:
         if self._active_text_bubble is not None:
+            self._active_text_bubble.flush_pending_render()
             self._active_text_bubble = None
         if self._active_work_group is None:
             wg = _WorkGroupWidget(working=True, theme=self._theme, parent=self._feed_host)
@@ -583,12 +576,9 @@ class AgentChatDock(QFrame):
             self._active_work_group.set_working(working=False)
             if not self._active_work_group.has_steps:
                 wg = self._active_work_group
-                self._feed_layout.removeWidget(wg)
                 if wg in self._active_turn_widgets:
                     self._active_turn_widgets.remove(wg)
-                wg.hide()
-                wg.setParent(None)
-                wg.deleteLater()
+                dispose_feed_widget(self._feed_layout, wg)
             self._active_work_group = None
         if self._active_text_bubble is None:
             bubble = self._make_bubble("assistant", "")
@@ -639,18 +629,15 @@ class AgentChatDock(QFrame):
     # --- AgentEvent marshaling ---
 
     def _on_agent_event_from_thread(self, event: AgentEvent) -> None:
-        self._agent_event_signal.emit(event)
+        if not self._closed:
+            self._agent_event_signal.emit(event)
 
     def _handle_status_event(self, payload: dict[str, Any]) -> None:
         st = str(payload.get("status", "idle"))
         self._is_busy = st not in {"idle", "error"}
         self._sync_composer_buttons()
         if st == "compacting":
-            self.compact_btn.setEnabled(False)
-            self.compact_btn.setText("Compacting...")
-            self.compact_btn.setProperty("busy", "true")
-            self.compact_btn.style().unpolish(self.compact_btn)
-            self.compact_btn.style().polish(self.compact_btn)
+            set_compact_btn_busy(self.compact_btn, busy=True)
         elif st == "running":
             self.compact_btn.setEnabled(False)
             if not self._active_turn_widgets:
@@ -658,8 +645,10 @@ class AgentChatDock(QFrame):
                 self._scroll_if_following()
         elif st == "waiting_question":
             self.compact_btn.setEnabled(False)
+            self._flush_active_turn_renders()
         else:
-            self._reset_compact_btn()
+            set_compact_btn_busy(self.compact_btn, busy=False)
+            self._flush_active_turn_renders()
             if self._active_work_group is not None:
                 self._active_work_group.set_working(working=False)
         self.activity_banner.hide()
@@ -693,7 +682,9 @@ class AgentChatDock(QFrame):
             if self._active_work_group is not None:
                 self._active_work_group.set_working(working=False)
                 self._active_work_group = None
-            self._active_text_bubble = None
+            if self._active_text_bubble is not None:
+                self._active_text_bubble.flush_pending_render()
+                self._active_text_bubble = None
             qa_card = _QuestionSummaryCard(qa, theme=self._theme, parent=self._feed_host)
             self._insert_feed_widget(qa_card)
             self._active_turn_widgets.append(qa_card)
@@ -752,6 +743,8 @@ class AgentChatDock(QFrame):
         return True
 
     def _handle_agent_event(self, event: AgentEvent) -> None:
+        if self._closed:
+            return
         kind = event.kind
         payload = event.payload
         if self._handle_streaming_event(kind, payload) or self._handle_card_and_meta_event(
@@ -759,6 +752,7 @@ class AgentChatDock(QFrame):
         ):
             return
         if kind == "turn_done":
+            self._flush_active_turn_renders()
             if not payload.get("stopped"):
                 preview = self._latest_assistant_preview() or "Response is ready."
                 self._notify_agent("AI Agent", preview, cue="agent_done")
@@ -791,8 +785,15 @@ class AgentChatDock(QFrame):
             )
 
     def shutdown(self) -> None:
-        self.agent.set_interactive_permissions(False)
+        if self._closed:
+            return
+        self._closed = True
         self._unsubscribe()
+        with contextlib.suppress(RuntimeError, TypeError):
+            self._agent_event_signal.disconnect(self._handle_agent_event)
+        cancel_layout_renders(self._feed_layout)
+        self._reset_active_turn_refs()
+        self.agent.set_interactive_permissions(False)
         self._cards_panel.shutdown()
 
 

@@ -6,7 +6,7 @@ import html as _html
 import sys
 from typing import TYPE_CHECKING, Any
 
-from PySide6.QtCore import QSize, Qt, QUrl, Signal
+from PySide6.QtCore import QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -25,10 +25,25 @@ from nulz.qt_ui.agent.chat_widgets import (
 )
 from nulz.qt_ui.agent.markdown_view import render_markdown_segments
 from nulz.qt_ui.icons import render_icon
-from nulz.qt_ui.theme import DARK_THEME, MONO_CSS, ThemeTokens, scaled_px
+from nulz.qt_ui.theme import DARK_THEME, MONO_CSS, ThemeTokens, current_ui_scale, scaled_px
 
 if TYPE_CHECKING:
     from nulz.agent.types import ToolActivityRecord, UiAttachment
+
+_STREAM_RENDER_INTERVAL_MS = 60
+
+
+def _extract_first_thinking_line(text: str) -> tuple[str, bool]:
+    """Return ``(first_nonempty_line, finalized_by_linebreak)`` without full-text splitting."""
+    stripped = text.lstrip()
+    if not stripped:
+        return "", False
+    nl = stripped.find("\n")
+    cr = stripped.find("\r")
+    if nl < 0 and cr < 0:
+        return stripped.rstrip(), False
+    cut = nl if cr < 0 else (cr if nl < 0 else min(nl, cr))
+    return stripped[:cut].rstrip(), True
 
 
 class _WorkStepItem(QWidget):
@@ -49,6 +64,20 @@ class _WorkStepItem(QWidget):
         self._activity = activity
         self._theme = theme
         self._detail_widget: _AutoHeightBrowser | None = None
+        self._header_icon_key: tuple[str, str, float, bool] | None = None
+        self._header_summary: str | None = None
+        self._first_thinking_line: str = ""
+        self._first_thinking_line_final = False
+        if kind == "thinking" and thinking_text:
+            self._first_thinking_line, self._first_thinking_line_final = (
+                _extract_first_thinking_line(thinking_text)
+            )
+        self._last_detail_html: str | None = None
+        self._detail_dirty = False
+        self._detail_timer = QTimer(self)
+        self._detail_timer.setSingleShot(True)
+        self._detail_timer.setInterval(_STREAM_RENDER_INTERVAL_MS)
+        self._detail_timer.timeout.connect(self._on_detail_timer)
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -72,10 +101,38 @@ class _WorkStepItem(QWidget):
         self._refresh_header()
 
     def append_thinking(self, delta: str) -> None:
+        if not delta:
+            return
         self._thinking_text += delta
+        if not self._first_thinking_line_final:
+            self._first_thinking_line, self._first_thinking_line_final = (
+                _extract_first_thinking_line(self._thinking_text)
+            )
         self._refresh_header()
         if self._detail_widget is not None and self.toggle_btn.isChecked():
+            self._detail_dirty = True
+            if not self._detail_timer.isActive():
+                self._detail_timer.start()
+
+    def _on_detail_timer(self) -> None:
+        if not self._detail_dirty:
+            return
+        self._detail_dirty = False
+        if self._detail_widget is not None and self.toggle_btn.isChecked():
             self._render_detail()
+
+    def flush_pending_render(self) -> None:
+        if self._detail_timer.isActive():
+            self._detail_timer.stop()
+        if self._detail_dirty:
+            self._detail_dirty = False
+            if self._detail_widget is not None:
+                self._render_detail()
+
+    def cancel_pending_render(self) -> None:
+        if self._detail_timer.isActive():
+            self._detail_timer.stop()
+        self._detail_dirty = False
 
     def update_activity(self, rec: ToolActivityRecord) -> None:
         self._activity = rec
@@ -87,16 +144,14 @@ class _WorkStepItem(QWidget):
         self._theme = theme
         self._refresh_header()
         if self._detail_widget is not None:
+            self.cancel_pending_render()
+            self._last_detail_html = None
             self._render_detail()
 
     def _summary_text(self) -> str:
         if self.kind == "thinking":
-            first_line = next(
-                (ln.strip() for ln in self._thinking_text.splitlines() if ln.strip()),
-                "",
-            )
-            if first_line:
-                return f"Thinking · {first_line}"
+            if self._first_thinking_line:
+                return f"Thinking · {self._first_thinking_line}"
             return "Thinking"
         act = self._activity
         if act is None:
@@ -111,10 +166,25 @@ class _WorkStepItem(QWidget):
 
     def _refresh_header(self) -> None:
         t = self._theme
-        icon_name = "chevronDown" if self.toggle_btn.isChecked() else "chevronRight"
-        self.toggle_btn.setIcon(render_icon(icon_name, t.muted, 10))
-        self.toggle_btn.set_full_text(self._summary_text())
-        self.toggle_btn.setStyleSheet("")
+        checked = self.toggle_btn.isChecked()
+        summary = self._summary_text()
+        icon_key = (t.name, t.muted, round(current_ui_scale(), 2), checked)
+        if icon_key == self._header_icon_key and summary == self._header_summary:
+            return
+        if icon_key != self._header_icon_key:
+            self._header_icon_key = icon_key
+            icon_name = "chevronDown" if checked else "chevronRight"
+            self.toggle_btn.setIcon(render_icon(icon_name, t.muted, 10))
+            self.toggle_btn.setStyleSheet("")
+        if summary != self._header_summary:
+            self._header_summary = summary
+            self.toggle_btn.set_full_text(summary)
+
+    def _apply_detail_html(self, html_doc: str) -> None:
+        if self._detail_widget is None or html_doc == self._last_detail_html:
+            return
+        self._last_detail_html = html_doc
+        self._detail_widget.setHtml(html_doc)
 
     def _render_detail(self) -> None:
         if self._detail_widget is None:
@@ -127,7 +197,7 @@ class _WorkStepItem(QWidget):
                 f'<div style="font-family:{MONO_CSS};font-size:10px;color:{t.muted};'
                 f'white-space:pre-wrap;line-height:124%;">{escaped}</div>'
             )
-            self._detail_widget.setHtml(html_doc)
+            self._apply_detail_html(html_doc)
             return
         act = self._activity
         if act is None:
@@ -155,13 +225,15 @@ class _WorkStepItem(QWidget):
                 f'<div style="color:{t.muted};font-family:{MONO_CSS};font-size:10px;">'
                 f"{_html.escape(act.label or act.tool)}</div>"
             )
-        self._detail_widget.setHtml("".join(sections))
+        self._apply_detail_html("".join(sections))
 
     def _on_toggled(self, checked: bool) -> None:  # noqa: FBT001
         if checked:
+            self.cancel_pending_render()
             self._render_detail()
             self._detail_host.show()
         else:
+            self.flush_pending_render()
             self._detail_host.hide()
         self._refresh_header()
 
@@ -183,6 +255,7 @@ class _WorkGroupWidget(QFrame):
         self._steps: list[dict[str, Any]] = []
         self._step_widgets: list[_WorkStepItem] = []
         self._expanded = False
+        self._summary_cache_key: tuple[str, str, float, bool, str] | None = None
 
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Maximum)
         self.setMinimumWidth(40)
@@ -216,7 +289,17 @@ class _WorkGroupWidget(QFrame):
 
     def set_working(self, working: bool) -> None:  # noqa: FBT001
         self._working = working
+        if not working:
+            self.flush_pending_render()
         self._refresh_summary()
+
+    def flush_pending_render(self) -> None:
+        for w in self._step_widgets:
+            w.flush_pending_render()
+
+    def cancel_pending_render(self) -> None:
+        for w in self._step_widgets:
+            w.cancel_pending_render()
 
     def append_thinking(self, delta: str) -> None:
         if not delta:
@@ -233,6 +316,8 @@ class _WorkGroupWidget(QFrame):
         self._refresh_summary()
 
     def add_tool_activity(self, rec: ToolActivityRecord) -> None:
+        if self._expanded and self._step_widgets and self._step_widgets[-1].kind == "thinking":
+            self._step_widgets[-1].flush_pending_render()
         if rec.status != "running":
             for idx in range(len(self._steps) - 1, -1, -1):
                 step = self._steps[idx]
@@ -277,6 +362,10 @@ class _WorkGroupWidget(QFrame):
                 break
             widget = item.widget()
             if widget is not None:
+                if isinstance(widget, _WorkStepItem):
+                    widget.cancel_pending_render()
+                widget.hide()
+                widget.setParent(None)
                 widget.deleteLater()
         self._step_widgets.clear()
         for step in self._steps:
@@ -288,6 +377,7 @@ class _WorkGroupWidget(QFrame):
             self._rebuild_steps_ui()
             self._body.show()
         else:
+            self.flush_pending_render()
             self._body.hide()
         self._refresh_summary()
 
@@ -324,9 +414,13 @@ class _WorkGroupWidget(QFrame):
 
     def _refresh_summary(self) -> None:
         t = self._theme
+        text = self._build_summary_text()
+        key = (t.name, t.muted, round(current_ui_scale(), 2), self._expanded, text)
+        if key == self._summary_cache_key:
+            return
+        self._summary_cache_key = key
         icon_name = "chevronDown" if self._expanded else "chevronRight"
         self.header_btn.setIcon(render_icon(icon_name, t.muted, 11))
-        text = self._build_summary_text()
         self.header_btn.setText(text)
         self.header_btn.setToolTip(text)
         self.header_btn.setStyleSheet("")
@@ -402,11 +496,18 @@ class _MessageBubble(QWidget):
         root.addWidget(self.browser)
 
         self._body_layout = root
-        self._segment_widgets: list[QWidget] = []
+        self._segment_widgets: list[_AutoHeightBrowser | _HorizontalTableBrowser] = []
+        self._segment_kinds: list[str] = []
+        self._segment_htmls: list[str | None] = []
         self._wide_table_widgets: list[_HorizontalTableBrowser] = []
+        self._browser_html: str | None = None
+        self._render_pending = False
+        self._render_timer = QTimer(self)
+        self._render_timer.setSingleShot(True)
+        self._render_timer.setInterval(_STREAM_RENDER_INTERVAL_MS)
+        self._render_timer.timeout.connect(self._on_render_timer)
 
         self.set_theme(theme)
-        self.set_text(text)
 
     @property
     def raw_text(self) -> str:
@@ -446,64 +547,130 @@ class _MessageBubble(QWidget):
                 f"text-align: left; background: {chip_bg}; border: 1px solid {chip_border}; "
                 f"border-radius: 6px; color: {theme.text}; padding: 1px 7px;"
             )
+        self.cancel_pending_render()
+        self._browser_html = None
+        self._segment_htmls = [None] * len(self._segment_widgets)
         self._sync_html()
+
+    def _dispose_segment_widget(self, widget: QWidget) -> None:
+        self._body_layout.removeWidget(widget)
+        widget.hide()
+        widget.setParent(None)
+        widget.deleteLater()
+
+    def _make_segment_widget(self, kind: str) -> _AutoHeightBrowser | _HorizontalTableBrowser:
+        widget: _AutoHeightBrowser | _HorizontalTableBrowser = (
+            _HorizontalTableBrowser(self._bubble)
+            if kind == "wide_table"
+            else _AutoHeightBrowser(self._bubble)
+        )
+        widget.anchorClicked.connect(self.link_clicked.emit)
+        return widget
 
     def _clear_extra_segments(self) -> None:
         for w in self._segment_widgets:
-            self._body_layout.removeWidget(w)
-            w.hide()
-            w.setParent(None)
-            w.deleteLater()
+            self._dispose_segment_widget(w)
         self._segment_widgets.clear()
+        self._segment_kinds.clear()
+        self._segment_htmls.clear()
         self._wide_table_widgets.clear()
+
+    def _sync_extra_segments(self, extra_specs: list[tuple[str, str]]) -> None:
+        for idx, (kind, chunk_html) in enumerate(extra_specs):
+            if idx < len(self._segment_widgets):
+                if self._segment_kinds[idx] == kind:
+                    if self._segment_htmls[idx] != chunk_html:
+                        self._segment_widgets[idx].setHtml(chunk_html)
+                        self._segment_htmls[idx] = chunk_html
+                    continue
+                old_w = self._segment_widgets[idx]
+                layout_idx = self._body_layout.indexOf(old_w)
+                self._dispose_segment_widget(old_w)
+                new_w = self._make_segment_widget(kind)
+                new_w.setHtml(chunk_html)
+                if layout_idx >= 0:
+                    self._body_layout.insertWidget(layout_idx, new_w)
+                else:
+                    self._body_layout.addWidget(new_w)
+                self._segment_widgets[idx] = new_w
+                self._segment_kinds[idx] = kind
+                self._segment_htmls[idx] = chunk_html
+            else:
+                new_w = self._make_segment_widget(kind)
+                new_w.setHtml(chunk_html)
+                self._body_layout.addWidget(new_w)
+                self._segment_widgets.append(new_w)
+                self._segment_kinds.append(kind)
+                self._segment_htmls.append(chunk_html)
+        while len(self._segment_widgets) > len(extra_specs):
+            old_w = self._segment_widgets.pop()
+            self._segment_kinds.pop()
+            self._segment_htmls.pop()
+            self._dispose_segment_widget(old_w)
+        self._wide_table_widgets = [
+            w for w in self._segment_widgets if isinstance(w, _HorizontalTableBrowser)
+        ]
 
     def _sync_html(self) -> None:
         has_text = bool(self._text and self._text.strip())
         if not has_text:
             self._clear_extra_segments()
-            self.browser.setVisible(False)
+            if not self.browser.isHidden():
+                self.browser.setVisible(False)
+            self._browser_html = None
             return
         segments = render_markdown_segments(self._text, self._theme)
         if not segments:
             self._clear_extra_segments()
-            self.browser.setVisible(False)
+            if not self.browser.isHidden():
+                self.browser.setVisible(False)
+            self._browser_html = None
             return
-        if len(segments) == 1 and segments[0][0] == "html":
-            self._clear_extra_segments()
-            self.browser.setVisible(True)
-            self.browser.setHtml(segments[0][1])
-            return
-        self._clear_extra_segments()
-        first_html_used = False
-        for idx, (kind, chunk_html) in enumerate(segments):
-            if kind == "html" and not first_html_used and idx == 0:
-                first_html_used = True
+        if segments[0][0] == "html":
+            primary_html = segments[0][1]
+            extra_specs = segments[1:]
+            if self.browser.isHidden():
                 self.browser.setVisible(True)
-                self.browser.setHtml(chunk_html)
-                continue
-            if kind == "wide_table":
-                tw = _HorizontalTableBrowser(self._bubble)
-                tw.anchorClicked.connect(self.link_clicked.emit)
-                tw.setHtml(chunk_html)
-                self._body_layout.addWidget(tw)
-                self._segment_widgets.append(tw)
-                self._wide_table_widgets.append(tw)
-            else:
-                bw = _AutoHeightBrowser(self._bubble)
-                bw.anchorClicked.connect(self.link_clicked.emit)
-                bw.setHtml(chunk_html)
-                self._body_layout.addWidget(bw)
-                self._segment_widgets.append(bw)
-        if not first_html_used:
-            self.browser.setVisible(False)
+            if self._browser_html != primary_html:
+                self.browser.setHtml(primary_html)
+                self._browser_html = primary_html
+        else:
+            extra_specs = segments
+            if not self.browser.isHidden():
+                self.browser.setVisible(False)
+            self._browser_html = None
+        self._sync_extra_segments(extra_specs)
+
+    def _on_render_timer(self) -> None:
+        if not self._render_pending:
+            return
+        self._render_pending = False
+        self._sync_html()
+
+    def flush_pending_render(self) -> None:
+        if self._render_timer.isActive():
+            self._render_timer.stop()
+        if self._render_pending:
+            self._render_pending = False
+            self._sync_html()
+
+    def cancel_pending_render(self) -> None:
+        if self._render_timer.isActive():
+            self._render_timer.stop()
+        self._render_pending = False
 
     def set_text(self, text: str) -> None:
+        self.cancel_pending_render()
         self._text = text
         self._sync_html()
 
     def append_text(self, delta: str) -> None:
+        if not delta:
+            return
         self._text += delta
-        self._sync_html()
+        self._render_pending = True
+        if not self._render_timer.isActive():
+            self._render_timer.start()
 
 
 class _QuestionSummaryCard(QWidget):
