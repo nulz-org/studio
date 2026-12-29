@@ -34,14 +34,21 @@ from nulz.rom.checksum_core import (
 )
 from nulz.rom.checksum_subaru import (
     SUBARU_16BIT_MAGIC,
+    SUBARU_32BIT_ENTRY_BYTES,
+    SUBARU_32BIT_FILE_SIZES,
     SUBARU_32BIT_MAGIC,
+    SUBARU_32BIT_TYPES,
     Subaru16BitChecksumProvider,
     Subaru32BitDensoChecksumProvider,
+    subaru32_descriptor_offsets,
 )
 
 __all__ = [
     "SUBARU_16BIT_MAGIC",
+    "SUBARU_32BIT_ENTRY_BYTES",
+    "SUBARU_32BIT_FILE_SIZES",
     "SUBARU_32BIT_MAGIC",
+    "SUBARU_32BIT_TYPES",
     "ChecksumDomainStatus",
     "ChecksumError",
     "ChecksumProvider",
@@ -63,6 +70,7 @@ __all__ = [
     "recalculate_checksums",
     "recalculate_rom_definition_checksums",
     "resolve_checksum_provider",
+    "subaru32_descriptor_offsets",
     "verify_checksums",
     "verify_rom_definition_checksums",
 ]

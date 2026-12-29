@@ -13,6 +13,7 @@ from nulz.rom.checksums import (
     ChecksumRegistry,
     ChecksumReport,
     resolve_checksum_provider,
+    subaru32_descriptor_offsets,
 )
 from nulz.rom.checksums import recalculate_checksums as recalc_rom_checksums
 from nulz.rom.checksums import verify_checksums as verify_rom_checksums
@@ -402,6 +403,11 @@ class _RomSessionBase:
                 offsets.update(range(cs.sum_loc, cs.sum_loc + width))
             if cs.xor_loc is not None and cs.xor_loc >= 0:
                 offsets.update(range(cs.xor_loc, cs.xor_loc + width))
+        provider_offsets = getattr(self.checksum_provider, "checksum_offsets", None)
+        if callable(provider_offsets):
+            offsets.update(provider_offsets(self.stock_bytes, self.definition))
+        elif self.definition.xml_checksums:
+            offsets.update(subaru32_descriptor_offsets(self.definition, len(self.stock_bytes)))
         return frozenset(offsets)
 
     def add_transaction_listener(self, listener: TransactionListener) -> None:
