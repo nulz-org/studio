@@ -42,12 +42,23 @@ from nulz.protocols.logger_xml import (
     LoggerXmlDefinition,
     decode_logger_raw_bytes,
 )
+from nulz.protocols.logger_xml_computed import (
+    collect_computed_dependencies,
+    evaluate_computed_batch,
+)
 from nulz.transport.base import TransportConnection, TransportError
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
     from nulz.protocols.logger_xml_models import LoggerResolvedItem
+
+_PollParamEntry = tuple[
+    ProtocolParameter,
+    LoggerParamDef | LoggerEcuParamDef | LoggerSwitchDef,
+    list[int],
+]
+_PollChunk = tuple[list[int], list[_PollParamEntry]]
 
 SSM_HEADER_BYTE = 0x80
 SSM_ECU_DST = 0x10
@@ -466,6 +477,7 @@ class SsmSession(ProtocolSession):
             protocol_prefix="ssm",
             unit_system=unit_system,
             target_mask=target_mask,
+            include_computed=True,
         )
 
     def discover_parameters(self) -> tuple[ProtocolParameter, ...]:
@@ -563,6 +575,7 @@ class SsmSession(ProtocolSession):
             "P13",
             "P17",
             "P18",
+            "P200",
         )
         by_lp = {p.logparam: p.key for p in avail if p.logparam is not None and p.logparam}
         preferred = tuple(by_lp[lp] for lp in preferred_lps if lp in by_lp)
@@ -601,44 +614,16 @@ class SsmSession(ProtocolSession):
         self,
         selected: Sequence[str],
         avail: dict[str, LoggerResolvedItem],
-    ) -> list[
-        tuple[
-            list[int],
-            list[
-                tuple[
-                    ProtocolParameter,
-                    LoggerParamDef | LoggerEcuParamDef | LoggerSwitchDef,
-                    list[int],
-                ]
-            ],
-        ]
-    ]:
+    ) -> list[_PollChunk]:
         max_chunk = (
             SSM_MAX_ADDRS_PER_CAN_REQ
             if self.transport_mode == "can"
             else SSM_MAX_ADDRS_PER_KLINE_REQ
         )
-        chunks: list[
-            tuple[
-                list[int],
-                list[
-                    tuple[
-                        ProtocolParameter,
-                        LoggerParamDef | LoggerEcuParamDef | LoggerSwitchDef,
-                        list[int],
-                    ]
-                ],
-            ]
-        ] = []
+        chunks: list[_PollChunk] = []
         cur_addrs: list[int] = []
         cur_addr_pos: dict[int, int] = {}
-        cur_params: list[
-            tuple[
-                ProtocolParameter,
-                LoggerParamDef | LoggerEcuParamDef | LoggerSwitchDef,
-                list[int],
-            ]
-        ] = []
+        cur_params: list[_PollParamEntry] = []
 
         for key in selected:
             param, defn = avail[key]
@@ -685,6 +670,33 @@ class SsmSession(ProtocolSession):
             return None
         return val_f if math.isfinite(val_f) else None
 
+    def _poll_wire_chunks(
+        self,
+        chunks: Sequence[_PollChunk],
+        selected_set: set[str],
+        *,
+        timeout_s: float,
+    ) -> tuple[dict[str, float], dict[str, float], dict[str, bytes]]:
+        values: dict[str, float] = {}
+        logparam_values: dict[str, float] = {}
+        raw_chunks_by_id: dict[str, bytes] = {}
+        for chunk_addrs, chunk_params in chunks:
+            if self._stop_event.is_set():
+                break
+            raw_bytes = self.read_addresses(chunk_addrs, timeout_s=timeout_s)
+            for param, defn, indices in chunk_params:
+                chunk = bytes(raw_bytes[i] for i in indices)
+                raw_chunks_by_id[defn.id] = chunk
+                if param.key not in selected_set:
+                    continue
+                val_f = self._decode_poll_value(param, defn, chunk)
+                if val_f is None:
+                    continue
+                values[param.key] = val_f
+                if param.logparam is not None and param.logparam:
+                    logparam_values[param.logparam] = val_f
+        return values, logparam_values, raw_chunks_by_id
+
     def poll_once(self, *, timeout_s: float = 1.0) -> ProtocolSample:
         """Batch-poll selected ``P*``/``E*``/``S*`` parameters via ``0xA8`` chunks."""
         with self._lock:
@@ -699,6 +711,7 @@ class SsmSession(ProtocolSession):
                 protocol_prefix="ssm",
                 unit_system=self.unit_system,
                 target_mask=self.target_mask,
+                include_computed=True,
             )
             avail = {p.key: (p, defn) for p, defn in resolved_list}
             sel_keys = self.selected_parameters()
@@ -707,27 +720,31 @@ class SsmSession(ProtocolSession):
                 if sel_keys
                 else [p.key for p, _d in resolved_list[:16]]
             )
-            chunks = self._build_poll_chunks(selected, avail) if selected else []
+            if not selected:
+                return ProtocolSample(
+                    protocol_id=self.protocol_id, timestamp=self._clock(), values={}
+                )
+            wire_keys, computed_keys = collect_computed_dependencies(
+                selected, resolved_list, unit_system=self.unit_system
+            )
+            chunks = self._build_poll_chunks(wire_keys, avail) if wire_keys else []
             if not chunks:
                 return ProtocolSample(
                     protocol_id=self.protocol_id, timestamp=self._clock(), values={}
                 )
-
-            values: dict[str, float] = {}
-            logparam_values: dict[str, float] = {}
-            for chunk_addrs, chunk_params in chunks:
-                if self._stop_event.is_set():
-                    break
-                raw_bytes = self.read_addresses(chunk_addrs, timeout_s=timeout_s)
-                for param, defn, indices in chunk_params:
-                    chunk = bytes(raw_bytes[i] for i in indices)
-                    val_f = self._decode_poll_value(param, defn, chunk)
-                    if val_f is None:
-                        continue
-                    values[param.key] = val_f
-                    if param.logparam is not None and param.logparam:
-                        logparam_values[param.logparam] = val_f
-
+            values, logparam_values, raw_chunks_by_id = self._poll_wire_chunks(
+                chunks, set(selected), timeout_s=timeout_s
+            )
+            if computed_keys and not self._stop_event.is_set():
+                comp_vals, comp_lps = evaluate_computed_batch(
+                    computed_keys,
+                    resolved_list,
+                    raw_chunks_by_id,
+                    decode_logger_raw_bytes,
+                    unit_system=self.unit_system,
+                )
+                values.update(comp_vals)
+                logparam_values.update(comp_lps)
             return ProtocolSample(
                 protocol_id=self.protocol_id,
                 timestamp=self._clock(),

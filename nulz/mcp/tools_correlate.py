@@ -249,18 +249,34 @@ def _mapped_logparam(cat: ChannelCatalog | None, ch_name: str) -> str | None:
     return None
 
 
+def _channel_series_candidates(cat: ChannelCatalog | None, ch_name: str) -> tuple[str, ...]:
+    """Return ordered series-key candidates, sharing ``RomLiveTracker`` fallback aliases."""
+    from nulz.rom.tracker import RomLiveTracker  # noqa: PLC0415
+
+    ordered: list[str] = []
+    for base in RomLiveTracker.channel_fallback_candidates(ch_name):
+        if base not in ordered:
+            ordered.append(base)
+        mapped = _mapped_logparam(cat, base)
+        if mapped is not None and mapped and mapped not in ordered:
+            ordered.append(mapped)
+    return tuple(ordered) if ordered else ((ch_name,) if ch_name else ())
+
+
 def _has_finite(vals: Iterable[float | None]) -> bool:
     return any(v is not None and math.isfinite(v) for v in vals)
 
 
-def _pick_series_key(window: SeriesWindow, orig: str, mapped: str | None) -> str:
-    if mapped is None or not mapped or mapped == orig:
-        return orig
-    if _has_finite(window.series.get(orig, ())):
-        return orig
-    if _has_finite(window.series.get(mapped, ())):
-        return mapped
-    return mapped
+def _pick_series_key(
+    window: SeriesWindow,
+    candidates: tuple[str, ...],
+    fallback: str,
+    primary_mapped: str | None = None,
+) -> str:
+    for key in candidates:
+        if _has_finite(window.series.get(key, ())):
+            return key
+    return primary_mapped if (primary_mapped is not None and primary_mapped) else fallback
 
 
 def _resolve_unit(cat: ChannelCatalog | None, primary: str | None, alt: str | None) -> str:
@@ -296,24 +312,19 @@ def _gather_correlate_context(bridge: WorkbenchBridge, req: _CorrelateRequest) -
     lo, hi, source_kind = _resolve_time_bounds(ctrl, req)
 
     cat = getattr(ctrl, "catalog", None)
-    x_mapped = _mapped_logparam(cat, x_orig)
-    y_mapped = _mapped_logparam(cat, y_orig) if y_orig is not None else None
-    target_mapped = {ch: _mapped_logparam(cat, ch) for ch in req.target_channels}
-    where_mapped = [
-        (p_ch, _mapped_logparam(cat, p_ch), p_op, p_thr) for p_ch, p_op, p_thr in req.where_preds
+    x_candidates = _channel_series_candidates(cat, x_orig)
+    y_candidates = _channel_series_candidates(cat, y_orig) if y_orig is not None else ()
+    target_candidates = {ch: _channel_series_candidates(cat, ch) for ch in req.target_channels}
+    where_candidates = [
+        (p_ch, _channel_series_candidates(cat, p_ch), p_op, p_thr)
+        for p_ch, p_op, p_thr in req.where_preds
     ]
 
-    needed_candidates = [
-        cand for cand in (x_orig, x_mapped, y_orig, y_mapped) if cand is not None and cand
-    ]
-    for ch, mapped in target_mapped.items():
-        needed_candidates.append(ch)
-        if mapped is not None and mapped:
-            needed_candidates.append(mapped)
-    for p_ch, mapped, _op, _thr in where_mapped:
-        needed_candidates.append(p_ch)
-        if mapped is not None and mapped:
-            needed_candidates.append(mapped)
+    needed_candidates: list[str] = [*x_candidates, *y_candidates]
+    for cands in target_candidates.values():
+        needed_candidates.extend(cands)
+    for _p_ch, cands, _op, _thr in where_candidates:
+        needed_candidates.extend(cands)
     needed_keys = list(dict.fromkeys(needed_candidates))
     window = ctrl.series_window(
         needed_keys,
@@ -323,14 +334,19 @@ def _gather_correlate_context(bridge: WorkbenchBridge, req: _CorrelateRequest) -
         convert_units=False,
     )
 
-    x_ch = _pick_series_key(window, x_orig, x_mapped)
-    y_ch = _pick_series_key(window, y_orig, y_mapped) if y_orig is not None else None
+    x_ch = _pick_series_key(window, x_candidates, x_orig, _mapped_logparam(cat, x_orig))
+    y_ch = (
+        _pick_series_key(window, y_candidates, y_orig, _mapped_logparam(cat, y_orig))
+        if y_orig is not None
+        else None
+    )
     target_series_keys = {
-        ch: _pick_series_key(window, ch, mapped) for ch, mapped in target_mapped.items()
+        ch: _pick_series_key(window, cands, ch, _mapped_logparam(cat, ch))
+        for ch, cands in target_candidates.items()
     }
     resolved_where_preds = [
-        (_pick_series_key(window, p_ch, mapped), p_op, p_thr)
-        for p_ch, mapped, p_op, p_thr in where_mapped
+        (_pick_series_key(window, cands, p_ch, _mapped_logparam(cat, p_ch)), p_op, p_thr)
+        for p_ch, cands, p_op, p_thr in where_candidates
     ]
 
     event_intervals: list[tuple[float, float]] = []
@@ -349,11 +365,15 @@ def _gather_correlate_context(bridge: WorkbenchBridge, req: _CorrelateRequest) -
         y_ch=y_ch,
         x_scale=x_scale,
         y_scale=y_scale,
-        x_src_unit=_resolve_unit(cat, x_ch, x_mapped),
+        x_src_unit=_resolve_unit(cat, x_ch, _mapped_logparam(cat, x_ch)),
         x_target_unit=(
             (x_axis_scaling.units or "") if (x_axis_scaling is not None and x_scale == 1.0) else ""
         ),
-        y_src_unit=_resolve_unit(cat, y_ch, y_mapped),
+        y_src_unit=_resolve_unit(
+            cat,
+            y_ch,
+            _mapped_logparam(cat, y_ch) if (y_ch is not None and y_ch) else None,
+        ),
         y_target_unit=(
             (y_axis_scaling.units or "") if (y_axis_scaling is not None and y_scale == 1.0) else ""
         ),

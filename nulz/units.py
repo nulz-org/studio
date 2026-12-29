@@ -336,14 +336,28 @@ def display_unit_label(unit: str | None) -> str:
     return raw
 
 
+# Non-affine fuel-economy units (reciprocal relationship, excluded from _FAMILY_BASE
+# but classified for Metric/Imperial conversion selection in logger definitions).
+_NON_AFFINE_METRIC_UNITS: frozenset[str] = frozenset({"l/100km", "km/l"})
+_NON_AFFINE_IMPERIAL_UNITS: frozenset[str] = frozenset(
+    {"mpg", "mpg (us)", "mpg (uk)", "mpg (imperial)"}
+)
+
+
 def is_imperial_unit(unit: str | None) -> bool:
     key = normalize_unit_key(unit)
-    return key in _METRIC_FOR_IMPERIAL
+    if key in _METRIC_FOR_IMPERIAL:
+        return True
+    raw = " ".join(str(unit or "").strip().lower().split())
+    return raw in _NON_AFFINE_IMPERIAL_UNITS
 
 
 def is_metric_unit(unit: str | None) -> bool:
     key = normalize_unit_key(unit)
-    return key in _IMPERIAL_FOR_METRIC
+    if key in _IMPERIAL_FOR_METRIC:
+        return True
+    raw = " ".join(str(unit or "").strip().lower().split())
+    return raw in _NON_AFFINE_METRIC_UNITS
 
 
 def unit_choices_for(base_unit: str | None, extra_units: Sequence[str] = ()) -> tuple[str, ...]:

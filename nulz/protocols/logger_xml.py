@@ -22,6 +22,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from xml.parsers import expat
 
+from nulz.protocols.logger_xml_computed import normalize_relative_pressure_unit
 from nulz.protocols.logger_xml_models import (
     LoggerConversionDef,
     LoggerDtcDef,
@@ -89,13 +90,6 @@ def _parse_float_opt(raw: str | None) -> float | None:
     return v if math.isfinite(v) else None
 
 
-_RELATIVE_PRESSURE_UNITS: dict[str, str] = {
-    "kpa": "kPa(g)",
-    "bar": "bar(g)",
-    "psi": "psi(g)",
-}
-
-
 def _is_relative_pressure_param(param_id: str, name: str, *, protocol_id: str) -> bool:
     if protocol_id.strip().upper() == "SSM" and param_id.strip().upper() == "P25":
         return True
@@ -103,9 +97,7 @@ def _is_relative_pressure_param(param_id: str, name: str, *, protocol_id: str) -
 
 
 def _normalize_conversion_unit(units_txt: str, *, relative_pressure: bool) -> str:
-    if not relative_pressure or not units_txt:
-        return units_txt
-    return _RELATIVE_PRESSURE_UNITS.get(units_txt.strip().lower(), units_txt)
+    return normalize_relative_pressure_unit(units_txt, relative_pressure=relative_pressure)
 
 
 def _safe_parse_xml(raw_bytes: bytes, source_name: str = "<logger.xml>") -> ET.Element:
