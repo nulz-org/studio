@@ -27,6 +27,7 @@ from nulz.protocols.base import (
     DtcEntry,
     EcuInfo,
     IsoTpRequestClient,
+    NegativeResponseError,
     ProtocolCapabilities,
     ProtocolError,
     ProtocolParameter,
@@ -171,6 +172,7 @@ class SsmSession(ProtocolSession):
     """Active Subaru Select Monitor 2 (SSM2) session over CAN or K-Line."""
 
     protocol_id = "ssm"
+    requires_init_discovery = True
 
     def __init__(  # noqa: PLR0913
         self,
@@ -228,11 +230,13 @@ class SsmSession(ProtocolSession):
 
     @property
     def ecu_id(self) -> str:
-        return self._init_info.ecu_id if self._init_info is not None else ""
+        with self._state_lock:
+            return self._init_info.ecu_id if self._init_info is not None else ""
 
     @property
     def init_info(self) -> SsmInitResponse | None:
-        return self._init_info
+        with self._state_lock:
+            return self._init_info
 
     @property
     def target_mask(self) -> int:
@@ -243,7 +247,8 @@ class SsmSession(ProtocolSession):
 
     def close(self) -> None:
         with self._lock:
-            self._init_info = None
+            with self._state_lock:
+                self._init_info = None
             if self._isotp is not None:
                 self._isotp.reset_hw_filters()
             super().close()
@@ -306,11 +311,19 @@ class SsmSession(ProtocolSession):
             except TransportError as exc:
                 raise ProtocolError(str(exc)) from exc
 
+    def _exchange_init(self, cmd: int, *, timeout_s: float) -> bytes:
+        try:
+            return self._exchange(bytes([cmd]), timeout_s=timeout_s)
+        except ProtocolError as exc:
+            if "ssm2" in str(exc).lower():
+                raise
+            raise ProtocolError(f"SSM2 ECU init failed: {exc}") from exc
+
     def ecu_init(self, *, timeout_s: float = 1.0) -> SsmInitResponse:
         """Issue SSM2 ECU Init (``0xAA`` on CAN, ``0xBF`` on K-Line) and cache ECU ID & bitmap."""
         with self._lock:
             if self.transport_mode == "can":
-                resp = self._exchange(bytes([SSM_CMD_CAN_ECU_INIT]), timeout_s=timeout_s)
+                resp = self._exchange_init(SSM_CMD_CAN_ECU_INIT, timeout_s=timeout_s)
                 if _is_can_init_unsupported_nrc(resp):
                     try:
                         fallback_resp = self._exchange(
@@ -333,7 +346,7 @@ class SsmSession(ProtocolSession):
                 else:
                     info = parse_ssm_init_payload(resp, expected_response=SSM_RESP_CAN_ECU_INIT)
             else:
-                resp = self._exchange(bytes([SSM_CMD_ECU_INIT]), timeout_s=timeout_s)
+                resp = self._exchange_init(SSM_CMD_ECU_INIT, timeout_s=timeout_s)
                 info = parse_ssm_init_payload(resp, expected_response=SSM_RESP_ECU_INIT)
             with self._state_lock:
                 self._init_info = info
@@ -362,6 +375,8 @@ class SsmSession(ProtocolSession):
                 for addr in chunk:
                     req.extend(addr.to_bytes(3, "big"))
                 resp = self._exchange(bytes(req), timeout_s=timeout_s)
+                if len(resp) >= 3 and resp[0] == 0x7F:
+                    raise NegativeResponseError(resp[1], resp[2])
                 if not resp or resp[0] != SSM_RESP_READ_ADDRS:
                     raise ProtocolError(f"unexpected SSM2 0xA8 response: {resp.hex(' ')}")
                 data = resp[1:]
@@ -454,8 +469,12 @@ class SsmSession(ProtocolSession):
         )
 
     def discover_parameters(self) -> tuple[ProtocolParameter, ...]:
-        self.ecu_init()
-        return self.available_parameters()
+        with self._lock:
+            with self._state_lock:
+                has_init = self._init_info is not None
+            if not has_init:
+                self.ecu_init()
+            return self.available_parameters()
 
     def read_ecu_info(self, *, timeout_s: float = 1.0) -> EcuInfo:
         with self._lock:
@@ -522,6 +541,9 @@ class SsmSession(ProtocolSession):
             return True
 
     def default_poll_keys(self) -> tuple[str, ...]:
+        with self._state_lock:
+            if self._init_info is None:
+                return ()
         avail = self.available_parameters()
         if not avail:
             return ()

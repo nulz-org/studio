@@ -11,10 +11,19 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from nulz_studio_sdk.dynamic_watch import canonical_watch_key
 
-from nulz.protocols import EcuInfo, ProtocolError, ProtocolSample, ProtocolSession
+from nulz.inbox import ProtocolNotice
+from nulz.protocols import (
+    EcuInfo,
+    NegativeResponseError,
+    ProtocolError,
+    ProtocolSample,
+    ProtocolSession,
+)
 from nulz.sources import _PCAN_SESSION
+from nulz.transport.base import TransportError
 
 if TYPE_CHECKING:
+    import logging
     from collections.abc import Callable
 
     from nulz.diagnostics import DiagnosticTargetSpec
@@ -23,6 +32,11 @@ if TYPE_CHECKING:
     from nulz.transport.base import TransportCapabilities, TransportConnection
 
 ConnectionMode = Literal["idle", "live", "protocol", "demo", "replay"]
+DEFAULT_POLL_MAX_CONSECUTIVE_ERRORS = 5
+DEFAULT_POLL_NOTICE_COOLDOWN_S = 5.0
+_MAX_POLL_RETRY_BACKOFF_S = 0.5
+_RETRYABLE_NRC_CODES = frozenset({0x21, 0x25, 0x78})
+_WAIT_SLICE_S = 0.05
 
 
 @dataclass
@@ -276,6 +290,204 @@ def _merge_protocol_watch_sample(
     )
 
 
+def _select_initial_poll_parameters(session: ProtocolSession) -> None:
+    default_keys = session.default_poll_keys()
+    if default_keys:
+        session.select_parameters(default_keys)
+    elif not session.selected_parameters():
+        avail = session.available_parameters()
+        if avail:
+            session.select_parameters([p.key for p in avail[:12]])
+
+
+def prepare_primary_session_params(
+    session: ProtocolSession,
+    stop_ev: threading.Event,
+    *,
+    log: logging.Logger,
+) -> EcuInfo | None:
+    """Discover parameters, query optional ECU info, and select initial live poll keys."""
+    requires_init = bool(getattr(session, "requires_init_discovery", False))
+    try:
+        session.discover_parameters()
+    except Exception as exc:
+        if stop_ev.is_set():
+            return None
+        if requires_init:
+            raise
+        log.warning("protocol %s discover_parameters failed: %s", session.protocol_id, exc)
+    if stop_ev.is_set():
+        return None
+    ecu_info: EcuInfo | None = None
+    try:
+        ecu_info = session.read_ecu_info(timeout_s=1.0)
+    except Exception as exc:  # noqa: BLE001
+        if stop_ev.is_set():
+            return None
+        log.warning("protocol %s read_ecu_info failed: %s", session.protocol_id, exc)
+    if stop_ev.is_set():
+        return ecu_info
+    _select_initial_poll_parameters(session)
+    return ecu_info
+
+
+@dataclass(slots=True)
+class _PollRetryState:
+    max_errors: int
+    cooldown_s: float
+    consecutive_errors: int = 0
+    warning_emitted: bool = False
+    last_warning_at: float | None = None
+
+
+def _is_non_retryable_poll_error(session: ProtocolSession, exc: Exception) -> bool:
+    if not isinstance(exc, (ProtocolError, TransportError)):
+        return True
+    if not getattr(session, "is_open", True):
+        return True
+    conn = getattr(session, "connection", None)
+    if conn is not None:
+        if not getattr(conn, "is_open", True):
+            return True
+        cfg = getattr(conn, "config", None)
+        if getattr(cfg, "listen_only", False):
+            return True
+    if isinstance(exc, NegativeResponseError):
+        return exc.nrc not in _RETRYABLE_NRC_CODES
+    return False
+
+
+def _poll_retry_delay_s(interval: float, consecutive_errors: int) -> float:
+    base = max(0.01, float(interval))
+    cap = max(base, _MAX_POLL_RETRY_BACKOFF_S)
+    exponent = max(0, min(int(consecutive_errors) - 1, 6))
+    return min(base * (2**exponent), cap)
+
+
+def _protocol_notice_label(session: ProtocolSession) -> str:
+    pid = str(getattr(session, "protocol_id", "") or "").strip()
+    return f"Protocol polling ({pid})" if pid else "Protocol polling"
+
+
+def _post_transient_poll_notice(
+    port: ProducerPort,
+    session: ProtocolSession,
+    exc: Exception,
+) -> None:
+    label = _protocol_notice_label(session)
+    port.post(
+        ProtocolNotice(
+            severity="warning",
+            detail=f"{label} transient error: {exc}; retrying...",
+        )
+    )
+
+
+def _post_poll_recovered_notice(
+    port: ProducerPort,
+    session: ProtocolSession,
+    error_count: int,
+) -> None:
+    label = _protocol_notice_label(session)
+    suffix = "error" if error_count == 1 else "errors"
+    port.post(
+        ProtocolNotice(
+            severity="info",
+            detail=f"{label} recovered after {error_count} transient {suffix}.",
+        )
+    )
+
+
+def _acquire_poll_slot(
+    session: ProtocolSession,
+    stop_ev: threading.Event,
+    sync: _ProtocolSessionSync,
+) -> bool:
+    with sync.cond:
+        while not stop_ev.is_set() and not sync.closing and sync.pause_requested:
+            sync.cond.wait(timeout=_WAIT_SLICE_S)
+        if stop_ev.is_set() or sync.closing:
+            return False
+        sync.poll_active = True
+        clr_stop = getattr(session, "clear_stop", None)
+        if callable(clr_stop):
+            clr_stop()
+        return True
+
+
+def _wait_poll_delay(
+    sync: _ProtocolSessionSync,
+    stop_ev: threading.Event,
+    delay_s: float,
+) -> None:
+    remaining = float(delay_s)
+    if remaining <= 0.0:
+        return
+    deadline = time.monotonic() + remaining
+    with sync.cond:
+        while not stop_ev.is_set() and not sync.is_closing() and not sync.pause_requested:
+            left = deadline - time.monotonic()
+            if left <= 0.0:
+                return
+            sync.cond.wait(timeout=min(left, _WAIT_SLICE_S))
+
+
+def _handle_poll_exception(  # noqa: PLR0913
+    *,
+    exc: Exception,
+    session: ProtocolSession,
+    stop_ev: threading.Event,
+    sync: _ProtocolSessionSync,
+    port: ProducerPort,
+    interval: float,
+    clock: Callable[[], float],
+    paused: bool,
+    state: _PollRetryState,
+    on_poll_error: Callable[[Exception, int, int], None] | None,
+) -> bool:
+    """Handle one poll_once exception; return True when the poll loop should exit."""
+    if stop_ev.is_set() or sync.is_closing():
+        return True
+    if _is_non_retryable_poll_error(session, exc):
+        raise exc
+    if paused and isinstance(exc, (ProtocolError, TransportError)):
+        return False
+    state.consecutive_errors += 1
+    if on_poll_error is not None:
+        on_poll_error(exc, state.consecutive_errors, state.max_errors)
+    if state.consecutive_errors >= state.max_errors:
+        raise exc
+    if state.consecutive_errors == 1:
+        now = clock()
+        if state.last_warning_at is None or (now - state.last_warning_at) >= state.cooldown_s:
+            _post_transient_poll_notice(port, session, exc)
+            state.warning_emitted = True
+            state.last_warning_at = now
+    _wait_poll_delay(sync, stop_ev, _poll_retry_delay_s(interval, state.consecutive_errors))
+    return False
+
+
+def _publish_poll_sample(  # noqa: PLR0913
+    *,
+    session: ProtocolSession,
+    sample: ProtocolSample,
+    cycle_dt: float,
+    paused: bool,
+    state: _PollRetryState,
+    port: ProducerPort,
+    on_cycle_measured: Callable[[float], None] | None,
+) -> None:
+    if state.consecutive_errors > 0 and (sample.values or not paused):
+        if state.warning_emitted:
+            _post_poll_recovered_notice(port, session, state.consecutive_errors)
+            state.warning_emitted = False
+        state.consecutive_errors = 0
+    if sample.values:
+        if on_cycle_measured is not None:
+            on_cycle_measured(cycle_dt)
+        port.post(sample)
+
+
 def run_protocol_poll_loop(  # noqa: PLR0913
     *,
     session: ProtocolSession,
@@ -286,34 +498,63 @@ def run_protocol_poll_loop(  # noqa: PLR0913
     clock: Callable[[], float],
     poll_timeout_s: float = 0.35,
     on_cycle_measured: Callable[[float], None] | None = None,
+    max_consecutive_errors: int = DEFAULT_POLL_MAX_CONSECUTIVE_ERRORS,
+    notice_cooldown_s: float = DEFAULT_POLL_NOTICE_COOLDOWN_S,
+    on_poll_error: Callable[[Exception, int, int], None] | None = None,
 ) -> None:
     """Shared cooperative polling loop for primary and auxiliary protocol workers."""
+    state = _PollRetryState(
+        max_errors=max(1, int(max_consecutive_errors)),
+        cooldown_s=max(0.0, float(notice_cooldown_s)),
+    )
+    stop_req_fn = getattr(session, "stop_requested", None)
     while not stop_ev.is_set():
-        with sync.cond:
-            while not stop_ev.is_set() and not sync.closing and sync.pause_requested:
-                sync.cond.wait(timeout=0.05)
-            if stop_ev.is_set() or sync.closing:
-                return
-            sync.poll_active = True
-            clr_stop = getattr(session, "clear_stop", None)
-            if callable(clr_stop):
-                clr_stop()
+        if not _acquire_poll_slot(session, stop_ev, sync):
+            return
+        sample: ProtocolSample | None = None
+        cycle_dt = 0.0
+        poll_exc: Exception | None = None
         try:
             t0 = clock()
             sample = session.poll_once(timeout_s=poll_timeout_s)
             sample = _merge_protocol_watch_sample(session, sample, stop_ev=stop_ev, sync=sync)
             cycle_dt = max(0.0, clock() - t0)
-            if sample.values and not stop_ev.is_set() and not sync.is_closing():
-                if on_cycle_measured is not None:
-                    on_cycle_measured(cycle_dt)
-                port.post(sample)
+        except Exception as exc:  # noqa: BLE001
+            poll_exc = exc
         finally:
             with sync.cond:
+                stop_requested = bool(stop_req_fn()) if callable(stop_req_fn) else False
+                paused = sync.pause_requested or stop_requested
                 sync.poll_active = False
                 sync.cond.notify_all()
-        with sync.cond:
-            if not stop_ev.is_set() and not sync.is_closing() and not sync.pause_requested:
-                sync.cond.wait(timeout=interval)
+
+        if poll_exc is not None:
+            if _handle_poll_exception(
+                exc=poll_exc,
+                session=session,
+                stop_ev=stop_ev,
+                sync=sync,
+                port=port,
+                interval=interval,
+                clock=clock,
+                paused=paused,
+                state=state,
+                on_poll_error=on_poll_error,
+            ):
+                return
+            continue
+
+        if sample is not None and not stop_ev.is_set() and not sync.is_closing():
+            _publish_poll_sample(
+                session=session,
+                sample=sample,
+                cycle_dt=cycle_dt,
+                paused=paused,
+                state=state,
+                port=port,
+                on_cycle_measured=on_cycle_measured,
+            )
+        _wait_poll_delay(sync, stop_ev, interval)
 
 
 def _acquire_protocol_session_lock(stop_ev: threading.Event) -> bool:

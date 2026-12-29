@@ -1123,6 +1123,55 @@ class QtProtocolLiveTests(unittest.TestCase):
                 win.close()
                 ctrl2.close(timeout=2.0)
 
+    def test_protocol_notices_deduplicate_in_toast_stack_by_origin_key(self) -> None:
+        from nulz.inbox import Origin
+
+        host = _isolated_host()
+        with tempfile.TemporaryDirectory() as td:
+            plan = make_plan(Path(td) / "settings.json")
+            ctrl = DashboardController(settings_path=plan.settings, plugin_host=host)
+            win = DashboardMainWindow(plan, controller=ctrl, plugin_host=host)
+            try:
+                origin = Origin("protocol", 7, 1)
+                ctrl._emit_notice(
+                    origin=origin,
+                    kind="protocol",
+                    severity="warning",
+                    detail="Protocol polling (ssm) transient error: timeout; retrying...",
+                )
+                win._pump_tick()
+                self.app.processEvents()
+                self.assertEqual(len(win.toasts._entries), 1)
+
+                ctrl._emit_notice(
+                    origin=origin,
+                    kind="protocol",
+                    severity="info",
+                    detail="Protocol polling (ssm) recovered after 1 transient error.",
+                )
+                win._pump_tick()
+                self.app.processEvents()
+                self.assertEqual(len(win.toasts._entries), 1)
+                self.assertIn("recovered", win.toasts._entries[0][1].text().lower())
+
+                ctrl._emit_notice(
+                    origin=origin,
+                    kind="protocol",
+                    severity="error",
+                    detail="Protocol polling failed: SSM2 timeout",
+                )
+                win._pump_tick()
+                self.app.processEvents()
+                self.assertEqual(len(win.toasts._entries), 1)
+                self.assertEqual(
+                    win.toasts._entries[0][0].property("toast_key"),
+                    "protocol:protocol:7:1",
+                )
+                self.assertIn("failed", win.toasts._entries[0][1].text().lower())
+            finally:
+                win.close()
+                ctrl.close(timeout=2.0)
+
 
 if __name__ == "__main__":
     unittest.main()

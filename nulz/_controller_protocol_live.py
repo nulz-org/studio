@@ -18,6 +18,7 @@ from nulz._protocol_live_helpers import (
     _ProtocolSessionSync,
     _provider_supports_target,
     _validate_transport_capabilities,
+    prepare_primary_session_params,
     run_protocol_poll_loop,
 )
 from nulz.diagnostics import (
@@ -25,7 +26,14 @@ from nulz.diagnostics import (
     DiagnosticTargetSpec,
     build_target_transport_config,
 )
-from nulz.inbox import Envelope, Origin, ProducerPort, ProtocolTargetReady, WorkerExited
+from nulz.inbox import (
+    Envelope,
+    Origin,
+    ProducerPort,
+    ProtocolNotice,
+    ProtocolTargetReady,
+    WorkerExited,
+)
 from nulz.model import FrameClock
 from nulz.protocols import EcuInfo, ProtocolError, ProtocolSample, ProtocolSession
 from nulz.sources import _PCAN_SESSION
@@ -376,28 +384,12 @@ class _ControllerProtocolLiveMixin(_ControllerHost):
         self._primary_protocol_protocol_id = ""
         self._primary_protocol_transport_hint = ""
 
-    @staticmethod
     def _prepare_primary_session_params(
+        self,
         session: ProtocolSession,
         stop_ev: threading.Event,
     ) -> EcuInfo | None:
-        ecu_info: EcuInfo | None = None
-        with contextlib.suppress(Exception):
-            ecu_info = session.read_ecu_info(timeout_s=1.0)
-        if stop_ev.is_set():
-            return ecu_info
-        with contextlib.suppress(Exception):
-            session.discover_parameters()
-        if stop_ev.is_set():
-            return ecu_info
-        default_keys = session.default_poll_keys()
-        if default_keys:
-            session.select_parameters(default_keys)
-        elif not session.selected_parameters():
-            avail = session.available_parameters()
-            if avail:
-                session.select_parameters([p.key for p in avail[:12]])
-        return ecu_info
+        return prepare_primary_session_params(session, stop_ev, log=self.log)
 
     def _run_primary_protocol_worker(  # noqa: PLR0913
         self,
@@ -461,6 +453,13 @@ class _ControllerProtocolLiveMixin(_ControllerHost):
                 clock=self.clock.monotonic,
                 poll_timeout_s=_MAX_POLL_TIMEOUT_S,
                 on_cycle_measured=lambda dt: self._record_protocol_cycle_duration(sid, dt),
+                on_poll_error=lambda exc, attempt, limit: self.log.warning(
+                    "primary protocol session %s transient poll error (%d/%d): %s",
+                    sid,
+                    attempt,
+                    limit,
+                    exc,
+                ),
             )
         except Exception as exc:  # noqa: BLE001
             if not stop_ev.is_set():
@@ -749,6 +748,24 @@ class _ControllerProtocolLiveMixin(_ControllerHost):
             now=envelope.accepted_at,
         )
 
+    def _handle_protocol_notice_envelope(
+        self,
+        envelope: Envelope,
+        event: ProtocolNotice,
+    ) -> bool:
+        if self._protocol_by_origin.get(envelope.origin) is None:
+            return False
+        detail = str(event.detail or "").strip()
+        if detail:
+            self._emit_notice(
+                origin_sequence=envelope.sequence,
+                origin=envelope.origin,
+                kind="protocol",
+                severity=event.severity,
+                detail=detail,
+            )
+        return False
+
     def _handle_protocol_live_envelope(self, envelope: Envelope) -> bool:
         event = envelope.event
         if isinstance(event, ProtocolTargetReady):
@@ -757,4 +774,6 @@ class _ControllerProtocolLiveMixin(_ControllerHost):
             return self._handle_protocol_worker_exited(envelope, event)
         if isinstance(event, ProtocolSample):
             return self._handle_protocol_sample_envelope(envelope, event)
+        if isinstance(event, ProtocolNotice):
+            return self._handle_protocol_notice_envelope(envelope, event)
         return False
