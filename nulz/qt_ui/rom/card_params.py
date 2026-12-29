@@ -529,6 +529,7 @@ class RomParamsWidgetCard(_RomParamsCardBase):
                 is_modified=is_mod,
                 has_compare=session.has_compare,
                 view_mode=self._view_mode,
+                is_patch_only=tbl.feature_id is not None,
             ),
             cmp_info,
             self._theme,
@@ -584,7 +585,13 @@ class RomParamsWidgetCard(_RomParamsCardBase):
         if kind is not None:
             _cmp.apply_cmp_badge(
                 ref["cmp_badge"],
-                _cmp.resolve_non_scalar_badge(kind, self._view_mode, cmp_only, self._theme),
+                _cmp.resolve_non_scalar_badge(
+                    kind,
+                    self._view_mode,
+                    cmp_only,
+                    self._theme,
+                    is_patch_only=ref["tbl"].feature_id is not None,
+                ),
             )
         if kind == "bitwise":
             _cmp.sync_bitwise_row(

@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 from PySide6.QtWidgets import QInputDialog, QMessageBox
 
 from nulz.qt_ui.rom.plugin_live import _RomPluginLiveBase
-from nulz.rom.manager import CrossRomCopyResult, copy_table_from_compare, find_matching_table
+from nulz.rom.manager import (
+    CrossRomCopyResult,
+    copy_table_from_compare,
+    find_matching_table_with_fallback,
+)
 from nulz.rom.ops import compute_compare_counts
 
 
@@ -21,6 +26,8 @@ class _RomPluginCompareBase(_RomPluginLiveBase):
             path,
             pack=self._current_pack(),
             checksum_registry=self.window.plugin_host.checksums,
+            resolver_registry=self.window.plugin_host.rom_image_resolvers,
+            overlay_registry=self.window.plugin_host.rom_overlay_providers,
         )
         entry = self.session_manager.active_entry
         if entry is not None:
@@ -146,10 +153,11 @@ class _RomPluginCompareBase(_RomPluginLiveBase):
             if result.axes_copied
             else ""
         )
+        base_note = " (Stock base)" if result.via_base_fallback else ""
         warn_note = f" ({result.warnings[0]})" if result.warnings else ""
         self.window.toasts.push(
             f"Copied {result.table_name} ({result.cells_copied} cell(s){ax_note}) "
-            f"from {result.source_rom_id}{warn_note}"
+            f"from {result.source_rom_id}{base_note}{warn_note}"
         )
 
     def copy_table_from_compare(
@@ -178,11 +186,17 @@ class _RomPluginCompareBase(_RomPluginLiveBase):
             raise ValueError("No active ROM is loaded.")
         src_sess = self.session_manager.get(source_session_id)
         dst_tbl = self.session.table(target_table_id)
-        src_tbl = find_matching_table(dst_tbl, src_sess.definition)
-        if src_tbl is None:
+        matched = find_matching_table_with_fallback(
+            dst_tbl,
+            src_sess.definition,
+            source_base_def=self.session.base_definition,
+            target_base_def=src_sess.base_definition,
+        )
+        if matched is None:
             raise KeyError(
                 f"Table {dst_tbl.name!r} not found in source ROM {src_sess.definition.rom_id.xmlid}"
             )
+        src_tbl, via_fallback = matched
         result = self.session_manager.copy_table(
             source_session_id,
             active_sid,
@@ -190,6 +204,8 @@ class _RomPluginCompareBase(_RomPluginLiveBase):
             target_table_id=target_table_id,
             copy_axes=copy_axes,
         )
+        if via_fallback:
+            result = replace(result, via_base_fallback=True)
         self._on_rom_edited()
         self._refresh_open_cards()
         self._push_copy_toast(result)

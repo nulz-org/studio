@@ -25,12 +25,12 @@ from nulz.qt_ui.rom.compare_ui import stock_diff_badge_count
 from nulz.qt_ui.rom.tree_widgets import (
     CAT_META_ROLE,
     CAT_PATH_ROLE,
+    CMP_TAG_ROLE,
     LIVE_BADGE_ROLE,
     ROM_TABLE_MIME_TYPE,
-    _apply_tree_item_visuals,
+    _append_compare_copy_action,
     _build_category_hierarchy,
     _build_icon_palette,
-    _can_copy_into_target,
     _CategoryTreeNode,
     _DraggableRomTree,
     _ElidedPushButton,
@@ -39,6 +39,8 @@ from nulz.qt_ui.rom.tree_widgets import (
     _rank_category_name,
     _RomTreeItemDelegate,
     _subtree_meta,
+    _sync_table_tree_item,
+    _tree_cmp_tag,
     _tree_item_label,
     _tree_item_tooltip,
     _tree_live_badge_kind,
@@ -53,7 +55,7 @@ from nulz.qt_ui.rom.ui_helpers import (
 from nulz.qt_ui.theme import DARK_THEME, MONO_CSS, ThemeTokens, scaled_px
 from nulz.qt_ui.ui_ids import set_ui_ids
 from nulz.rom.live_tuning import LiveSyncState, LiveTuningManagerProtocol
-from nulz.rom.ops import compare_table_availability, compute_compare_counts
+from nulz.rom.ops import compute_compare_counts
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -384,7 +386,7 @@ class RomCalibrationTreeDock(QFrame):
         if self._get_live_tuning is None or self._session is None:
             return False
         mgr = self._get_live_tuning()
-        return bool(mgr is not None and mgr.session is self._session and mgr.armed)
+        return bool(mgr is not None and is_live_tuning_active(mgr, self._session) and mgr.armed)
 
     def _table_live_state(self, tbl: TableDef) -> LiveSyncState:
         mgr = self._get_live_tuning() if self._get_live_tuning is not None else None
@@ -545,34 +547,19 @@ class RomCalibrationTreeDock(QFrame):
                 tbl = self._session.table(tbl_id)
             except KeyError:
                 continue
-            mod_n = mod_counts.get(tbl_id, 0)
-            cmp_n = cmp_counts.get(tbl_id, 0)
             lt_state = self._table_live_state(tbl) if live_active else LiveSyncState.IDLE
-            want_txt = _tree_item_label(
+            if _sync_table_tree_item(
+                child,
+                self._session,
                 tbl,
-                mod_n,
-                cmp_n=cmp_n,
+                mod_n=mod_counts.get(tbl_id, 0),
+                cmp_n=cmp_counts.get(tbl_id, 0),
+                pal=pal,
                 live_active=live_active,
                 live_state=lt_state,
                 live_armed=live_armed,
-            )
-            want_tip = _tree_item_tooltip(
-                tbl,
-                live_active=live_active,
-                live_state=lt_state,
-                mod_n=mod_n,
-                cmp_n=cmp_n,
-                live_armed=live_armed,
-            )
-            want_badge = _tree_live_badge_kind(tbl, live_active=live_active, live_state=lt_state)
-            if child.data(0, LIVE_BADGE_ROLE) != want_badge:
-                child.setData(0, LIVE_BADGE_ROLE, want_badge)
+            ):
                 badge_changed = True
-            if child.toolTip(0) != want_tip:
-                child.setToolTip(0, want_tip)
-            if child.text(0) != want_txt:
-                child.setText(0, want_txt)
-                _apply_tree_item_visuals(child, tbl, mod_n, cmp_n, pal)
         if badge_changed:
             self.tree.viewport().update()
 
@@ -615,35 +602,19 @@ class RomCalibrationTreeDock(QFrame):
 
         for tbl, mod_n, cmp_n in node.tables:
             lt_state = self._table_live_state(tbl) if ctx.live_active else LiveSyncState.IDLE
-            child = QTreeWidgetItem(
-                [
-                    _tree_item_label(
-                        tbl,
-                        mod_n,
-                        cmp_n=cmp_n,
-                        live_active=ctx.live_active,
-                        live_state=lt_state,
-                        live_armed=ctx.live_armed,
-                    )
-                ]
-            )
+            child = QTreeWidgetItem()
             child.setData(0, Qt.ItemDataRole.UserRole, tbl.id)
-            child.setData(
-                0,
-                LIVE_BADGE_ROLE,
-                _tree_live_badge_kind(tbl, live_active=ctx.live_active, live_state=lt_state),
-            )
-            _apply_tree_item_visuals(child, tbl, mod_n, cmp_n, ctx.palette)
-            child.setToolTip(
-                0,
-                _tree_item_tooltip(
-                    tbl,
-                    live_active=ctx.live_active,
-                    live_state=lt_state,
-                    mod_n=mod_n,
-                    cmp_n=cmp_n,
-                    live_armed=ctx.live_armed,
-                ),
+            _sync_table_tree_item(
+                child,
+                self._session,
+                tbl,
+                mod_n=mod_n,
+                cmp_n=cmp_n,
+                pal=ctx.palette,
+                live_active=ctx.live_active,
+                live_state=lt_state,
+                live_armed=ctx.live_armed,
+                initial=True,
             )
             if parent_item is None:
                 self.tree.addTopLevelItem(child)
@@ -723,15 +694,9 @@ class RomCalibrationTreeDock(QFrame):
             "Table Properties & Raw Hex...",
             lambda tid=table_id: self.table_properties_requested.emit(tid),
         )
-        if (
-            self._session.has_compare
-            and _can_copy_into_target(self._session, tbl)
-            and compare_table_availability(self._session, table_id)[0]
-        ):
-            menu.addAction(
-                "Copy Table From Compare ROM",
-                lambda tid=table_id: self.table_copy_from_compare_requested.emit(tid),
-            )
+        _append_compare_copy_action(
+            menu, self._session, tbl, self.table_copy_from_compare_requested.emit
+        )
         other_matches = _find_copy_sources(self._session, self._open_sessions, tbl)
         if other_matches:
             copy_menu = menu.addMenu("Copy Table From Open ROM")
@@ -771,12 +736,14 @@ class RomCalibrationTreeDock(QFrame):
 __all__ = [
     "CAT_META_ROLE",
     "CAT_PATH_ROLE",
+    "CMP_TAG_ROLE",
     "LIVE_BADGE_ROLE",
     "ROM_TABLE_MIME_TYPE",
     "RomCalibrationTreeDock",
     "_DraggableRomTree",
     "_ElidedPushButton",
     "_RomTreeItemDelegate",
+    "_tree_cmp_tag",
     "_tree_item_label",
     "_tree_item_tooltip",
     "_tree_live_badge_kind",

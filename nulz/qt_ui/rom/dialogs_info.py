@@ -28,6 +28,36 @@ if TYPE_CHECKING:
     from nulz.rom.engine import RomSession
 
 
+_MATCH_KIND_LABELS: dict[str, str] = {
+    "known_stock": "Known Stock",
+    "calibration_variant": "Calibration Variant",
+    "patched": "Patched",
+    "superseded": "Superseded",
+}
+
+
+def _format_match_kind(match_kind: str) -> str:
+    key = (match_kind or "known_stock").strip()
+    return _MATCH_KIND_LABELS.get(key, key)
+
+
+def _format_case_mcu(case_id: str, memmodel: str, endian: str) -> str:
+    case_txt = (case_id or "").strip()
+    mcu_txt = (memmodel or "").strip()
+    end_txt = (endian or "").strip()
+    mcu_part = f"{mcu_txt} ({end_txt})" if (mcu_txt and end_txt) else (mcu_txt or end_txt)
+    parts = [p for p in (case_txt, mcu_part) if p]
+    return " \u00b7 ".join(parts) if parts else "--"
+
+
+def _format_vehicle(make: str, model: str, submodel: str, market: str, transmission: str) -> str:
+    title = " ".join(p.strip() for p in (make, model, submodel) if p and p.strip())
+    spec = ", ".join(p.strip() for p in (market, transmission) if p and p.strip())
+    if title and spec:
+        return f"{title} ({spec})"
+    return title or spec or "--"
+
+
 class RomInfoDialog(QDialog):
     """Display ROM identity metadata, mirror parity status, warnings, and checksum domains."""
 
@@ -44,7 +74,7 @@ class RomInfoDialog(QDialog):
         rid = session.definition.rom_id
 
         self.setWindowTitle(f"ROM Info & Checksums \u2014 {rid.xmlid}")
-        self.resize(660, 540)
+        self.resize(680, 580 if session.definition.detected_features else 550)
 
         root = QVBoxLayout(self)
         root.addWidget(self._build_meta_box())
@@ -61,6 +91,9 @@ class RomInfoDialog(QDialog):
         set_ui_ids(
             (
                 (self, "dialog.rom_info"),
+                (self.match_kind_label, "dialog.rom_info.match_kind"),
+                (self.layouts_label, "dialog.rom_info.layouts"),
+                (self.detected_features_label, "dialog.rom_info.detected_features"),
                 (self.mirror_status, "dialog.rom_info.mirror_status"),
                 (self.mirror_table, "dialog.rom_info.mirror_table"),
                 (self.resync_mirrors_btn, "dialog.rom_info.resync_mirrors_btn"),
@@ -72,29 +105,85 @@ class RomInfoDialog(QDialog):
         self._populate_mirrors()
         self._populate_checksums(recalculated=False)
 
+    def _build_features_label(self, meta_box: QGroupBox) -> QLabel:
+        feats = self._session.definition.detected_features
+        if not feats:
+            lbl = QLabel("None", meta_box)
+            lbl.setProperty("role", "muted")
+            lbl.setWordWrap(True)
+            return lbl
+        tip_lines: list[str] = []
+        for feat in feats:
+            src_sfx = f" [{feat.source}]" if feat.source else ""
+            if feat.details:
+                detail_txt = ", ".join(f"{k}={v}" for k, v in feat.details.items())
+                tip_lines.append(f"{feat.label} ({feat.id}){src_sfx}: {detail_txt}")
+            else:
+                tip_lines.append(f"{feat.label} ({feat.id}){src_sfx}")
+        lbl = QLabel(", ".join(f.label for f in feats), meta_box)
+        lbl.setToolTip("\n".join(tip_lines))
+        lbl.setWordWrap(True)
+        return lbl
+
     def _build_meta_box(self) -> QGroupBox:
-        rid = self._session.definition.rom_id
+        defn = self._session.definition
+        rid = defn.rom_id
         meta_box = QGroupBox("ROM Identity", self)
         form = QFormLayout(meta_box)
-        form.addRow("ROM ID / ECU ID:", QLabel(f"{rid.xmlid} / {rid.ecu_id or '--'}"))
+        id_txt = f"{rid.xmlid} / {rid.ecu_id}" if rid.ecu_id.strip() else rid.xmlid
+        form.addRow("ROM ID / ECU ID:", QLabel(id_txt, meta_box))
         form.addRow(
             "Case / MCU:",
-            QLabel(f"{rid.case_id or '--'} \u00b7 {rid.memmodel} ({rid.endian})"),
+            QLabel(_format_case_mcu(rid.case_id, rid.memmodel, rid.endian), meta_box),
         )
-        form.addRow(
-            "Vehicle:",
-            QLabel(f"{rid.make} {rid.model} {rid.submodel} ({rid.market}, {rid.transmission})"),
+        veh_txt = _format_vehicle(rid.make, rid.model, rid.submodel, rid.market, rid.transmission)
+        veh_lbl = QLabel(veh_txt, meta_box)
+        if veh_txt == "--":
+            veh_lbl.setProperty("role", "muted")
+        form.addRow("Vehicle:", veh_lbl)
+        src_path = self._session.source_path
+        src_name = src_path.name if src_path is not None else "(in-memory)"
+        image_lbl = QLabel(
+            f"{src_name} \u00b7 {len(self._session.working):,} B "
+            f"\u00b7 {self._session.modified_byte_count()} mod",
+            meta_box,
         )
-        form.addRow(
-            "Image:",
-            QLabel(
-                f"{self._session.source_path or '(in-memory)'} "
-                f"\u00b7 {len(self._session.working):,} bytes "
-                f"\u00b7 {self._session.modified_byte_count()} modified byte(s)"
-            ),
+        if src_path is not None:
+            image_lbl.setToolTip(str(src_path))
+        image_lbl.setWordWrap(True)
+        form.addRow("Image:", image_lbl)
+        raw_kind = (defn.match_kind or "known_stock").strip()
+        self.match_kind_label = QLabel(_format_match_kind(raw_kind), meta_box)
+        self.match_kind_label.setToolTip(f"Match kind: {raw_kind}")
+        if raw_kind == "superseded":
+            self.match_kind_label.setProperty("role", "warn")
+        form.addRow("Image Match:", self.match_kind_label)
+
+        code_id = defn.code_layout_id or "--"
+        ck_id = defn.checksum_layout_id or (
+            defn.checksum_layout.key if defn.checksum_layout is not None else "--"
         )
-        if self._session.warnings:
-            warn_lbl = QLabel("\n".join(self._session.warnings))
+        layouts_txt = "--" if (code_id == "--" and ck_id == "--") else f"{code_id} / {ck_id}"
+        self.layouts_label = QLabel(layouts_txt, meta_box)
+        self.layouts_label.setToolTip(f"Code layout: {code_id}\nChecksum layout: {ck_id}")
+        if layouts_txt == "--":
+            self.layouts_label.setProperty("role", "muted")
+        self.layouts_label.setWordWrap(True)
+        form.addRow("Layouts:", self.layouts_label)
+
+        self.detected_features_label = self._build_features_label(meta_box)
+        form.addRow("Features:", self.detected_features_label)
+
+        extra_warnings = [
+            w
+            for w in self._session.warnings
+            if not (
+                self._session.checksum_provider is None
+                and w.startswith("No checksum provider registered for ")
+            )
+        ]
+        if extra_warnings:
+            warn_lbl = QLabel("\n".join(extra_warnings))
             warn_lbl.setWordWrap(True)
             warn_lbl.setProperty("role", "warn")
             form.addRow("Warnings:", warn_lbl)
@@ -225,16 +314,14 @@ class RomInfoDialog(QDialog):
         self._set_label_role(self.cs_status, "warn")
         if not xml_cs and not cs_mod:
             self.cs_status.setText(
-                f"Manual override: no checksum provider registered for "
-                f"{self._session.definition.rom_id.xmlid} \u2014 "
-                f"read/export allowed without verification."
+                "Manual override \u00b7 no checksum provider (unverified export)"
             )
             self.cs_table.setRowCount(0)
             return
         mod_note = f"module={cs_mod}" if cs_mod else "XML checksum rules"
         self.cs_status.setText(
-            f"Manual override (no registered checksum provider for {mod_note}) "
-            f"\u00b7 {len(xml_cs)} domain(s) declared \u2014 export allowed without recalculation"
+            f"Manual override \u00b7 no provider for {mod_note} "
+            f"({len(xml_cs)} domain(s), unverified)"
         )
         self.cs_table.setHorizontalHeaderLabels(["Type", "Locations", "Range", "Skip", "Status"])
         self.cs_table.setRowCount(len(xml_cs))

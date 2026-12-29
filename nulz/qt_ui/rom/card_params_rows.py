@@ -409,8 +409,8 @@ class _RomParamsCardBase(WidgetCardBase):
         mgr = self._get_live_tuning() if self._get_live_tuning is not None else None
         if mgr is None or mgr.session is not session:
             return _ParamLiveContext(session=session, mgr=None, active=False, armed=False)
-        armed = bool(getattr(mgr, "armed", False))
-        active = armed or is_live_tuning_active(mgr, session)
+        active = is_live_tuning_active(mgr, session)
+        armed = bool(active and getattr(mgr, "armed", False))
         return _ParamLiveContext(session=session, mgr=mgr, active=active, armed=armed)
 
     def _apply_live_badge(
@@ -523,6 +523,24 @@ class _RomParamsCardBase(WidgetCardBase):
             btn.mapToGlobal(QPoint(0, btn.height() + 2)), bit_help_text(tbl, bit), btn
         )
 
+    def _apply_non_scalar_badge(
+        self,
+        badge: QLabel,
+        kind: str,
+        cmp_only: ParamCompareInfo | None,
+        tbl: TableDef,
+    ) -> None:
+        apply_cmp_badge(
+            badge,
+            resolve_non_scalar_badge(
+                kind,
+                self._view_mode,
+                cmp_only,
+                self._theme,
+                is_patch_only=tbl.feature_id is not None,
+            ),
+        )
+
     def _populate_bitwise_row(self, ctx: _RowBuildCtx, name_wrap: QWidget) -> QWidget | None:
         t = self._theme
         vbox_row = QVBoxLayout(ctx.row_widget)
@@ -542,10 +560,7 @@ class _RomParamsCardBase(WidgetCardBase):
         except (ValueError, IndexError, KeyError):
             stock_map = {}
         cmp_only = ctx.cmp_info if ctx.session.has_compare else None
-        apply_cmp_badge(
-            ctx.row_ref["cmp_badge"],
-            resolve_non_scalar_badge("bitwise", self._view_mode, cmp_only, t),
-        )
+        self._apply_non_scalar_badge(ctx.row_ref["cmp_badge"], "bitwise", cmp_only, ctx.tbl)
         query = self.search_input.text().strip().lower()
         primary_ctrl, bit_checks, bit_labels = populate_bitwise_controls(
             ctx.row_widget,
@@ -574,10 +589,7 @@ class _RomParamsCardBase(WidgetCardBase):
             ctx.session, ctx.tbl.id, self._view_mode, ctx.cmp_info
         )
         cmp_only = ctx.cmp_info if ctx.session.has_compare else None
-        apply_cmp_badge(
-            ctx.row_ref["cmp_badge"],
-            resolve_non_scalar_badge("switch_seg", self._view_mode, cmp_only, self._theme),
-        )
+        self._apply_non_scalar_badge(ctx.row_ref["cmp_badge"], "switch_seg", cmp_only, ctx.tbl)
         editable = self._view_mode == "current"
         seg_box = QHBoxLayout()
         seg_box.setSpacing(2)
@@ -630,10 +642,7 @@ class _RomParamsCardBase(WidgetCardBase):
             enabled=self._view_mode == "current",
         )
         cmp_only = ctx.cmp_info if ctx.session.has_compare else None
-        apply_cmp_badge(
-            ctx.row_ref["cmp_badge"],
-            resolve_non_scalar_badge("switch_combo", self._view_mode, cmp_only, self._theme),
-        )
+        self._apply_non_scalar_badge(ctx.row_ref["cmp_badge"], "switch_combo", cmp_only, ctx.tbl)
         combo.installEventFilter(ctx.row_filter)
         combo.currentIndexChanged.connect(
             lambda _i, tid=ctx.tbl.id, cb=combo, tb=ctx.tbl: (
@@ -660,6 +669,7 @@ class _RomParamsCardBase(WidgetCardBase):
                 is_modified=ctx.is_modified,
                 has_compare=ctx.session.has_compare,
                 view_mode=self._view_mode,
+                is_patch_only=ctx.tbl.feature_id is not None,
             ),
             ctx.cmp_info,
             self._theme,
@@ -769,14 +779,11 @@ class _RomParamsCardBase(WidgetCardBase):
                 )
                 raw_lbl.setToolTip("Read-only raw bytes (no states/bits declared)")
                 hbox.addWidget(raw_lbl)
-                apply_cmp_badge(
+                self._apply_non_scalar_badge(
                     row_ref["cmp_badge"],
-                    resolve_non_scalar_badge(
-                        "raw_hex",
-                        self._view_mode,
-                        cmp_info if session.has_compare else None,
-                        self._theme,
-                    ),
+                    "raw_hex",
+                    cmp_info if session.has_compare else None,
+                    tbl,
                 )
                 row_ref["kind"] = "raw_hex"
                 row_ref["raw_lbl"] = raw_lbl
