@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from nulz.mcp.errors import McpToolError, NotFoundError, ValidationError
 from nulz.mcp.protocol import ToolRegistry, ToolSpec
+from nulz.mcp.tools_read_rom_live import serialize_rom_resolution_meta
 from nulz.mcp.tools_write_common import (
     _parse_cell_coords,
     _require_finite_num,
@@ -82,6 +83,7 @@ def _open_rom_with_path(
         "model": rid.model,
         "submodel": rid.submodel,
         "memmodel": rid.memmodel,
+        **serialize_rom_resolution_meta(session.definition),
         "table_count": len(session.definition.tables),
         "revision": session.revision,
         "warnings": list(session.warnings),

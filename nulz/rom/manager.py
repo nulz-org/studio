@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Set as AbstractSet
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
@@ -13,6 +13,7 @@ from nulz.rom.codec import (
     match_bitwise_bit_names,
     match_compatible_scaling,
     match_table_in_definition,
+    match_table_with_fallback,
 )
 from nulz.rom.engine import RomSession
 from nulz.rom.manager_paths import paths_equal as _paths_equal
@@ -20,6 +21,11 @@ from nulz.rom.manager_paths import resolve_path as _resolve_path
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+
+    from nulz_studio_sdk.rom_overlays import (
+        RomDefinitionOverlayRegistry,
+        RomImageResolverRegistry,
+    )
 
     from nulz.rom.checksums import ChecksumRegistry
     from nulz.rom.models import RomDefinition, RomDefinitionPack, TableDef
@@ -62,6 +68,7 @@ class CrossRomCopyResult:
     cells_copied: int
     axes_copied: tuple[str, ...] = ()
     warnings: tuple[str, ...] = ()
+    via_base_fallback: bool = False
 
 
 @dataclass(frozen=True)
@@ -89,9 +96,36 @@ class RomPathCollisionError(ValueError):
         )
 
 
-def find_matching_table(source_tbl: TableDef, target_def: RomDefinition) -> TableDef | None:
-    """Match ``source_tbl`` in ``target_def`` prioritizing exact ID/category/type before name."""
-    return match_table_in_definition(source_tbl, target_def)
+def find_matching_table(
+    source_tbl: TableDef,
+    target_def: RomDefinition,
+    *,
+    source_base_def: RomDefinition | None = None,
+    target_base_def: RomDefinition | None = None,
+) -> TableDef | None:
+    """Match ``source_tbl`` in ``target_def`` prioritizing exact ID/type before name."""
+    return match_table_in_definition(
+        source_tbl,
+        target_def,
+        source_base_def=source_base_def,
+        target_base_def=target_base_def,
+    )
+
+
+def find_matching_table_with_fallback(
+    source_tbl: TableDef,
+    target_def: RomDefinition,
+    *,
+    source_base_def: RomDefinition | None = None,
+    target_base_def: RomDefinition | None = None,
+) -> tuple[TableDef, bool] | None:
+    """Match ``source_tbl`` in ``target_def`` directly or via ``compare_base_table_id``."""
+    return match_table_with_fallback(
+        source_tbl,
+        target_def,
+        source_base_def=source_base_def,
+        target_base_def=target_base_def,
+    )
 
 
 def _copy_switch_table(
@@ -249,11 +283,19 @@ def _snapshot_cell_bytes(
 
 
 def _resolve_copy_target_table(
-    src_tbl: TableDef, target_session: RomSession, target_table_id: str | None
+    source_session: RomSession,
+    src_tbl: TableDef,
+    target_session: RomSession,
+    target_table_id: str | None,
 ) -> TableDef:
     if target_table_id is not None:
         return target_session.table(target_table_id)
-    matched = find_matching_table(src_tbl, target_session.definition)
+    matched = find_matching_table(
+        src_tbl,
+        target_session.definition,
+        source_base_def=source_session.base_definition,
+        target_base_def=target_session.base_definition,
+    )
     if matched is None:
         raise KeyError(
             f"Target ROM {target_session.definition.rom_id.xmlid!r} has no table "
@@ -348,7 +390,7 @@ def copy_table_between_sessions(
 ) -> CrossRomCopyResult:
     """Copy a full table (values + optional editable axes) between two ROM sessions."""
     src_tbl = source_session.table(source_table_id)
-    dst_tbl = _resolve_copy_target_table(src_tbl, target_session, target_table_id)
+    dst_tbl = _resolve_copy_target_table(source_session, src_tbl, target_session, target_table_id)
 
     if src_tbl.is_switch or dst_tbl.is_switch:
         return _copy_switch_table(source_session, src_tbl, target_session, dst_tbl)
@@ -372,20 +414,31 @@ def copy_table_from_compare(
         raise ValueError("No compare ROM is loaded.")
     dst_tbl = session.table(target_table_id)
     if session.compare_session is not None:
-        matched = session.find_compare_table(target_table_id)
-        if matched is None:
+        resolved = session.resolve_compare_table(target_table_id)
+        if resolved is None:
+            feat = (
+                session.definition.feature_by_id(dst_tbl.feature_id)
+                if dst_tbl.feature_id is not None
+                else None
+            )
+            if dst_tbl.feature_id is not None:
+                feat_lbl = feat.label if feat is not None else dst_tbl.feature_id
+                raise KeyError(
+                    f"Feature {feat_lbl!r} table {dst_tbl.name!r} is not present in compare ROM "
+                    f"{session.compare_session.definition.rom_id.xmlid}"
+                )
             raise KeyError(
                 f"Table {dst_tbl.name!r} not found in compare ROM "
                 f"{session.compare_session.definition.rom_id.xmlid}"
             )
-        src_sess, src_tbl = matched
-        return copy_table_between_sessions(
-            src_sess,
-            src_tbl.id,
+        result = copy_table_between_sessions(
+            resolved.session,
+            resolved.table.id,
             session,
             target_table_id,
             copy_axes=copy_axes,
         )
+        return replace(result, via_base_fallback=True) if resolved.via_base_fallback else result
     if session.compare_bytes is None:
         raise ValueError("No compare ROM is loaded.")
     cmp_sess = RomSession(
@@ -414,12 +467,20 @@ def copy_table_from_compare(
 class RomSessionManager:
     """Manages multiple simultaneously open ``RomSession`` instances and cross-ROM compare/copy."""
 
-    def __init__(self, *, checksum_registry: ChecksumRegistry | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        checksum_registry: ChecksumRegistry | None = None,
+        resolver_registry: RomImageResolverRegistry | None = None,
+        overlay_registry: RomDefinitionOverlayRegistry | None = None,
+    ) -> None:
         self._entries: dict[str, ManagedRomSession] = {}
         self._order: list[str] = []
         self._active_id: str | None = None
         self._seq: int = 0
         self._checksum_registry = checksum_registry
+        self._resolver_registry = resolver_registry
+        self._overlay_registry = overlay_registry
 
     def _next_id(self) -> str:
         self._seq += 1
@@ -509,7 +570,10 @@ class RomSessionManager:
             if (
                 resolved_src is not None
                 and _paths_equal(resolved_src, target)
-                and (definition is None or entry.session.definition == definition)
+                and (
+                    definition is None
+                    or definition in (entry.session.definition, entry.session.base_definition)
+                )
             ):
                 return entry
         return None
@@ -567,6 +631,8 @@ class RomSessionManager:
             pack,
             definition=definition,
             checksum_registry=self._checksum_registry,
+            resolver_registry=self._resolver_registry,
+            overlay_registry=self._overlay_registry,
         )
         sid = self.open_session(session, activate=activate)
         return sid, session

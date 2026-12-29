@@ -196,29 +196,129 @@ def match_compatible_scaling(
     return next((cand for cand in candidates if _matches_base(cand)), None)
 
 
-def match_table_in_definition(source_tbl: TableDef, target_def: RomDefinition) -> TableDef | None:
-    """Match ``source_tbl`` in ``target_def`` prioritizing exact ID/category before bare name."""
-    by_id = target_def.table_by_id(source_tbl.id)
-    if by_id is not None and by_id.name.casefold() == source_tbl.name.casefold():
-        return by_id
+def _tables_type_compatible(source_tbl: TableDef, target_tbl: TableDef) -> bool:
+    return source_tbl.type == target_tbl.type and (source_tbl.storage_type == "bloblist") == (
+        target_tbl.storage_type == "bloblist"
+    )
+
+
+def _match_table_by_name_sets(
+    source_tbl: TableDef,
+    target_def: RomDefinition,
+    *,
+    src_names: frozenset[str],
+    dst_names_for: Callable[[TableDef], frozenset[str]],
+) -> TableDef | None:
     src_cat = (source_tbl.category or "").strip().casefold()
-    cf = source_tbl.name.casefold()
+    src_cf = frozenset(n.casefold() for n in src_names)
+    src_has_feature = source_tbl.feature_id is not None
+
+    def _feature_ok(cand: TableDef) -> bool:
+        if src_has_feature:
+            return cand.feature_id == source_tbl.feature_id
+        return cand.feature_id is None
+
+    def _exact(cand: TableDef) -> bool:
+        return bool(src_names & dst_names_for(cand))
+
+    def _cf(cand: TableDef) -> bool:
+        return bool(src_cf & frozenset(n.casefold() for n in dst_names_for(cand)))
+
     predicates: tuple[Callable[[TableDef], bool], ...] = (
         lambda c: (
-            c.name == source_tbl.name
+            _feature_ok(c)
+            and _exact(c)
             and (c.category or "").strip().casefold() == src_cat
             and c.type == source_tbl.type
         ),
-        lambda c: c.name == source_tbl.name and (c.category or "").strip().casefold() == src_cat,
-        lambda c: c.name == source_tbl.name and c.type == source_tbl.type,
-        lambda c: c.name == source_tbl.name,
-        lambda c: c.name.casefold() == cf and c.type == source_tbl.type,
-        lambda c: c.name.casefold() == cf,
+        lambda c: _feature_ok(c) and _exact(c) and (c.category or "").strip().casefold() == src_cat,
+        lambda c: _feature_ok(c) and _exact(c) and c.type == source_tbl.type,
+        lambda c: _feature_ok(c) and _exact(c),
+        lambda c: _feature_ok(c) and _cf(c) and c.type == source_tbl.type,
+        lambda c: _feature_ok(c) and _cf(c),
     )
     for pred in predicates:
         found = next((cand for cand in target_def.tables if pred(cand)), None)
         if found is not None:
             return found
+    return None
+
+
+def match_table_in_definition(
+    source_tbl: TableDef,
+    target_def: RomDefinition,
+    *,
+    source_base_def: RomDefinition | None = None,
+    target_base_def: RomDefinition | None = None,
+) -> TableDef | None:
+    """Match ``source_tbl`` in ``target_def`` by stable ID/type first, then name/category."""
+    by_id = target_def.table_by_id(source_tbl.id)
+    if by_id is not None and _tables_type_compatible(source_tbl, by_id):
+        return by_id
+    direct = _match_table_by_name_sets(
+        source_tbl,
+        target_def,
+        src_names=frozenset((source_tbl.name,)),
+        dst_names_for=lambda c: frozenset((c.name,)),
+    )
+    if direct is not None or (source_base_def is None and target_base_def is None):
+        return direct
+
+    src_names: set[str] = {source_tbl.name}
+    if source_base_def is not None:
+        src_base = source_base_def.table_by_id(source_tbl.id)
+        if src_base is not None and src_base.name:
+            src_names.add(src_base.name)
+
+    def _dst_names(cand: TableDef) -> frozenset[str]:
+        if target_base_def is None:
+            return frozenset((cand.name,))
+        dst_base = target_base_def.table_by_id(cand.id)
+        if dst_base is not None and dst_base.name and dst_base.name != cand.name:
+            return frozenset((cand.name, dst_base.name))
+        return frozenset((cand.name,))
+
+    return _match_table_by_name_sets(
+        source_tbl,
+        target_def,
+        src_names=frozenset(src_names),
+        dst_names_for=_dst_names,
+    )
+
+
+def match_table_with_fallback(
+    source_tbl: TableDef,
+    target_def: RomDefinition,
+    *,
+    source_base_def: RomDefinition | None = None,
+    target_base_def: RomDefinition | None = None,
+) -> tuple[TableDef, bool] | None:
+    """Match ``source_tbl`` directly, or via ``compare_base_table_id`` fallback."""
+    direct = match_table_in_definition(
+        source_tbl,
+        target_def,
+        source_base_def=source_base_def,
+        target_base_def=target_base_def,
+    )
+    if direct is not None:
+        return (direct, False)
+    base_id = source_tbl.compare_base_table_id
+    if base_id is None or not base_id:
+        return None
+    by_base_id = target_def.table_by_id(base_id)
+    if by_base_id is not None and _tables_type_compatible(source_tbl, by_base_id):
+        return (by_base_id, True)
+    if source_base_def is not None:
+        local_base = source_base_def.table_by_id(base_id)
+        if local_base is not None:
+            fallback = match_table_in_definition(
+                local_base,
+                target_def,
+                source_base_def=source_base_def,
+                target_base_def=target_base_def,
+            )
+            if fallback is not None and _tables_type_compatible(source_tbl, fallback):
+                return (fallback, True)
     return None
 
 

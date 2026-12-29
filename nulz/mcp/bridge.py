@@ -604,7 +604,14 @@ class HeadlessWorkbenchBridge:
 
     def open_rom(self, rom_path: Path, *, defs_path: Path | None = None) -> RomSession:
         pack = self._ensure_rom_pack(defs_path)
-        session = RomSession.open_image(Path(rom_path).resolve(), pack)
+        host = getattr(self._controller, "plugin_host", None)
+        session = RomSession.open_image(
+            Path(rom_path).resolve(),
+            pack,
+            checksum_registry=getattr(host, "checksums", None),
+            resolver_registry=getattr(host, "rom_image_resolvers", None),
+            overlay_registry=getattr(host, "rom_overlay_providers", None),
+        )
         self._rom_session = session
         if self._rom_tracker is None:
             self._rom_tracker = RomLiveTracker(session)
@@ -616,11 +623,12 @@ class HeadlessWorkbenchBridge:
         if self._rom_session is None:
             raise McpToolError("Open a primary ROM before loading a compare ROM.")
         host = getattr(self._controller, "plugin_host", None)
-        checksum_registry = getattr(host, "checksums", None)
         return self._rom_session.load_compare(
             Path(path).resolve(),
             pack=self._rom_pack,
-            checksum_registry=checksum_registry,
+            checksum_registry=getattr(host, "checksums", None),
+            resolver_registry=getattr(host, "rom_image_resolvers", None),
+            overlay_registry=getattr(host, "rom_overlay_providers", None),
         )
 
     def clear_compare_rom(self) -> None:

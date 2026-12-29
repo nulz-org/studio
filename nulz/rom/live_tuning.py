@@ -86,7 +86,7 @@ def find_live_tuning_provider(
     session: RomSession | None,
 ) -> object | None:
     """Return the first registered live-tuning provider matching ``session``, or ``None``."""
-    if plugin_host is None or session is None:
+    if plugin_host is None or session is None or session.definition.live_tuning is None:
         return None
     registry = getattr(plugin_host, "live_tuning_providers", None)
     if registry is None:
@@ -96,7 +96,7 @@ def find_live_tuning_provider(
         matches = tuple(_iter_non_text(for_rom(session.definition)))
         return matches[0] if matches else None
     providers_fn = getattr(registry, "providers", None)
-    if session.definition.live_tuning is None or not callable(providers_fn):
+    if not callable(providers_fn):
         return None
     for provider in _iter_non_text(providers_fn()):
         supports = getattr(provider, "supports_rom", None)

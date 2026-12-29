@@ -15,10 +15,12 @@ from nulz.mcp.tools_read_rom_diff import (
 )
 from nulz.mcp.tools_read_rom_live import (
     axis_channel_key,
-    read_non_numeric_delta,
+    read_non_numeric_table,
     resolve_live_tuning_manager,
     serialize_axis_live_tuning,
+    serialize_compare_table_status,
     serialize_list_axis,
+    serialize_rom_resolution_meta,
     serialize_runtime_live_tuning,
     serialize_table_live_tuning,
 )
@@ -26,7 +28,7 @@ from nulz.mcp.tools_read_state import _finite_or_none, _paginated_read, _rom_sum
 from nulz.rom.card_options import x_axis_metadata
 from nulz.rom.checksums import ChecksumError
 from nulz.rom.engine import RomSession, match_compatible_scaling
-from nulz.rom.ops import compute_view_matrix
+from nulz.rom.ops import compare_table_status, compute_view_matrix
 
 if TYPE_CHECKING:
     from nulz.mcp.bridge import WorkbenchBridge
@@ -111,6 +113,7 @@ def _produce_list_rom_tables(bridge: WorkbenchBridge, filters: dict[str, Any]) -
     search = str(filters.get("search", "")).strip().lower()
     category = str(filters.get("category", "")).strip().lower()
     kind = str(filters.get("kind", "")).strip().lower()
+    feature_filter = str(filters.get("feature_id", "")).strip().lower()
     only_modified = bool(filters.get("only_modified", False))
 
     def _collect() -> dict[str, Any]:
@@ -128,6 +131,8 @@ def _produce_list_rom_tables(bridge: WorkbenchBridge, filters: dict[str, Any]) -
                 continue
             if kind and tbl.type.lower() != kind:
                 continue
+            if feature_filter and (tbl.feature_id or "").lower() != feature_filter:
+                continue
             if search and not tbl.matches_query(search):
                 continue
             entry: dict[str, Any] = {
@@ -135,6 +140,8 @@ def _produce_list_rom_tables(bridge: WorkbenchBridge, filters: dict[str, Any]) -
                 "name": tbl.name,
                 "category": tbl.category,
                 "type": tbl.type,
+                "feature_id": tbl.feature_id,
+                "compare_base_table_id": tbl.compare_base_table_id,
                 "address": f"0x{tbl.address:X}",
                 "rows": tbl.rows,
                 "cols": tbl.cols,
@@ -152,6 +159,7 @@ def _produce_list_rom_tables(bridge: WorkbenchBridge, filters: dict[str, Any]) -
         return {
             "rom_id": session.definition.rom_id.xmlid,
             "revision": session.revision,
+            **serialize_rom_resolution_meta(session.definition),
             "live_tuning": serialize_runtime_live_tuning(bridge, session, mgr=lt_mgr),
             "count": len(rows),
             "tables": rows,
@@ -160,163 +168,26 @@ def _produce_list_rom_tables(bridge: WorkbenchBridge, filters: dict[str, Any]) -
     return bridge.invoke(_collect)
 
 
-def _resolve_blob_compare_table(
-    session: RomSession, tbl: TableDef, table_id: str
-) -> tuple[RomSession, TableDef]:
-    if session.compare_session is None:
-        raise ValueError("No compare ROM is loaded.")
-    matched = session.find_compare_table(table_id)
-    if matched is None:
-        raise ValueError(
-            f"Table {tbl.name!r} not found in compare ROM "
-            f"{session.compare_session.definition.rom_id.xmlid}"
-        )
-    cmp_sess, cmp_tbl = matched
-    is_raw_blob_only = not tbl.is_switch and not tbl.is_bitwise and tbl.storage_type == "bloblist"
-    cmp_raw_blob_only = (
-        not cmp_tbl.is_switch and not cmp_tbl.is_bitwise and cmp_tbl.storage_type == "bloblist"
-    )
-    if (
-        cmp_tbl.is_switch != tbl.is_switch
-        or cmp_tbl.is_bitwise != tbl.is_bitwise
-        or is_raw_blob_only != cmp_raw_blob_only
-    ):
-        raise ValueError(
-            f"Compare table {cmp_tbl.name!r} has incompatible type "
-            f"{cmp_tbl.type}/{cmp_tbl.storage_type} (expected {tbl.type}/{tbl.storage_type})"
-        )
-    return cmp_sess, cmp_tbl
-
-
-def _serialize_available_bits(tbl: TableDef) -> list[dict[str, Any]]:
-    avail_bits: list[dict[str, Any]] = []
-    for b in tbl.bits or ():
-        entry: dict[str, Any] = {"name": b.name, "position": b.position}
-        if b.address is not None:
-            entry["address"] = f"0x{b.address:06X}"
-        if b.description:
-            entry["description"] = b.description
-        avail_bits.append(entry)
-    return avail_bits
-
-
-def _read_non_numeric_table(  # noqa: PLR0913
-    session: RomSession,
-    tbl: TableDef,
-    table_id: str,
-    mode: str,
-    src: Literal["current", "stock", "compare"],
-    *,
-    bridge: WorkbenchBridge,
-) -> dict[str, Any]:
-    if mode in {"delta_stock", "delta_compare"}:
-        delta_mode: Literal["delta_stock", "delta_compare"] = (
-            "delta_stock" if mode == "delta_stock" else "delta_compare"
-        )
-        return read_non_numeric_delta(
-            session,
-            tbl,
-            table_id,
-            delta_mode,
-            bridge=bridge,
-            resolve_compare_table=_resolve_blob_compare_table,
-            serialize_available_bits=_serialize_available_bits,
-        )
-    try:
-        state_name: str | None = None
-        bits_map: dict[str, bool] | None = None
-        meta_tbl = tbl
-        meta_sess = session
-        cmp_rom_id: str | None = None
-        if mode == "compare" and session.compare_session is not None:
-            meta_sess, meta_tbl = _resolve_blob_compare_table(session, tbl, table_id)
-            cmp_rom_id = meta_sess.definition.rom_id.xmlid
-            read_src: Literal["current", "stock", "compare"] = "current"
-        else:
-            read_src = src
-        raw_bytes = meta_sess.read_table_raw_bytes(meta_tbl.id, source=read_src)
-        if meta_tbl.is_switch:
-            state_name, raw_bytes = meta_sess.read_switch_state(meta_tbl.id, source=read_src)
-        elif meta_tbl.is_bitwise:
-            bits_map = meta_sess.read_bitwise_state(meta_tbl.id, source=read_src)
-        mod_cells = sorted([r, c] for r, c in meta_sess.modified_cells(meta_tbl.id))
-    except (IndexError, ValueError) as exc:
-        raise ValidationError(str(exc)) from exc
-
-    lt_mgr = resolve_live_tuning_manager(bridge, session)
-    out: dict[str, Any] = {
-        "rom_id": session.definition.rom_id.xmlid,
-        "revision": session.revision,
-        "table": {
-            "id": meta_tbl.id,
-            "name": meta_tbl.name,
-            "category": meta_tbl.category,
-            "type": meta_tbl.type,
-            "address": f"0x{meta_tbl.address:X}",
-            "mirrors": [f"0x{a:X}" for a in meta_tbl.mirrors],
-            "mirror_mismatches": [
-                m.describe() for m in meta_sess.check_mirror_parity(table_id=meta_tbl.id)
-            ],
-            "rows": 1,
-            "cols": len(raw_bytes),
-            "unit": "",
-            "description": meta_tbl.description,
-            "live_tuning": serialize_table_live_tuning(
-                meta_tbl, mgr=lt_mgr, session=meta_sess, include_protocol_meta=True
-            ),
-        },
-        "live_tuning": serialize_runtime_live_tuning(bridge, session, mgr=lt_mgr),
-        "mode": mode,
-        "row_slice": [0, 1],
-        "col_slice": [0, len(raw_bytes)],
-        "x_axis": {
-            "name": None,
-            "unit": "",
-            "channel_key": None,
-            "description": "",
-            "mirrors": [],
-            "live_tuning": None,
-            "values": [],
-        },
-        "y_axis": {
-            "name": None,
-            "unit": "",
-            "channel_key": None,
-            "description": "",
-            "mirrors": [],
-            "live_tuning": None,
-            "values": [],
-        },
-        "raw_hex": raw_bytes.hex(" ").upper(),
-        "values": [[int(b) for b in raw_bytes]],
-        "modified_cells": mod_cells,
-    }
-    if cmp_rom_id is not None:
-        out["compare_rom_id"] = cmp_rom_id
-    if meta_tbl.is_switch:
-        out["state"] = state_name
-        out["available_states"] = [st.name for st in (meta_tbl.states or ())]
-    if meta_tbl.is_bitwise:
-        out["bits"] = bits_map or {}
-        out["available_bits"] = _serialize_available_bits(meta_tbl)
-    return out
-
-
 def _read_compare_numeric_matrix(
     session: RomSession,
     tbl: TableDef,
     table_id: str,
     mode: str,
-) -> tuple[RomSession, TableDef, str, tuple[tuple[float, ...], ...]]:
+) -> tuple[RomSession, TableDef, str, bool, tuple[str, str], tuple[tuple[float, ...], ...]]:
     if session.compare_session is None:
         raise ValueError("No compare ROM is loaded.")
-    matched = session.find_compare_table(table_id)
-    if matched is None:
+    resolved = session.resolve_compare_table(table_id)
+    if resolved is None:
+        status = compare_table_status(session, table_id)
         raise ValueError(
-            f"Table {tbl.name!r} not found in compare ROM "
-            f"{session.compare_session.definition.rom_id.xmlid}"
+            status.reason
+            or (
+                f"Table {tbl.name!r} not found in compare ROM "
+                f"{session.compare_session.definition.rom_id.xmlid}"
+            )
         )
-    cmp_sess, cmp_tbl = matched
+    cmp_sess = resolved.session
+    cmp_tbl = resolved.table
     if cmp_tbl.is_switch or cmp_tbl.is_bitwise or cmp_tbl.storage_type == "bloblist":
         raise ValueError(
             f"Compare table {cmp_tbl.name!r} has incompatible type "
@@ -335,13 +206,14 @@ def _read_compare_numeric_matrix(
             f"vs {target_sc.units or 'raw'})"
         )
     cmp_rom_id = cmp_sess.definition.rom_id.xmlid
+    cmp_meta = (cmp_tbl.id, cmp_tbl.name)
     if mode == "compare":
         raw_cmp = cmp_sess.read_table_matrix(cmp_tbl.id, source="current", scaling=other_sc)
         matrix = tuple(tuple(float(v) for v in row) for row in raw_cmp)
-        return cmp_sess, cmp_tbl, cmp_rom_id, matrix
+        return cmp_sess, cmp_tbl, cmp_rom_id, resolved.via_base_fallback, cmp_meta, matrix
     raw_delta = compute_view_matrix(session, table_id, "delta")
     matrix = tuple(tuple(float(v) if v is not None else math.nan for v in row) for row in raw_delta)
-    return session, tbl, cmp_rom_id, matrix
+    return session, tbl, cmp_rom_id, resolved.via_base_fallback, cmp_meta, matrix
 
 
 def _resolve_numeric_view_matrix(
@@ -349,13 +221,15 @@ def _resolve_numeric_view_matrix(
     tbl: TableDef,
     table_id: str,
     mode: str,
-) -> tuple[RomSession, TableDef, str | None, tuple[tuple[float, ...], ...]]:
+) -> tuple[
+    RomSession, TableDef, str | None, bool, tuple[str, str] | None, tuple[tuple[float, ...], ...]
+]:
     if mode == "current":
         raw = session.read_table_matrix_cached(table_id, source="current")
-        return session, tbl, None, tuple(tuple(float(v) for v in row) for row in raw)
+        return session, tbl, None, False, None, tuple(tuple(float(v) for v in row) for row in raw)
     if mode == "stock":
         raw = session.read_table_matrix_cached(table_id, source="stock")
-        return session, tbl, None, tuple(tuple(float(v) for v in row) for row in raw)
+        return session, tbl, None, False, None, tuple(tuple(float(v) for v in row) for row in raw)
     if mode in ("compare", "delta_compare") and session.compare_session is not None:
         return _read_compare_numeric_matrix(session, tbl, table_id, mode)
     if mode == "compare":
@@ -363,6 +237,8 @@ def _resolve_numeric_view_matrix(
         return (
             session,
             tbl,
+            None,
+            False,
             None,
             tuple(tuple(float(v) if v is not None else math.nan for v in row) for row in raw_cmp),
         )
@@ -373,6 +249,8 @@ def _resolve_numeric_view_matrix(
             session,
             tbl,
             None,
+            False,
+            None,
             tuple(
                 tuple(c - s for c, s in zip(crow, srow, strict=True))
                 for crow, srow in zip(cur, stk, strict=True)
@@ -382,6 +260,8 @@ def _resolve_numeric_view_matrix(
     return (
         session,
         tbl,
+        None,
+        False,
         None,
         tuple(tuple(float(v) if v is not None else math.nan for v in row) for row in raw_delta),
     )
@@ -414,8 +294,8 @@ def _read_numeric_table(
         "stock" if mode == "stock" else ("compare" if mode == "compare" else "current")
     )
     try:
-        meta_sess, meta_tbl, cmp_rom_id, view_matrix = _resolve_numeric_view_matrix(
-            session, tbl, table_id, mode
+        meta_sess, meta_tbl, cmp_rom_id, via_fallback, cmp_meta, view_matrix = (
+            _resolve_numeric_view_matrix(session, tbl, table_id, mode)
         )
     except (IndexError, ValueError) as exc:
         raise ValidationError(str(exc)) from exc
@@ -477,6 +357,8 @@ def _read_numeric_table(
             "name": meta_tbl.name,
             "category": meta_tbl.category,
             "type": meta_tbl.type,
+            "feature_id": meta_tbl.feature_id,
+            "compare_base_table_id": meta_tbl.compare_base_table_id,
             "address": f"0x{meta_tbl.address:X}",
             "mirrors": [f"0x{a:X}" for a in meta_tbl.mirrors],
             "mirror_mismatches": [
@@ -502,7 +384,7 @@ def _read_numeric_table(
             "mirrors": (
                 [f"0x{a:X}" for a in meta_tbl.x_axis.mirrors] if meta_tbl.x_axis is not None else []
             ),
-            "live_tuning": serialize_axis_live_tuning(meta_tbl.x_axis),
+            "live_tuning": serialize_axis_live_tuning(meta_tbl.x_axis, session=meta_sess),
             "values": x_vals_safe,
         },
         "y_axis": {
@@ -513,7 +395,7 @@ def _read_numeric_table(
             "mirrors": (
                 [f"0x{a:X}" for a in meta_tbl.y_axis.mirrors] if meta_tbl.y_axis is not None else []
             ),
-            "live_tuning": serialize_axis_live_tuning(meta_tbl.y_axis),
+            "live_tuning": serialize_axis_live_tuning(meta_tbl.y_axis, session=meta_sess),
             "values": y_vals_safe,
         },
         "values": sliced,
@@ -521,6 +403,14 @@ def _read_numeric_table(
     }
     if cmp_rom_id is not None:
         res_out["compare_rom_id"] = cmp_rom_id
+    if mode in ("compare", "delta_compare"):
+        res_out["via_base_fallback"] = via_fallback
+        if cmp_meta is not None:
+            res_out["compare_table_id"] = cmp_meta[0]
+            res_out["compare_table_name"] = cmp_meta[1]
+    cmp_status = serialize_compare_table_status(session, table_id)
+    if cmp_status is not None:
+        res_out["compare_status"] = cmp_status
     return res_out
 
 
@@ -546,7 +436,7 @@ def _produce_read_rom_table(bridge: WorkbenchBridge, filters: dict[str, Any]) ->
             "stock" if mode == "stock" else ("compare" if mode == "compare" else "current")
         )
         if tbl.is_switch or tbl.is_bitwise or tbl.storage_type == "bloblist":
-            return _read_non_numeric_table(session, tbl, table_id, mode, src, bridge=bridge)
+            return read_non_numeric_table(session, tbl, table_id, mode, src, bridge=bridge)
         return _read_numeric_table(session, tbl, table_id, filters, bridge=bridge)
 
     return bridge.invoke(_collect)
@@ -666,6 +556,10 @@ def register_read_rom_tools(
                     "kind": {
                         "type": "string",
                         "description": "Table kind (1D, 2D, 3D, Switch, BitwiseSwitch).",
+                    },
+                    "feature_id": {
+                        "type": "string",
+                        "description": "Optional overlay feature ID filter.",
                     },
                     "only_modified": {"type": "boolean"},
                     **page_props,

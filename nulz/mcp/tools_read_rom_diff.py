@@ -9,6 +9,10 @@ from typing import TYPE_CHECKING, Any, Literal
 from nulz.mcp.errors import NotFoundError, ValidationError
 from nulz.mcp.protocol import READ_ONLY_ANNOTATIONS, ToolRegistry, ToolSpec
 from nulz.mcp.read_result import ReadResults, read_page_schema_properties
+from nulz.mcp.tools_read_rom_live import (
+    serialize_detected_features,
+    serialize_rom_resolution_meta,
+)
 from nulz.mcp.tools_read_state import _paginated_read
 from nulz.rom.byte_diff import (
     DEFAULT_MAX_BYTES_PER_RUN,
@@ -20,7 +24,7 @@ from nulz.rom.byte_diff import (
     compute_rom_byte_diff_from_snapshot,
     snapshot_rom_byte_diff,
 )
-from nulz.rom.ops import compute_diff_summary
+from nulz.rom.ops import compute_diff_summary, compute_feature_compare_summary
 
 if TYPE_CHECKING:
     from nulz.mcp.bridge import WorkbenchBridge
@@ -114,11 +118,13 @@ def _matches_diff_filters(
 
 
 def _serialize_diff_table_row(diff: TableDiffSummary) -> dict[str, Any]:
-    return {
+    row: dict[str, Any] = {
         "table_id": diff.table_id,
         "name": diff.name,
         "category": diff.category,
         "type": diff.type,
+        "feature_id": diff.feature_id,
+        "via_base_fallback": diff.via_base_fallback,
         "changed_cells": diff.changed_cells,
         "total_cells": diff.total_cells,
         "changed_axes": list(diff.changed_axes),
@@ -138,6 +144,10 @@ def _serialize_diff_table_row(diff: TableDiffSummary) -> dict[str, Any]:
             else None
         ),
     }
+    if diff.compare_table_id is not None:
+        row["compare_table_id"] = diff.compare_table_id
+        row["compare_table_name"] = diff.compare_table_name
+    return row
 
 
 @dataclass
@@ -272,6 +282,56 @@ def get_rom_diff_input_schema(page_props: dict[str, object]) -> dict[str, Any]:
     }
 
 
+def _filter_unavailable_tables(
+    session: RomSession,
+    unavailable: tuple[tuple[str, str, str | None, str], ...],
+    query: tuple[str, str, str],
+) -> list[dict[str, Any]]:
+    category, kind, search = query
+    rows: list[dict[str, Any]] = []
+    for tid, tname, fid, reason in unavailable:
+        tbl = session.definition.table_by_id(tid)
+        if tbl is not None and (
+            (category and category not in tbl.category.lower())
+            or (kind and tbl.type.lower() != kind)
+            or (search and not tbl.matches_query(search))
+        ):
+            continue
+        rows.append({"table_id": tid, "name": tname, "feature_id": fid, "reason": reason})
+    return rows
+
+
+def _attach_compare_diff_metadata(
+    out: dict[str, Any],
+    session: RomSession,
+    query: tuple[str, str, str],
+    *,
+    summary_only: bool,
+) -> None:
+    if session.compare_session is not None:
+        cmp_def = session.compare_session.definition
+        out["compare_rom_id"] = cmp_def.rom_id.xmlid
+        out["compare_match_kind"] = cmp_def.match_kind
+        out["compare_code_layout_id"] = cmp_def.code_layout_id or None
+        out["compare_checksum_layout_id"] = cmp_def.checksum_layout_id or None
+    feat_cmp = compute_feature_compare_summary(session)
+    if feat_cmp is None:
+        return
+    out["compare_features"] = {
+        "differs": feat_cmp.differs,
+        "primary": serialize_detected_features(feat_cmp.primary_features),
+        "compare": serialize_detected_features(feat_cmp.compare_features),
+        "shared_ids": list(feat_cmp.shared_ids),
+        "only_in_primary": serialize_detected_features(feat_cmp.only_in_primary),
+        "only_in_compare": serialize_detected_features(feat_cmp.only_in_compare),
+        "fallback_tables_count": feat_cmp.fallback_tables_count,
+    }
+    unavail_rows = _filter_unavailable_tables(session, feat_cmp.unavailable_tables, query)
+    out["unavailable_table_count"] = len(unavail_rows)
+    if not summary_only:
+        out["unavailable_tables"] = unavail_rows
+
+
 def produce_filtered_rom_diff(bridge: WorkbenchBridge, filters: dict[str, Any]) -> dict[str, Any]:
     """Produce filtered, summary-capable, and optional unmapped-byte-aware ROM diff."""
     against = filters.get("against", "stock")
@@ -306,12 +366,18 @@ def produce_filtered_rom_diff(bridge: WorkbenchBridge, filters: dict[str, Any]) 
         out: dict[str, Any] = {
             "rom_id": session.definition.rom_id.xmlid,
             "revision": session.revision,
+            **serialize_rom_resolution_meta(session.definition),
             "against": against_lit,
             "changed_tables": len(filtered),
             "total_changed_tables": len(all_diffs),
         }
-        if against_lit == "compare" and session.compare_session is not None:
-            out["compare_rom_id"] = session.compare_session.definition.rom_id.xmlid
+        if against_lit == "compare":
+            _attach_compare_diff_metadata(
+                out,
+                session,
+                (category, kind, search),
+                summary_only=summary_only,
+            )
         if summary_only:
             out["summary_only"] = True
             out.update(_build_diff_summary_buckets(filtered))

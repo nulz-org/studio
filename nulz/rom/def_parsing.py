@@ -72,7 +72,7 @@ def _parse_scaling_dict(raw: Mapping[str, Any] | None) -> ScalingDef | None:
 
 def _parse_scalings_list(raw_list: object, primary: ScalingDef | None) -> tuple[ScalingDef, ...]:
     items: list[ScalingDef] = []
-    if isinstance(raw_list, list):
+    if isinstance(raw_list, Sequence) and not isinstance(raw_list, (str, bytes)):
         for entry in raw_list:
             parsed = _parse_scaling_dict(entry)
             if parsed is not None:
@@ -107,7 +107,7 @@ def _parse_mirrors(raw: object, primary_address: int | None) -> tuple[int, ...]:
 def _parse_live_tuning_table_meta(
     raw: object,
 ) -> LiveTuningTableMeta | None:
-    if not isinstance(raw, dict):
+    if not isinstance(raw, Mapping):
         return None
     mode = str(raw.get("mode", "flash_only")).strip() or "flash_only"
     live_tunable_raw = raw.get("live_tunable")
@@ -136,7 +136,7 @@ def _parse_live_tuning_table_meta(
 def _parse_live_tuning_rom_meta(
     raw: object,
 ) -> LiveTuningRomMeta | None:
-    if not isinstance(raw, dict):
+    if not isinstance(raw, Mapping):
         return None
     windows_raw = raw.get("allowed_windows") or ()
     windows = tuple((int(pair[0]), int(pair[1])) for pair in windows_raw)
@@ -284,14 +284,14 @@ def _parse_switch_state_segments(
     sname: str,
     segs_raw: object,
 ) -> SwitchStateDef:
-    if not isinstance(segs_raw, list) or not segs_raw:
+    if isinstance(segs_raw, (str, bytes)) or not isinstance(segs_raw, Sequence) or not segs_raw:
         raise ValueError(
             f"switch table {table_name!r} state {sname!r} segments must be a non-empty list"
         )
     segs: list[tuple[int, bytes]] = []
     covered: list[tuple[int, int]] = []
     for seg in segs_raw:
-        if not isinstance(seg, dict):
+        if not isinstance(seg, Mapping):
             raise ValueError(
                 f"switch table {table_name!r} state {sname!r} segment must be an object"
             )
@@ -474,6 +474,11 @@ def _parse_table_dict(raw: Mapping[str, Any]) -> TableDef:
         raise ValueError(
             f"multi-address bitwise switch table {raw.get('name')!r} cannot define mirrors"
         )
+    feature_id = _parse_optional_str_field(raw.get("feature_id"), "table.feature_id") or None
+    compare_base_table_id = (
+        _parse_optional_str_field(raw.get("compare_base_table_id"), "table.compare_base_table_id")
+        or None
+    )
     return TableDef(
         id=str(raw["id"]),
         type=table_type,
@@ -498,6 +503,8 @@ def _parse_table_dict(raw: Mapping[str, Any]) -> TableDef:
         userlevel=_clamp_userlevel(raw.get("userlevel")),
         scalings=scalings,
         live_tuning=_parse_live_tuning_table_meta(raw.get("live_tuning")),
+        feature_id=feature_id,
+        compare_base_table_id=compare_base_table_id,
     )
 
 

@@ -10,9 +10,13 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
 from nulz.rom.ops_compare import (
+    CompareTableStatus,
+    FeatureCompareSummary,
     ParamCompareInfo,
     compare_table_availability,
+    compare_table_status,
     compute_compare_counts,
+    compute_feature_compare_summary,
     format_delta_value,
     read_compare_axis_values,
     read_param_compare_info,
@@ -577,6 +581,8 @@ def export_table_csv(session: RomSession, table_id: str) -> str:
 
 
 __all__ = [
+    "CompareTableStatus",
+    "FeatureCompareSummary",
     "ParamCompareInfo",
     "PclinkExpr",
     "Scope",
@@ -588,8 +594,10 @@ __all__ = [
     "_parse_numeric_token",
     "apply_pclink_math",
     "compare_table_availability",
+    "compare_table_status",
     "compute_compare_counts",
     "compute_diff_summary",
+    "compute_feature_compare_summary",
     "compute_stock_diff_table_count",
     "compute_view_matrix",
     "copy_selection_tsv",

@@ -37,6 +37,13 @@ from nulz.rom.session_rw import _check_mirror_parity_for_tables
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence
 
+    from nulz_studio_sdk.rom_overlays import (
+        RomDefinitionOverlay,
+        RomDefinitionOverlayRegistry,
+        RomImageResolution,
+        RomImageResolverRegistry,
+    )
+
     from nulz.rom.engine import RomSession
     from nulz.rom.models import RomDefinition, TableDef
     from nulz.rom.scaling import ScalingDef
@@ -313,7 +320,7 @@ def _compute_modified_cells(
 class _RomSessionBase:
     """Core session state, undo/redo history, revert, modified-cell cache, and save/export."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         definition: RomDefinition,
         image_bytes: bytes,
@@ -321,8 +328,19 @@ class _RomSessionBase:
         source_path: Path | None = None,
         warnings: Iterable[str] = (),
         checksum_registry: ChecksumRegistry | None = None,
+        base_definition: RomDefinition | None = None,
+        resolution: RomImageResolution | None = None,
+        resolver_registry: RomImageResolverRegistry | None = None,
+        overlay_registry: RomDefinitionOverlayRegistry | None = None,
     ) -> None:
         self.definition = definition
+        self.base_definition: RomDefinition = (
+            base_definition if base_definition is not None else definition
+        )
+        self.resolution: RomImageResolution | None = resolution
+        self._checksum_registry = checksum_registry
+        self._resolver_registry = resolver_registry
+        self._overlay_registry = overlay_registry
         self.stock_bytes = bytes(image_bytes)
         self._saved_bytes = bytes(image_bytes)
         self.working = bytearray(image_bytes)
@@ -362,6 +380,11 @@ class _RomSessionBase:
 
         for mismatch in self.check_mirror_parity(source="current"):
             self.warnings.append(f"Mirrored copy mismatch: {mismatch.describe()}")
+
+    @property
+    def overlay(self) -> RomDefinitionOverlay | None:
+        """Active materialized ``RomDefinitionOverlay`` for this session, if any."""
+        return self.resolution.overlay if self.resolution is not None else None
 
     @property
     def revision(self) -> int:

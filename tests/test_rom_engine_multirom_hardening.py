@@ -67,7 +67,8 @@ class TestMultiRomHardeningAndAtomicIo(unittest.TestCase):
         with self.assertRaises(ChecksumError):
             sub_prov.verify(bytes(sub_img), bad_cnt_def)
 
-        # 2. match_table_in_definition never matches unrelated tables sharing an arbitrary id.
+        # 2. match_table_in_definition pairs renamed tables by stable ID when types match,
+        # and rejects incompatible table types even when they share an ID.
         d_id1 = RomDefinition(
             rom_id=RomIdDef("M1", 0, "M1", file_size=0x40),
             checksum_layout=None,
@@ -75,7 +76,7 @@ class TestMultiRomHardeningAndAtomicIo(unittest.TestCase):
                 TableDef(
                     id="t1",
                     type="1D",
-                    name="Ignition Timing",
+                    name="Map 1 - Ignition Timing",
                     category="Ign",
                     description="",
                     address=0x10,
@@ -93,8 +94,8 @@ class TestMultiRomHardeningAndAtomicIo(unittest.TestCase):
                 TableDef(
                     id="t1",
                     type="1D",
-                    name="Target AFR",
-                    category="Fuel",
+                    name="Ignition Timing",
+                    category="Ign",
                     description="",
                     address=0x10,
                     storage_type="uint8",
@@ -104,7 +105,26 @@ class TestMultiRomHardeningAndAtomicIo(unittest.TestCase):
                 ),
             ),
         )
-        self.assertIsNone(match_table_in_definition(d_id1.tables[0], d_id2))
+        d_id_incompat = RomDefinition(
+            rom_id=RomIdDef("M3", 0, "M3", file_size=0x40),
+            checksum_layout=None,
+            tables=(
+                TableDef(
+                    id="t1",
+                    type="3D",
+                    name="Ignition Timing 3D",
+                    category="Ign",
+                    description="",
+                    address=0x10,
+                    storage_type="uint8",
+                    endian="big",
+                    size_x=2,
+                    size_y=2,
+                ),
+            ),
+        )
+        self.assertEqual(match_table_in_definition(d_id1.tables[0], d_id2), d_id2.tables[0])
+        self.assertIsNone(match_table_in_definition(d_id1.tables[0], d_id_incompat))
 
         # 3. match_compatible_scaling rejects percent-scaled (0.0%) vs non-percent-scaled (%)
         # and keeps raw consistent.

@@ -12,13 +12,16 @@ import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from nulz.rom.def_metadata import (
     DefinitionSourceDisplayInfo,
     PluginRomDefSource,
     resolve_definition_source_display_info,
 )
+
+if TYPE_CHECKING:
+    from nulz_studio_sdk.rom_overlays import RomImageResolution
 from nulz.rom.def_sharded import is_sharded_index_file
 from nulz.rom.models import (
     DEFAULT_INDEX_NAME,
@@ -30,7 +33,13 @@ from nulz.rom.models import (
     _normalize_rom_id_token,
     merge_supersessions,
 )
-from nulz.rom.providers import RomFormatRegistry, default_format_registry
+from nulz.rom.overlays import materialize_rom_overlay, resolve_rom_image
+from nulz.rom.providers import (
+    RomDefinitionOverlayRegistry,
+    RomFormatRegistry,
+    RomImageResolverRegistry,
+    default_format_registry,
+)
 from nulz.rom.romraider_xml import (
     RomRaiderXmlProvider,
     _parse_source_xml_documents,
@@ -467,6 +476,27 @@ class DefinitionManager:
     def match_image(self, data: bytes | bytearray) -> RomDefinition | None:
         """Auto-match ``data`` against all loaded definitions in priority order."""
         return self._pack.match_image(data)
+
+    def resolve_image(
+        self,
+        data: bytes | bytearray,
+        *,
+        resolver_registry: RomImageResolverRegistry | None = None,
+        overlay_registry: RomDefinitionOverlayRegistry | None = None,
+    ) -> tuple[RomDefinition | None, RomDefinition | None, RomImageResolution | None, list[str]]:
+        """Resolve ``data`` via loaded pack and registered resolvers/overlays."""
+        warnings: list[str] = []
+        base_def, resolution = resolve_rom_image(
+            bytes(data),
+            self._pack,
+            resolver_registry=resolver_registry,
+            overlay_registry=overlay_registry,
+            warnings=warnings,
+        )
+        effective_def = (
+            materialize_rom_overlay(base_def, resolution) if base_def is not None else None
+        )
+        return base_def, effective_def, resolution, warnings
 
     def resolve_supersession(
         self,
