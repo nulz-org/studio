@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 import threading
 import time
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -816,3 +820,95 @@ def test_runner_stop_all_waits_for_peer_stopping_expected_epoch_and_update_tx_ga
     runner.stop_all(timeout_s=2.0)
     peer.join(timeout=1.0)
     assert runner.has_active_actions() is False
+
+
+def _run_fresh_import_snippet(code: str) -> subprocess.CompletedProcess[str]:
+    repo_root = Path(__file__).resolve().parents[1]
+    env = dict(os.environ)
+    existing_pythonpath = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = (
+        f"{repo_root}{os.pathsep}{existing_pythonpath}" if existing_pythonpath else str(repo_root)
+    )
+    return subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+
+
+@pytest.mark.parametrize(
+    ("first_module", "second_module", "expect_mcp_absent_after_first"),
+    [
+        ("nulz.service_actions", "nulz.mcp", True),
+        ("nulz.mcp", "nulz.service_actions", False),
+        ("nulz.service_actions", "nulz.mcp.bridge", True),
+        ("nulz.mcp.bridge", "nulz.service_actions", False),
+        ("nulz.mcp.tools_service_actions", "nulz.service_actions", False),
+    ],
+)
+def test_fresh_subprocess_import_order_service_actions_and_mcp(
+    first_module: str,
+    second_module: str,
+    expect_mcp_absent_after_first: bool,
+) -> None:
+    lines = [
+        "import importlib, sys",
+        f"m1 = importlib.import_module({first_module!r})",
+    ]
+    if expect_mcp_absent_after_first:
+        lines.append(
+            f"assert 'nulz.mcp' not in sys.modules, {first_module!r} + ' eagerly imported nulz.mcp'"
+        )
+    lines.extend(
+        [
+            f"m2 = importlib.import_module({second_module!r})",
+            "import nulz.mcp, nulz.service_actions",
+            "assert callable(nulz.service_actions.collect_live_channel_values)",
+            "assert callable(nulz.service_actions.build_can_tx_gate_adapter)",
+            "assert hasattr(nulz.mcp, 'DashboardMcpServer')",
+            "assert m1 is not None and m2 is not None",
+        ]
+    )
+    result = _run_fresh_import_snippet("\n".join(lines))
+    assert result.returncode == 0, (
+        f"Fresh import failed for {first_module} -> {second_module}:\n"
+        f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+    )
+
+
+def test_fresh_subprocess_build_can_tx_gate_adapter_lazily_imports_bridge() -> None:
+    code = """
+import sys
+from nulz.service_actions import ServiceActionSpec, build_can_tx_gate_adapter
+
+assert "nulz.mcp" not in sys.modules
+seen = []
+
+class _FakeGate:
+    def evaluate(self, req, confirmer):
+        seen.append((req, confirmer))
+        return True, "approved", False
+
+adapter = build_can_tx_gate_adapter(_FakeGate(), None, interface="virtual", bitrate=500_000)
+spec = ServiceActionSpec(
+    action_id="acme.check",
+    name="Check",
+    category="routine",
+    target_id="acme.ecm",
+    requires_confirmation=True,
+)
+approved, detail = adapter(spec, {"mode": 1})
+assert approved is True
+assert detail == "approved"
+assert len(seen) == 1
+from nulz.mcp.bridge import CanTxConfirmationRequest
+assert isinstance(seen[0][0], CanTxConfirmationRequest)
+assert seen[0][0].action == "service_action:acme.check"
+assert seen[0][0].allow_session_grant is False
+"""
+    result = _run_fresh_import_snippet(code)
+    assert result.returncode == 0, f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"

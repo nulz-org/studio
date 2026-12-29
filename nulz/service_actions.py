@@ -25,10 +25,10 @@ from nulz_studio_sdk.service_actions import (
     ServiceActionStatus,
 )
 
-from nulz.mcp.bridge import CanTxApprovalDecision, CanTxConfirmationRequest, CanTxGate
-
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
+
+    from nulz.mcp.bridge import CanTxApprovalDecision, CanTxConfirmationRequest, CanTxGate
 
 
 def _collect_duck_typed_values(model: Any) -> dict[str, Any]:  # noqa: ANN401
@@ -86,6 +86,7 @@ def build_can_tx_gate_adapter(
     source_generation: int | None = None,
 ) -> Callable[[ServiceActionSpec, Mapping[str, Any]], tuple[bool, str]]:
     """Adapt ``CanTxGate`` into the ``tx_gate`` callback expected by ``ServiceActionRunner``."""
+    from nulz.mcp.bridge import CanTxConfirmationRequest  # noqa: PLC0415
 
     def _check(spec: ServiceActionSpec, params: Mapping[str, Any]) -> tuple[bool, str]:
         param_desc = ", ".join(f"{k}={v!r}" for k, v in sorted(params.items()))
