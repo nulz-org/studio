@@ -240,6 +240,76 @@ def test_settings_persistence_provider_model_isolation_rom_autoload_and_smart_sc
             assert wg.header_btn.text() == "Thinking · 1 tool (15 ms)..."
             wg.set_working(False)
             assert wg.header_btn.text() == "Worked · 1 tool (15 ms)"
+
+            # Concise single-line ACP labels render cleanly and concurrent same-tool updates match.
+            wg.header_btn.setChecked(True)
+            wg.add_tool_activity(
+                ToolActivityRecord(
+                    tool="read_file",
+                    label="read_file: a.py",
+                    status="running",
+                )
+            )
+            wg.add_tool_activity(
+                ToolActivityRecord(
+                    tool="read_file",
+                    label="read_file: b.py",
+                    status="running",
+                )
+            )
+            wg.add_tool_activity(
+                ToolActivityRecord(
+                    tool="read_file",
+                    label="read_file: a.py",
+                    status="done",
+                    duration_ms=42,
+                    result_preview="contents of a",
+                )
+            )
+            wg.add_tool_activity(
+                ToolActivityRecord(
+                    tool="run_command",
+                    label="run_command: python3 -c 'print(1)'\nline2",
+                    status="done",
+                    duration_ms=130,
+                    result_preview="1",
+                )
+            )
+            # call_id matching updates a running step in place even when tool/label refine later.
+            wg.add_tool_activity(
+                ToolActivityRecord(
+                    tool="other",
+                    label="other",
+                    status="running",
+                    call_id="tc-refine-1",
+                )
+            )
+            wg.add_tool_activity(
+                ToolActivityRecord(
+                    tool="run_command",
+                    label="run_command: pytest -q",
+                    status="running",
+                    call_id="tc-refine-1",
+                )
+            )
+            wg.add_tool_activity(
+                ToolActivityRecord(
+                    tool="run_command",
+                    label="run_command: pytest -q",
+                    status="done",
+                    duration_ms=140,
+                    result_preview="5 passed",
+                    call_id="tc-refine-1",
+                )
+            )
+            summaries = [w._summary_text() for w in wg._step_widgets]
+            assert "read_file: a.py (42 ms)" in summaries
+            assert "read_file: b.py..." in summaries
+            assert "run_command: pytest -q (140 ms)" in summaries
+            assert all(not s.startswith("other") for s in summaries)
+            cmd_summary = next(s for s in summaries if "python3 -c" in s)
+            assert "\n" not in cmd_summary
+            assert "(130 ms)" in cmd_summary
         finally:
             wg.close()
 

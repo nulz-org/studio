@@ -5,11 +5,13 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 from nulz import MCP_DASHBOARD_SERVER_NAME
 from nulz import analytics as dashboard_analytics
+from nulz.agent.acp_engine import ACP_ENGINES
+from nulz.agent.acp_tool_activity import AcpToolActivityTracker
 from nulz.agent.chat_queue import _is_substantive_prompt
 from nulz.agent.engine import (
     AgentEngine,
@@ -70,6 +72,22 @@ class _TurnAccumulator:
     activities: list[ToolActivityRecord]
     turn_parts: list[dict[str, Any]]
     parts_lock: threading.Lock
+    acp_tracker: AcpToolActivityTracker = field(default_factory=AcpToolActivityTracker)
+    supports_tool_notes: bool = False
+
+    def configure_acp_tracker(
+        self,
+        *,
+        known_mcp_tools: frozenset[str],
+        local_mcp_servers: frozenset[str],
+        supports_tool_notes: bool = False,
+    ) -> None:
+        with self.parts_lock:
+            self.supports_tool_notes = supports_tool_notes
+            self.acp_tracker.configure(
+                known_mcp_tools=known_mcp_tools,
+                local_mcp_servers=local_mcp_servers,
+            )
 
     def record_qa_part(self, qa_part: dict[str, Any]) -> None:
         with self.parts_lock:
@@ -109,9 +127,25 @@ class _TurnAccumulator:
         )
         with self.parts_lock:
             if status_norm != "running":
+                matched_call_id = self.acp_tracker.mark_local_mcp_completed(
+                    act.tool,
+                    rec.arguments_preview,
+                    status=status_norm,
+                )
+                if matched_call_id:
+                    rec = replace(rec, call_id=matched_call_id)
                 self.activities.append(rec)
                 self.turn_parts.append({"type": "tool", "activity": rec.to_dict()})
         agent.emit_event("tool_activity", rec.to_dict())
+
+    def record_tool_note(self, agent: ChatAgent, note: dict[str, Any]) -> None:
+        with self.parts_lock:
+            rec, should_persist = self.acp_tracker.record_note(note)
+            if rec is not None and should_persist:
+                self.activities.append(rec)
+                self.turn_parts.append({"type": "tool", "activity": rec.to_dict()})
+        if rec is not None:
+            agent.emit_event("tool_activity", rec.to_dict())
 
     def record_permission_activity(
         self,
@@ -120,25 +154,36 @@ class _TurnAccumulator:
         preq: ToolPermissionRequest,
     ) -> ToolPermissionDecision:
         dec = agent.request_tool_permission(sid, preq)
-        rec = ToolActivityRecord(
-            tool=preq.display_label,
-            label=preq.display_label if dec.allowed else f"{preq.display_label} (denied)",
-            status="done" if dec.allowed else "error",
-            duration_ms=0,
-            arguments_preview=preq.arguments_preview,
-            result_preview=dec.note if dec.allowed else "",
-            error="" if dec.allowed else (dec.note or "Denied by operator"),
-        )
+        rec: ToolActivityRecord | None = None
         with self.parts_lock:
-            self.activities.append(rec)
-            self.turn_parts.append({"type": "tool", "activity": rec.to_dict()})
-        agent.emit_event("tool_activity", rec.to_dict())
+            if dec.allowed:
+                if self.supports_tool_notes:
+                    self.acp_tracker.on_permission_approved(preq)
+                else:
+                    rec = self.acp_tracker.build_approved_record(preq)
+            else:
+                rec = self.acp_tracker.on_permission_denied(
+                    preq,
+                    dec.note or "Denied by operator",
+                )
+            if rec is not None:
+                self.activities.append(rec)
+                self.turn_parts.append({"type": "tool", "activity": rec.to_dict()})
+        if rec is not None:
+            agent.emit_event("tool_activity", rec.to_dict())
         return dec
+
+    def finalize(self, *, stopped: bool = False) -> None:
+        with self.parts_lock:
+            for rec in self.acp_tracker.finalize_pending(stopped=stopped):
+                self.activities.append(rec)
+                self.turn_parts.append({"type": "tool", "activity": rec.to_dict()})
 
     def clear(self) -> None:
         with self.parts_lock:
             self.activities.clear()
             self.turn_parts.clear()
+            self.acp_tracker.clear()
 
     def snapshot(self) -> tuple[tuple[dict[str, Any], ...], tuple[ToolActivityRecord, ...]]:
         with self.parts_lock:
@@ -245,6 +290,7 @@ def _persist_turn_result(  # noqa: PLR0913
 
     meta = agent.store.update_metadata(sid, _apply_turn_meta)
 
+    acc.finalize(stopped=result.stopped)
     final_parts, final_activities = acc.snapshot()
     final_text = result.text
     if not final_text.strip() and not result.stopped and final_activities:
@@ -441,10 +487,16 @@ def execute_chat_turn(agent: ChatAgent, text: str, opts: TurnOptions) -> bool:
                 endpoints=endpoints,
                 acc=acc,
             )
+            acc.configure_acp_tracker(
+                known_mcp_tools=req.known_mcp_tools,
+                local_mcp_servers=frozenset(ep.name for ep in endpoints),
+                supports_tool_notes=cfg.engine in ACP_ENGINES,
+            )
             callbacks = EngineTurnCallbacks(
                 on_text_delta=lambda delta: acc.record_text(agent, delta),
                 on_thinking_delta=lambda delta: acc.record_thinking(agent, delta),
                 on_context_usage=lambda usage: agent.emit_event("context_usage", usage.to_dict()),
+                on_tool_note=lambda note: acc.record_tool_note(agent, note),
             )
             if _is_turn_cancelled(agent):
                 result = EngineTurnResult(text="", stopped=True)

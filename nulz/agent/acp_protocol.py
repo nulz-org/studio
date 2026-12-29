@@ -292,6 +292,7 @@ def _evaluate_acp_permission(
         raw_input=raw_input,
         known_mcp_tools=request.known_mcp_tools,
         mcp_server_names=mcp_servers_names,
+        tool_call_id=_pick_first_str(sources, "toolCallId", "tool_call_id", "callId", "call_id"),
     )
     can_prompt = config.cli_tool_policy != "mcp_only" or (
         perm_req.is_mcp and config.mcp_scope == "inherit_harness"

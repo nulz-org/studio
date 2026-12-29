@@ -15,9 +15,57 @@ if TYPE_CHECKING:
 
     from nulz.agent.types import ContextUsage, ModelCatalog
 
-_NON_MCP_PATH_PREFIXES: frozenset[str] = frozenset(
+NON_MCP_PATH_PREFIXES: frozenset[str] = frozenset(
     {"usr", "bin", "etc", "tmp", "var", "opt", "home", "users", "tools", "defs", "patches"}
 )
+FILE_AND_EXEC_KINDS: frozenset[str] = frozenset({"read", "edit", "delete", "move", "execute"})
+EXECUTE_TOOL_ALIASES: frozenset[str] = frozenset(
+    {
+        "bash",
+        "sh",
+        "zsh",
+        "fish",
+        "pwsh",
+        "powershell",
+        "cmd",
+        "shell",
+        "terminal",
+        "run_command",
+        "exec_command",
+    }
+)
+_CANONICAL_KIND_TOOLS: dict[str, str] = {
+    "read": "read_file",
+    "edit": "edit_file",
+    "delete": "delete_file",
+    "move": "move_file",
+    "execute": "run_command",
+}
+_CLEAN_TOOL_ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.:/@-]{0,63}$")
+MAX_TOOL_LABEL_CHARS = 120
+
+
+def sanitize_single_line(text: str, *, max_len: int = MAX_TOOL_LABEL_CHARS) -> str:
+    """Collapse multiline or whitespace-heavy text into one concise single-line string."""
+    if not text:
+        return ""
+    lines = [
+        " ".join(raw.split()) for raw in text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    ]
+    non_empty = [line for line in lines if line]
+    if not non_empty:
+        return ""
+    headline = non_empty[0]
+    remaining_start = 1
+    if headline.endswith(":") and len(non_empty) > 1:
+        headline = f"{headline} {non_empty[1]}"
+        remaining_start = 2
+    has_more = len(non_empty) > remaining_start
+    if has_more and not headline.endswith("..."):
+        headline = f"{headline} ..."
+    if max_len > 3 and len(headline) > max_len:
+        return headline[: max_len - 3].rstrip() + "..."
+    return headline[:max_len]
 
 
 class EngineError(RuntimeError):
@@ -87,23 +135,27 @@ class ToolPermissionRequest:
     arguments_preview: str = ""
     is_mcp: bool = False
     request_id: str = ""
+    tool_call_id: str = ""
 
     @property
     def scope_key(self) -> str:
         if self.is_mcp and self.server_name:
             return f"mcp:{self.server_name.strip().lower()}"
-        ident = (self.tool_name or self.title or self.kind or "tool").strip().lower()
-        return f"tool:{ident}"
+        ident = sanitize_single_line(
+            self.tool_name or self.title or self.kind or "tool", max_len=64
+        )
+        return f"tool:{(ident or 'tool').lower()}"
 
     @property
     def display_label(self) -> str:
         if self.server_name and self.tool_name and self.server_name not in self.tool_name:
-            return f"{self.server_name}/{self.tool_name}"
-        return self.title or self.tool_name or self.server_name or "tool"
+            return sanitize_single_line(f"{self.server_name}/{self.tool_name}")
+        return sanitize_single_line(self.title or self.tool_name or self.server_name or "tool")
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "request_id": self.request_id,
+            "tool_call_id": self.tool_call_id,
             "tool_name": self.tool_name,
             "server_name": self.server_name,
             "kind": self.kind,
@@ -220,22 +272,88 @@ def is_mcp_tool_name(
         return True
     if re.fullmatch(r"[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*", lower):
         prefix = lower.split("/", 1)[0]
-        if prefix not in _NON_MCP_PATH_PREFIXES:
+        if prefix not in NON_MCP_PATH_PREFIXES:
             return True
     return False
 
 
-def _extract_server_and_tool(t_name: str, t_title: str, s_name: str) -> tuple[str, str]:
+def _extract_server_and_tool(
+    t_name: str,
+    t_title: str,
+    s_name: str,
+    *,
+    allow_slash_mcp: bool = True,
+) -> tuple[str, str]:
     for cand in (t_name, t_title):
         if not cand:
             continue
         m_dunder = re.match(r"^mcp__([^_][^/]*?)__(.+)$", cand, flags=re.IGNORECASE)
         if m_dunder:
             return s_name or str(m_dunder.group(1)), str(m_dunder.group(2))
-        m_slash = re.match(r"^([a-zA-Z0-9][a-zA-Z0-9._-]*)/([a-zA-Z0-9][a-zA-Z0-9._-]*)$", cand)
-        if m_slash and str(m_slash.group(1)).lower() not in _NON_MCP_PATH_PREFIXES:
-            return s_name or str(m_slash.group(1)), str(m_slash.group(2))
+        if allow_slash_mcp:
+            m_slash = re.match(
+                r"^([a-zA-Z0-9][a-zA-Z0-9._-]*)/([a-zA-Z0-9][a-zA-Z0-9._-]*)$",
+                cand,
+            )
+            if m_slash and str(m_slash.group(1)).lower() not in NON_MCP_PATH_PREFIXES:
+                return s_name or str(m_slash.group(1)), str(m_slash.group(2))
     return s_name, t_name
+
+
+def _has_explicit_mcp_prefix(value: str) -> bool:
+    low = value.strip().lower()
+    return low.startswith(("mcp__", "mcp:"))
+
+
+def _resolve_permission_tool_name(
+    t_name: str,
+    t_kind: str,
+    clean_title: str,
+    s_name: str,
+) -> str:
+    if t_name and ("\n" in t_name or "\r" in t_name or not _CLEAN_TOOL_ID_RE.fullmatch(t_name)):
+        t_name = ""
+    if t_name:
+        return t_name
+    kind_lower = t_kind.lower()
+    title_lower = clean_title.lower()
+    if kind_lower == "execute":
+        return title_lower if title_lower in EXECUTE_TOOL_ALIASES else "run_command"
+    if kind_lower == "edit":
+        return "write_file" if ("write" in title_lower or "create" in title_lower) else "edit_file"
+    if kind_lower in _CANONICAL_KIND_TOOLS:
+        return _CANONICAL_KIND_TOOLS[kind_lower]
+    return clean_title or t_kind or s_name or "tool"
+
+
+def _is_permission_tool_mcp(  # noqa: PLR0913
+    *,
+    raw_tool: str,
+    t_name: str,
+    s_name: str,
+    t_kind_lower: str,
+    clean_title: str,
+    known_mcp_tools: frozenset[str] | tuple[str, ...],
+    mcp_server_names: frozenset[str] | tuple[str, ...],
+) -> bool:
+    if s_name or t_kind_lower == "mcp":
+        return True
+    if t_kind_lower in FILE_AND_EXEC_KINDS:
+        if _has_explicit_mcp_prefix(raw_tool) or _has_explicit_mcp_prefix(clean_title):
+            return True
+        if raw_tool and _CLEAN_TOOL_ID_RE.fullmatch(raw_tool):
+            known_lower = {t.strip().lower() for t in known_mcp_tools if t.strip()}
+            return raw_tool.lower() in known_lower
+        return False
+    return any(
+        is_mcp_tool_name(
+            cand,
+            known_mcp_tools=known_mcp_tools,
+            mcp_server_names=mcp_server_names,
+        )
+        for cand in (t_name, clean_title, s_name)
+        if cand
+    )
 
 
 def _format_args_preview(raw_input: object) -> str:
@@ -262,35 +380,44 @@ def parse_tool_permission_request(  # noqa: PLR0913
     raw_input: Any = None,  # noqa: ANN401
     known_mcp_tools: frozenset[str] | tuple[str, ...] = (),
     mcp_server_names: frozenset[str] | tuple[str, ...] = (),
+    tool_call_id: str = "",
 ) -> ToolPermissionRequest:
     """Normalize raw engine permission metadata into a ToolPermissionRequest."""
     t_kind = kind.strip()
-    t_title = title.strip()
-    s_name, t_name = _extract_server_and_tool(tool_name.strip(), t_title, server_name.strip())
-    if not t_name:
-        t_name = t_title or t_kind or s_name or "tool"
-
-    is_mcp = (
-        bool(s_name)
-        or t_kind.lower() == "mcp"
-        or any(
-            is_mcp_tool_name(
-                cand,
-                known_mcp_tools=known_mcp_tools,
-                mcp_server_names=mcp_server_names,
-            )
-            for cand in (t_name, t_title, s_name)
-            if cand
-        )
+    t_kind_lower = t_kind.lower()
+    raw_tool = tool_name.strip()
+    raw_title = title.strip()
+    clean_title = sanitize_single_line(raw_title)
+    allow_slash_mcp = t_kind_lower not in FILE_AND_EXEC_KINDS
+    s_name, extracted_tool = _extract_server_and_tool(
+        raw_tool,
+        clean_title,
+        server_name.strip(),
+        allow_slash_mcp=allow_slash_mcp,
     )
+    t_name = _resolve_permission_tool_name(extracted_tool, t_kind, clean_title, s_name)
+    is_mcp = _is_permission_tool_mcp(
+        raw_tool=raw_tool,
+        t_name=t_name,
+        s_name=s_name,
+        t_kind_lower=t_kind_lower,
+        clean_title=clean_title,
+        known_mcp_tools=known_mcp_tools,
+        mcp_server_names=mcp_server_names,
+    )
+
+    effective_input: object = raw_input
+    if effective_input is None and raw_title and raw_title != clean_title:
+        effective_input = raw_title
 
     return ToolPermissionRequest(
         tool_name=t_name,
         server_name=s_name,
         kind=t_kind,
-        title=t_title or (f"{s_name}/{t_name}" if s_name else t_name),
-        arguments_preview=_format_args_preview(raw_input),
+        title=clean_title or (f"{s_name}/{t_name}" if s_name else t_name),
+        arguments_preview=_format_args_preview(effective_input),
         is_mcp=is_mcp,
+        tool_call_id=tool_call_id.strip(),
     )
 
 
