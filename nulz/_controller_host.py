@@ -183,6 +183,8 @@ class _ControllerHost:
                 tuple[ProtocolParameter, ...],
             ],
         ]
+        _can_tap_frame_counts: dict[str, int]
+        _can_tap_last_seen_monotonic: dict[str, float]
         _replay_channel_defs: dict[str, ProtocolParameter]
         _replay_logparam_aliases: dict[str, str]
         _protocol_channel_defs: dict[str, ProtocolParameter]
@@ -292,6 +294,10 @@ class _ControllerHost:
         ) -> bool: ...
 
         def active_protocol_sessions(self) -> tuple[str, ...]: ...
+        def active_can_protocol_taps(self) -> tuple[str, ...]: ...
+        def can_protocol_tap_stats(self, tap_id: str) -> tuple[int, float | None]: ...
+        def _init_can_protocol_taps_state(self) -> None: ...
+        def _reset_can_tap_stats(self) -> None: ...
 
         def borrow_protocol_session(
             self,

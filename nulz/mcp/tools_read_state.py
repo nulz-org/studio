@@ -6,6 +6,11 @@ import math
 from typing import TYPE_CHECKING, Any
 
 from nulz import __version__
+from nulz.mcp._protocol_state import (
+    decoder_identities,
+    resolve_protocol_state,
+    resolve_registered_protocols,
+)
 from nulz.mcp.errors import ValidationError
 from nulz.mcp.protocol import READ_ONLY_ANNOTATIONS, ToolRegistry, ToolSpec
 from nulz.mcp.read_result import ReadResults, extract_read_page, read_page_schema_properties
@@ -173,8 +178,7 @@ def _connection_section(ctrl: DashboardController) -> dict[str, Any]:
         mode = "live"
     else:
         mode = "idle"
-    model_can_id = getattr(ctrl.model, "can_id", None)
-    raw_crc = getattr(ctrl.model, "schema_crc16", None)
+    proto_state = resolve_protocol_state(ctrl)
     return {
         "mode": mode,
         "source_state": ctrl.source_state,
@@ -184,12 +188,13 @@ def _connection_section(ctrl: DashboardController) -> dict[str, Any]:
         "channel": getattr(ctrl, "pcan_channel", "") or None,
         "control_active": bool(ctrl.control_active),
         "control_status": ctrl.control_status,
-        "can_id": int(model_can_id) if model_can_id is not None else None,
-        "can_id_hex": f"0x{int(model_can_id):03X}" if model_can_id is not None else None,
+        "can_id": proto_state.can_id,
+        "can_id_hex": proto_state.can_id_hex,
         "bitrate": ctrl.bitrate,
-        "protocol_version": getattr(ctrl.model, "protocol_version", None),
-        "schema_crc16": f"0x{raw_crc:04X}" if raw_crc is not None else None,
+        "protocol_version": proto_state.protocol_version,
+        "schema_crc16": proto_state.schema_crc16,
         "active_protocols": _active_protocols_list(ctrl),
+        "active_can_decoders": proto_state.active_can_decoders,
         "loaded_plugins": _loaded_plugins_list(ctrl),
         "demo_source_selection": getattr(ctrl, "demo_source_selection", "auto"),
         "demo_source_id": getattr(ctrl, "active_demo_source_id", None),
@@ -199,34 +204,23 @@ def _connection_section(ctrl: DashboardController) -> dict[str, Any]:
 
 
 def _decoder_identities(model: object) -> tuple[object, object]:
-    decoder = getattr(model, "decoder", None)
-    if decoder is not None:
-        exp = getattr(decoder, "expected_identity", None)
-        rec = getattr(decoder, "reported_identity", None)
-        return (
-            list(exp) if isinstance(exp, tuple) else exp,
-            list(rec) if isinstance(rec, tuple) else rec,
-        )
-    return (
-        getattr(model, "expected_identity", None),
-        getattr(model, "received_identity", None),
-    )
+    return decoder_identities(model)
 
 
 def _health_section(ctrl: DashboardController) -> dict[str, Any]:
     model = ctrl.model
-    decoder = getattr(model, "decoder", None)
-    expected_id, received_id = _decoder_identities(model)
+    proto_state = resolve_protocol_state(ctrl)
     return {
-        "neutral_model": decoder is None,
-        "schema_verified": bool(getattr(model, "schema_verified", False)),
-        "expected_identity": expected_id,
-        "received_identity": received_id,
+        "neutral_model": proto_state.neutral_model,
+        "schema_verified": proto_state.schema_verified,
+        "expected_identity": proto_state.expected_identity,
+        "received_identity": proto_state.received_identity,
         "completed_groups": ctrl.completed_groups(),
         "source_drops": ctrl.source_drops,
         "stale_discards": ctrl.stale_discards,
         "error_frames": int(getattr(model, "error_frames", 0)),
         "active_protocols": _active_protocols_list(ctrl),
+        "active_can_decoders": proto_state.active_can_decoders,
     }
 
 
@@ -470,50 +464,26 @@ def _produce_list_channels(bridge: WorkbenchBridge, filters: dict[str, Any]) -> 
 def _handle_get_protocol_info(bridge: WorkbenchBridge) -> dict[str, Any]:
     def _collect() -> dict[str, Any]:
         ctrl = bridge.controller()
-        model = ctrl.model
-        decoder = getattr(model, "decoder", None)
-        expected_id, received_id = _decoder_identities(model)
-        host = getattr(ctrl, "plugin_host", None)
-        registered_protocols: list[str] = []
-        if host is not None and hasattr(host, "protocols"):
-            proto_reg = host.protocols
-            if hasattr(proto_reg, "providers"):
-                registered_protocols = [
-                    str(getattr(p, "provider_id", getattr(p, "id", p)))
-                    for p in proto_reg.providers()
-                ]
-            elif hasattr(proto_reg, "describe_providers"):
-                registered_protocols = [
-                    str(d.get("provider_id", ""))
-                    for d in proto_reg.describe_providers()
-                    if isinstance(d, dict) and d.get("provider_id")
-                ]
+        proto_state = resolve_protocol_state(ctrl)
+        registered_protocols = resolve_registered_protocols(ctrl)
         active_external_sensors = (
             list(ctrl.active_external_sensors()) if hasattr(ctrl, "active_external_sensors") else []
         )
         schema_path = getattr(ctrl, "schema", None)
-        model_can_id = getattr(model, "can_id", None)
-        raw_crc = getattr(model, "schema_crc16", None)
         return {
-            "neutral_model": decoder is None,
+            "neutral_model": proto_state.neutral_model,
             "schema_path": str(schema_path) if schema_path is not None else None,
-            "protocol_version": (
-                expected_id[0]
-                if isinstance(expected_id, list) and len(expected_id) >= 1
-                else getattr(model, "protocol_version", None)
-            ),
-            "schema_crc16": (
-                f"0x{expected_id[1]:04X}"
-                if isinstance(expected_id, list) and len(expected_id) >= 2
-                else (f"0x{raw_crc:04X}" if raw_crc is not None else None)
-            ),
-            "can_id": int(model_can_id) if model_can_id is not None else None,
-            "can_id_hex": f"0x{int(model_can_id):03X}" if model_can_id is not None else None,
+            "protocol_version": proto_state.protocol_version,
+            "schema_crc16": proto_state.schema_crc16,
+            "can_id": proto_state.can_id,
+            "can_id_hex": proto_state.can_id_hex,
             "bitrate": ctrl.bitrate,
-            "schema_verified": bool(getattr(model, "schema_verified", False)),
-            "expected_identity": expected_id,
-            "received_identity": received_id,
+            "schema_verified": proto_state.schema_verified,
+            "expected_identity": proto_state.expected_identity,
+            "received_identity": proto_state.received_identity,
             "active_protocol_sessions": _active_protocols_list(ctrl),
+            "active_can_decoders": proto_state.active_can_decoders,
+            "passive_can_decoders": proto_state.passive_can_decoders,
             "active_external_sensors": active_external_sensors,
             "registered_protocols": registered_protocols,
             "loaded_plugins": _loaded_plugins_list(ctrl),
@@ -546,10 +516,11 @@ def _handle_get_live_snapshot(bridge: WorkbenchBridge, args: dict[str, Any]) -> 
                 values[key] = val
         ts = float(ctrl.player.position) if ctrl.player is not None else ctrl.history.latest_time
         mode = "replay" if ctrl.player is not None else ("demo" if ctrl.demo_source else "live")
+        proto_state = resolve_protocol_state(ctrl)
         return {
             "mode": mode,
             "timestamp_s": round(ts, 6) if ts is not None else None,
-            "schema_verified": bool(getattr(ctrl.model, "schema_verified", False)),
+            "schema_verified": proto_state.schema_verified,
             "values": values,
         }
 
@@ -720,8 +691,8 @@ def register_read_state_tools(
         ToolSpec(
             name="get_protocol_info",
             description=(
-                "Return active telemetry protocol metadata, loaded plugins, active protocol "
-                "sessions, and wire identity."
+                "Return active telemetry protocol metadata, registered protocols, loaded plugins, "
+                "active polling sessions, active passive CAN frame decoders, and wire identity."
             ),
             input_schema={"type": "object", "properties": {}, "additionalProperties": False},
             handler=lambda _args: _handle_get_protocol_info(bridge),

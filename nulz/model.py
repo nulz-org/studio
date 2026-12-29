@@ -6,7 +6,7 @@ import contextlib
 import copy
 import time
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import TYPE_CHECKING, Any
 
 from nulz._model_core import (
@@ -35,7 +35,7 @@ from nulz._model_core import (
 from nulz._model_demo import DEMO_CHANNEL_KEYS, DemoGenerator, project_demo_sample
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Sequence
+    from collections.abc import Sequence
 
     from nulz.acceleration import AccelerationTimer
 
@@ -85,6 +85,9 @@ class TelemetryModel:
         self._schema_mismatches: int = 0
         self._error_frames: int = 0
         self._mutation_rev: int = 0
+        self._decoder_frame_counts: dict[str, int] = {}
+        self._decoder_last_seen_monotonic: dict[str, float] = {}
+        self._decoder_identity_snapshots: dict[str, tuple[bool, object]] = {}
 
     @property
     def mutation_rev(self) -> int:
@@ -167,6 +170,9 @@ class TelemetryModel:
         self._schema_mismatches = 0
         self._error_frames = 0
         self._mutation_rev += 1
+        self._decoder_frame_counts.clear()
+        self._decoder_last_seen_monotonic.clear()
+        self._decoder_identity_snapshots.clear()
         reset_all = getattr(self.can_decoders, "reset_all", None)
         if callable(reset_all):
             with contextlib.suppress(RuntimeError, ValueError, TypeError, OSError):
@@ -186,16 +192,99 @@ class TelemetryModel:
         copy_vars = vars(copy_obj)
         copy_vars["_snapshot_times"] = deque(self._snapshot_times)
         copy_vars["_frame_times"] = deque(self._frame_times)
+        copy_vars["_decoder_frame_counts"] = dict(self._decoder_frame_counts)
+        copy_vars["_decoder_last_seen_monotonic"] = dict(self._decoder_last_seen_monotonic)
+        copy_vars["_decoder_identity_snapshots"] = dict(self._decoder_identity_snapshots)
         return copy_obj
+
+    def decoder_frame_count(self, decoder_id: str) -> int:
+        """Return the number of CAN frames decoded by ``decoder_id`` in this model."""
+        key = str(decoder_id or "").strip().lower()
+        return self._decoder_frame_counts.get(key, 0) if key else 0
+
+    def decoder_last_seen_monotonic(self, decoder_id: str) -> float | None:
+        """Return the last monotonic timestamp when ``decoder_id`` decoded a frame."""
+        key = str(decoder_id or "").strip().lower()
+        return self._decoder_last_seen_monotonic.get(key) if key else None
+
+    def decoder_identity_snapshot(self, decoder_id: str) -> tuple[bool, object] | None:
+        """Return ``(schema_verified, received_identity)`` captured on this model."""
+        key = str(decoder_id or "").strip().lower()
+        if not key:
+            return None
+        snap = self._decoder_identity_snapshots.get(key)
+        if snap is None:
+            return None
+        verified, rec = snap
+        return (verified, list(rec) if isinstance(rec, tuple) else rec)
+
+    def _record_decoder_hit(self, provider: object, mono: float | None) -> None:
+        raw_id: object = getattr(provider, "decoder_id", None)
+        did_raw = (
+            raw_id.strip()
+            if isinstance(raw_id, str) and raw_id.strip()
+            else type(provider).__name__
+        )
+        did = did_raw.lower()
+        if not did:
+            return
+        self._decoder_frame_counts[did] = self._decoder_frame_counts.get(did, 0) + 1
+        if mono is not None:
+            self._decoder_last_seen_monotonic[did] = mono
+        verified = bool(getattr(provider, "schema_verified", False))
+        rec_raw: object = getattr(provider, "reported_identity", None)
+        if rec_raw is None:
+            rec_raw = getattr(provider, "received_identity", None)
+        rec_stored: object = tuple(rec_raw) if isinstance(rec_raw, (tuple, list)) else rec_raw
+        self._decoder_identity_snapshots[did] = (verified, rec_stored)
+
+    def _decode_providers_frame(
+        self,
+        providers: Iterable[object],
+        frame: FrameRecord,
+        timestamp: float,
+        mono: float | None,
+    ) -> Mapping[str, Any] | None:
+        merged: dict[str, Any] = {}
+        for provider in providers:
+            can_handle = getattr(provider, "can_handle_frame", None)
+            if callable(can_handle) and not can_handle(
+                frame.arbitration_id,
+                is_extended_id=frame.is_extended_id,
+            ):
+                continue
+            decode_fn = getattr(provider, "decode_frame", None)
+            if not callable(decode_fn):
+                continue
+            decoded = decode_fn(
+                frame.arbitration_id,
+                frame.data,
+                is_extended_id=frame.is_extended_id,
+                timestamp=timestamp,
+            )
+            if isinstance(decoded, Mapping) and decoded:
+                merged.update(decoded)
+                self._record_decoder_hit(provider, mono)
+        return merged or None
 
     def _decode_can_frame(
         self,
         frame: FrameRecord,
         timestamp: float,
+        *,
+        mono: float | None = None,
     ) -> Mapping[str, Any] | None:
         decoders = self.can_decoders
         if decoders is None:
             return None
+        providers_fn = getattr(decoders, "providers", None)
+        if callable(providers_fn):
+            raw_providers: object = providers_fn()
+            return (
+                self._decode_providers_frame(raw_providers, frame, timestamp, mono)
+                if isinstance(raw_providers, Iterable)
+                else None
+            )
         decode_fn = getattr(decoders, "decode_frame", None)
         if callable(decode_fn):
             result = decode_fn(
@@ -204,6 +293,8 @@ class TelemetryModel:
                 is_extended_id=frame.is_extended_id,
                 timestamp=timestamp,
             )
+            if isinstance(result, Mapping) and result:
+                self._record_decoder_hit(decoders, mono)
             return result if isinstance(result, Mapping) else None
         if callable(decoders):
             result = decoders(
@@ -291,7 +382,7 @@ class TelemetryModel:
                 else mono
             )
         )
-        decoded = self._decode_can_frame(frame, sample_ts)
+        decoded = self._decode_can_frame(frame, sample_ts, mono=mono)
         if decoded is None or not decoded:
             return False
 

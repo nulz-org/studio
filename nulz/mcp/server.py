@@ -15,6 +15,7 @@ from urllib.parse import urlparse
 
 from nulz import PRODUCT_NAME, PRODUCT_SLUG, __version__
 from nulz import analytics as dashboard_analytics
+from nulz.mcp._protocol_state import resolve_protocol_state
 from nulz.mcp.connect_snippets import default_stdio_command
 from nulz.mcp.grants import AgentGrants, AuthStore
 from nulz.mcp.protocol import (
@@ -505,22 +506,7 @@ class DashboardMcpServer:
 
         def _dashboard_health() -> dict[str, Any]:
             ctrl = self.bridge.controller()
-            model = ctrl.model
-            decoder = getattr(model, "decoder", None)
-            expected_id = (
-                getattr(decoder, "expected_identity", None) if decoder is not None else None
-            )
-            protocol_version = (
-                expected_id[0]
-                if isinstance(expected_id, (tuple, list)) and len(expected_id) >= 1
-                else getattr(model, "protocol_version", None)
-            )
-            raw_crc = getattr(model, "schema_crc16", None)
-            schema_crc16 = (
-                f"0x{expected_id[1]:04X}"
-                if isinstance(expected_id, (tuple, list)) and len(expected_id) >= 2
-                else (f"0x{raw_crc:04X}" if raw_crc is not None else None)
-            )
+            proto_state = resolve_protocol_state(ctrl)
             active_protocols = (
                 list(ctrl.active_protocol_sessions())
                 if hasattr(ctrl, "active_protocol_sessions")
@@ -528,10 +514,11 @@ class DashboardMcpServer:
             )
             rom_sess = self.bridge.rom_session()
             return {
-                "neutral_model": decoder is None,
-                "protocol_version": protocol_version,
-                "schema_crc16": schema_crc16,
+                "neutral_model": proto_state.neutral_model,
+                "protocol_version": proto_state.protocol_version,
+                "schema_crc16": proto_state.schema_crc16,
                 "active_protocols": active_protocols,
+                "active_can_decoders": proto_state.active_can_decoders,
                 "source_state": ctrl.source_state,
                 "rom": rom_sess.definition.rom_id.xmlid if rom_sess is not None else None,
             }

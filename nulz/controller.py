@@ -95,7 +95,6 @@ if TYPE_CHECKING:
     from nulz.protocols import (
         ProtocolParameter,
         ProtocolRegistry,
-        ProtocolSample,
         ProtocolSession,
     )
     from nulz.replay import ReplayPlayer, ReplayProgress
@@ -361,13 +360,7 @@ class DashboardController(
         self._protocol_keys: dict[str, set[str]] = {}
         self._protocol_logparams: dict[str, set[str]] = {}
         self._static_protocol_channel_defs: dict[str, dict[str, ProtocolParameter]] = {}
-        self._can_protocol_taps: dict[
-            str,
-            tuple[
-                Callable[[FrameRecord, float], ProtocolSample | None],
-                tuple[ProtocolParameter, ...],
-            ],
-        ] = {}
+        self._init_can_protocol_taps_state()
         self._replay_channel_defs: dict[str, ProtocolParameter] = {}
         self._replay_logparam_aliases: dict[str, str] = {}
         self._protocol_channel_defs: dict[str, ProtocolParameter] = {}
@@ -501,6 +494,7 @@ class DashboardController(
         if prev_ext or prev_proto:
             self.model.mark_mutated()
         self._eval_numeric_cache = None
+        self._reset_can_tap_stats()
         self.history.clear()
         self.live_events.clear()
         self._live_events_owned_by_recording = False
