@@ -511,6 +511,13 @@ def _build_tools_menu(
         window.open_virtuals_dialog,
         shortcut="Alt+Shift+V",
     )
+    _add_action(
+        window,
+        tools_menu,
+        "tools.load_logger_xml",
+        "Load RomRaider logger.xml...",
+        window.open_load_logger_xml_dialog,
+    )
     for contrib in inline_tools:
         _populate_contribution_menu(window, tools_menu, contrib)
     if nested_tools:

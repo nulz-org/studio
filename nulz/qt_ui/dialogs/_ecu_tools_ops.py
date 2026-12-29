@@ -86,7 +86,7 @@ def run_ecu_tools_on_target(
             if isinstance(sess, SsmSession) and sess.logger_def is None:
                 logger_def = getattr(dlg.controller, "logger_xml_definition", None)
                 if logger_def is not None:
-                    sess.logger_def = logger_def
+                    sess.set_logger_def(logger_def)
             with sess:
                 return fn(EcuToolsProvider(sess))
         finally:

@@ -231,6 +231,7 @@ class Settings:
     active_preset_name: str = ""
     logs_dir: str = ""
     last_defs_path: str = ""
+    logger_xml_path: str = ""
     definition_sources: tuple[DefinitionSourceSetting, ...] = ()
     definition_sources_configured: bool = False
     last_rom_path: str = ""

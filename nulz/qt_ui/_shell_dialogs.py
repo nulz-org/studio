@@ -12,11 +12,15 @@ from nulz import analytics as dashboard_analytics
 from nulz import logfile as dashboard_log
 from nulz import settings as dashboard_settings
 from nulz.channels import assign_workspace_colors
+from nulz.qt_ui._shell_protocol_menu import (
+    apply_logger_xml_setting,
+    logger_xml_settings_kwargs,
+    open_dynamic_watch_dialog,
+)
 from nulz.qt_ui.dialogs import (
     ColorPickerDialog,
     ColorsDialog,
     DtcManagerDialog,
-    DynamicWatchDialog,
     EcuToolsDialog,
     EventsDialog,
     ExportLoopDialog,
@@ -152,9 +156,16 @@ class _ShellDialogsMixin:
         new_log_level = dashboard_settings.normalize_log_level(general.log_level)
         norm_scheme = dashboard_settings.normalize_sound_scheme(general.sound_scheme)
         norm_overrides = dashboard_settings.normalize_sound_overrides(general.sound_overrides)
+        eff_logger_path, logger_toast = apply_logger_xml_setting(
+            self,
+            general.logger_xml_path,
+            parsed_def=general.logger_xml_def,
+            unit_system=general.unit_system,
+        )
         store_kwargs: dict[str, object] = {
             "theme": general.theme,
             "logs_dir": general.logs_dir,
+            "logger_xml_path": eff_logger_path,
             "log_level": new_log_level,
             "telemetry_enabled": bool(general.telemetry_enabled),
             "show_fps_overlay": general.show_fps_overlay,
@@ -220,6 +231,8 @@ class _ShellDialogsMixin:
             self.fps_overlay.reposition()
         if sync_menus:
             self._sync_menu_states(force=True)
+        if logger_toast is not None and logger_toast:
+            self.toasts.push(logger_toast)
 
     def _apply_connection_settings(
         self: DashboardMainWindow,
@@ -298,15 +311,10 @@ class _ShellDialogsMixin:
         prev_demo_source: str,
         prev_conn: tuple[object, ...],
     ) -> None:
-        from nulz.qt_ui._shell_protocol_menu import (  # noqa: PLC0415
-            reconnect_after_settings_change,
-        )
+        from nulz.qt_ui._shell_protocol_menu import reconnect_after_settings_change  # noqa: PLC0415
 
         reconnect_after_settings_change(
-            self,
-            prev_demo=prev_demo,
-            prev_demo_source=prev_demo_source,
-            prev_conn=prev_conn,
+            self, prev_demo=prev_demo, prev_demo_source=prev_demo_source, prev_conn=prev_conn
         )
 
     def _reveal_active_settings_dialog(
@@ -400,6 +408,7 @@ class _ShellDialogsMixin:
             auto_connect=bool(self.controller.settings.auto_connect),
             connect_mode=self._connect_mode,
             connect_target_id=self._connect_target_id,
+            **logger_xml_settings_kwargs(self),
             live_polling_targets=self.controller.live_polling_targets(),
             validate_protocol_target=self.controller.validate_protocol_target_transport,
             transport_registry=self.controller.transport_registry,
@@ -519,20 +528,7 @@ class _ShellDialogsMixin:
             self._set_service_action_active(False)  # noqa: FBT003
 
     def open_dynamic_watch_dialog(self: DashboardMainWindow) -> None:
-        if self.bus_exclusive_active:
-            return
-        from nulz.qt_ui._shell_protocol_menu import start_protocol_target_checked  # noqa: PLC0415
-
-        dlg = DynamicWatchDialog(
-            self.controller,
-            on_connect_protocol_target=lambda tgt: start_protocol_target_checked(self, tgt),
-            on_watch_changed=self._on_dynamic_watch_changed,
-            parent=self,
-        )
-        try:
-            dlg.exec()
-        finally:
-            dlg.deleteLater()
+        open_dynamic_watch_dialog(self)
 
     def open_protocol_info_dialog(self: DashboardMainWindow) -> None:
         if self.bus_exclusive_active:
@@ -592,10 +588,7 @@ class _ShellDialogsMixin:
             if self._active_preset_id == deleted.id:
                 self._active_preset_id = ""
                 self._active_preset_name = ""
-                self.controller.store_settings(
-                    active_preset_id="",
-                    active_preset_name="",
-                )
+                self.controller.store_settings(active_preset_id="", active_preset_name="")
                 self._refresh_window_title()
 
         def _store_presets(presets: tuple[SessionPreset, ...]) -> None:

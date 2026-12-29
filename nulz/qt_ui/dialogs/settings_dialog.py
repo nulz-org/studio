@@ -99,6 +99,7 @@ if TYPE_CHECKING:
 
     from nulz.audio import AudioCuePlayer
     from nulz.diagnostics import DiagnosticTargetSpec
+    from nulz.protocols import LoggerXmlDefinition
     from nulz.qt_ui.services import DialogService
 
 logger = logging.getLogger(__name__)
@@ -155,6 +156,10 @@ class SettingsDialog(QDialog):
     demo_check: QRadioButton
     _demo_source_box: QWidget
     demo_source_combo: QComboBox
+    logger_xml_path_edit: QLineEdit
+    browse_logger_xml_btn: QPushButton
+    clear_logger_xml_btn: QPushButton
+    logger_xml_status_label: QLabel
     logs_dir_edit: QLineEdit
     browse_logs_btn: QPushButton
     open_recordings_dir_btn: QPushButton
@@ -175,6 +180,12 @@ class SettingsDialog(QDialog):
     _initial_connect_target_id: str
     _preferred_telemetry_mode: str
     _preferred_connect_target_id: str
+    _initial_logger_xml_path: str
+    _initial_logger_xml_summary: str
+    _initial_logger_xml_error: str
+    _logger_xml_start_dir: str
+    _logger_xml_touched: bool
+    _validated_logger_xml_def: LoggerXmlDefinition | None
     _live_polling_targets: tuple[DiagnosticTargetSpec, ...]
     _validate_protocol_target: (
         Callable[[DiagnosticTargetSpec, str, str], tuple[bool, str, str]] | None
@@ -204,6 +215,10 @@ class SettingsDialog(QDialog):
         auto_connect: bool = False,
         connect_mode: str = "can",
         connect_target_id: str = "",
+        logger_xml_path: str = "",
+        logger_xml_summary: str = "",
+        logger_xml_error: str = "",
+        logger_xml_start_dir: str = "",
         live_polling_targets: Sequence[DiagnosticTargetSpec] = (),
         validate_protocol_target: (
             Callable[[DiagnosticTargetSpec, str, str], tuple[bool, str, str]] | None
@@ -237,7 +252,7 @@ class SettingsDialog(QDialog):
         del ui_rate
         self.setWindowTitle("Settings")
         self.setMinimumWidth(820)
-        self.setMinimumHeight(520)
+        self.setMinimumHeight(560)
         self._initial_theme = normalize_theme(theme)
         self._initial_scale = normalize_ui_scale(ui_scale)
         self._initial_can_id = int(can_id) if can_id is not None else None
@@ -253,11 +268,21 @@ class SettingsDialog(QDialog):
         self._app_logs_dir: Path = resolve_app_logs_dir(app_logs_dir)
         self._on_check_updates = on_check_updates
         self._transport_registry = transport_registry or default_transport_registry()
-        self._init_protocol_connection_options(
+        from nulz.qt_ui.dialogs._settings_dialog_telemetry import (  # noqa: PLC0415
+            build_telemetry_page,
+            init_telemetry_options,
+        )
+
+        init_telemetry_options(
+            self,
             connect_mode=connect_mode,
             connect_target_id=connect_target_id,
             live_polling_targets=live_polling_targets,
             validate_protocol_target=validate_protocol_target,
+            logger_xml_path=logger_xml_path,
+            logger_xml_summary=logger_xml_summary,
+            logger_xml_error=logger_xml_error,
+            logger_xml_start_dir=logger_xml_start_dir,
         )
         self._discovered_devices: list[DiscoveredDevice] = []
         self._committed = False
@@ -296,10 +321,6 @@ class SettingsDialog(QDialog):
             "Connection",
             "connection",
         )
-        from nulz.qt_ui.dialogs._settings_dialog_telemetry import (  # noqa: PLC0415
-            build_telemetry_page,
-        )
-
         self._telemetry_tab_index = self._add_page(
             build_telemetry_page(
                 self,
@@ -355,23 +376,6 @@ class SettingsDialog(QDialog):
         )
 
         self._build_footer(root)
-
-    def _init_protocol_connection_options(
-        self,
-        *,
-        connect_mode: str,
-        connect_target_id: str,
-        live_polling_targets: Sequence[DiagnosticTargetSpec],
-        validate_protocol_target: (
-            Callable[[DiagnosticTargetSpec, str, str], tuple[bool, str, str]] | None
-        ),
-    ) -> None:
-        self._initial_connect_mode = (
-            "protocol" if str(connect_mode or "").strip().lower() == "protocol" else "can"
-        )
-        self._initial_connect_target_id = str(connect_target_id or "").strip()
-        self._live_polling_targets = tuple(live_polling_targets)
-        self._validate_protocol_target = validate_protocol_target
 
     def _build_nav_and_stack(self, root: QVBoxLayout) -> None:
         body = QHBoxLayout()
@@ -624,10 +628,7 @@ class SettingsDialog(QDialog):
             else self.channel_combo.currentText().strip()
         )
         chosen, _flt = resolve_dialog_service(self, self._dialogs).open_file(
-            self,
-            "Select J2534 PassThru DLL",
-            start,
-            "J2534 PassThru DLL (*.dll);;All Files (*)",
+            self, "Select J2534 PassThru DLL", start, "J2534 PassThru DLL (*.dll);;All Files (*)"
         )
         if chosen:
             norm = os.path.normpath(chosen) if sys.platform == "win32" else chosen
@@ -650,8 +651,7 @@ class SettingsDialog(QDialog):
     def _auto_scan_selected_provider(self) -> None:
         pid = self._selected_provider_id()
         try:
-            prov = self._transport_registry.get(pid)
-            avail, _detail = prov.is_available()
+            avail, _detail = self._transport_registry.get(pid).is_available()
         except Exception:  # noqa: BLE001
             return
         if avail:

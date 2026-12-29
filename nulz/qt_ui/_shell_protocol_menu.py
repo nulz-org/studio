@@ -2,15 +2,26 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from pathlib import Path
+from typing import TYPE_CHECKING, TypedDict
 
 from PySide6.QtGui import QAction
+
+from nulz.protocols import LoggerXmlDefinition, format_logger_xml_summary
+from nulz.settings import normalize_path_str
 
 if TYPE_CHECKING:
     from PySide6.QtWidgets import QMenu
 
     from nulz.diagnostics import DiagnosticTargetSpec
     from nulz.qt_ui.shell import DashboardMainWindow
+
+
+class LoggerXmlSettingsKwargs(TypedDict):
+    logger_xml_path: str
+    logger_xml_summary: str
+    logger_xml_error: str
+    logger_xml_start_dir: str
 
 
 def find_live_polling_target(
@@ -291,3 +302,99 @@ def populate_diagnostic_polling_menu(
     conn_act.setEnabled(not window.bus_exclusive_active)
     conn_act.triggered.connect(lambda _c=False: window.open_settings_dialog(section="telemetry"))
     menu.addAction(conn_act)
+
+
+def logger_xml_settings_kwargs(window: DashboardMainWindow) -> LoggerXmlSettingsKwargs:
+    """Build RomRaider ``logger.xml`` kwargs for ``SettingsDialog``."""
+    defn = getattr(window.controller, "logger_xml_definition", None)
+    return {
+        "logger_xml_path": str(getattr(window.controller.settings, "logger_xml_path", "") or ""),
+        "logger_xml_summary": (
+            format_logger_xml_summary(defn) if isinstance(defn, LoggerXmlDefinition) else ""
+        ),
+        "logger_xml_error": str(getattr(window.controller, "logger_xml_error", "") or ""),
+        "logger_xml_start_dir": window.dialog_dir("defs"),
+    }
+
+
+def open_dynamic_watch_dialog(window: DashboardMainWindow) -> None:
+    """Open DynamicWatchDialog wired to the main window's protocol connect & refresh hooks."""
+    if window.bus_exclusive_active:
+        return
+    from nulz.qt_ui.dialogs import DynamicWatchDialog  # noqa: PLC0415
+
+    dlg = DynamicWatchDialog(
+        window.controller,
+        on_connect_protocol_target=lambda tgt: start_protocol_target_checked(window, tgt),
+        on_watch_changed=window._on_dynamic_watch_changed,  # noqa: SLF001
+        parent=window,
+    )
+    try:
+        dlg.exec()
+    finally:
+        dlg.deleteLater()
+
+
+def apply_logger_xml_setting(
+    window: DashboardMainWindow,
+    new_path: str,
+    *,
+    parsed_def: object | None = None,
+    unit_system: str | None = None,
+) -> tuple[str, str | None]:
+    """Load or clear ``logger.xml`` when changed via Settings; return ``(path, toast)``."""
+    prev_path = normalize_path_str(getattr(window.controller.settings, "logger_xml_path", ""))
+    cleaned = normalize_path_str(new_path)
+    preloaded = parsed_def if isinstance(parsed_def, LoggerXmlDefinition) else None
+    if cleaned == prev_path and preloaded is None:
+        return prev_path, None
+    if not cleaned:
+        had_state = window.controller.clear_logger_xml()
+        return "", ("Cleared RomRaider logger.xml" if had_state else None)
+    resolved = str(Path(cleaned).expanduser())
+    try:
+        defn = window.controller.load_logger_xml(
+            preloaded if preloaded is not None else resolved,
+            unit_system=unit_system,
+        )
+    except (OSError, ValueError) as exc:
+        window.toasts.push(f"Failed to load RomRaider logger.xml: {exc}")
+        window.play_cue("error")
+        return prev_path, None
+    window.remember_dialog_dir("defs", resolved)
+    return resolved, f"Loaded {Path(resolved).name} \u00b7 {format_logger_xml_summary(defn)}"
+
+
+def open_load_logger_xml_dialog(window: DashboardMainWindow) -> bool:
+    """Prompt for a RomRaider ``logger.xml`` file, persist path, and reload immediately."""
+    if window.bus_exclusive_active:
+        return False
+    start_dir = window.dialog_dir("defs")
+    if not start_dir:
+        cur = str(getattr(window.controller.settings, "logger_xml_path", "") or "").strip()
+        if cur:
+            parent_dir = Path(cur).expanduser().parent
+            if parent_dir.is_dir():
+                start_dir = str(parent_dir)
+    chosen, _flt = window.services.dialogs.open_file(
+        window,
+        "Load RomRaider logger.xml",
+        start_dir,
+        "RomRaider Logger XML (*.xml);;All Files (*)",
+    )
+    if not chosen:
+        return False
+    window.remember_dialog_dir("defs", chosen)
+    resolved = str(Path(chosen).expanduser())
+    try:
+        defn = window.controller.load_logger_xml(resolved)
+    except (OSError, ValueError) as exc:
+        window.toasts.push(f"Failed to load RomRaider logger.xml: {exc}")
+        window.play_cue("error")
+        return False
+    window.controller.store_settings(logger_xml_path=resolved)
+    window.controller.flush_settings(timeout=1.5)
+    window._sync_workspace_ui()  # noqa: SLF001
+    window._sync_menu_states(force=True)  # noqa: SLF001
+    window.toasts.push(f"Loaded {Path(resolved).name} \u00b7 {format_logger_xml_summary(defn)}")
+    return True

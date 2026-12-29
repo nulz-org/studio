@@ -705,6 +705,21 @@ class FileTest(unittest.TestCase):
         path.write_text("[]", encoding="utf-8")
         self.assertEqual(settings.read_log_level(path), "info")
 
+    def test_logger_xml_path_normalization_and_round_trip(self):
+        self.assertEqual(settings.Settings().logger_xml_path, "")
+        path = self.directory / "settings.json"
+        xml_path = str(self.directory / "defs" / "logger_METRIC_EN.xml")
+        settings.save(path, settings.Settings(logger_xml_path=f"  {xml_path}  "))
+        loaded = settings.load(path)
+        self.assertEqual(loaded.logger_xml_path, xml_path)
+        self.assertEqual(settings.to_document(loaded)["logger_xml_path"], xml_path)
+
+        # Invalid path values (non-string, NUL byte, oversized) normalize cleanly to "".
+        for bad in (123, None, "bad\x00path.xml", "x" * 2000):
+            with self.subTest(bad=bad):
+                norm = settings.normalize({"logger_xml_path": bad})
+                self.assertEqual(norm.logger_xml_path, "")
+
 
 if __name__ == "__main__":
     unittest.main()

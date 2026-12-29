@@ -66,6 +66,7 @@ class ProtocolTargetReady:
     poll_interval_s: float
     sync: object
     channel_defs: tuple[ProtocolParameter, ...] = ()
+    uses_controller_logger_def: bool = True
 
 
 @dataclass(frozen=True, slots=True)

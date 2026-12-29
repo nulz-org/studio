@@ -144,6 +144,8 @@ class SettingsDialogResult:
     connect_mode: str = "can"
     connect_target_id: str = ""
     connection_updated: bool = True
+    logger_xml_path: str = ""
+    logger_xml_def: object | None = None
 
 
 class SoundOverridesDialog(QDialog):

@@ -88,6 +88,9 @@ SSM_MAX_BLOCK_KLINE = 128
 SSM_MAX_BLOCK_CAN = 256
 SSM_RESET_ADDR = 0x000060
 SSM_RESET_VALUE = 0x40
+_DEFAULT_POLL_LOGPARAMS: tuple[str, ...] = tuple(
+    f"P{n}" for n in (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 17, 18, 200)
+)
 
 
 def encode_ssm_kline_packet(
@@ -255,6 +258,28 @@ class SsmSession(ProtocolSession):
         if self.transport_mode == "kline":
             return 2 if self.kline_dst == SSM_TCU_DST else 1
         return 2 if self.tx_id == SSM_CAN_TCU_TX_ID else 1
+
+    def set_logger_def(
+        self,
+        logger_def: LoggerXmlDefinition | None,
+    ) -> tuple[ProtocolParameter, ...]:
+        """Thread-safely replace or clear ``logger_def`` and reconcile selected poll keys."""
+        with self._lock, self._state_lock:
+            self.logger_def = logger_def
+            if logger_def is None:
+                self._selected_keys = []
+                return ()
+            avail = self.available_parameters()
+            avail_keys = {p.key for p in avail}
+            kept = [k for k in self._selected_keys if k in avail_keys]
+            if kept:
+                self._selected_keys = kept
+            elif self._init_info is not None:
+                defaults = self.default_poll_keys()
+                self._selected_keys = list(defaults) if defaults else [p.key for p in avail[:16]]
+            else:
+                self._selected_keys = []
+            return avail
 
     def close(self) -> None:
         with self._lock:
@@ -559,26 +584,8 @@ class SsmSession(ProtocolSession):
         avail = self.available_parameters()
         if not avail:
             return ()
-        preferred_lps = (
-            "P1",
-            "P2",
-            "P3",
-            "P4",
-            "P5",
-            "P6",
-            "P7",
-            "P8",
-            "P9",
-            "P10",
-            "P11",
-            "P12",
-            "P13",
-            "P17",
-            "P18",
-            "P200",
-        )
         by_lp = {p.logparam: p.key for p in avail if p.logparam is not None and p.logparam}
-        preferred = tuple(by_lp[lp] for lp in preferred_lps if lp in by_lp)
+        preferred = tuple(by_lp[lp] for lp in _DEFAULT_POLL_LOGPARAMS if lp in by_lp)
         if preferred:
             return preferred
         return tuple(p.key for p in avail[:16])

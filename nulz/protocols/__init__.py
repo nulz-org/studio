@@ -30,6 +30,7 @@ from nulz.protocols.logger_xml import (
     LoggerXmlDefinition,
     RomRaiderLoggerXmlProvider,
     decode_logger_raw_bytes,
+    format_logger_xml_summary,
     load_logger_xml,
     parse_logger_xml_bytes,
 )
@@ -148,6 +149,7 @@ __all__ = [
     "decode_uds_dtc",
     "default_protocol_registry",
     "encode_ssm_kline_packet",
+    "format_logger_xml_summary",
     "load_logger_xml",
     "parse_logger_xml_bytes",
     "parse_mode01_response",
