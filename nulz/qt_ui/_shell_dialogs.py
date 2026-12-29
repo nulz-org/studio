@@ -204,8 +204,7 @@ class _ShellDialogsMixin:
         self.dock_host.set_hover_open(general.dock_hover_open)
         self._reconcile_available_update()
         self.controller.sync_workspace_runtime()
-        self._sync_workspace_ui()
-        self._last_widget_paint_sig = None
+        self._sync_workspace_ui(paint=False)
         self.audio.configure(
             enabled=bool(general.sound_effects),
             scheme=norm_scheme,
@@ -214,6 +213,8 @@ class _ShellDialogsMixin:
         if ui_rate is not None:
             self._apply_ui_rate(ui_rate)
         self.apply_theme_name(general.theme, ui_scale=general.ui_scale)
+        if self._last_widget_paint_sig is None:
+            self._paint_active_widgets_now()
         self.fps_overlay.setVisible(general.show_fps_overlay)
         if general.show_fps_overlay:
             self.fps_overlay.reposition()
