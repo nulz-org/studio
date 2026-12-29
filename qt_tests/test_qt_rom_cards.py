@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import json
 import struct
+import time
 from dataclasses import replace as dc_replace
 from typing import TYPE_CHECKING
 
 import pytest
 from PySide6.QtCore import QEvent, QPointF, Qt
-from PySide6.QtGui import QCloseEvent, QMouseEvent
-from PySide6.QtWidgets import QApplication, QLabel, QMessageBox, QPushButton
+from PySide6.QtGui import QCloseEvent, QKeyEvent, QMouseEvent
+from PySide6.QtWidgets import QApplication, QCheckBox, QLabel, QMessageBox, QPushButton
 
 from nulz import cli
 from nulz.qt_ui.agent.qt_bridge import QtWorkbenchBridge
@@ -917,5 +918,397 @@ def test_qt_multi_address_bitwise_switch_search_and_isolation(qt_app, tmp_path):
         qt_app.processEvents()
         assert "dtc:mis" in plugin.tree_dock._table_items
         assert "dtc:cat" not in plugin.tree_dock._table_items
+    finally:
+        window.shutdown()
+
+
+def _build_large_dtc_rom_fixture(tmp_path):
+    """Create a 15-group / 306-bit multi-address BitwiseSwitch ROM fixture plus scalar rows."""
+    tables = [
+        {
+            "id": "scalar:rev",
+            "type": "1D",
+            "name": "Rev Limit",
+            "category": "Engine Limits",
+            "description": "Fuel cut limit.",
+            "address": 0x08,
+            "storage_type": "uint8",
+            "endian": "big",
+            "size_x": 1,
+            "size_y": 1,
+            "scaling": {"units": "rpm", "expression": "x*50", "to_raw": "x/50", "format": "0"},
+        },
+        {
+            "id": "scalar:idle",
+            "type": "1D",
+            "name": "Idle Target",
+            "category": "Engine Limits",
+            "description": "Warm idle target.",
+            "address": 0x09,
+            "storage_type": "uint8",
+            "endian": "big",
+            "size_x": 1,
+            "size_y": 1,
+            "scaling": {"units": "rpm", "expression": "x*10", "to_raw": "x/10", "format": "0"},
+        },
+    ]
+    bit_idx = 0
+    for g in range(15):
+        bits = []
+        for _b in range(21 if g < 6 else 20):
+            code = f"P{bit_idx:04d}"
+            name = (
+                f"{code} - Catalyst / Oxygen Sensor Heater Control Circuit Range / Performance "
+                f"Bank {(bit_idx % 2) + 1} Sensor {(bit_idx % 3) + 1}"
+                if bit_idx % 3 == 0
+                else f"{code} - Diagnostic Monitor Flag #{bit_idx} Short"
+            )
+            bits.append(
+                {
+                    "name": name,
+                    "position": bit_idx % 8,
+                    "address": 0x10 + (bit_idx // 8),
+                    "description": (
+                        f"Controls diagnostic monitor {code} for bank {(bit_idx % 2) + 1}."
+                    ),
+                }
+            )
+            bit_idx += 1
+        tables.append(
+            {
+                "id": f"dtc:group_{g:02d}",
+                "type": "BitwiseSwitch",
+                "name": f"Diagnostic Group {g:02d}",
+                "category": "Diagnostics / DTC",
+                "description": f"DTC flags group {g:02d}",
+                "address": None,
+                "storage_type": "uint8",
+                "endian": "big",
+                "size_x": 1,
+                "size_y": 1,
+                "bits": bits,
+            }
+        )
+    assert bit_idx == 306
+
+    pack_path = tmp_path / "large_dtc.json"
+    pack_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "roms": [
+                    {
+                        "rom_id": {
+                            "xmlid": "DTC91",
+                            "internal_id_address": 0,
+                            "internal_id_string": "DTC91",
+                            "file_size": 256,
+                        },
+                        "tables": tables,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    buf = bytearray(256)
+    buf[0:5] = b"DTC91"
+    buf[0x08] = 136
+    buf[0x09] = 75
+    rom_path = tmp_path / "dtc91.bin"
+    rom_path.write_bytes(bytes(buf))
+    cmp_buf = bytearray(buf)
+    for addr in range(0x10, 0x38):
+        cmp_buf[addr] ^= 0xFF
+    cmp_path = tmp_path / "dtc91_cmp.bin"
+    cmp_path.write_bytes(bytes(cmp_buf))
+    return pack_path, rom_path, cmp_path
+
+
+def _assert_scroll_bounds_accurate(pcard: RomParamsWidgetCard, qt_app: QApplication) -> None:
+    qt_app.processEvents()
+    qt_app.processEvents()
+    vis_frames = [f for f in pcard._row_frames.values() if not f.isHidden()]
+    assert vis_frames
+    last = vis_frames[-1]
+    actual_bottom = last.y() + last.height()
+    vp = pcard._scroll_area.viewport()
+    vp_w = vp.width()
+    vp_h = vp.height()
+    cont_h = pcard._container.height()
+    sb = pcard._scroll_area.verticalScrollBar()
+
+    assert pcard._container.minimumSizeHint().width() <= vp_w
+    expected_cont_h = max(vp_h, actual_bottom)
+    assert abs(cont_h - expected_cont_h) <= 4
+    if actual_bottom <= vp_h:
+        assert sb.maximum() == 0
+    else:
+        assert abs((sb.maximum() + sb.pageStep()) - actual_bottom) <= 4
+
+    for ref in pcard._row_refs.values():
+        for lbl in ref.get("check_labels", {}).values():
+            if not lbl.isHidden():
+                assert lbl.height() >= lbl.heightForWidth(lbl.width())
+
+
+def test_qt_bitwise_filter_debounce_inplace_and_scroll_height_bounds(qt_app, tmp_path, monkeypatch):
+    """Verify issue #91: debounced/in-place DTC filtering and exact QScrollArea height bounds."""
+    pack_path, rom_path, cmp_path = _build_large_dtc_rom_fixture(tmp_path)
+    plan = cli.parse_cli(
+        [
+            "--demo",
+            "--no-auto-connect",
+            "--no-log-file",
+            "--settings",
+            str(tmp_path / "settings_91.json"),
+        ]
+    )
+    assert isinstance(plan, cli.LaunchDashboard)
+    window = DashboardMainWindow(plan)
+    try:
+        window.resize(1280, 800)
+        window.show()
+        plugin: RomWorkbenchPlugin = install_rom_plugin(window)
+        plugin.load_definition_pack(pack_path, persist=False, replace_sources=True)
+        sess = plugin.open_rom(rom_path, persist=False, interactive=False)
+
+        # 1. Scoped Diagnostics / DTC card (15 groups, 306 bits): exact scroll height across widths.
+        pspec = plugin.open_params_widget(category="Diagnostics / DTC", force_new=True)
+        assert pspec is not None
+        qt_app.processEvents()
+        pcard = window.workspace_area.canvas._cards[pspec.id]
+        assert isinstance(pcard, RomParamsWidgetCard)
+        for width in (431, 700, 300, 431):
+            pcard.setGeometry(0, 0, width, 600)
+            _assert_scroll_bounds_accurate(pcard, qt_app)
+
+        # 2. Rapid char-by-char typing is debounced (zero rebuilds) and filters in place.
+        initial_frame_ids = {tid: id(frame) for tid, frame in pcard._row_frames.items()}
+        rebuild_calls = 0
+        orig_rebuild = pcard._rebuild_list_impl
+
+        def _counted_rebuild() -> None:
+            nonlocal rebuild_calls
+            rebuild_calls += 1
+            orig_rebuild()
+
+        monkeypatch.setattr(pcard, "_rebuild_list_impl", _counted_rebuild)
+
+        for ch in "catalyst":
+            ev = QKeyEvent(
+                QEvent.Type.KeyPress,
+                getattr(Qt.Key, f"Key_{ch.upper()}"),
+                Qt.KeyboardModifier.NoModifier,
+                ch,
+            )
+            QApplication.sendEvent(pcard.search_input, ev)
+            qt_app.processEvents()
+        assert pcard._search_timer.isActive()
+        assert rebuild_calls == 0
+
+        deadline = time.monotonic() + 1.5
+        while pcard._search_timer.isActive() and time.monotonic() < deadline:
+            qt_app.processEvents()
+            time.sleep(0.01)
+        assert not pcard._search_timer.isActive()
+        assert rebuild_calls == 0
+        assert {tid: id(f) for tid, f in pcard._row_frames.items()} == initial_frame_ids
+        assert pcard._filter_state.applied_query == "catalyst"
+        total_vis_bits = sum(len(ref["checks"]) for ref in pcard._row_refs.values())
+        assert total_vis_bits == 102
+        _assert_scroll_bounds_accurate(pcard, qt_app)
+
+        # 3. Narrow filter fitting inside viewport collapses scroll range to zero (no blank void).
+        pcard.search_input.setText("P001")
+        assert rebuild_calls == 0
+        assert list(pcard._row_refs) == ["dtc:group_00"]
+        assert len(pcard._row_refs["dtc:group_00"]["checks"]) == 10
+        _assert_scroll_bounds_accurate(pcard, qt_app)
+
+        # Toggle a filtered bit, then clear filter in place -> bit remains amber & all 306 return.
+        p0010_name, p0010_chk = pcard._row_refs["dtc:group_00"]["checks"][0]
+        p0010_chk.toggle()
+        qt_app.processEvents()
+        pcard.search_input.setText("")
+        assert rebuild_calls == 0
+        assert len(pcard._row_refs) == 15
+        assert sum(len(ref["checks"]) for ref in pcard._row_refs.values()) == 306
+        assert (
+            pcard._theme.amber
+            in pcard._row_refs["dtc:group_00"]["check_labels"][p0010_name].styleSheet()
+        )
+        _assert_scroll_bounds_accurate(pcard, qt_app)
+
+        # 3b. In-place filtering keeps built_row_refs immutable and focuses only visible bits.
+        pcard.search_input.setText("P0015")
+        assert rebuild_calls == 0
+        assert list(pcard._row_refs) == ["dtc:group_00"]
+        assert (
+            pcard._row_refs["dtc:group_00"]
+            is not pcard._filter_state.built_row_refs["dtc:group_00"]
+        )
+        assert len(pcard._row_refs["dtc:group_00"]["checks"]) == 1
+        assert len(pcard._filter_state.built_row_refs["dtc:group_00"]["checks"]) == 21
+        p0015_name, p0015_chk = pcard._row_refs["dtc:group_00"]["checks"][0]
+        p0000_chk = pcard._filter_state.built_row_refs["dtc:group_00"]["checks"][0][1]
+        assert p0015_name.startswith("P0015")
+        assert not p0000_chk.isVisible()
+        pcard.focus_parameter("dtc:group_00")
+        qt_app.processEvents()
+        assert p0015_chk.isVisible()
+        focus_w = QApplication.focusWidget()
+        assert focus_w is p0015_chk
+        assert isinstance(focus_w, QCheckBox)
+        p0015_before = p0015_chk.isChecked()
+        p0000_before = p0000_chk.isChecked()
+        focus_w.click()
+        qt_app.processEvents()
+        assert p0015_chk.isChecked() is (not p0015_before)
+        assert p0000_chk.isChecked() is p0000_before
+        p0015_chk.toggle()
+        qt_app.processEvents()
+
+        # Switching to another filter preserves full built_row_refs on now-hidden dtc:group_00.
+        pcard.search_input.setText("P0030")
+        assert "dtc:group_00" not in pcard._row_refs
+        assert len(pcard._filter_state.built_row_refs["dtc:group_00"]["checks"]) == 21
+
+        # Alt+Down / Alt+Up and boundary fallback skip hidden bit 0 under "catalyst".
+        pcard.search_input.setText("catalyst")
+        qt_app.processEvents()
+        pcard.focus_parameter("dtc:group_06")
+        qt_app.processEvents()
+        g06_first = pcard._row_refs["dtc:group_06"]["checks"][0][1]
+        assert QApplication.focusWidget() is g06_first
+        QApplication.sendEvent(
+            g06_first,
+            QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Down, Qt.KeyboardModifier.AltModifier),
+        )
+        qt_app.processEvents()
+        g07_first_name, g07_first_chk = pcard._row_refs["dtc:group_07"]["checks"][0]
+        assert g07_first_name.startswith("P0147")
+        assert g07_first_chk.isVisible()
+        assert QApplication.focusWidget() is g07_first_chk
+        QApplication.sendEvent(
+            g07_first_chk,
+            QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Up, Qt.KeyboardModifier.AltModifier),
+        )
+        qt_app.processEvents()
+        assert QApplication.focusWidget() is g06_first
+
+        g14_first_chk = pcard._row_refs["dtc:group_14"]["checks"][0][1]
+        g14_last_chk = pcard._row_refs["dtc:group_14"]["checks"][-1][1]
+        g14_last_chk.setFocus()
+        qt_app.processEvents()
+        QApplication.sendEvent(
+            g14_last_chk,
+            QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Down, Qt.KeyboardModifier.AltModifier),
+        )
+        qt_app.processEvents()
+        assert g14_first_chk.isVisible()
+        assert QApplication.focusWidget() is g14_first_chk
+
+        # Filtering by tbl.id leaves checks=[] and must never focus hidden bit 0.
+        pcard.search_input.setText("dtc:group_00")
+        qt_app.processEvents()
+        assert list(pcard._row_refs) == ["dtc:group_00"]
+        assert pcard._row_refs["dtc:group_00"]["checks"] == []
+        pcard.search_input.setFocus()
+        qt_app.processEvents()
+        pcard.focus_parameter("dtc:group_00")
+        pcard._jump_focus(0, 1)
+        pcard._jump_focus(0, -1)
+        qt_app.processEvents()
+        assert QApplication.focusWidget() is pcard.search_input
+        assert all(
+            not chk.hasFocus()
+            for _bname, chk in pcard._filter_state.built_row_refs["dtc:group_00"]["checks"]
+        )
+        pcard.search_input.setText("")
+        qt_app.processEvents()
+
+        # 4. Enter flushes a pending debounced edit immediately without waiting for the timer.
+        for ch in "p0000":
+            key = (
+                getattr(Qt.Key, f"Key_{ch.upper()}")
+                if ch.isalpha()
+                else getattr(Qt.Key, f"Key_{ch}")
+            )
+            QApplication.sendEvent(
+                pcard.search_input,
+                QKeyEvent(QEvent.Type.KeyPress, key, Qt.KeyboardModifier.NoModifier, ch),
+            )
+        assert pcard._search_timer.isActive()
+        QApplication.sendEvent(
+            pcard.search_input,
+            QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Return, Qt.KeyboardModifier.NoModifier),
+        )
+        assert not pcard._search_timer.isActive()
+        assert list(pcard._row_refs) == ["dtc:group_00"]
+        assert len(pcard._row_refs["dtc:group_00"]["checks"]) == 1
+        _assert_scroll_bounds_accurate(pcard, qt_app)
+
+        # 5. Loading Compare ROM updates wrapped labels cleanly without clipping or void.
+        pcard.search_input.setText("P000")
+        plugin.load_compare(cmp_path)
+        qt_app.processEvents()
+        pcard.sync_values_in_place()
+        _assert_scroll_bounds_accurate(pcard, qt_app)
+        assert any(
+            "[Cmp:" in lbl.text()
+            for lbl in pcard._row_refs["dtc:group_00"]["check_labels"].values()
+        )
+        plugin.clear_compare()
+
+        # 6. Unscoped card with collapsed Diagnostics / DTC coalesces rapid typing into 1 rebuild.
+        all_spec = plugin.open_params_widget(force_new=True)
+        assert all_spec is not None
+        qt_app.processEvents()
+        all_card = window.workspace_area.canvas._cards[all_spec.id]
+        assert isinstance(all_card, RomParamsWidgetCard)
+        assert "Diagnostics / DTC" in all_card._collapsed
+        assert all_card._filter_state.has_unbuilt_collapsed is True
+        all_rebuilds = 0
+        orig_all_rebuild = all_card._rebuild_list_impl
+
+        def _counted_all_rebuild() -> None:
+            nonlocal all_rebuilds
+            all_rebuilds += 1
+            orig_all_rebuild()
+
+        monkeypatch.setattr(all_card, "_rebuild_list_impl", _counted_all_rebuild)
+        for ch in "catalyst":
+            QApplication.sendEvent(
+                all_card.search_input,
+                QKeyEvent(
+                    QEvent.Type.KeyPress,
+                    getattr(Qt.Key, f"Key_{ch.upper()}"),
+                    Qt.KeyboardModifier.NoModifier,
+                    ch,
+                ),
+            )
+            qt_app.processEvents()
+        assert all_rebuilds == 0
+        assert all_card._search_timer.isActive()
+        deadline = time.monotonic() + 1.5
+        while all_card._search_timer.isActive() and time.monotonic() < deadline:
+            qt_app.processEvents()
+            time.sleep(0.01)
+        assert all_rebuilds == 1
+        assert "dtc:group_00" in all_card._row_refs
+        assert "scalar:rev" not in all_card._row_refs
+
+        # 7. Revert Visible Parameters reverts ALL modified parameters (no short-circuit).
+        sess.write_table_cells("scalar:rev", {(0, 0): 7000.0})
+        sess.write_table_cells("scalar:idle", {(0, 0): 900.0})
+        assert sess.is_table_modified("scalar:rev")
+        assert sess.is_table_modified("scalar:idle")
+        monkeypatch.setattr(
+            QMessageBox, "question", lambda *_a, **_kw: QMessageBox.StandardButton.Yes
+        )
+        all_card._revert_all_params()
+        assert not sess.is_table_modified("scalar:rev")
+        assert not sess.is_table_modified("scalar:idle")
     finally:
         window.shutdown()
