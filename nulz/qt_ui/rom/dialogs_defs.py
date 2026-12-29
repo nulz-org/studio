@@ -500,6 +500,12 @@ class TablePropertiesDialog(QDialog):
             "Type / User Level:",
             QLabel(f"{tbl.type} \u00b7 Level {tbl.userlevel}"),
         )
+        if tbl.feature_id is not None:
+            feat = self._session.definition.feature_by_id(tbl.feature_id)
+            feat_txt = f"{feat.label} ({tbl.feature_id})" if feat is not None else tbl.feature_id
+            meta_form.addRow("Overlay Feature:", QLabel(feat_txt))
+        if tbl.compare_base_table_id is not None:
+            meta_form.addRow("Compare Base Table:", QLabel(tbl.compare_base_table_id))
         self._add_storage_metadata_rows(meta_form)
         self._add_scaling_and_axis_rows(meta_form)
         if tbl.description:

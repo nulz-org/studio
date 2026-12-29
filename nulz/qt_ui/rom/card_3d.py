@@ -32,6 +32,7 @@ from nulz.rom.card_options import (
     normalize_rom3d_cell_overlay,
     normalize_rom3d_display_mode,
 )
+from nulz.rom.ops import compare_table_status
 from nulz.rom.tracker import RomLiveTracker, convert_axis_live_value, interpolate_map_output
 
 if TYPE_CHECKING:
@@ -615,10 +616,18 @@ class Rom3DWidgetCard(_RomTableCardBase):
         unit = self._sync_title_and_unit_meta(session, tbl)
 
         cap_l = f"{tbl.name} ({unit})" if unit else tbl.name
+        cap_tip = ""
+        if self.table_canvas.view_mode != "current" and session.has_compare:
+            cmp_st = compare_table_status(session, tbl.id)
+            if cmp_st.available and cmp_st.via_base_fallback:
+                cap_l = f"{cap_l} \u00b7 vs Stock"
+                base_name = cmp_st.compare_table_name or cmp_st.compare_table_id or "Stock base"
+                cap_tip = f"Comparing against Stock base table ({base_name})"
         x_name = tbl.x_axis.name if tbl.x_axis else ""
         if x_sc is not None and x_sc.units:
             x_name = f"{x_name} ({x_sc.units})"
         self._cap_left.setText(cap_l)
+        self._cap_left.setToolTip(cap_tip)
         self._cap_right.setText(x_name)
 
         self._table_help_text = self._build_table_help_text(session, tbl, unit)

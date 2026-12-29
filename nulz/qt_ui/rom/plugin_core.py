@@ -97,7 +97,11 @@ class _RomPluginCore:
         self.window = window
         self.def_manager = DefinitionManager(registry=window.plugin_host.rom_formats)
         self.pack: RomDefinitionPack | None = None
-        self.session_manager = RomSessionManager(checksum_registry=window.plugin_host.checksums)
+        self.session_manager = RomSessionManager(
+            checksum_registry=window.plugin_host.checksums,
+            resolver_registry=window.plugin_host.rom_image_resolvers,
+            overlay_registry=window.plugin_host.rom_overlay_providers,
+        )
         self._compare_view: TableViewMode = "current"
         self.tracker = RomLiveTracker(axis_bindings=window.plugin_host.axis_bindings)
         self.tracker.attach_controller(window.controller)
@@ -280,19 +284,18 @@ class _RomPluginCore:
 
     def live_tuning_ui_state(self) -> LiveTuningUiState:
         session = self.session
+        rom_supports_lt = session is not None and session.definition.live_tuning is not None
         mgr = (
             self._live_tuning
             if (
-                session is not None
+                rom_supports_lt
                 and self._live_tuning is not None
                 and self._live_tuning.session is session
             )
             else None
         )
         status = self.live_status_for(mgr)
-        available = session is not None and (
-            mgr is not None or self.has_live_tuning_provider(session)
-        )
+        available = rom_supports_lt and (mgr is not None or self.has_live_tuning_provider(session))
         active = mgr is not None and (
             bool(getattr(mgr, "armed", False)) or is_live_tuning_status_active(status)
         )

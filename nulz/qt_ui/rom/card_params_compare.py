@@ -62,6 +62,7 @@ class ScalarRowContext:
     is_modified: bool
     has_compare: bool
     view_mode: TableViewMode
+    is_patch_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -355,6 +356,37 @@ def _scalar_view_value_color(
     return theme.cyan if ctx.has_compare else theme.amber
 
 
+def _current_scalar_badge(
+    ctx: ScalarRowContext,
+    info: ParamCompareInfo | None,
+    theme: ThemeTokens,
+) -> BadgePresentation:
+    if not (ctx.has_compare and info is not None):
+        return BadgePresentation("", "", theme.cyan)
+    if not info.available and ctx.is_patch_only:
+        return BadgePresentation("N/A", info.unavailable_reason or "Unavailable", theme.muted)
+    if info.available and info.differs:
+        fb_sfx = " \u00b7 vs Stock" if info.via_base_fallback else ""
+        base_lbl = info.compare_table_name or info.compare_table_id
+        fb_tip = f" (vs Stock base: {base_lbl})" if info.via_base_fallback else ""
+        return BadgePresentation(
+            text=f"\u0394{info.delta_display}{fb_sfx}",
+            tooltip=(
+                f"Compare: {info.compare_display}{fb_tip} \u00b7 "
+                f"Delta: {info.delta_display} ({info.pct_diff_display})"
+            ),
+            accent=theme.cyan,
+        )
+    if info.available and info.via_base_fallback:
+        base_lbl = info.compare_table_name or info.compare_table_id
+        return BadgePresentation(
+            text="vs Stock",
+            tooltip=f"Matches Stock base ({base_lbl})",
+            accent=theme.muted,
+        )
+    return BadgePresentation("", "", theme.cyan)
+
+
 def resolve_scalar_presentation(
     ctx: ScalarRowContext,
     info: ParamCompareInfo | None,
@@ -362,16 +394,7 @@ def resolve_scalar_presentation(
 ) -> ScalarPresentation:
     """Resolve display value, editability, tooltip, color, and badge for a 1D scalar row."""
     if ctx.view_mode == "current":
-        badge = BadgePresentation("", "", theme.cyan)
-        if ctx.has_compare and info is not None and info.available and info.differs:
-            badge = BadgePresentation(
-                text=f"\u0394{info.delta_display}",
-                tooltip=(
-                    f"Compare: {info.compare_display} \u00b7 "
-                    f"Delta: {info.delta_display} ({info.pct_diff_display})"
-                ),
-                accent=theme.cyan,
-            )
+        badge = _current_scalar_badge(ctx, info, theme)
         tip = (
             "Read-only scaling (no inverse expression)"
             if not ctx.scaling_writable
@@ -387,7 +410,11 @@ def resolve_scalar_presentation(
         )
 
     mode_lbl = COMPARE_VIEW_LABELS.get(ctx.view_mode, ctx.view_mode)
-    base_lbl = "Compare" if ctx.has_compare else "Stock"
+    base_lbl = (
+        "Stock base"
+        if (ctx.has_compare and info is not None and info.via_base_fallback)
+        else ("Compare" if ctx.has_compare else "Stock")
+    )
     show_units = ctx.view_mode != "pct_diff"
     if info is None or not info.available:
         reason = (
@@ -413,15 +440,21 @@ def resolve_scalar_presentation(
         f"Current: {ctx.cur_txt} \u00b7 {base_lbl}: {info.compare_display} \u00b7 "
         f"Delta: {info.delta_display} ({info.pct_diff_display})"
     )
-    badge = (
-        BadgePresentation(
-            text=f"Cur {ctx.cur_txt}",
+    if info.differs:
+        fb_sfx = " \u00b7 vs Stock" if info.via_base_fallback else ""
+        badge = BadgePresentation(
+            text=f"Cur {ctx.cur_txt}{fb_sfx}",
             tooltip=summary,
             accent=theme.cyan if ctx.has_compare else theme.amber,
         )
-        if info.differs
-        else BadgePresentation("", "", theme.cyan)
-    )
+    elif info.via_base_fallback:
+        badge = BadgePresentation(
+            text="vs Stock",
+            tooltip=summary,
+            accent=theme.cyan,
+        )
+    else:
+        badge = BadgePresentation("", "", theme.cyan)
     return ScalarPresentation(
         display_text=disp,
         read_only=True,
@@ -437,6 +470,8 @@ def resolve_non_scalar_badge(
     view_mode: TableViewMode,
     cmp_info: ParamCompareInfo | None,
     theme: ThemeTokens,
+    *,
+    is_patch_only: bool = False,
 ) -> BadgePresentation:
     """Resolve compare badge for Switch, BitwiseSwitch, and raw_hex rows."""
     empty = BadgePresentation("", "", theme.cyan)
@@ -445,10 +480,19 @@ def resolve_non_scalar_badge(
     if not cmp_info.available:
         return (
             BadgePresentation("N/A", cmp_info.unavailable_reason, theme.muted)
-            if view_mode != "current"
+            if (view_mode != "current" or is_patch_only)
             else empty
         )
     if not cmp_info.differs:
+        if cmp_info.via_base_fallback:
+            return BadgePresentation(
+                text="vs Stock",
+                tooltip=(
+                    f"Matches Stock base "
+                    f"({cmp_info.compare_table_name or cmp_info.compare_table_id})"
+                ),
+                accent=theme.muted,
+            )
         return empty
     if kind in ("switch_seg", "switch_combo"):
         text = f"Cmp: {cmp_info.compare_display}"
@@ -456,9 +500,11 @@ def resolve_non_scalar_badge(
         text = cmp_info.compare_display
     else:
         text = "Diff"
+    fb_sfx = " \u00b7 vs Stock" if cmp_info.via_base_fallback else ""
+    base_lbl = "Stock base" if cmp_info.via_base_fallback else "Compare"
     return BadgePresentation(
-        text=text,
-        tooltip=f"Compare: {cmp_info.compare_display}",
+        text=f"{text}{fb_sfx}",
+        tooltip=f"{base_lbl}: {cmp_info.compare_display}",
         accent=theme.cyan,
     )
 
@@ -575,16 +621,15 @@ def format_inspector_compare_parts(
 ) -> list[str]:
     """Format Compare ROM details appended to the bottom parameter inspector bar."""
     cmp_info = read_param_compare_info(session, tbl.id)
+    if not cmp_info.available:
+        return [f"Compare: N/A ({cmp_info.unavailable_reason})"]
+    base_lbl = "Stock base" if cmp_info.via_base_fallback else "Compare"
     if tbl.is_1d and tbl.storage_type != "bloblist":
-        if not cmp_info.available:
-            return [f"Compare: {cmp_info.unavailable_reason}"]
         delta_part = f"\u0394 {cmp_info.delta_display}"
         if cmp_info.pct_diff_display and cmp_info.pct_diff_display != "--":
             delta_part = f"{delta_part} ({cmp_info.pct_diff_display})"
-        return [f"Compare {cmp_info.compare_display}{unit_sfx}", delta_part]
-    if not cmp_info.available:
-        return [f"Compare: {cmp_info.unavailable_reason}"]
-    return [f"Compare {cmp_info.compare_display}"]
+        return [f"{base_lbl} {cmp_info.compare_display}{unit_sfx}", delta_part]
+    return [f"{base_lbl} {cmp_info.compare_display}"]
 
 
 def populate_param_unit_menu(

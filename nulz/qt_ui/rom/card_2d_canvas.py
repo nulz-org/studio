@@ -11,14 +11,17 @@ from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QKeyEvent, QMouseEvent, QPainter, QPainterPath, QPaintEvent, QPen
 from PySide6.QtWidgets import QWidget
 
-from nulz.qt_ui.rom.compare_ui import format_axis_tick, read_baseline_axis_values
+from nulz.qt_ui.rom.compare_ui import (
+    format_axis_tick,
+    read_baseline_axis_values,
+)
 from nulz.qt_ui.rom.heatmap import rom_mono_font
 from nulz.qt_ui.rom.table_canvas import classify_nudge_key
 from nulz.qt_ui.rom.ui_helpers import push_window_toast
 from nulz.qt_ui.theme import DARK_THEME, ThemeTokens, format_axis_value
 from nulz.rom.ops import (
     TableViewMode,
-    compare_table_availability,
+    compare_table_status,
     compute_view_matrix,
     format_delta_value,
     nudge_selection,
@@ -68,10 +71,8 @@ class _Rom2DCurveCanvas(QWidget):
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
-        self._get_session = get_session
-        self._get_tracker = get_tracker
-        self._get_selected = get_selected
-        self._set_selected = set_selected
+        self._get_session, self._get_tracker = get_session, get_tracker
+        self._get_selected, self._set_selected = get_selected, set_selected
         self._table_id = table_id
         self._theme: ThemeTokens = DARK_THEME
         self._view_mode: TableViewMode = "current"
@@ -119,18 +120,16 @@ class _Rom2DCurveCanvas(QWidget):
             cols = {c for _r, c in raw_sel if 0 <= c < n}
             if cols:
                 self._selected_indices = cols
-        valid = {i for i in self._selected_indices if 0 <= i < n}
+        valid: set[int] = {i for i in self._selected_indices if 0 <= i < n}
         if not valid and n > 0:
             valid = {0}
         self._selected_indices = valid
         if n <= 0:
             self._anchor_idx = self._cursor_idx = 0
         else:
-            fallback_idx = min(valid) if valid else 0
-            if not (0 <= self._anchor_idx < n):
-                self._anchor_idx = fallback_idx
-            if not (0 <= self._cursor_idx < n):
-                self._cursor_idx = fallback_idx
+            fb = min(valid) if valid else 0
+            self._anchor_idx = self._anchor_idx if 0 <= self._anchor_idx < n else fb
+            self._cursor_idx = self._cursor_idx if 0 <= self._cursor_idx < n else fb
         if self._set_selected is not None and valid and any(not (0 <= c < n) for _r, c in raw_sel):
             self._set_selected([(0, i) for i in sorted(valid)], (0, min(valid)))
         return valid
@@ -420,11 +419,9 @@ class _Rom2DCurveCanvas(QWidget):
         all_vals = [v for v in (*cur_vals, *cmp_vals) if math.isfinite(v)]
         if self._view_mode in ("delta", "pct_diff"):
             all_vals.append(0.0)
-        lo = min(all_vals) if all_vals else 0.0
-        hi = max(all_vals) if all_vals else 1.0
+        lo, hi = (min(all_vals), max(all_vals)) if all_vals else (0.0, 1.0)
         pad = max(1e-3, (hi - lo) * 0.14)
-        self._vmin = lo - pad
-        self._vmax = hi + pad
+        self._vmin, self._vmax = lo - pad, hi + pad
         tbl_scaling = session.active_scaling(tbl.id)
         x_scaling = session.active_axis_scaling(tbl.id, "x") if tbl.x_axis is not None else None
 
@@ -581,7 +578,9 @@ class _Rom2DCurveCanvas(QWidget):
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawEllipse(pt, 5.5, 5.5)
 
-    def _paint_curve_points_and_badge(self, painter: QPainter, data: _CurvePlotData) -> None:
+    def _paint_curve_points_and_badge(
+        self, painter: QPainter, data: _CurvePlotData, *, via_base: bool = False
+    ) -> None:
         n = len(data.cur_vals)
         self._point_coords = [
             self._value_to_point(i, v, n, data) for i, v in enumerate(data.cur_vals)
@@ -599,10 +598,16 @@ class _Rom2DCurveCanvas(QWidget):
                 self._paint_curve_point(painter, i, data.cur_vals[i], sel_idx)
             painter.setBrush(Qt.BrushStyle.NoBrush)
         if data.cur_vals and 0 <= sel_idx < len(data.cur_vals):
-            self._paint_selection_badge(painter, data, sel_set, sel_idx)
+            self._paint_selection_badge(painter, data, sel_set, sel_idx, via_base=via_base)
 
     def _paint_selection_badge(
-        self, painter: QPainter, data: _CurvePlotData, sel_set: set[int], sel_idx: int
+        self,
+        painter: QPainter,
+        data: _CurvePlotData,
+        sel_set: set[int],
+        sel_idx: int,
+        *,
+        via_base: bool = False,
     ) -> None:
         t = self._theme
         x_u = data.x_scaling.units if data.x_scaling is not None else ""
@@ -647,7 +652,8 @@ class _Rom2DCurveCanvas(QWidget):
                 d_t = format_delta_value(cur_v - cmp_v, data.tbl_scaling, mode="delta")
                 cmp_sfx = f" | Cmp {data.tbl_scaling.format_value(cmp_v)} ({d_t})"
             sfx = f" [{len(sel_set)} pts]" if len(sel_set) > 1 else ""
-            badge_txt = f"{xv_txt}{xu_sfx} -> {zv_txt}{zu_sfx}{cmp_sfx}{sfx}"
+            fb_sfx = " \u00b7 vs Stock" if (via_base and self._view_mode != "current") else ""
+            badge_txt = f"{xv_txt}{xu_sfx} -> {zv_txt}{zu_sfx}{cmp_sfx}{fb_sfx}{sfx}"
             bcol = QColor(t.cyan)
         painter.setFont(rom_mono_font(9, bold=True))
         bw = painter.fontMetrics().horizontalAdvance(badge_txt) + 10.0
@@ -662,7 +668,10 @@ class _Rom2DCurveCanvas(QWidget):
         painter.setBrush(QColor(t.bg))
         painter.drawRoundedRect(brect, 2.0, 2.0)
         painter.setPen(bcol)
-        painter.drawText(brect, Qt.AlignmentFlag.AlignCenter, badge_txt)
+        elided = painter.fontMetrics().elidedText(
+            badge_txt, Qt.TextElideMode.ElideRight, max(16, int(brect.width() - 8.0))
+        )
+        painter.drawText(brect, Qt.AlignmentFlag.AlignCenter, elided)
 
     def _paint_live_marker(
         self, painter: QPainter, session: RomSession, data: _CurvePlotData
@@ -748,7 +757,8 @@ class _Rom2DCurveCanvas(QWidget):
         if bold:
             painter.setFont(rom_mono_font(10, bold=True))
         painter.setPen(QColor(color))
-        painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, msg)
+        flags = int(Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap)
+        painter.drawText(self.rect().adjusted(12, 8, -12, -8), flags, msg)
 
     def _paint_curve(self, painter: QPainter) -> None:
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -765,11 +775,13 @@ class _Rom2DCurveCanvas(QWidget):
         except KeyError:
             self._paint_centered_msg(painter, "Table not in loaded ROM", t.muted)
             return
+        via_base = False
         if self._view_mode != "current" and session.has_compare:
-            avail, reason = compare_table_availability(session, tbl.id)
-            if not avail and reason:
-                self._paint_centered_msg(painter, reason, t.amber, bold=True)
+            status = compare_table_status(session, tbl.id)
+            if not status.available and status.reason:
+                self._paint_centered_msg(painter, f"N/A -- {status.reason}", t.amber, bold=True)
                 return
+            via_base = status.via_base_fallback
         try:
             data = self._prepare_plot_data(painter, session, tbl)
         except (ValueError, IndexError) as exc:
@@ -783,6 +795,6 @@ class _Rom2DCurveCanvas(QWidget):
             painter.drawLine(QPointF(data.rect.left(), gy), QPointF(data.rect.right(), gy))
 
         self._paint_compare_trace(painter, data)
-        self._paint_curve_points_and_badge(painter, data)
+        self._paint_curve_points_and_badge(painter, data, via_base=via_base)
         self._paint_live_marker(painter, session, data)
         self._paint_axes_and_labels(painter, data)

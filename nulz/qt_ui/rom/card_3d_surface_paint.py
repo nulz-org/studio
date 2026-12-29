@@ -10,10 +10,13 @@ from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QPainter, QPaintEvent, QPen, QPolygonF
 
 from nulz.qt_ui.rom.card_3d_surface import _Rom3DSurfaceCanvasBase
-from nulz.qt_ui.rom.compare_ui import format_axis_tick, read_baseline_axis_values
+from nulz.qt_ui.rom.compare_ui import (
+    format_axis_tick,
+    read_baseline_axis_values,
+)
 from nulz.qt_ui.rom.heatmap import delta_color, heatmap_color, rom_mono_font
 from nulz.rom.ops import (
-    compare_table_availability,
+    compare_table_status,
     compute_view_matrix,
     format_delta_value,
 )
@@ -399,7 +402,12 @@ class _Rom3DSurfaceCanvas(_Rom3DSurfaceCanvasBase):
             painter.drawRect(box)
 
     def _paint_overlays_and_hud(
-        self, painter: QPainter, scene: _SurfaceSceneData, live_line: str
+        self,
+        painter: QPainter,
+        scene: _SurfaceSceneData,
+        live_line: str,
+        *,
+        via_base: bool = False,
     ) -> None:
         self._paint_drag_and_box_overlays(painter, scene)
         t = self._theme
@@ -428,31 +436,38 @@ class _Rom3DSurfaceCanvas(_Rom3DSurfaceCanvasBase):
             ),
             (QColor(t.text), val_label),
         ]
+        if via_base:
+            info_rows.append((QColor(t.cyan), "vs Stock"))
         if len(sel_cells) > 1:
             info_rows.append((QColor(t.amber), f"Selected: {len(sel_cells)} cells"))
         if live_line:
             info_rows.append((QColor(t.trace_cyan), live_line))
         painter.setFont(rom_mono_font(10, bold=True))
         fm_info = painter.fontMetrics()
+        row_h = 13.5 if h < 250.0 else 16.0
+        pad_y = 4.0 if h < 250.0 else 5.0
         box_w = max(fm_info.horizontalAdvance(txt) for _c, txt in info_rows) + 18.0
-        box_h = len(info_rows) * 16.0 + 10.0
-        info_rect = QRectF(10.0, 8.0, min(box_w, max(120.0, w * 0.48)), box_h)
+        box_h = len(info_rows) * row_h + pad_y * 2.0
+        max_info_w = max(110.0, min(w * 0.44, w - 260.0))
+        info_rect = QRectF(10.0, 8.0, min(box_w, max_info_w), box_h)
         bg_box = QColor(t.bg)
         bg_box.setAlpha(215)
         painter.setBrush(bg_box)
         painter.setPen(QPen(QColor(t.line), 1.0))
         painter.drawRoundedRect(info_rect, 2.0, 2.0)
+        text_w = max(20, int(info_rect.width() - 14.0))
         for i, (col, txt) in enumerate(info_rows):
             painter.setPen(col)
+            elided = fm_info.elidedText(txt, Qt.TextElideMode.ElideRight, text_w)
             painter.drawText(
                 QRectF(
                     info_rect.left() + 8.0,
-                    info_rect.top() + 5.0 + i * 16.0,
+                    info_rect.top() + pad_y + i * row_h,
                     info_rect.width() - 14.0,
-                    16.0,
+                    row_h,
                 ),
                 Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-                txt,
+                elided,
             )
 
         hint_txt = (
@@ -460,16 +475,20 @@ class _Rom3DSurfaceCanvas(_Rom3DSurfaceCanvasBase):
             "\u00b7 Drag: orbit \u00b7 P proj \u00b7 K table"
         )
         painter.setFont(rom_mono_font(9, bold=False))
-        hw = min(w - 20.0, painter.fontMetrics().horizontalAdvance(hint_txt) + 16.0)
+        fm_hint = painter.fontMetrics()
+        hw = min(max(40.0, w - 20.0), fm_hint.horizontalAdvance(hint_txt) + 16.0)
         hrect = QRectF(10.0, h - 25.0, hw, 18.0)
         painter.setBrush(bg_box)
         painter.setPen(QPen(QColor(t.line), 1.0))
         painter.drawRoundedRect(hrect, 2.0, 2.0)
         painter.setPen(QColor(t.muted))
+        elided_hint = fm_hint.elidedText(
+            hint_txt, Qt.TextElideMode.ElideRight, max(20, int(hw - 14.0))
+        )
         painter.drawText(
             hrect.adjusted(7, 0, -7, 0),
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-            hint_txt,
+            elided_hint,
         )
 
     def _paint_surface(self, painter: QPainter) -> None:
@@ -491,13 +510,18 @@ class _Rom3DSurfaceCanvas(_Rom3DSurfaceCanvasBase):
             painter.setPen(QColor(t.muted))
             painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "Table not in loaded ROM")
             return
+        via_base = False
         if self._view_mode != "current" and session.has_compare:
-            avail, reason = compare_table_availability(session, tbl.id)
-            if not avail and reason:
+            status = compare_table_status(session, tbl.id)
+            if not status.available and status.reason:
                 painter.setPen(QColor(t.amber))
                 painter.setFont(rom_mono_font(10, bold=True))
-                painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, reason)
+                flags = int(Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap)
+                painter.drawText(
+                    self.rect().adjusted(12, 8, -12, -8), flags, f"N/A -- {status.reason}"
+                )
                 return
+            via_base = status.via_base_fallback
         try:
             scene = self._prepare_scene(session, tbl)
         except (ValueError, IndexError) as exc:
@@ -510,4 +534,4 @@ class _Rom3DSurfaceCanvas(_Rom3DSurfaceCanvasBase):
         self._paint_stage_and_axes(painter, scene)
         self._paint_mesh_and_handles(painter, scene)
         live_line = self._paint_live_surface_trail(painter, session, scene)
-        self._paint_overlays_and_hud(painter, scene, live_line)
+        self._paint_overlays_and_hud(painter, scene, live_line, via_base=via_base)

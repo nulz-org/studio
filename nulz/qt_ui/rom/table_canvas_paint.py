@@ -9,7 +9,10 @@ from typing import TYPE_CHECKING
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QPainter, QPaintEvent, QPen, QPixmap, QPolygonF
 
-from nulz.qt_ui.rom.compare_ui import format_axis_tick, read_baseline_axis_values
+from nulz.qt_ui.rom.compare_ui import (
+    format_axis_tick,
+    read_baseline_axis_values,
+)
 from nulz.qt_ui.rom.heatmap import delta_color, heatmap_color, rom_mono_font
 from nulz.qt_ui.rom.table_canvas_core import (
     LIVE_SYNC_INDICATOR_COLORS,
@@ -18,7 +21,7 @@ from nulz.qt_ui.rom.table_canvas_core import (
 )
 from nulz.qt_ui.theme import scaled_px
 from nulz.rom.ops import (
-    compare_table_availability,
+    compare_table_status,
     compute_view_matrix,
     format_delta_value,
 )
@@ -467,9 +470,14 @@ class _RomTableCanvasPaintBase(_RomTableCanvasBase):
         self._paint_axis_headers(p, snap)
         heat_flags = self._paint_cells(p, snap)
         if self._view_mode != "current" and session.has_compare:
-            avail, reason = compare_table_availability(session, tbl.id)
-            if not avail and reason:
-                self._paint_unavailable_banner(p, rects, reason)
+            status = compare_table_status(session, tbl.id)
+            if not status.available and status.reason:
+                banner = (
+                    status.reason
+                    if status.reason.startswith("N/A")
+                    else f"N/A \u00b7 {status.reason}"
+                )
+                self._paint_unavailable_banner(p, rects, banner)
 
         p.end()
         self._static_pixmap = pix

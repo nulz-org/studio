@@ -6,6 +6,7 @@ import math
 from typing import TYPE_CHECKING, Literal
 
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
@@ -15,18 +16,26 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMessageBox,
     QPushButton,
+    QSizePolicy,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
+from nulz.qt_ui.rom.compare_ui import (
+    format_feature_compare_summary,
+    format_feature_compare_tooltip,
+)
 from nulz.qt_ui.ui_ids import set_ui_ids
 from nulz.rom.manager import copy_table_from_compare
 from nulz.rom.ops import (
+    FeatureCompareSummary,
     TableDiffSummary,
     compare_table_availability,
+    compare_table_status,
     compute_diff_summary,
+    compute_feature_compare_summary,
     format_delta_value,
 )
 
@@ -87,12 +96,22 @@ class RomDiffSummaryDialog(QDialog):
         self._rows: list[TableDiffSummary] = []
         self._all_rows: list[TableDiffSummary] = []
         self._summary_by_id: dict[str, TableDiffSummary] = {}
+        self._unavailable_rows: list[tuple[str, str, str, str, str]] = []
+        self._feature_cmp: FeatureCompareSummary | None = None
 
         self.setWindowTitle(f"ROM Diff Summary \u2014 {session.definition.rom_id.xmlid}")
-        self.resize(820, 480)
+        self.resize(860, 500)
 
         root = QVBoxLayout(self)
         root.addLayout(self._build_top_bar())
+        self.feature_summary_label = QLabel("", self)
+        self.feature_summary_label.setWordWrap(True)
+        self.feature_summary_label.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Minimum
+        )
+        self.feature_summary_label.setProperty("role", "warn-box")
+        self.feature_summary_label.hide()
+        root.addWidget(self.feature_summary_label)
         root.addLayout(self._build_filter_bar())
         self.table = self._build_diff_table()
         root.addWidget(self.table, 1)
@@ -102,6 +121,7 @@ class RomDiffSummaryDialog(QDialog):
             (
                 (self, "dialog.rom_diff"),
                 (self.against_combo, "dialog.rom_diff.against"),
+                (self.feature_summary_label, "dialog.rom_diff.feature_summary"),
                 (self.search_input, "dialog.rom_diff.search"),
                 (self.summary_label, "dialog.rom_diff.summary"),
                 (self.table, "dialog.rom_diff.table"),
@@ -117,6 +137,11 @@ class RomDiffSummaryDialog(QDialog):
         top = QHBoxLayout()
         top.addWidget(QLabel("Compare against:"))
         self.against_combo = QComboBox(self)
+        self.against_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.against_combo.setMinimumContentsLength(14)
+        self.against_combo.setMaximumWidth(360)
         self.against_combo.addItem("Original Loaded Image (Stock)", "stock")
         if self._session.has_compare:
             name = self._session.compare_label or (
@@ -125,7 +150,7 @@ class RomDiffSummaryDialog(QDialog):
             self.against_combo.addItem(f"Compare ROM ({name})", "compare")
             self.against_combo.setCurrentIndex(1)
         self.against_combo.currentIndexChanged.connect(self.refresh)
-        top.addWidget(self.against_combo)
+        top.addWidget(self.against_combo, 1)
         top.addStretch(1)
         self.summary_label = QLabel("")
         self.summary_label.setProperty("role", "muted")
@@ -193,6 +218,26 @@ class RomDiffSummaryDialog(QDialog):
         against = self._current_against()
         self._all_rows = compute_diff_summary(self._session, against=against)
         self._summary_by_id = {item.table_id: item for item in self._all_rows}
+        self._feature_cmp = (
+            compute_feature_compare_summary(self._session) if against == "compare" else None
+        )
+        self._unavailable_rows = []
+        if against == "compare" and self._feature_cmp is not None:
+            for tid, tname, fid, reason in self._feature_cmp.unavailable_tables:
+                if fid is None:
+                    continue
+                tbl = self._session.definition.table_by_id(tid)
+                cat = tbl.category if tbl is not None else "General"
+                ttype = tbl.type if tbl is not None else ""
+                self._unavailable_rows.append((tid, tname, cat, ttype, reason))
+        if self._feature_cmp is not None and self._feature_cmp.differs:
+            self.feature_summary_label.setText(format_feature_compare_summary(self._feature_cmp))
+            self.feature_summary_label.setToolTip(format_feature_compare_tooltip(self._feature_cmp))
+            self.feature_summary_label.show()
+        else:
+            self.feature_summary_label.setText("")
+            self.feature_summary_label.setToolTip("")
+            self.feature_summary_label.hide()
         self._apply_filter_and_populate()
 
     def _apply_filter_and_populate(self) -> None:
@@ -205,20 +250,38 @@ class RomDiffSummaryDialog(QDialog):
                 if query in item.name.lower()
                 or query in item.category.lower()
                 or query in item.type.lower()
+                or (item.via_base_fallback and query in "vs stock base")
+            ]
+            visible_unavail = [
+                row
+                for row in self._unavailable_rows
+                if query in row[1].lower()
+                or query in row[2].lower()
+                or query in row[3].lower()
+                or query in row[4].lower()
+                or query in "n/a"
             ]
         else:
             visible = list(self._all_rows)
+            visible_unavail = list(self._unavailable_rows)
         self._rows = visible
 
         was_sorting = self.table.isSortingEnabled()
         self.table.setSortingEnabled(False)
-        self.table.setRowCount(len(visible))
+        self.table.setRowCount(len(visible) + len(visible_unavail))
         total_cells = 0
         for i, item in enumerate(visible):
             total_cells += item.changed_cells
             scaling = self._session.active_scaling(item.table_id)
-            name_item = _SortableDiffItem(item.name, item.name)
+            disp_name = f"{item.name}  [vs Stock]" if item.via_base_fallback else item.name
+            name_item = _SortableDiffItem(disp_name, item.name)
             name_item.setData(Qt.ItemDataRole.UserRole, item.table_id)
+            if item.via_base_fallback:
+                base_name = item.compare_table_name or item.compare_table_id or "Stock base"
+                name_item.setToolTip(
+                    f"Comparing against Stock base table '{base_name}' — "
+                    "Copy From Compare resets this slot to stock base values"
+                )
             self.table.setItem(i, 0, name_item)
             self.table.setItem(i, 1, _SortableDiffItem(item.category, item.category))
             self.table.setItem(i, 2, _SortableDiffItem(item.type, item.type))
@@ -232,6 +295,26 @@ class RomDiffSummaryDialog(QDialog):
                 txt = format_delta_value(delta_val, scaling, mode="delta")
                 skey = delta_val if (delta_val is not None and math.isfinite(delta_val)) else None
                 self.table.setItem(i, col_idx, _SortableDiffItem(txt, skey))
+
+        muted_fg = QColor("#8b949e")
+        base_row = len(visible)
+        for offset, (tid, tname, cat, ttype, reason) in enumerate(visible_unavail):
+            row_idx = base_row + offset
+            row_items = (
+                _SortableDiffItem(tname, tname),
+                _SortableDiffItem(cat, cat),
+                _SortableDiffItem(ttype, ttype),
+                _SortableDiffItem("N/A", -1),
+                _SortableDiffItem("--", None),
+                _SortableDiffItem("--", None),
+                _SortableDiffItem("--", None),
+            )
+            row_items[0].setData(Qt.ItemDataRole.UserRole, tid)
+            for col_idx, cell_item in enumerate(row_items):
+                cell_item.setForeground(muted_fg)
+                cell_item.setToolTip(reason)
+                self.table.setItem(row_idx, col_idx, cell_item)
+
         self.table.setSortingEnabled(was_sorting)
 
         stock_mod_tables = sum(
@@ -243,24 +326,39 @@ class RomDiffSummaryDialog(QDialog):
             if not self._all_rows and mod_bytes > 0 and against == "stock"
             else ""
         )
+        na_sfx = f" \u00b7 {len(visible_unavail)} N/A" if visible_unavail else ""
         if query:
             self.summary_label.setText(
                 f"{len(visible)} of {len(self._all_rows)} modified table(s) "
-                f"\u00b7 {total_cells} cell(s)"
+                f"\u00b7 {total_cells} cell(s){na_sfx}"
             )
         else:
             self.summary_label.setText(
-                f"{len(self._all_rows)} modified table(s) \u00b7 {total_cells} cell(s){extra_bytes}"
+                f"{len(self._all_rows)} modified table(s) \u00b7 "
+                f"{total_cells} cell(s){extra_bytes}{na_sfx}"
             )
         self.revert_all_btn.setEnabled(stock_mod_tables > 0 or mod_bytes > 0)
         self.copy_from_compare_btn.setVisible(against == "compare" and self._session.has_compare)
         self._sync_action_buttons()
 
+    def _selected_table_id(self) -> str | None:
+        row = self.table.currentRow()
+        if row < 0:
+            return None
+        name_item = self.table.item(row, 0)
+        if name_item is not None:
+            tid = name_item.data(Qt.ItemDataRole.UserRole)
+            if isinstance(tid, str) and tid:
+                return tid
+        return None
+
     def _sync_action_buttons(self) -> None:
-        item = self._selected_summary()
-        has_sel = item is not None
+        tid = self._selected_table_id()
+        item = self._summary_by_id.get(tid) if tid is not None else self._selected_summary()
+        has_sel = tid is not None or item is not None
+        eff_tid = tid if tid is not None else (item.table_id if item is not None else None)
         self.jump_btn.setEnabled(has_sel)
-        is_tbl_mod = has_sel and self._session.is_table_modified(item.table_id)
+        is_tbl_mod = eff_tid is not None and self._session.is_table_modified(eff_tid)
         self.revert_table_btn.setEnabled(is_tbl_mod)
         if (
             item is not None
@@ -275,12 +373,32 @@ class RomDiffSummaryDialog(QDialog):
         else:
             self.revert_table_btn.setToolTip("")
         can_copy = (
-            has_sel
+            eff_tid is not None
             and self._current_against() == "compare"
             and self._session.has_compare
-            and self._can_copy_table(item.table_id)
+            and self._can_copy_table(eff_tid)
         )
         self.copy_from_compare_btn.setEnabled(can_copy)
+        if (
+            eff_tid is not None
+            and self._current_against() == "compare"
+            and self._session.has_compare
+        ):
+            status = compare_table_status(self._session, eff_tid)
+            if not status.available and status.reason:
+                self.copy_from_compare_btn.setToolTip(f"Unavailable: {status.reason}")
+            elif status.via_base_fallback:
+                self.copy_from_compare_btn.setToolTip(
+                    "Copy Stock base values from the Compare ROM to reset this table"
+                )
+            else:
+                self.copy_from_compare_btn.setToolTip(
+                    "Copy selected table values (and compatible axes) from the Compare ROM"
+                )
+        else:
+            self.copy_from_compare_btn.setToolTip(
+                "Copy selected table values (and compatible axes) from the Compare ROM"
+            )
 
     def _can_copy_table(self, table_id: str) -> bool:
         avail, _reason = compare_table_availability(self._session, table_id)
@@ -310,20 +428,22 @@ class RomDiffSummaryDialog(QDialog):
         return None
 
     def _jump_selected(self) -> None:
-        item = self._selected_summary()
-        if item is not None and self._on_jump is not None:
-            self._on_jump(item.table_id)
+        tid = self._selected_table_id()
+        if tid is not None and self._on_jump is not None:
+            self._on_jump(tid)
             self.accept()
 
     def _copy_selected_from_compare(self) -> None:
-        item = self._selected_summary()
-        if item is None or not self._session.has_compare:
+        tid = self._selected_table_id()
+        if tid is None or not self._session.has_compare:
+            return
+        if not self._can_copy_table(tid):
             return
         try:
             if self._on_copy_from_compare is not None:
-                self._on_copy_from_compare(item.table_id)
+                self._on_copy_from_compare(tid)
             else:
-                result = copy_table_from_compare(self._session, item.table_id, copy_axes=True)
+                result = copy_table_from_compare(self._session, tid, copy_axes=True)
                 if result.warnings:
                     QMessageBox.information(
                         self,
@@ -338,10 +458,10 @@ class RomDiffSummaryDialog(QDialog):
         self.refresh()
 
     def _revert_selected(self) -> None:
-        item = self._selected_summary()
-        if item is None:
+        tid = self._selected_table_id()
+        if tid is None:
             return
-        if self._session.revert_table(item.table_id):
+        if self._session.revert_table(tid):
             if self._on_changed is not None:
                 self._on_changed()
             self.refresh()

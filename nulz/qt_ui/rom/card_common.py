@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (
 
 from nulz.qt_ui.grid import WidgetCardBase, WidgetRenderContext
 from nulz.qt_ui.rom.compare_ui import (
-    COMPARE_VIEW_PILL,
+    format_compare_pill,
     open_view_mode_popup,
     parse_view_mode,
     session_allows_compare_view,
@@ -41,7 +41,6 @@ from nulz.qt_ui.rom.ui_helpers import (
 from nulz.qt_ui.theme import MONO_CSS, ThemeTokens, current_ui_scale, scaled_px
 from nulz.qt_ui.widgets._common import controller_monotonic
 from nulz.rom.live_tuning import LiveSyncState, LiveTuningManagerProtocol
-from nulz.rom.ops import compare_table_availability
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -196,7 +195,7 @@ class _RomTableCardBase(WidgetCardBase):
         self.live_sync_badge = QLabel("", self._toolbar_wrap)
         self.live_sync_badge.setObjectName("RomLiveSyncBadge")
         self.live_sync_badge.hide()
-        bar.addWidget(self.live_sync_badge)
+        bar.addWidget(self.live_sync_badge, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self.mirror_badge = QPushButton("", self._toolbar_wrap)
         self.mirror_badge.setObjectName("RomMirrorBadge")
@@ -204,11 +203,11 @@ class _RomTableCardBase(WidgetCardBase):
         self.mirror_badge.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.mirror_badge.clicked.connect(self._show_mirror_popover)
         self.mirror_badge.hide()
-        bar.addWidget(self.mirror_badge)
+        bar.addWidget(self.mirror_badge, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self.cmp_pill = QLabel("", self._toolbar_wrap)
         self.cmp_pill.hide()
-        bar.addWidget(self.cmp_pill)
+        bar.addWidget(self.cmp_pill, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self.unit_label = QPushButton("", self._toolbar_wrap)
         self.unit_label.setObjectName("RomUnitBtn")
@@ -340,21 +339,14 @@ class _RomTableCardBase(WidgetCardBase):
             self.cmp_pill.hide()
             self.cmp_pill.setToolTip("")
             return
-        self.cmp_pill.setText(COMPARE_VIEW_PILL.get(vm, vm.upper()))
-        if session.has_compare:
-            avail, reason = compare_table_availability(session, tbl.id)
-            if not avail and reason:
-                tip = reason
-            else:
-                lbl = session.compare_label or "Compare ROM"
-                tip = f"Comparing against {lbl}"
-        else:
-            tip = "Comparing against original Stock image"
+        pill_txt, tip, _kind = format_compare_pill(session, tbl.id, vm)
+        self.cmp_pill.setText(pill_txt)
         self.cmp_pill.setToolTip(tip)
         self.cmp_pill.show()
 
     def _apply_cmp_pill_style(self, theme: ThemeTokens) -> None:
         fs9 = scaled_px(9)
+        self.cmp_pill.setFixedHeight(scaled_px(16))
         self.cmp_pill.setStyleSheet(
             f"color: {theme.amber}; border: 1px solid {theme.amber}; border-radius: 2px; "
             f"padding: 0 4px; font-family: {MONO_CSS}; font-size: {fs9}px; font-weight: 700;"

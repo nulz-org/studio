@@ -7,7 +7,12 @@ from typing import TYPE_CHECKING, Literal
 from PySide6.QtWidgets import QMenu, QPushButton
 
 from nulz.qt_ui.rom.heatmap import set_tb_active
-from nulz.rom.ops import compute_stock_diff_table_count, read_compare_axis_values
+from nulz.rom.ops import (
+    FeatureCompareSummary,
+    compare_table_status,
+    compute_stock_diff_table_count,
+    read_compare_axis_values,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -171,6 +176,86 @@ def read_baseline_axis_values(
         return None
 
 
+def format_compare_pill(
+    session: RomSession,
+    table_id: str,
+    mode: TableViewMode,
+) -> tuple[str, str, Literal["normal", "fallback", "unavailable"]]:
+    """Format compact compare pill text, tooltip, and accent kind for a ROM card."""
+    base_pill = COMPARE_VIEW_PILL.get(mode, mode.upper())
+    if not session.has_compare:
+        return base_pill, "Comparing against original Stock image", "normal"
+    status = compare_table_status(session, table_id)
+    lbl = session.compare_label or "Compare ROM"
+    if not status.available:
+        reason = status.reason or "Unavailable in compare ROM"
+        return f"{base_pill} \u00b7 N/A", reason, "unavailable"
+    if status.via_base_fallback:
+        base_name = status.compare_table_name or status.compare_table_id or "Stock base"
+        return (
+            base_pill,
+            f"Comparing against Stock base table ({base_name}) in {lbl}",
+            "fallback",
+        )
+    return base_pill, f"Comparing against {lbl}", "normal"
+
+
+def _compact_signed_features(
+    features: Sequence[object], *, prefix: str = "", max_names: int = 3
+) -> str:
+    labels = [f"{prefix}{getattr(f, 'label', f)}" for f in features]
+    if len(labels) <= max_names:
+        return ", ".join(labels)
+    head = ", ".join(labels[:max_names])
+    return f"{head} (+{len(labels) - max_names})"
+
+
+def format_feature_compare_summary(summary: FeatureCompareSummary, *, max_names: int = 3) -> str:
+    """Build a concise one-line feature-diff banner for ``RomDiffSummaryDialog``."""
+    if summary.only_in_primary and not summary.compare_features:
+        added = _compact_signed_features(summary.only_in_primary, prefix="+", max_names=max_names)
+        return f"Features: {added} (vs Stock)"
+    if summary.only_in_compare and not summary.primary_features:
+        cmp_only = _compact_signed_features(summary.only_in_compare, max_names=max_names)
+        return f"Features: Stock vs {cmp_only}"
+    parts: list[str] = []
+    if summary.only_in_primary:
+        parts.append(
+            _compact_signed_features(summary.only_in_primary, prefix="+", max_names=max_names)
+        )
+    if summary.only_in_compare:
+        parts.append(
+            _compact_signed_features(summary.only_in_compare, prefix="-", max_names=max_names)
+        )
+    return "Features: " + ", ".join(parts) if parts else "Features differ"
+
+
+def format_feature_compare_tooltip(summary: FeatureCompareSummary) -> str:
+    """Build a full multi-line tooltip listing every detected feature without truncation."""
+    lines: list[str] = ["Detected feature comparison:"]
+    if summary.only_in_primary:
+        lines.append("Primary only: " + ", ".join(f.label for f in summary.only_in_primary))
+    elif not summary.primary_features:
+        lines.append("Primary: Stock (no overlay features)")
+    if summary.only_in_compare:
+        lines.append("Compare only: " + ", ".join(f.label for f in summary.only_in_compare))
+    elif not summary.compare_features:
+        lines.append("Compare: Stock (no overlay features)")
+    if summary.shared_ids:
+        shared_by_id = {f.id: f.label for f in summary.primary_features}
+        lines.append(
+            "Shared: " + ", ".join(shared_by_id.get(fid, fid) for fid in summary.shared_ids)
+        )
+    if summary.fallback_tables_count > 0:
+        lines.append(f"Fallback tables compared vs Stock base: {summary.fallback_tables_count}")
+    patch_unavail = sum(
+        1 for _tid, _name, fid, _reason in summary.unavailable_tables if fid is not None and fid
+    )
+    if patch_unavail > 0:
+        lines.append(f"Patch-only tables unavailable in Compare ROM: {patch_unavail}")
+    return "\n".join(lines)
+
+
 __all__ = [
     "COMPARE_VIEW_LABELS",
     "COMPARE_VIEW_MENU_ITEMS",
@@ -178,6 +263,9 @@ __all__ = [
     "COMPARE_VIEW_SHORT",
     "VALID_VIEW_MODES",
     "format_axis_tick",
+    "format_compare_pill",
+    "format_feature_compare_summary",
+    "format_feature_compare_tooltip",
     "open_view_mode_popup",
     "parse_view_mode",
     "populate_compare_view_menu",
