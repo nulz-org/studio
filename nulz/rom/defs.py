@@ -9,6 +9,19 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from nulz_studio_sdk.rom_overlays import (
+    OverlayTableSpec,
+    RomDefinitionOverlay,
+    RomDefinitionOverlayProvider,
+    RomDefinitionOverlayRegistry,
+    RomFeatureInfo,
+    RomImageResolution,
+    RomImageResolver,
+    RomImageResolverRegistry,
+    RomLiveTuningMeta,
+    RomMatchKind,
+)
+
 from nulz.rom.def_parsing import (
     MAX_STATIC_AXIS_LENGTH,
     _clamp_userlevel,
@@ -125,9 +138,19 @@ __all__ = [
     "ChecksumLayoutDef",
     "LiveTuningRomMeta",
     "LiveTuningTableMeta",
+    "OverlayTableSpec",
     "RomDefinition",
+    "RomDefinitionOverlay",
+    "RomDefinitionOverlayProvider",
+    "RomDefinitionOverlayRegistry",
     "RomDefinitionPack",
+    "RomFeatureInfo",
     "RomIdDef",
+    "RomImageResolution",
+    "RomImageResolver",
+    "RomImageResolverRegistry",
+    "RomLiveTuningMeta",
+    "RomMatchKind",
     "RomSupersession",
     "Runtime32DomainDef",
     "ScalingDef",

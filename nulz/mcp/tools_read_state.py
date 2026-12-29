@@ -15,6 +15,10 @@ from nulz.mcp._workspace_read import build_workspace_snapshot, parse_workspace_s
 from nulz.mcp.errors import ValidationError
 from nulz.mcp.protocol import READ_ONLY_ANNOTATIONS, ToolRegistry, ToolSpec
 from nulz.mcp.read_result import ReadResults, extract_read_page, read_page_schema_properties
+from nulz.mcp.tools_read_rom_live import (
+    serialize_detected_features,
+    serialize_rom_resolution_meta,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -187,16 +191,18 @@ def _recording_section(ctrl: DashboardController) -> dict[str, Any]:
 def _rom_summary(session: RomSession | None) -> dict[str, Any]:
     if session is None:
         return {"loaded": False}
-    rid = session.definition.rom_id
+    defn = session.definition
+    rid = defn.rom_id
     cs_info = session.checksum_provider_info()
-    return {
+    summary: dict[str, Any] = {
         "loaded": True,
         "xmlid": rid.xmlid,
         "internal_id": rid.internal_id_string,
         "source_path": str(session.source_path) if session.source_path is not None else None,
         "size_bytes": len(session.working),
         "revision": session.revision,
-        "tables_count": len(session.definition.tables),
+        "tables_count": len(defn.tables),
+        **serialize_rom_resolution_meta(defn),
         "modified_cells": session.total_modified_cells(),
         "modified_bytes": session.modified_byte_count(),
         "undo_depth": int(session.undo_depth),
@@ -212,6 +218,13 @@ def _rom_summary(session: RomSession | None) -> dict[str, Any]:
         ),
         "warnings": list(session.warnings),
     }
+    if session.compare_session is not None:
+        cmp_def = session.compare_session.definition
+        summary["compare_match_kind"] = cmp_def.match_kind
+        summary["compare_detected_features"] = serialize_detected_features(
+            cmp_def.detected_features
+        )
+    return summary
 
 
 def _workspace_summary(ws: Workspace) -> dict[str, Any]:

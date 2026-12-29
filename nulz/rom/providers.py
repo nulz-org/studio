@@ -12,7 +12,14 @@ import zipfile
 from pathlib import Path
 from typing import cast
 
-from nulz_studio_sdk.rom import RomFormatProvider, RomFormatRegistry
+from nulz_studio_sdk.rom import (
+    RomDefinitionOverlayProvider,
+    RomDefinitionOverlayRegistry,
+    RomFormatProvider,
+    RomFormatRegistry,
+    RomImageResolver,
+    RomImageResolverRegistry,
+)
 
 from nulz.rom.def_sharded import (
     is_sharded_index_file,
@@ -142,8 +149,12 @@ def default_format_registry() -> StudioRomFormatRegistry:
 
 __all__ = [
     "NativeJsonProvider",
+    "RomDefinitionOverlayProvider",
+    "RomDefinitionOverlayRegistry",
     "RomFormatProvider",
     "RomFormatRegistry",
+    "RomImageResolver",
+    "RomImageResolverRegistry",
     "StudioRomFormatRegistry",
     "default_format_registry",
 ]

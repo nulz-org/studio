@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal
 
 from nulz.rom.codec import match_bitwise_bit_names, match_compatible_scaling
@@ -14,11 +14,42 @@ from nulz.rom.ops_view import (
 )
 
 if TYPE_CHECKING:
+    from nulz_studio_sdk.rom_overlays import RomFeatureInfo
+
     from nulz.rom.engine import RomSession
     from nulz.rom.models import TableDef
     from nulz.rom.scaling import ScalingDef
 
 DeltaMode = Literal["delta", "pct_diff"]
+
+
+@dataclass(frozen=True)
+class CompareTableStatus:
+    """Structured availability and pairing metadata for one table against Compare ROM."""
+
+    available: bool
+    reason: str = ""
+    via_base_fallback: bool = False
+    compare_table_id: str | None = None
+    compare_table_name: str | None = None
+    compare_rom_id: str | None = None
+
+
+@dataclass(frozen=True)
+class FeatureCompareSummary:
+    """Active detected-feature comparison between primary and compare ROM sessions."""
+
+    primary_features: tuple[RomFeatureInfo, ...]
+    compare_features: tuple[RomFeatureInfo, ...]
+    shared_ids: tuple[str, ...]
+    only_in_primary: tuple[RomFeatureInfo, ...]
+    only_in_compare: tuple[RomFeatureInfo, ...]
+    unavailable_tables: tuple[tuple[str, str, str | None, str], ...] = ()
+    fallback_tables_count: int = 0
+
+    @property
+    def differs(self) -> bool:
+        return bool(self.only_in_primary or self.only_in_compare)
 
 
 @dataclass(frozen=True)
@@ -37,6 +68,9 @@ class ParamCompareInfo:
     compare_state: str | None = None
     compare_bits: dict[str, bool] | None = None
     differing_bits: frozenset[str] = frozenset()
+    via_base_fallback: bool = False
+    compare_table_id: str | None = None
+    compare_table_name: str | None = None
 
 
 def _format_pct_delta(val: float) -> str:
@@ -123,20 +157,52 @@ def _same_rom_compare_availability(session: RomSession, tbl: TableDef) -> tuple[
     return (False, "Table out of bounds in compare ROM") if out_of_bounds else (True, "")
 
 
-def _cross_rom_compare_availability(
+def _unavailable_feature_reason(session: RomSession, tbl: TableDef, cmp_xmlid: str) -> str:
+    if tbl.feature_id is None:
+        return f"Not present in {cmp_xmlid}"
+    feat = session.definition.feature_by_id(tbl.feature_id)
+    feat_lbl = feat.label if feat is not None else tbl.feature_id
+    cmp_sess = session.compare_session
+    if cmp_sess is not None and cmp_sess.definition.feature_by_id(tbl.feature_id) is None:
+        return f"Feature '{feat_lbl}' not present in compare ROM ({cmp_xmlid})"
+    return f"Not present in {cmp_xmlid}"
+
+
+def _cross_rom_compare_status(
     session: RomSession, tbl: TableDef, table_id: str
-) -> tuple[bool, str]:
+) -> CompareTableStatus:
     cmp_sess = session.compare_session
     if cmp_sess is None:
-        return False, "No compare ROM loaded"
-    matched = session.find_compare_table(table_id)
-    if matched is None:
-        return False, f"Not present in {cmp_sess.definition.rom_id.xmlid}"
-    other_sess, other_tbl = matched
+        return CompareTableStatus(available=False, reason="No compare ROM loaded")
+    cmp_xmlid = cmp_sess.definition.rom_id.xmlid
+    resolved = session.resolve_compare_table(table_id)
+    if resolved is None:
+        return CompareTableStatus(
+            available=False,
+            reason=_unavailable_feature_reason(session, tbl, cmp_xmlid),
+            compare_rom_id=cmp_xmlid,
+        )
+    other_sess = resolved.session
+    other_tbl = resolved.table
+    via_fallback = resolved.via_base_fallback
     if tbl.is_switch != other_tbl.is_switch or tbl.is_bitwise != other_tbl.is_bitwise:
-        return False, f"Incompatible type ({tbl.type} vs {other_tbl.type})"
+        return CompareTableStatus(
+            available=False,
+            reason=f"Incompatible type ({tbl.type} vs {other_tbl.type})",
+            via_base_fallback=via_fallback,
+            compare_table_id=other_tbl.id,
+            compare_table_name=other_tbl.name,
+            compare_rom_id=cmp_xmlid,
+        )
     if (tbl.storage_type == "bloblist") != (other_tbl.storage_type == "bloblist"):
-        return False, "Incompatible storage type"
+        return CompareTableStatus(
+            available=False,
+            reason="Incompatible storage type",
+            via_base_fallback=via_fallback,
+            compare_table_id=other_tbl.id,
+            compare_table_name=other_tbl.name,
+            compare_rom_id=cmp_xmlid,
+        )
     if not _is_non_numeric_table(tbl):
         target_sc = session.active_scaling(tbl.id)
         other_cur = other_sess.active_scaling(other_tbl.id)
@@ -144,18 +210,81 @@ def _cross_rom_compare_availability(
             reason = (
                 f"Incompatible units ({target_sc.units or 'raw'} vs {other_cur.units or 'raw'})"
             )
-            return False, reason
-    return True, ""
+            return CompareTableStatus(
+                available=False,
+                reason=reason,
+                via_base_fallback=via_fallback,
+                compare_table_id=other_tbl.id,
+                compare_table_name=other_tbl.name,
+                compare_rom_id=cmp_xmlid,
+            )
+    return CompareTableStatus(
+        available=True,
+        reason="",
+        via_base_fallback=via_fallback,
+        compare_table_id=other_tbl.id,
+        compare_table_name=other_tbl.name,
+        compare_rom_id=cmp_xmlid,
+    )
+
+
+def compare_table_status(session: RomSession, table_id: str) -> CompareTableStatus:
+    """Return structured availability and pairing details for ``table_id`` against Compare ROM."""
+    if not session.has_compare:
+        return CompareTableStatus(available=False, reason="No compare ROM loaded")
+    tbl = session.table(table_id)
+    if session.compare_session is None:
+        ok, reason = _same_rom_compare_availability(session, tbl)
+        return CompareTableStatus(
+            available=ok,
+            reason=reason,
+            via_base_fallback=False,
+            compare_table_id=tbl.id if ok else None,
+            compare_table_name=tbl.name if ok else None,
+            compare_rom_id=session.definition.rom_id.xmlid if ok else None,
+        )
+    return _cross_rom_compare_status(session, tbl, table_id)
 
 
 def compare_table_availability(session: RomSession, table_id: str) -> tuple[bool, str]:
     """Return ``(available, reason)`` explaining whether ``table_id`` can be compared."""
+    status = compare_table_status(session, table_id)
+    return status.available, status.reason
+
+
+def compute_feature_compare_summary(session: RomSession) -> FeatureCompareSummary | None:
+    """Compare detected feature sets and collect unavailable/fallback compare diagnostics."""
     if not session.has_compare:
-        return False, "No compare ROM loaded"
-    tbl = session.table(table_id)
-    if session.compare_session is None:
-        return _same_rom_compare_availability(session, tbl)
-    return _cross_rom_compare_availability(session, tbl, table_id)
+        return None
+    primary_feats = session.definition.detected_features
+    compare_feats = (
+        session.compare_session.definition.detected_features
+        if session.compare_session is not None
+        else primary_feats
+    )
+    primary_ids = {f.id for f in primary_feats}
+    compare_ids = {f.id for f in compare_feats}
+    shared_ids = tuple(f.id for f in primary_feats if f.id in compare_ids)
+    only_in_primary = tuple(f for f in primary_feats if f.id not in compare_ids)
+    only_in_compare = tuple(f for f in compare_feats if f.id not in primary_ids)
+
+    unavailable: list[tuple[str, str, str | None, str]] = []
+    fallback_count = 0
+    for tbl in session.definition.tables:
+        status = compare_table_status(session, tbl.id)
+        if not status.available:
+            unavailable.append((tbl.id, tbl.name, tbl.feature_id, status.reason))
+        elif status.via_base_fallback:
+            fallback_count += 1
+    return FeatureCompareSummary(
+        primary_features=primary_feats,
+        compare_features=compare_feats,
+        shared_ids=shared_ids,
+        only_in_primary=only_in_primary,
+        only_in_compare=only_in_compare,
+        unavailable_tables=tuple(unavailable),
+        fallback_tables_count=fallback_count,
+    )
 
 
 def _read_cross_rom_axis_values(
@@ -401,37 +530,60 @@ def _read_param_numeric_compare(
 
 def read_param_compare_info(session: RomSession, table_id: str) -> ParamCompareInfo:
     """Return structured compare information for a 1D, Switch, BitwiseSwitch, or raw parameter."""
-    ok, reason = compare_table_availability(session, table_id)
-    if not ok:
-        return ParamCompareInfo(available=False, differs=False, unavailable_reason=reason)
+    status = compare_table_status(session, table_id)
+    if not status.available:
+        return ParamCompareInfo(
+            available=False,
+            differs=False,
+            unavailable_reason=status.reason,
+            via_base_fallback=status.via_base_fallback,
+            compare_table_id=status.compare_table_id,
+            compare_table_name=status.compare_table_name,
+        )
     tbl = session.table(table_id)
     other_sess: RomSession | None = None
     other_tbl: TableDef | None = None
+    via_fallback = False
     if session.compare_session is not None:
-        matched = session.find_compare_table(table_id)
-        if matched is None:
+        resolved = session.resolve_compare_table(table_id)
+        if resolved is None:
             return ParamCompareInfo(
                 available=False,
                 differs=False,
-                unavailable_reason=(
-                    f"Not present in {session.compare_session.definition.rom_id.xmlid}"
+                unavailable_reason=_unavailable_feature_reason(
+                    session, tbl, session.compare_session.definition.rom_id.xmlid
                 ),
             )
-        other_sess, other_tbl = matched
+        other_sess = resolved.session
+        other_tbl = resolved.table
+        via_fallback = resolved.via_base_fallback
     if tbl.is_switch:
-        return _read_param_switch_compare(session, tbl, other_sess, other_tbl)
-    if tbl.is_bitwise and tbl.bits is not None and len(tbl.bits) > 0:
-        return _read_param_bitwise_compare(session, tbl, other_sess, other_tbl)
-    if tbl.is_bitwise or tbl.storage_type == "bloblist":
-        return _read_param_raw_compare(session, tbl, other_sess, other_tbl)
-    return _read_param_numeric_compare(session, tbl, other_sess, other_tbl)
+        info = _read_param_switch_compare(session, tbl, other_sess, other_tbl)
+    elif tbl.is_bitwise and tbl.bits is not None and len(tbl.bits) > 0:
+        info = _read_param_bitwise_compare(session, tbl, other_sess, other_tbl)
+    elif tbl.is_bitwise or tbl.storage_type == "bloblist":
+        info = _read_param_raw_compare(session, tbl, other_sess, other_tbl)
+    else:
+        info = _read_param_numeric_compare(session, tbl, other_sess, other_tbl)
+    if not info.available:
+        return info
+    return replace(
+        info,
+        via_base_fallback=via_fallback,
+        compare_table_id=other_tbl.id if other_tbl is not None else tbl.id,
+        compare_table_name=other_tbl.name if other_tbl is not None else tbl.name,
+    )
 
 
 __all__ = [
+    "CompareTableStatus",
     "DeltaMode",
+    "FeatureCompareSummary",
     "ParamCompareInfo",
     "compare_table_availability",
+    "compare_table_status",
     "compute_compare_counts",
+    "compute_feature_compare_summary",
     "format_delta_value",
     "read_compare_axis_values",
     "read_param_compare_info",

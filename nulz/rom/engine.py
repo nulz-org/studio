@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
@@ -23,7 +24,6 @@ from nulz.rom.codec import (
     _eval_eng_safe,
     _format_id_mismatch_warning,
     _is_raw_scaling,
-    _match_image_fallback,
     _merge_byte_edits,
     _norm_unit,
     _pack_masked_from_source,
@@ -33,8 +33,15 @@ from nulz.rom.codec import (
     _unpack_scalar,
     match_compatible_scaling,
     match_table_in_definition,
+    match_table_with_fallback,
 )
 from nulz.rom.def_sharded import safe_read_file_bytes
+from nulz.rom.overlays import (
+    definitions_effectively_equal,
+    materialize_rom_overlay,
+    resolve_compare_image_definition,
+    resolve_rom_image,
+)
 from nulz.rom.scaling import ScalingDef
 from nulz.rom.session_history import _RomSessionBase
 from nulz.rom.session_rw import (
@@ -53,14 +60,29 @@ from nulz.rom.session_rw import (
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
+    from nulz_studio_sdk.rom_overlays import (
+        RomDefinitionOverlayRegistry,
+        RomImageResolution,
+        RomImageResolverRegistry,
+    )
+
     from nulz.rom.checksums import ChecksumRegistry
     from nulz.rom.models import AxisDef, RomDefinition, RomDefinitionPack, TableDef
+
+
+@dataclass(frozen=True)
+class CompareTableMatch:
+    """Resolved counterpart table in ``compare_session`` (direct or via base fallback)."""
+
+    session: RomSession
+    table: TableDef
+    via_base_fallback: bool = False
 
 
 class RomSession(_RomSessionBase):
     """Offline calibration editing session bound to one ROM image and definition."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         definition: RomDefinition,
         image_bytes: bytes,
@@ -68,6 +90,10 @@ class RomSession(_RomSessionBase):
         source_path: Path | None = None,
         warnings: Iterable[str] = (),
         checksum_registry: ChecksumRegistry | None = None,
+        base_definition: RomDefinition | None = None,
+        resolution: RomImageResolution | None = None,
+        resolver_registry: RomImageResolverRegistry | None = None,
+        overlay_registry: RomDefinitionOverlayRegistry | None = None,
     ) -> None:
         super().__init__(
             definition,
@@ -75,38 +101,81 @@ class RomSession(_RomSessionBase):
             source_path=source_path,
             warnings=warnings,
             checksum_registry=checksum_registry,
+            base_definition=base_definition,
+            resolution=resolution,
+            resolver_registry=resolver_registry,
+            overlay_registry=overlay_registry,
         )
 
     @classmethod
-    def open_image(
+    def open_image(  # noqa: PLR0913
         cls,
         image_path: Path | str,
         pack: RomDefinitionPack,
         *,
         definition: RomDefinition | None = None,
         checksum_registry: ChecksumRegistry | None = None,
+        resolver_registry: RomImageResolverRegistry | None = None,
+        overlay_registry: RomDefinitionOverlayRegistry | None = None,
     ) -> RomSession:
         path = Path(image_path)
         data = safe_read_file_bytes(path, max_bytes=MAX_ROM_IMAGE_BYTES)
         warnings: list[str] = []
-        if definition is None:
-            matched = pack.match_image(data) or _match_image_fallback(data, pack, warnings)
-            if matched is None:
-                raise ValueError(
-                    f"Could not auto-detect ROM identity for {path.name} "
-                    f"({len(data)} bytes) in definition pack ({len(pack.roms)} ROMs)"
-                )
-            chosen = matched
-        else:
-            chosen = definition
-            if not chosen.match_image(data):
-                warnings.append(_format_id_mismatch_warning(chosen, data))
+        if definition is not None and not definition.match_image(data):
+            warnings.append(_format_id_mismatch_warning(definition, data))
+        base_def, resolution = resolve_rom_image(
+            data,
+            pack,
+            base_definition=definition,
+            resolver_registry=resolver_registry,
+            overlay_registry=overlay_registry,
+            warnings=warnings,
+        )
+        if base_def is None:
+            raise ValueError(
+                f"Could not auto-detect ROM identity for {path.name} "
+                f"({len(data)} bytes) in definition pack ({len(pack.roms)} ROMs)"
+            )
+        effective_def = materialize_rom_overlay(base_def, resolution)
         return cls(
-            chosen,
+            effective_def,
             data,
             source_path=path,
             warnings=warnings,
             checksum_registry=checksum_registry,
+            base_definition=base_def,
+            resolution=resolution,
+            resolver_registry=resolver_registry,
+            overlay_registry=overlay_registry,
+        )
+
+    def _attach_compare_session(  # noqa: PLR0913
+        self,
+        cmp_def: RomDefinition,
+        cmp_base: RomDefinition,
+        data: bytes,
+        path: Path,
+        *,
+        cmp_res: RomImageResolution | None,
+        warnings: list[str],
+        cs_reg: ChecksumRegistry | None,
+        res_reg: RomImageResolverRegistry | None,
+        ov_reg: RomDefinitionOverlayRegistry | None,
+    ) -> None:
+        cmp_sess = type(self)(
+            cmp_def,
+            data,
+            source_path=path,
+            warnings=warnings,
+            checksum_registry=cs_reg,
+            base_definition=cmp_base,
+            resolution=cmp_res,
+            resolver_registry=res_reg,
+            overlay_registry=ov_reg,
+        )
+        self.set_compare_session(
+            cmp_sess,
+            label=f"{cmp_def.rom_id.xmlid} \u00b7 {path.name}",
         )
 
     def load_compare(
@@ -115,30 +184,67 @@ class RomSession(_RomSessionBase):
         *,
         pack: RomDefinitionPack | None = None,
         checksum_registry: ChecksumRegistry | None = None,
+        resolver_registry: RomImageResolverRegistry | None = None,
+        overlay_registry: RomDefinitionOverlayRegistry | None = None,
     ) -> list[str]:
         path = Path(compare_path)
         data = safe_read_file_bytes(path, max_bytes=MAX_ROM_IMAGE_BYTES)
+        res_reg = resolver_registry if resolver_registry is not None else self._resolver_registry
+        ov_reg = overlay_registry if overlay_registry is not None else self._overlay_registry
+        cs_reg = checksum_registry if checksum_registry is not None else self._checksum_registry
+
+        cmp_base, cmp_def, cmp_res, cmp_notes = resolve_compare_image_definition(
+            data,
+            self.base_definition,
+            pack=pack,
+            resolver_registry=res_reg,
+            overlay_registry=ov_reg,
+        )
         notes: list[str] = []
-        id_matched_same_def = self.definition.match_image(data)
-        if not id_matched_same_def and pack is not None:
-            fallback_notes: list[str] = []
-            matched = pack.match_image(data) or _match_image_fallback(data, pack, fallback_notes)
-            if matched is not None and matched != self.definition:
-                cmp_sess = type(self)(
-                    matched,
+        if cmp_base is not None and cmp_def is not None:
+            if not definitions_effectively_equal(self.definition, cmp_def):
+                self._attach_compare_session(
+                    cmp_def,
+                    cmp_base,
                     data,
-                    source_path=path,
-                    warnings=fallback_notes,
-                    checksum_registry=checksum_registry,
+                    path,
+                    cmp_res=cmp_res,
+                    warnings=cmp_notes,
+                    cs_reg=cs_reg,
+                    res_reg=res_reg,
+                    ov_reg=ov_reg,
                 )
-                self.set_compare_session(
-                    cmp_sess,
-                    label=f"{matched.rom_id.xmlid} \u00b7 {path.name}",
+                return cmp_notes
+            id_matched_same_def = True
+            notes.extend(cmp_notes)
+        else:
+            primary_has_overlay = not definitions_effectively_equal(
+                self.definition, self.base_definition
+            )
+            if primary_has_overlay and self.base_definition.match_image(data):
+                out_notes = [
+                    *cmp_notes,
+                    (
+                        f"Compare image {path.name} matched base ROM "
+                        f"{self.base_definition.rom_id.xmlid} without definition pack or "
+                        "overlay providers; comparing against stock base definition."
+                    ),
+                ]
+                self._attach_compare_session(
+                    self.base_definition,
+                    self.base_definition,
+                    data,
+                    path,
+                    cmp_res=None,
+                    warnings=out_notes,
+                    cs_reg=cs_reg,
+                    res_reg=res_reg,
+                    ov_reg=ov_reg,
                 )
-                return fallback_notes
-            if matched == self.definition:
-                id_matched_same_def = True
-                notes.extend(fallback_notes)
+                return out_notes
+            notes.extend(cmp_notes)
+            id_matched_same_def = (not primary_has_overlay) and self.definition.match_image(data)
+
         if not id_matched_same_def:
             if len(data) != len(self.stock_bytes):
                 notes.append(
@@ -153,7 +259,9 @@ class RomSession(_RomSessionBase):
                     else ""
                 )
             )
-        elif not notes and len(data) != len(self.stock_bytes):
+        elif len(data) != len(self.stock_bytes) and not any(
+            n.startswith("Image size ") for n in notes
+        ):
             notes.append(
                 f"Compare image size {len(data)} differs from primary {len(self.stock_bytes)}"
             )
@@ -165,7 +273,7 @@ class RomSession(_RomSessionBase):
         return notes
 
     def set_compare_session(self, other: RomSession | None, *, label: str = "") -> None:
-        """Attach another open ``RomSession`` for cross-ROM comparison by table name."""
+        """Attach another open ``RomSession`` for cross-ROM comparison by table ID or name."""
         if other is self:
             raise ValueError("Cannot compare a ROM session against itself.")
         if other is None:
@@ -179,16 +287,33 @@ class RomSession(_RomSessionBase):
         )
         self._bump_revision(clear_compare_only=True)
 
-    def find_compare_table(self, table_id: str) -> tuple[RomSession, TableDef] | None:
-        """Locate the matching table in ``compare_session`` (ID/category/type/name priority)."""
+    def resolve_compare_table(self, table_id: str) -> CompareTableMatch | None:
+        """Locate the matching table in ``compare_session`` (direct or via base fallback)."""
         other = self.compare_session
         if other is None:
             return None
         tbl = self.table(table_id)
-        matched = match_table_in_definition(tbl, other.definition)
-        if matched is not None:
-            return (other, matched)
-        return None
+        matched = match_table_with_fallback(
+            tbl,
+            other.definition,
+            source_base_def=self.base_definition,
+            target_base_def=other.base_definition,
+        )
+        if matched is None:
+            return None
+        other_tbl, via_fallback = matched
+        return CompareTableMatch(
+            session=other,
+            table=other_tbl,
+            via_base_fallback=via_fallback,
+        )
+
+    def find_compare_table(self, table_id: str) -> tuple[RomSession, TableDef] | None:
+        """Locate the matching table in ``compare_session`` (direct or via base fallback)."""
+        resolved = self.resolve_compare_table(table_id)
+        if resolved is None:
+            return None
+        return (resolved.session, resolved.table)
 
     def clear_compare(self) -> None:
         self.compare_bytes = None
@@ -608,6 +733,7 @@ __all__ = [
     "_STRUCT_SPEC",
     "_UNSIGNED_SPEC",
     "ByteChange",
+    "CompareTableMatch",
     "ImageSource",
     "MirrorMismatch",
     "MirrorParityError",
@@ -625,5 +751,6 @@ __all__ = [
     "_unpack_scalar",
     "match_compatible_scaling",
     "match_table_in_definition",
+    "match_table_with_fallback",
     "safe_read_file_bytes",
 ]

@@ -16,12 +16,17 @@ from nulz.rom.live_tuning import (
     safe_live_status,
     safe_table_live_state,
 )
+from nulz.rom.ops_compare import compare_table_status
 from nulz.rom.ops_view import same_rom_bitwise_bytes_differ
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from nulz_studio_sdk.rom_overlays import RomFeatureInfo
+
     from nulz.mcp.bridge import WorkbenchBridge
     from nulz.rom.engine import RomSession
-    from nulz.rom.models import AxisDef, LiveTuningTableMeta, TableDef
+    from nulz.rom.models import AxisDef, LiveTuningTableMeta, RomDefinition, TableDef
 
 
 def _json_safe(value: object) -> object:
@@ -98,17 +103,60 @@ def serialize_list_axis(
     }
 
 
-def serialize_axis_live_tuning(ax: AxisDef | None) -> dict[str, Any] | None:
+def serialize_axis_live_tuning(
+    ax: AxisDef | None,
+    *,
+    session: RomSession | None = None,
+) -> dict[str, Any] | None:
     """Serialize per-axis live-tuning metadata for ``read_rom_table``."""
     if ax is None:
         return None
-    meta = ax.live_tuning
+    rom_supports_lt = session is None or session.definition.live_tuning is not None
+    meta = ax.live_tuning if rom_supports_lt else None
     return {
         "live_tunable": bool(meta.is_live_tunable) if meta is not None else False,
         "mode": meta.mode if meta is not None else "flash_only",
         "capability": _extract_capability(meta),
         "axis_mono": meta.axis_mono if meta is not None else None,
         "context_selector": _json_safe(meta.context_selector) if meta is not None else {},
+    }
+
+
+def serialize_detected_features(features: Sequence[RomFeatureInfo]) -> list[dict[str, Any]]:
+    """Serialize detected ROM overlay features into JSON-safe dicts."""
+    return [
+        {
+            "id": feat.id,
+            "label": feat.label,
+            "source": feat.source,
+            "details": _json_safe(feat.details),
+        }
+        for feat in features
+    ]
+
+
+def serialize_rom_resolution_meta(definition: RomDefinition) -> dict[str, Any]:
+    """Serialize ROM image resolution metadata and detected overlay features."""
+    return {
+        "match_kind": definition.match_kind,
+        "code_layout_id": definition.code_layout_id or None,
+        "checksum_layout_id": definition.checksum_layout_id or None,
+        "detected_features": serialize_detected_features(definition.detected_features),
+    }
+
+
+def serialize_compare_table_status(session: RomSession, table_id: str) -> dict[str, Any] | None:
+    """Serialize compare availability and fallback diagnostics when a compare ROM is loaded."""
+    if not session.has_compare:
+        return None
+    status = compare_table_status(session, table_id)
+    return {
+        "available": status.available,
+        "via_base_fallback": status.via_base_fallback,
+        "reason": status.reason or None,
+        "compare_table_id": status.compare_table_id,
+        "compare_table_name": status.compare_table_name,
+        "compare_rom_id": status.compare_rom_id,
     }
 
 
@@ -120,7 +168,8 @@ def serialize_table_live_tuning(
     include_protocol_meta: bool = False,
 ) -> dict[str, Any]:
     """Serialize per-table live-tuning capability metadata and runtime sync state."""
-    meta = tbl.live_tuning
+    rom_supports_lt = session is None or session.definition.live_tuning is not None
+    meta = tbl.live_tuning if rom_supports_lt else None
     sync_state = safe_table_live_state(mgr, session, tbl)
     doc: dict[str, Any] = {
         "live_tunable": bool(meta.is_live_tunable) if meta is not None else False,
@@ -142,6 +191,7 @@ def serialize_runtime_live_tuning(
     include_rom_meta: bool = False,
 ) -> dict[str, Any]:
     """Serialize active Live Edit runtime state and optional ROM-level live-tuning metadata."""
+    rom_lt = session.definition.live_tuning
     active_mgr = (
         mgr
         if (mgr is not None and getattr(mgr, "session", None) is session)
@@ -150,8 +200,9 @@ def serialize_runtime_live_tuning(
     status = safe_live_status(active_mgr)
     armed = bool(active_mgr is not None and (getattr(active_mgr, "armed", False) or status.armed))
     active = bool(active_mgr is not None and (armed or is_live_tuning_status_active(status)))
-    rom_lt = session.definition.live_tuning
-    provider_available = active_mgr is not None or has_live_tuning_provider(bridge, session)
+    provider_available = active_mgr is not None or (
+        rom_lt is not None and has_live_tuning_provider(bridge, session)
+    )
     doc: dict[str, Any] = {
         "supported": rom_lt is not None,
         "provider_available": provider_available,
@@ -197,10 +248,14 @@ def serialize_runtime_live_tuning(
             else []
         )
         doc["protocol_meta"] = _json_safe(rom_lt.protocol_meta) if rom_lt is not None else {}
-        doc["live_tunable_tables"] = sum(
-            1
-            for tbl in session.definition.tables
-            if tbl.live_tuning is not None and tbl.live_tuning.is_live_tunable
+        doc["live_tunable_tables"] = (
+            sum(
+                1
+                for tbl in session.definition.tables
+                if tbl.live_tuning is not None and tbl.live_tuning.is_live_tunable
+            )
+            if rom_lt is not None
+            else 0
         )
     return doc
 
@@ -245,6 +300,7 @@ class _DeltaContext:
     against: Literal["stock", "compare"]
     bridge: WorkbenchBridge
     cmp_pair: tuple[RomSession, TableDef] | None = None
+    via_base_fallback: bool = False
 
 
 def _build_non_numeric_delta_envelope(
@@ -265,6 +321,8 @@ def _build_non_numeric_delta_envelope(
             "name": tbl.name,
             "category": tbl.category,
             "type": tbl.type,
+            "feature_id": tbl.feature_id,
+            "compare_base_table_id": tbl.compare_base_table_id,
             "address": f"0x{tbl.address:X}",
             "mirrors": [f"0x{a:X}" for a in tbl.mirrors],
             "mirror_mismatches": [
@@ -306,6 +364,14 @@ def _build_non_numeric_delta_envelope(
     }
     if cmp_rom_id is not None:
         out["compare_rom_id"] = cmp_rom_id
+    if ctx.against == "compare":
+        out["via_base_fallback"] = ctx.via_base_fallback
+        if ctx.cmp_pair is not None:
+            out["compare_table_id"] = ctx.cmp_pair[1].id
+            out["compare_table_name"] = ctx.cmp_pair[1].name
+    cmp_status = serialize_compare_table_status(session, tbl.id)
+    if cmp_status is not None:
+        out["compare_status"] = cmp_status
     return out
 
 
@@ -443,7 +509,7 @@ def read_non_numeric_delta(  # noqa: PLR0913
     mode: Literal["delta_stock", "delta_compare"],
     *,
     bridge: WorkbenchBridge,
-    resolve_compare_table: Callable[[RomSession, TableDef, str], tuple[RomSession, TableDef]],
+    resolve_compare_table: Callable[[RomSession, TableDef, str], tuple[RomSession, TableDef, bool]],
     serialize_available_bits: Callable[[TableDef], list[dict[str, Any]]],
 ) -> dict[str, Any]:
     """Return structured state or per-bit delta for Switch and BitwiseSwitch tables."""
@@ -455,8 +521,10 @@ def read_non_numeric_delta(  # noqa: PLR0913
     against: Literal["stock", "compare"] = "stock" if mode == "delta_stock" else "compare"
     try:
         cmp_pair: tuple[RomSession, TableDef] | None = None
+        via_fallback = False
         if against == "compare" and session.compare_session is not None:
-            cmp_pair = resolve_compare_table(session, tbl, table_id)
+            cmp_sess, cmp_tbl, via_fallback = resolve_compare_table(session, tbl, table_id)
+            cmp_pair = (cmp_sess, cmp_tbl)
         ctx = _DeltaContext(
             session=session,
             tbl=tbl,
@@ -464,9 +532,199 @@ def read_non_numeric_delta(  # noqa: PLR0913
             against=against,
             bridge=bridge,
             cmp_pair=cmp_pair,
+            via_base_fallback=via_fallback,
         )
         if tbl.is_switch:
             return _read_switch_delta(ctx)
         return _read_bitwise_delta(ctx, serialize_available_bits=serialize_available_bits)
     except (IndexError, ValueError) as exc:
         raise ValidationError(str(exc)) from exc
+
+
+def resolve_blob_compare_table(
+    session: RomSession, tbl: TableDef, table_id: str
+) -> tuple[RomSession, TableDef, bool]:
+    """Resolve a Switch/Bitwise/bloblist counterpart in ``compare_session`` with fallback."""
+    if session.compare_session is None:
+        raise ValueError("No compare ROM is loaded.")
+    resolved = session.resolve_compare_table(table_id)
+    if resolved is None:
+        status = compare_table_status(session, table_id)
+        raise ValueError(
+            status.reason
+            or (
+                f"Table {tbl.name!r} not found in compare ROM "
+                f"{session.compare_session.definition.rom_id.xmlid}"
+            )
+        )
+    cmp_sess = resolved.session
+    cmp_tbl = resolved.table
+    is_raw_blob_only = not tbl.is_switch and not tbl.is_bitwise and tbl.storage_type == "bloblist"
+    cmp_raw_blob_only = (
+        not cmp_tbl.is_switch and not cmp_tbl.is_bitwise and cmp_tbl.storage_type == "bloblist"
+    )
+    if (
+        cmp_tbl.is_switch != tbl.is_switch
+        or cmp_tbl.is_bitwise != tbl.is_bitwise
+        or is_raw_blob_only != cmp_raw_blob_only
+    ):
+        raise ValueError(
+            f"Compare table {cmp_tbl.name!r} has incompatible type "
+            f"{cmp_tbl.type}/{cmp_tbl.storage_type} (expected {tbl.type}/{tbl.storage_type})"
+        )
+    return cmp_sess, cmp_tbl, resolved.via_base_fallback
+
+
+def serialize_available_bits(tbl: TableDef) -> list[dict[str, Any]]:
+    """Serialize BitwiseSwitch bit metadata for MCP table responses."""
+    avail_bits: list[dict[str, Any]] = []
+    for b in tbl.bits or ():
+        entry: dict[str, Any] = {"name": b.name, "position": b.position}
+        if b.address is not None:
+            entry["address"] = f"0x{b.address:06X}"
+        if b.description:
+            entry["description"] = b.description
+        avail_bits.append(entry)
+    return avail_bits
+
+
+def _read_non_numeric_target(
+    session: RomSession,
+    tbl: TableDef,
+    table_id: str,
+    mode: str,
+    src: Literal["current", "stock", "compare"],
+) -> tuple[
+    RomSession,
+    TableDef,
+    str | None,
+    bool,
+    bytes,
+    str | None,
+    dict[str, bool] | None,
+    list[list[int]],
+]:
+    meta_tbl = tbl
+    meta_sess = session
+    cmp_rom_id: str | None = None
+    via_fallback = False
+    read_src = src
+    if mode == "compare" and session.compare_session is not None:
+        meta_sess, meta_tbl, via_fallback = resolve_blob_compare_table(session, tbl, table_id)
+        cmp_rom_id = meta_sess.definition.rom_id.xmlid
+        read_src = "current"
+    raw_bytes = meta_sess.read_table_raw_bytes(meta_tbl.id, source=read_src)
+    state_name: str | None = None
+    bits_map: dict[str, bool] | None = None
+    if meta_tbl.is_switch:
+        state_name, raw_bytes = meta_sess.read_switch_state(meta_tbl.id, source=read_src)
+    elif meta_tbl.is_bitwise:
+        bits_map = meta_sess.read_bitwise_state(meta_tbl.id, source=read_src)
+    mod_cells = sorted([r, c] for r, c in meta_sess.modified_cells(meta_tbl.id))
+    return meta_sess, meta_tbl, cmp_rom_id, via_fallback, raw_bytes, state_name, bits_map, mod_cells
+
+
+def read_non_numeric_table(  # noqa: PLR0913
+    session: RomSession,
+    tbl: TableDef,
+    table_id: str,
+    mode: str,
+    src: Literal["current", "stock", "compare"],
+    *,
+    bridge: WorkbenchBridge,
+) -> dict[str, Any]:
+    """Read Switch, BitwiseSwitch, or bloblist table values or structured deltas."""
+    if mode in {"delta_stock", "delta_compare"}:
+        delta_mode: Literal["delta_stock", "delta_compare"] = (
+            "delta_stock" if mode == "delta_stock" else "delta_compare"
+        )
+        return read_non_numeric_delta(
+            session,
+            tbl,
+            table_id,
+            delta_mode,
+            bridge=bridge,
+            resolve_compare_table=resolve_blob_compare_table,
+            serialize_available_bits=serialize_available_bits,
+        )
+    try:
+        (
+            meta_sess,
+            meta_tbl,
+            cmp_rom_id,
+            via_fallback,
+            raw_bytes,
+            state_name,
+            bits_map,
+            mod_cells,
+        ) = _read_non_numeric_target(session, tbl, table_id, mode, src)
+    except (IndexError, ValueError) as exc:
+        raise ValidationError(str(exc)) from exc
+
+    lt_mgr = resolve_live_tuning_manager(bridge, session)
+    out: dict[str, Any] = {
+        "rom_id": session.definition.rom_id.xmlid,
+        "revision": session.revision,
+        "table": {
+            "id": meta_tbl.id,
+            "name": meta_tbl.name,
+            "category": meta_tbl.category,
+            "type": meta_tbl.type,
+            "feature_id": meta_tbl.feature_id,
+            "compare_base_table_id": meta_tbl.compare_base_table_id,
+            "address": f"0x{meta_tbl.address:X}",
+            "mirrors": [f"0x{a:X}" for a in meta_tbl.mirrors],
+            "mirror_mismatches": [
+                m.describe() for m in meta_sess.check_mirror_parity(table_id=meta_tbl.id)
+            ],
+            "rows": 1,
+            "cols": len(raw_bytes),
+            "unit": "",
+            "description": meta_tbl.description,
+            "live_tuning": serialize_table_live_tuning(
+                meta_tbl, mgr=lt_mgr, session=meta_sess, include_protocol_meta=True
+            ),
+        },
+        "live_tuning": serialize_runtime_live_tuning(bridge, session, mgr=lt_mgr),
+        "mode": mode,
+        "row_slice": [0, 1],
+        "col_slice": [0, len(raw_bytes)],
+        "x_axis": {
+            "name": None,
+            "unit": "",
+            "channel_key": None,
+            "description": "",
+            "mirrors": [],
+            "live_tuning": None,
+            "values": [],
+        },
+        "y_axis": {
+            "name": None,
+            "unit": "",
+            "channel_key": None,
+            "description": "",
+            "mirrors": [],
+            "live_tuning": None,
+            "values": [],
+        },
+        "raw_hex": raw_bytes.hex(" ").upper(),
+        "values": [[int(b) for b in raw_bytes]],
+        "modified_cells": mod_cells,
+    }
+    if cmp_rom_id is not None:
+        out["compare_rom_id"] = cmp_rom_id
+    if mode == "compare":
+        out["via_base_fallback"] = via_fallback
+        if cmp_rom_id is not None:
+            out["compare_table_id"] = meta_tbl.id
+            out["compare_table_name"] = meta_tbl.name
+    cmp_status = serialize_compare_table_status(session, table_id)
+    if cmp_status is not None:
+        out["compare_status"] = cmp_status
+    if meta_tbl.is_switch:
+        out["state"] = state_name
+        out["available_states"] = [st.name for st in (meta_tbl.states or ())]
+    if meta_tbl.is_bitwise:
+        out["bits"] = bits_map or {}
+        out["available_bits"] = serialize_available_bits(meta_tbl)
+    return out

@@ -24,6 +24,8 @@ if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
     from pathlib import Path
 
+    from nulz_studio_sdk.rom_overlays import RomFeatureInfo
+
 SCHEMA_VERSION = 1
 DEFAULT_PACK_NAME = "rom-defs.json"
 DEFAULT_INDEX_NAME = "index.json"
@@ -145,6 +147,8 @@ class TableDef:
     userlevel: int = 1
     scalings: tuple[ScalingDef, ...] = ()
     live_tuning: LiveTuningTableMeta | None = None
+    feature_id: str | None = None
+    compare_base_table_id: str | None = None
 
     @property
     def available_scalings(self) -> tuple[ScalingDef, ...]:
@@ -401,6 +405,16 @@ class RomDefinition:
     source_path: Path | None = None
     live_tuning: LiveTuningRomMeta | None = None
     format_id: str = ""
+    detected_features: tuple[RomFeatureInfo, ...] = ()
+    match_kind: str = "known_stock"
+    code_layout_id: str = ""
+    checksum_layout_id: str = ""
+
+    def feature_by_id(self, feature_id: str) -> RomFeatureInfo | None:
+        for feat in self.detected_features:
+            if feat.id == feature_id:
+                return feat
+        return None
 
     def table_by_id(self, table_id: str) -> TableDef | None:
         for table in self.tables:

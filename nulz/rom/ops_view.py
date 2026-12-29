@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import struct
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal
 
 from nulz.rom.codec import (
@@ -138,6 +138,10 @@ class TableDiffSummary:
     max_delta: float | None
     mean_delta: float | None
     changed_axes: tuple[str, ...] = ()
+    feature_id: str | None = None
+    via_base_fallback: bool = False
+    compare_table_id: str | None = None
+    compare_table_name: str | None = None
 
 
 def _binary_summary(
@@ -158,6 +162,7 @@ def _binary_summary(
         max_delta=None,
         mean_delta=None,
         changed_axes=changed_axes,
+        feature_id=tbl.feature_id,
     )
 
 
@@ -173,6 +178,7 @@ def _axis_only_summary(tbl: TableDef, changed_axes: tuple[str, ...]) -> TableDif
         max_delta=None,
         mean_delta=None,
         changed_axes=changed_axes,
+        feature_id=tbl.feature_id,
     )
 
 
@@ -359,6 +365,7 @@ def _cross_rom_numeric_diff(
         max_delta=max(deltas) if deltas else None,
         mean_delta=(sum(deltas) / len(deltas)) if deltas else None,
         changed_axes=changed_axes,
+        feature_id=tbl.feature_id,
     )
 
 
@@ -366,10 +373,11 @@ def _compute_cross_rom_diff_summary(session: RomSession) -> list[TableDiffSummar
     """Compare every table in ``session`` against its counterpart in ``compare_session``."""
     summaries: list[TableDiffSummary] = []
     for tbl in session.definition.tables:
-        matched = session.find_compare_table(tbl.id)
-        if matched is None:
+        resolved = session.resolve_compare_table(tbl.id)
+        if resolved is None:
             continue
-        other_sess, other_tbl = matched
+        other_sess = resolved.session
+        other_tbl = resolved.table
         summary: TableDiffSummary | None = None
         if tbl.is_switch and other_tbl.is_switch:
             summary = _cross_rom_switch_diff(session, tbl, other_sess, other_tbl)
@@ -395,7 +403,15 @@ def _compute_cross_rom_diff_summary(session: RomSession) -> list[TableDiffSummar
             changed_axes = _cross_rom_changed_axes(session, tbl, other_sess, other_tbl)
             summary = _cross_rom_numeric_diff(session, tbl, other_sess, other_tbl, changed_axes)
         if summary is not None:
-            summaries.append(summary)
+            summaries.append(
+                replace(
+                    summary,
+                    feature_id=tbl.feature_id,
+                    via_base_fallback=resolved.via_base_fallback,
+                    compare_table_id=other_tbl.id,
+                    compare_table_name=other_tbl.name,
+                )
+            )
     return summaries
 
 
@@ -467,6 +483,7 @@ def _same_rom_numeric_table_diff(
         max_delta=max(deltas) if deltas else None,
         mean_delta=(sum(deltas) / len(deltas)) if deltas else None,
         changed_axes=changed_axes,
+        feature_id=tbl.feature_id,
     )
 
 
