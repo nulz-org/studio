@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 import time
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import pytest
 from nulz_studio_sdk import (
     DiagnosticsExtensionProvider,
     DiagnosticsRegistry,
@@ -669,7 +674,6 @@ def test_qt_service_functions_oneshot_active_cancel_before_connect_nvm_update_an
 ):
     import tempfile
     import threading
-    from pathlib import Path
 
     from nulz.qt_ui.shell import DashboardMainWindow
     from qt_tests.test_qt_workbench_settings import make_plan
@@ -829,3 +833,55 @@ def test_qt_service_functions_oneshot_active_cancel_before_connect_nvm_update_an
         finally:
             win.close()
             win.deleteLater()
+
+
+@pytest.mark.parametrize(
+    ("import_sequence", "expect_mcp_absent_after_first"),
+    [
+        (("nulz.qt_ui.dialogs", "nulz.mcp"), False),
+        (("nulz.mcp", "nulz.qt_ui.dialogs"), False),
+        (("nulz.qt_ui.dialogs.service_functions_dialog", "nulz.mcp"), False),
+        (("nulz.mcp", "nulz.qt_ui.dialogs.service_functions_dialog"), False),
+        (("nulz.service_actions", "nulz.qt_ui.dialogs", "nulz.mcp"), True),
+        (("nulz.mcp", "nulz.service_actions", "nulz.qt_ui.dialogs"), False),
+    ],
+)
+def test_fresh_subprocess_import_order_qt_dialogs_service_actions_and_mcp(
+    import_sequence: tuple[str, ...],
+    expect_mcp_absent_after_first: bool,
+) -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    env = dict(os.environ)
+    env["QT_QPA_PLATFORM"] = "offscreen"
+    existing_pythonpath = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = (
+        f"{repo_root}{os.pathsep}{existing_pythonpath}" if existing_pythonpath else str(repo_root)
+    )
+    lines = ["import importlib, sys"]
+    for idx, mod_name in enumerate(import_sequence):
+        lines.append(f"importlib.import_module({mod_name!r})")
+        if idx == 0 and expect_mcp_absent_after_first:
+            lines.append(
+                f"assert 'nulz.mcp' not in sys.modules, {mod_name!r} + ' eagerly imported nulz.mcp'"
+            )
+    lines.extend(
+        [
+            "import nulz.mcp, nulz.qt_ui.dialogs, nulz.service_actions",
+            "assert hasattr(nulz.qt_ui.dialogs, 'ServiceFunctionsDialog')",
+            "assert hasattr(nulz.mcp, 'DashboardMcpServer')",
+            "assert callable(nulz.service_actions.collect_live_channel_values)",
+        ]
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", "\n".join(lines)],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0, (
+        f"Fresh import failed for {' -> '.join(import_sequence)}:\n"
+        f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+    )
