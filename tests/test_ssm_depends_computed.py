@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from typing import Any, cast
 
-from nulz.controller import DashboardController
+from nulz.controller import DashboardController, PumpBudget
 from nulz.mcp.bridge import HeadlessWorkbenchBridge
 from nulz.mcp.grants import AuthStore
 from nulz.mcp.server import DashboardMcpServer
@@ -552,7 +552,7 @@ class SsmComputedDependsTests(unittest.TestCase):
                 deadline = time.monotonic() + 3.0
                 state = tracker.state_for("base_timing_3d")
                 while time.monotonic() < deadline and state.active_c is None:
-                    ctrl.pump_step()
+                    ctrl.pump_step(PumpBudget(max_ns=0))
                     time.sleep(0.01)
 
                 self.assertEqual(state.active_r, 2)

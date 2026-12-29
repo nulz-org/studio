@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import socket
 import sys
@@ -627,58 +628,65 @@ def test_recording_lifecycle_tracks_csv_and_failure_stops(
         ("recording_stopped", {"marker_count": 0, "outcome": "failed", "reason": "close_error"}),
     ]
 
-    # 2) Async MLG normal stop defers recording_stopped until WriterSaved arrives.
-    events.clear()
-    ctrl_ok = DashboardController()
-    assert ctrl_ok.start_recording(tmp_path / "ok.mlg", force=True) is True
-    ctrl_ok.mark_now("pull 1")
-    ctrl_ok.stop_recording()
-    assert events == [("recording_started", {"format": "mlg", "paired_trc": False})]
-    assert ctrl_ok.drain_until_idle(timeout=2.0) is True
-    assert events == [
-        ("recording_started", {"format": "mlg", "paired_trc": False}),
-        ("recording_stopped", {"marker_count": 1, "outcome": "ok"}),
-    ]
+    with contextlib.ExitStack() as stack:
+        # 2) Async MLG normal stop defers recording_stopped until WriterSaved arrives.
+        events.clear()
+        ctrl_ok = DashboardController()
+        stack.callback(ctrl_ok.close, timeout=5.0)
+        assert ctrl_ok.start_recording(tmp_path / "ok.mlg", force=True) is True
+        ctrl_ok.mark_now("pull 1")
+        ctrl_ok.stop_recording()
+        assert events == [("recording_started", {"format": "mlg", "paired_trc": False})]
+        assert ctrl_ok.drain_until_idle(timeout=2.0) is True
+        assert events == [
+            ("recording_started", {"format": "mlg", "paired_trc": False}),
+            ("recording_stopped", {"marker_count": 1, "outcome": "ok"}),
+        ]
 
-    # 2b) Async MLG writer open failure emits recording_stopped(outcome="failed") once.
-    events.clear()
+        # 2b) Async MLG writer open failure emits recording_stopped(outcome="failed") once.
+        events.clear()
 
-    def _fail_open(*_args: Any, **_kwargs: Any) -> Any:
-        raise OSError("disk full")
+        def _fail_open(*_args: Any, **_kwargs: Any) -> Any:
+            raise OSError("disk full")
 
-    ctrl_mlg = DashboardController(recorder_factory=cast("Any", _fail_open))
-    assert ctrl_mlg.start_recording(tmp_path / "fail.mlg", force=True) is True
-    assert ctrl_mlg.drain_until_idle(timeout=2.0) is True
-    ctrl_mlg.stop_recording()
-    assert events == [
-        ("recording_started", {"format": "mlg", "paired_trc": False}),
-        ("recording_stopped", {"marker_count": 0, "outcome": "failed", "reason": "writer_open"}),
-    ]
+        ctrl_mlg = DashboardController(recorder_factory=cast("Any", _fail_open))
+        stack.callback(ctrl_mlg.close, timeout=5.0)
+        assert ctrl_mlg.start_recording(tmp_path / "fail.mlg", force=True) is True
+        assert ctrl_mlg.drain_until_idle(timeout=2.0) is True
+        ctrl_mlg.stop_recording()
+        assert events == [
+            ("recording_started", {"format": "mlg", "paired_trc": False}),
+            (
+                "recording_stopped",
+                {"marker_count": 0, "outcome": "failed", "reason": "writer_open"},
+            ),
+        ]
 
-    # 2c) Async MLG finalize failure after stop_recording emits writer_finalize, not ok.
-    events.clear()
+        # 2c) Async MLG finalize failure after stop_recording emits writer_finalize, not ok.
+        events.clear()
 
-    def _fail_finalize(*_args: Any, **_kwargs: Any) -> Any:
-        return types.SimpleNamespace(
-            append_values=mock.Mock(),
-            append_marker=mock.Mock(),
-            close=mock.Mock(side_effect=OSError("finalize failed")),
-            abort=mock.Mock(return_value=None),
-            close_error=None,
-        )
+        def _fail_finalize(*_args: Any, **_kwargs: Any) -> Any:
+            return types.SimpleNamespace(
+                append_values=mock.Mock(),
+                append_marker=mock.Mock(),
+                close=mock.Mock(side_effect=OSError("finalize failed")),
+                abort=mock.Mock(return_value=None),
+                close_error=None,
+            )
 
-    ctrl_fin = DashboardController(recorder_factory=cast("Any", _fail_finalize))
-    assert ctrl_fin.start_recording(tmp_path / "fin.mlg", force=True) is True
-    ctrl_fin.stop_recording()
-    assert events == [("recording_started", {"format": "mlg", "paired_trc": False})]
-    assert ctrl_fin.drain_until_idle(timeout=2.0) is True
-    assert events == [
-        ("recording_started", {"format": "mlg", "paired_trc": False}),
-        (
-            "recording_stopped",
-            {"marker_count": 0, "outcome": "failed", "reason": "writer_finalize"},
-        ),
-    ]
+        ctrl_fin = DashboardController(recorder_factory=cast("Any", _fail_finalize))
+        stack.callback(ctrl_fin.close, timeout=5.0)
+        assert ctrl_fin.start_recording(tmp_path / "fin.mlg", force=True) is True
+        ctrl_fin.stop_recording()
+        assert events == [("recording_started", {"format": "mlg", "paired_trc": False})]
+        assert ctrl_fin.drain_until_idle(timeout=2.0) is True
+        assert events == [
+            ("recording_started", {"format": "mlg", "paired_trc": False}),
+            (
+                "recording_stopped",
+                {"marker_count": 0, "outcome": "failed", "reason": "writer_finalize"},
+            ),
+        ]
 
     # 3) Backlog overflow defers recording_stopped until terminal WriterFailed arrives (once).
     events.clear()

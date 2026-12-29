@@ -165,6 +165,7 @@ def test_stop_before_worker_enters_execute_turn_and_followup_turn_recovers(tmp_p
     finally:
         agent.close()
         server.stop()
+        server.bridge.controller().close(timeout=5.0)
 
 
 def test_stop_before_worker_for_resume_queue_and_slash_commands(tmp_path: Path) -> None:
@@ -227,6 +228,7 @@ def test_stop_before_worker_for_resume_queue_and_slash_commands(tmp_path: Path) 
     finally:
         agent.close()
         server.stop()
+        server.bridge.controller().close(timeout=5.0)
 
 
 def test_stop_skips_or_aborts_after_auto_compact_and_before_engine_run(tmp_path: Path) -> None:
@@ -294,6 +296,7 @@ def test_stop_skips_or_aborts_after_auto_compact_and_before_engine_run(tmp_path:
     finally:
         agent.close()
         server.stop()
+        server.bridge.controller().close(timeout=5.0)
 
 
 def test_claude_engine_honors_request_is_cancelled_without_cancel_event(tmp_path: Path) -> None:
@@ -501,6 +504,7 @@ def test_try_begin_turn_rejects_slash_commands_and_preserves_cancel_state(tmp_pa
     finally:
         agent.close()
         server.stop()
+        server.bridge.controller().close(timeout=5.0)
 
 
 def test_compact_and_selfcheck_propagate_is_cancelled(tmp_path: Path) -> None:
@@ -607,6 +611,7 @@ def test_compact_and_selfcheck_propagate_is_cancelled(tmp_path: Path) -> None:
     finally:
         agent.close()
         server.stop()
+        server.bridge.controller().close(timeout=5.0)
 
 
 def test_acp_cursor_and_kimi_compact_abort_on_cancel(tmp_path: Path) -> None:

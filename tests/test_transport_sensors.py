@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from nulz import settings as dashboard_settings
-from nulz.controller import DashboardController
+from nulz.controller import DashboardController, PumpBudget
 from nulz.formats import mlvlg
 from nulz.model import FrameRecord
 from nulz.sources import PcanConfiguration
@@ -770,7 +770,7 @@ class ExternalSensorsAndTimelineMergeTests(unittest.TestCase):
                 )
                 deadline = time.monotonic() + 2.0
                 while time.monotonic() < deadline and sid in ctrl.active_external_sensors():
-                    ctrl.pump_step()
+                    ctrl.pump_step(PumpBudget(max_ns=0))
                     time.sleep(0.01)
                 self.assertNotIn(sid, ctrl.active_external_sensors())
                 self.assertNotIn("ext:wb_afr", ctrl.model.external_values)
@@ -802,7 +802,7 @@ class ExternalSensorsAndTimelineMergeTests(unittest.TestCase):
                 self.assertTrue(ctrl.start_demo())
                 deadline = time.monotonic() + 2.0
                 while time.monotonic() < deadline and ctrl.source_state != "connected":
-                    ctrl.pump_step()
+                    ctrl.pump_step(PumpBudget(max_ns=0))
                     time.sleep(0.01)
                 self.assertEqual(ctrl.source_state, "connected")
                 # J2534 protocol="iso15765" is rejected without clobbering active source_state.

@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from nulz import units as dashboard_units
-from nulz.controller import DashboardController
+from nulz.controller import DashboardController, PumpBudget
 from nulz.protocols import (
     OBD2_MODE01_PIDS,
     NegativeResponseError,
@@ -443,9 +443,9 @@ class ProtocolAndUnitsHardeningTests(unittest.TestCase):
                 collected_notices = []
                 deadline = time.monotonic() + 2.0
                 while sid in ctrl.active_protocol_sessions() and time.monotonic() < deadline:
-                    collected_notices.extend(ctrl.pump_step().notices)
+                    collected_notices.extend(ctrl.pump_step(PumpBudget(max_ns=0)).notices)
                     time.sleep(0.01)
-                collected_notices.extend(ctrl.pump_step().notices)
+                collected_notices.extend(ctrl.pump_step(PumpBudget(max_ns=0)).notices)
                 self.assertNotIn(sid, ctrl.active_protocol_sessions())
                 proto_notices = [n for n in collected_notices if n.kind == "protocol"]
                 self.assertTrue(proto_notices)

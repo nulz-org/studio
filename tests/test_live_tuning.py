@@ -753,7 +753,8 @@ class ControllerLiveTuningHooksTest(unittest.TestCase):
         self.assertEqual(len(wildcard_rx), 301)
 
         # Drain all 302 frames via pump_step; zero replays must occur.
-        while ctrl.pump_step().more_work:
+        unbounded = dashboard_controller.PumpBudget(max_ns=0)
+        while ctrl.pump_step(unbounded).more_work:
             pass
         self.assertEqual(len(filtered_rx), 300)
         self.assertEqual(len(wildcard_rx), 301)
@@ -767,7 +768,7 @@ class ControllerLiveTuningHooksTest(unittest.TestCase):
             received_monotonic=ts,
         )
         port(direct_frame)
-        ctrl.pump_step()
+        self.assertFalse(ctrl.pump_step(unbounded).more_work)
         self.assertEqual(len(filtered_rx), 301)
         self.assertEqual(filtered_rx[-1], (0x5A0, b"\xde\xad\xbe\xef\x01\x02\x03\x04"))
 
@@ -865,14 +866,15 @@ class ControllerLiveTuningHooksTest(unittest.TestCase):
         port = ctrl.allocate_source_port()
         ctrl.set_control_status("Control: ready")
         before_len = len(control_statuses)
+        unbounded = dashboard_controller.PumpBudget(max_ns=0)
         port(sources.ControlStatus("sent", "tx ok", "live_tuning"))
-        ctrl.pump_step()
+        ctrl.pump_step(unbounded)
         self.assertEqual(ctrl.control_status, "Control: ready")
         self.assertEqual(len(control_statuses), before_len)
 
         # ControlStatus("error", ..., "live_tuning") DOES update control_status.
         port(sources.ControlStatus("error", "tx failed", "live_tuning"))
-        ctrl.pump_step()
+        ctrl.pump_step(unbounded)
         self.assertEqual(ctrl.control_status, "Control error: tx failed")
 
     def test_bus_lifecycle_listeners_and_disconnect_rules(self) -> None:
@@ -901,7 +903,7 @@ class ControllerLiveTuningHooksTest(unittest.TestCase):
         events.clear()
         port = ctrl.allocate_source_port()
         port(WorkerExited(at=clock.advance(1.0), detail="adapter removed"))
-        ctrl.pump_step()
+        ctrl.pump_step(dashboard_controller.PumpBudget(max_ns=0))
         self.assertEqual(events, ["disconnected"])
 
         # Plugins/decoders can emit ecu_reset and map_slot_changed directly.

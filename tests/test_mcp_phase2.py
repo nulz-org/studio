@@ -394,136 +394,147 @@ def test_rom_edits_history_confirm_policy_and_correlation(tmp_path):
     assert session.read_bitwise_state("bw_flags")["Bit1"] is True
 
     # rom_edit_policy="confirm" blocks edit when confirmer returns False.
-    ctrl.store_settings(agent=replace(ctrl.settings.agent, rom_edit_policy="confirm"))
-    bridge.set_rom_edit_confirmer(lambda _req: False)
-    denied_edit = _tool_json(
-        server,
-        "edit_rom_cells",
-        {
-            "table_id": "ign_main",
-            "op": "set_cells",
-            "expected_revision": session.revision,
-            "rationale": "Denied by confirm policy",
-            "updates": [{"row": 0, "col": 0, "value": 9.0}],
-        },
-    )
-    assert denied_edit["applied"] is False
-    assert denied_edit["approved"] is False
+    try:
+        ctrl.store_settings(agent=replace(ctrl.settings.agent, rom_edit_policy="confirm"))
+        bridge.set_rom_edit_confirmer(lambda _req: False)
+        denied_edit = _tool_json(
+            server,
+            "edit_rom_cells",
+            {
+                "table_id": "ign_main",
+                "op": "set_cells",
+                "expected_revision": session.revision,
+                "rationale": "Denied by confirm policy",
+                "updates": [{"row": 0, "col": 0, "value": 9.0}],
+            },
+        )
+        assert denied_edit["applied"] is False
+        assert denied_edit["approved"] is False
 
-    # Correlate live history samples against ign_main with where filter.
-    ctrl.history.append(1.0, {"rpm": 2000.0, "calculated_load": 50.0, "knock_timing_state": -2.0})
-    ctrl.history.append(2.0, {"rpm": 2050.0, "calculated_load": 52.0, "knock_timing_state": -4.0})
-    ctrl.history.append(3.0, {"rpm": 1000.0, "calculated_load": 20.0, "knock_timing_state": 0.0})
-    corr = _tool_json(
-        server,
-        "correlate_replay_with_rom_table",
-        {
-            "table_id": "ign_main",
-            "target_channels": ["knock_timing_state"],
-            "where": {"channel": "rpm", "op": ">=", "value": 1500.0},
-        },
-    )
-    assert corr["samples_matched"] == 2
-    assert corr["hits"][1][1] == 2
-    assert corr["hits"][0][0] == 0
-    assert corr["channels"]["knock_timing_state"]["mean"][1][1] == -3.0
-    assert corr["channels"]["knock_timing_state"]["min"][1][1] == -4.0
-    assert corr["channels"]["knock_timing_state"]["max"][1][1] == -2.0
+        # Correlate live history samples against ign_main with where filter.
+        ctrl.history.append(
+            1.0, {"rpm": 2000.0, "calculated_load": 50.0, "knock_timing_state": -2.0}
+        )
+        ctrl.history.append(
+            2.0, {"rpm": 2050.0, "calculated_load": 52.0, "knock_timing_state": -4.0}
+        )
+        ctrl.history.append(
+            3.0, {"rpm": 1000.0, "calculated_load": 20.0, "knock_timing_state": 0.0}
+        )
+        corr = _tool_json(
+            server,
+            "correlate_replay_with_rom_table",
+            {
+                "table_id": "ign_main",
+                "target_channels": ["knock_timing_state"],
+                "where": {"channel": "rpm", "op": ">=", "value": 1500.0},
+            },
+        )
+        assert corr["samples_matched"] == 2
+        assert corr["hits"][1][1] == 2
+        assert corr["hits"][0][0] == 0
+        assert corr["channels"]["knock_timing_state"]["mean"][1][1] == -3.0
+        assert corr["channels"]["knock_timing_state"]["min"][1][1] == -4.0
+        assert corr["channels"]["knock_timing_state"]["max"][1][1] == -2.0
 
-    # Adversarial hardening checks:
-    # 1. Numeric edits and revert_cells on Switch / BitwiseSwitch are rejected with ValidationError.
-    bad_sw_num = _call_tool(
-        server,
-        "edit_rom_cells",
-        {
-            "table_id": "sw_limiter",
-            "op": "set_cells",
-            "expected_revision": session.revision,
-            "rationale": "Should reject numeric write on Switch",
-            "updates": [{"row": 0, "col": 0, "value": 99}],
-        },
-    )
-    assert bad_sw_num["isError"] is True
-    bad_sw_rev = _call_tool(
-        server,
-        "rom_history_action",
-        {"action": "revert_cells", "table_id": "sw_limiter", "cells": [[0, 0]]},
-    )
-    assert bad_sw_rev["isError"] is True
+        # Adversarial hardening checks:
+        # 1. Numeric edits and revert_cells on Switch / BitwiseSwitch fail with ValidationError.
+        bad_sw_num = _call_tool(
+            server,
+            "edit_rom_cells",
+            {
+                "table_id": "sw_limiter",
+                "op": "set_cells",
+                "expected_revision": session.revision,
+                "rationale": "Should reject numeric write on Switch",
+                "updates": [{"row": 0, "col": 0, "value": 99}],
+            },
+        )
+        assert bad_sw_num["isError"] is True
+        bad_sw_rev = _call_tool(
+            server,
+            "rom_history_action",
+            {"action": "revert_cells", "table_id": "sw_limiter", "cells": [[0, 0]]},
+        )
+        assert bad_sw_rev["isError"] is True
 
-    # 2. Unknown switch state and NaN fail validation on dry_run before confirmation.
-    bad_state = _call_tool(
-        server,
-        "edit_rom_cells",
-        {
-            "table_id": "sw_limiter",
-            "op": "set_switch",
-            "expected_revision": session.revision,
-            "rationale": "Bad state",
-            "state_name": "NonExistent",
-            "dry_run": True,
-        },
-    )
-    assert bad_state["isError"] is True
-    bad_nan = _call_tool(
-        server,
-        "edit_rom_cells",
-        {
-            "table_id": "ign_main",
-            "op": "set_cells",
-            "expected_revision": session.revision,
-            "rationale": "Reject NaN",
-            "updates": [{"row": 0, "col": 0, "value": float("nan")}],
-            "dry_run": True,
-        },
-    )
-    assert bad_nan["isError"] is True
+        # 2. Unknown switch state and NaN fail validation on dry_run before confirmation.
+        bad_state = _call_tool(
+            server,
+            "edit_rom_cells",
+            {
+                "table_id": "sw_limiter",
+                "op": "set_switch",
+                "expected_revision": session.revision,
+                "rationale": "Bad state",
+                "state_name": "NonExistent",
+                "dry_run": True,
+            },
+        )
+        assert bad_state["isError"] is True
+        bad_nan = _call_tool(
+            server,
+            "edit_rom_cells",
+            {
+                "table_id": "ign_main",
+                "op": "set_cells",
+                "expected_revision": session.revision,
+                "rationale": "Reject NaN",
+                "updates": [{"row": 0, "col": 0, "value": float("nan")}],
+                "dry_run": True,
+            },
+        )
+        assert bad_nan["isError"] is True
 
-    # 3. load_defs accepts a directory path containing definition files.
-    defs_dir = tmp_path / "defs_dir"
-    defs_dir.mkdir()
-    (defs_dir / "one.xml").write_text(
-        "<roms><rom><romid><xmlid>DIRROM</xmlid><internalidaddress>0</internalidaddress>"
-        "<internalidstring>DIRR</internalidstring></romid>"
-        '<table name="S" type="1D" storageaddress="0x10" storagetype="uint8"/></rom></roms>',
-        encoding="utf-8",
-    )
-    dir_res = _tool_json(server, "open_rom_session", {"action": "load_defs", "path": str(defs_dir)})
-    assert dir_res["rom_count"] == 1
+        # 3. load_defs accepts a directory path containing definition files.
+        defs_dir = tmp_path / "defs_dir"
+        defs_dir.mkdir()
+        (defs_dir / "one.xml").write_text(
+            "<roms><rom><romid><xmlid>DIRROM</xmlid><internalidaddress>0</internalidaddress>"
+            "<internalidstring>DIRR</internalidstring></romid>"
+            '<table name="S" type="1D" storageaddress="0x10" storagetype="uint8"/></rom></roms>',
+            encoding="utf-8",
+        )
+        dir_res = _tool_json(
+            server, "open_rom_session", {"action": "load_defs", "path": str(defs_dir)}
+        )
+        assert dir_res["rom_count"] == 1
 
-    # 4. read_rom_table emits strict JSON (allow_nan=False) even when float cells are NaN/Inf.
-    nan_xml = tmp_path / "nan.xml"
-    nan_xml.write_text(
-        "<roms><rom><romid><xmlid>NANROM</xmlid><internalidaddress>0</internalidaddress>"
-        "<internalidstring>NANR</internalidstring><filesize>64</filesize></romid>"
-        '<table name="F2D" type="2D" storageaddress="0x10" storagetype="float"'
-        ' endian="big" sizey="3">'
-        '<scaling units="v" expression="x" to_byte="x" format="0.00"/>'
-        '<table name="X" type="Y Axis" storageaddress="0x20" storagetype="float"'
-        ' endian="big" sizey="3"/>'
-        "</table></rom></roms>",
-        encoding="utf-8",
-    )
-    import struct as _struct
+        # 4. read_rom_table emits strict JSON (allow_nan=False) even when float cells are NaN/Inf.
+        nan_xml = tmp_path / "nan.xml"
+        nan_xml.write_text(
+            "<roms><rom><romid><xmlid>NANROM</xmlid><internalidaddress>0</internalidaddress>"
+            "<internalidstring>NANR</internalidstring><filesize>64</filesize></romid>"
+            '<table name="F2D" type="2D" storageaddress="0x10" storagetype="float"'
+            ' endian="big" sizey="3">'
+            '<scaling units="v" expression="x" to_byte="x" format="0.00"/>'
+            '<table name="X" type="Y Axis" storageaddress="0x20" storagetype="float"'
+            ' endian="big" sizey="3"/>'
+            "</table></rom></roms>",
+            encoding="utf-8",
+        )
+        import struct as _struct
 
-    nan_bin = bytearray(64)
-    nan_bin[0:4] = b"NANR"
-    _struct.pack_into(">3f", nan_bin, 0x10, 1.0, float("nan"), float("inf"))
-    _struct.pack_into(">3f", nan_bin, 0x20, 10.0, 20.0, 30.0)
-    nan_bin_path = tmp_path / "nan.bin"
-    nan_bin_path.write_bytes(bytes(nan_bin))
-    _tool_json(
-        server,
-        "open_rom_session",
-        {"action": "open", "path": str(nan_bin_path), "defs_path": str(nan_xml)},
-    )
-    nan_sess = bridge.rom_session()
-    assert nan_sess is not None
-    nan_tbl = nan_sess.definition.table_by_name("F2D")
-    assert nan_tbl is not None
-    nan_read = _tool_json(server, "read_rom_table", {"table_id": nan_tbl.id})
-    json.dumps(nan_read, allow_nan=False)
-    assert nan_read["values"] == [[1.0, None, None]]
+        nan_bin = bytearray(64)
+        nan_bin[0:4] = b"NANR"
+        _struct.pack_into(">3f", nan_bin, 0x10, 1.0, float("nan"), float("inf"))
+        _struct.pack_into(">3f", nan_bin, 0x20, 10.0, 20.0, 30.0)
+        nan_bin_path = tmp_path / "nan.bin"
+        nan_bin_path.write_bytes(bytes(nan_bin))
+        _tool_json(
+            server,
+            "open_rom_session",
+            {"action": "open", "path": str(nan_bin_path), "defs_path": str(nan_xml)},
+        )
+        nan_sess = bridge.rom_session()
+        assert nan_sess is not None
+        nan_tbl = nan_sess.definition.table_by_name("F2D")
+        assert nan_tbl is not None
+        nan_read = _tool_json(server, "read_rom_table", {"table_id": nan_tbl.id})
+        json.dumps(nan_read, allow_nan=False)
+        assert nan_read["values"] == [[1.0, None, None]]
+    finally:
+        ctrl.close()
 
 
 def test_workspace_virtuals_settings_and_image_tools(tmp_path):
@@ -542,75 +553,78 @@ def test_workspace_virtuals_settings_and_image_tools(tmp_path):
         auto_register_repo_proxies=False,
     )
 
-    # Virtual formula validation + CRUD.
-    v_ok = _tool_json(server, "validate_virtual_formula", {"formula": "engine_rpm / 1000"})
-    assert v_ok["ok"] is True
-    assert "engine_rpm" in v_ok["dependencies"]
+    try:
+        # Virtual formula validation + CRUD.
+        v_ok = _tool_json(server, "validate_virtual_formula", {"formula": "engine_rpm / 1000"})
+        assert v_ok["ok"] is True
+        assert "engine_rpm" in v_ok["dependencies"]
 
-    v_bad = _tool_json(server, "validate_virtual_formula", {"formula": "nonexistent_sig + 1"})
-    assert v_bad["ok"] is False
+        v_bad = _tool_json(server, "validate_virtual_formula", {"formula": "nonexistent_sig + 1"})
+        assert v_bad["ok"] is False
 
-    created = _tool_json(
-        server,
-        "manage_virtual",
-        {
-            "action": "create",
-            "name": "RPM k",
-            "alias": "rpm_k",
-            "formula": "engine_rpm / 1000",
-            "unit": "krpm",
-        },
-    )
-    assert created["key"] == "fx:rpm_k"
-    assert any(vp.key == "fx:rpm_k" for vp in bridge.workspace().virtuals)
+        created = _tool_json(
+            server,
+            "manage_virtual",
+            {
+                "action": "create",
+                "name": "RPM k",
+                "alias": "rpm_k",
+                "formula": "engine_rpm / 1000",
+                "unit": "krpm",
+            },
+        )
+        assert created["key"] == "fx:rpm_k"
+        assert any(vp.key == "fx:rpm_k" for vp in bridge.workspace().virtuals)
 
-    deleted = _tool_json(server, "manage_virtual", {"action": "delete", "key": "fx:rpm_k"})
-    assert deleted["action"] == "delete"
-    assert not any(vp.key == "fx:rpm_k" for vp in bridge.workspace().virtuals)
+        deleted = _tool_json(server, "manage_virtual", {"action": "delete", "key": "fx:rpm_k"})
+        assert deleted["action"] == "delete"
+        assert not any(vp.key == "fx:rpm_k" for vp in bridge.workspace().virtuals)
 
-    # Tabs, widgets, and presets.
-    tab = _tool_json(server, "manage_tabs", {"action": "create", "name": "Knock Audit"})
-    widget = _tool_json(
-        server,
-        "manage_widgets",
-        {
-            "action": "add",
-            "tab_id": tab["tab_id"],
-            "type": "instrument",
-            "title": "RPM",
-            "ids": ["rpm"],
-        },
-    )
-    assert widget["type"] == "instrument"
-    preset = _tool_json(server, "manage_presets", {"action": "save", "name": "My Knock Layout"})
-    assert preset["name"] == "My Knock Layout"
-    listed = _tool_json(server, "manage_presets", {"action": "list"})
-    assert any(p["id"] == preset["preset_id"] for p in listed["presets"])
+        # Tabs, widgets, and presets.
+        tab = _tool_json(server, "manage_tabs", {"action": "create", "name": "Knock Audit"})
+        widget = _tool_json(
+            server,
+            "manage_widgets",
+            {
+                "action": "add",
+                "tab_id": tab["tab_id"],
+                "type": "instrument",
+                "title": "RPM",
+                "ids": ["rpm"],
+            },
+        )
+        assert widget["type"] == "instrument"
+        preset = _tool_json(server, "manage_presets", {"action": "save", "name": "My Knock Layout"})
+        assert preset["name"] == "My Knock Layout"
+        listed = _tool_json(server, "manage_presets", {"action": "list"})
+        assert any(p["id"] == preset["preset_id"] for p in listed["presets"])
 
-    # UI settings rejects forbidden CAN keys and accepts safe presentation keys.
-    bad_settings = _call_tool(server, "update_ui_settings", {"can_id": "0x700"})
-    assert bad_settings["isError"] is True
-    good_settings = _tool_json(
-        server,
-        "update_ui_settings",
-        {
-            "theme": "day",
-            "ui_rate": 30,
-            "dock_visibility": {"channels": True},
-            "agent": {"auto_compact": True},
-        },
-    )
-    assert good_settings["updated"]["theme"] == "day"
-    assert ctrl.settings.theme == "day"
-    assert ctrl.settings.ui_rate == 30
-    assert ctrl.settings.agent.auto_compact is True
+        # UI settings rejects forbidden CAN keys and accepts safe presentation keys.
+        bad_settings = _call_tool(server, "update_ui_settings", {"can_id": "0x700"})
+        assert bad_settings["isError"] is True
+        good_settings = _tool_json(
+            server,
+            "update_ui_settings",
+            {
+                "theme": "day",
+                "ui_rate": 30,
+                "dock_visibility": {"channels": True},
+                "agent": {"auto_compact": True},
+            },
+        )
+        assert good_settings["updated"]["theme"] == "day"
+        assert ctrl.settings.theme == "day"
+        assert ctrl.settings.ui_rate == 30
+        assert ctrl.settings.agent.auto_compact is True
 
-    # capture_workbench_image returns MCP image content block.
-    img_res = _call_tool(server, "capture_workbench_image", {"target": "window"})
-    assert img_res["isError"] is False
-    assert img_res["content"][0]["type"] == "image"
-    assert img_res["content"][0]["mimeType"] == "image/png"
-    assert base64.b64decode(img_res["content"][0]["data"]) == fake_png
+        # capture_workbench_image returns MCP image content block.
+        img_res = _call_tool(server, "capture_workbench_image", {"target": "window"})
+        assert img_res["isError"] is False
+        assert img_res["content"][0]["type"] == "image"
+        assert img_res["content"][0]["mimeType"] == "image/png"
+        assert base64.b64decode(img_res["content"][0]["data"]) == fake_png
+    finally:
+        ctrl.close()
 
 
 def test_dynamic_plugin_mcp_servers_and_neutral_health_payload(tmp_path):
