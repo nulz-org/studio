@@ -6,6 +6,11 @@ import math
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from nulz.rom.checksums import (
+    SUBARU_32BIT_ENTRY_BYTES,
+    SUBARU_32BIT_FILE_SIZES,
+    SUBARU_32BIT_TYPES,
+)
 from nulz.rom.def_parsing import MAX_STATIC_AXIS_LENGTH, _clamp_userlevel
 from nulz.rom.models import (
     AxisDef,
@@ -14,6 +19,7 @@ from nulz.rom.models import (
     RomIdDef,
     SwitchStateDef,
     TableDef,
+    XmlChecksumDef,
 )
 from nulz.rom.romraider_merge import _normalize_scaling_attrs, _resolve_scaling_base_chain
 from nulz.rom.romraider_parse import (
@@ -592,6 +598,91 @@ def _materialize_table(
     )
 
 
+_CHECKSUM_FIX_TABLE_NAME = "checksum fix"
+
+
+def _is_raw_checksum_fix_switch(raw_tbl: _RawTable) -> bool:
+    """Return True for RomRaider's non-editable ``Checksum Fix`` pseudo-switch table."""
+    if raw_tbl.name.strip().lower() != _CHECKSUM_FIX_TABLE_NAME:
+        return False
+    return _infer_table_type(raw_tbl, _index_axes_by_slot(raw_tbl.axes)) == "Switch"
+
+
+def _is_subaru_32bit_rom(rom_id: RomIdDef) -> bool:
+    """Return True when ``rom_id`` identifies a 512 KiB or 1 MiB 32-bit Subaru ROM."""
+    if rom_id.file_size not in SUBARU_32BIT_FILE_SIZES:
+        return False
+    mod = rom_id.checksum_module.strip().lower()
+    if mod:
+        return mod in SUBARU_32BIT_TYPES
+    return (
+        rom_id.make.strip().lower() == "subaru"
+        or rom_id.flash_method.strip().lower().startswith("subaru")
+    )
+
+
+def _synthesize_raw_subaru_checksum_fix(
+    raw_tbl: _RawTable,
+    *,
+    ctx: _AxisContext,
+    rom_id: RomIdDef,
+) -> tuple[int, XmlChecksumDef] | None:
+    """Derive a ``subarudbw`` descriptor-table spec from a raw ``Checksum Fix`` switch."""
+    if raw_tbl.unmatched_child_stub:
+        return None
+    try:
+        raw_address = _parse_hex_addr(raw_tbl.attrs.get("storageaddress"))
+        states = _materialize_states(raw_tbl)
+    except ValueError:
+        return None
+    if raw_address is None or states is None or not states:
+        return None
+    eff_offset = raw_tbl.addr_offset if raw_tbl.addr_offset is not None else ctx.rom_offset
+    address = raw_address - eff_offset
+    byte_len = len(states[0].data)
+    if byte_len <= 0 or byte_len % SUBARU_32BIT_ENTRY_BYTES != 0:
+        return None
+    if address < 0 or address % 4 != 0 or address + byte_len > rom_id.file_size:
+        return None
+    count = byte_len // SUBARU_32BIT_ENTRY_BYTES
+    return (
+        address,
+        XmlChecksumDef(
+            type="subarudbw",
+            extra=(
+                ("tableaddr", f"0x{address:X}"),
+                ("count", str(count)),
+            ),
+        ),
+    )
+
+
+def _materialize_rom_tables(
+    raw_tables: Sequence[_RawTable],
+    *,
+    ctx: _AxisContext,
+    rom_id: RomIdDef,
+    existing_checksums: Sequence[XmlChecksumDef],
+) -> tuple[tuple[TableDef, ...], tuple[XmlChecksumDef, ...]]:
+    used_ids: dict[str, int] = {}
+    tables: list[TableDef] = []
+    xml_checksums: list[XmlChecksumDef] = list(existing_checksums)
+    synthesize_subaru_cs = not xml_checksums and _is_subaru_32bit_rom(rom_id)
+    seen_cs_addrs: set[int] = set()
+    for raw_tbl in raw_tables:
+        if _is_raw_checksum_fix_switch(raw_tbl):
+            if synthesize_subaru_cs:
+                synthesized = _synthesize_raw_subaru_checksum_fix(raw_tbl, ctx=ctx, rom_id=rom_id)
+                if synthesized is not None and synthesized[0] not in seen_cs_addrs:
+                    seen_cs_addrs.add(synthesized[0])
+                    xml_checksums.append(synthesized[1])
+            continue
+        tbl = _materialize_table(raw_tbl, ctx=ctx, used_ids=used_ids)
+        if tbl is not None:
+            tables.append(tbl)
+    return tuple(tables), tuple(xml_checksums)
+
+
 def _materialize_rom(
     resolved: _RawRom,
     *,
@@ -636,7 +727,6 @@ def _materialize_rom(
         internal_id_hex=internal_id_hex,
     )
 
-    used_ids: dict[str, int] = {}
     eff_bases: dict[str, dict[str, str]] = {}
     if extra_scaling_bases is not None:
         eff_bases.update({k: dict(v) for k, v in extra_scaling_bases.items()})
@@ -649,17 +739,18 @@ def _materialize_rom(
         memmodel_endian=memmodel_endian,
         romid_endian=romid_endian,
     )
-    tables: list[TableDef] = []
-    for raw_tbl in resolved.tables:
-        tbl = _materialize_table(raw_tbl, ctx=ctx, used_ids=used_ids)
-        if tbl is not None:
-            tables.append(tbl)
+    tables, xml_checksums = _materialize_rom_tables(
+        resolved.tables,
+        ctx=ctx,
+        rom_id=rom_id,
+        existing_checksums=resolved.checksums,
+    )
 
     return RomDefinition(
         rom_id=rom_id,
         checksum_layout=None,
-        tables=tuple(tables),
-        xml_checksums=tuple(resolved.checksums),
+        tables=tables,
+        xml_checksums=xml_checksums,
         source_path=resolved.source_path,
         format_id="romraider-xml",
     )

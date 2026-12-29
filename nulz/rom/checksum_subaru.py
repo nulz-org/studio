@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 from nulz.rom.checksum_core import (
@@ -20,10 +21,122 @@ from nulz.rom.checksum_core import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from nulz.rom.models import RomDefinition, XmlChecksumDef
 
 SUBARU_32BIT_MAGIC = 0x5AA5A55A
 SUBARU_16BIT_MAGIC = 0x5AA5
+SUBARU_32BIT_FILE_SIZES: frozenset[int] = frozenset({0x80000, 0x100000})
+SUBARU_32BIT_ENTRY_BYTES: int = 12
+SUBARU_32BIT_DEFAULT_TABLE_COUNT: int = 32
+SUBARU_32BIT_FALLBACK_COUNT: int = 24
+SUBARU_32BIT_FALLBACK_TABLES: Mapping[int, int] = MappingProxyType(
+    {
+        0x80000: 0x7FBA0,
+        0x100000: 0xFFBA0,
+    }
+)
+SUBARU_32BIT_ALIASES: tuple[str, ...] = (
+    "subaru-32bit-denso",
+    "subaru-32bit",
+    "subaru_32bit",
+    "subarudbw",
+    "denso-32bit",
+    "subaru32",
+)
+SUBARU_32BIT_TYPES: frozenset[str] = frozenset(SUBARU_32BIT_ALIASES)
+
+
+def _parse_subaru32_count(
+    count_raw: str | None, xmlid: str, *, default: int = SUBARU_32BIT_DEFAULT_TABLE_COUNT
+) -> int:
+    if count_raw is None:
+        return default
+    text = count_raw.strip()
+    if not text:
+        raise ChecksumError(f"{xmlid}: invalid Subaru 32-bit descriptor count={count_raw!r}")
+    try:
+        val = int(text, 0)
+    except ValueError as exc:
+        raise ChecksumError(
+            f"{xmlid}: invalid Subaru 32-bit descriptor count={count_raw!r}"
+        ) from exc
+    if val <= 0:
+        raise ChecksumError(f"{xmlid}: Subaru 32-bit descriptor count must be positive, got {val}")
+    return val
+
+
+def _subaru32_explicit_table_range(extra: Mapping[str, str], xmlid: str, img_len: int) -> range:
+    raw_tbl = extra["tableaddr"] if "tableaddr" in extra else extra["table_addr"]
+    addr = _parse_opt_hex_int(raw_tbl)
+    if addr is None or addr < 0 or addr % 4 != 0 or addr + SUBARU_32BIT_ENTRY_BYTES > img_len:
+        return range(0)
+    try:
+        count = _parse_subaru32_count(
+            extra.get("count"), xmlid, default=SUBARU_32BIT_DEFAULT_TABLE_COUNT
+        )
+    except ChecksumError:
+        return range(0)
+    return range(addr, min(addr + count * SUBARU_32BIT_ENTRY_BYTES, img_len))
+
+
+def _parse_subaru32_fallback_count(count_raw: str, xmlid: str) -> int | None:
+    try:
+        return _parse_subaru32_count(count_raw, xmlid, default=SUBARU_32BIT_FALLBACK_COUNT)
+    except ChecksumError:
+        return None
+
+
+def subaru32_descriptor_offsets(
+    definition: RomDefinition,
+    img_len: int,
+    *,
+    include_fallback: bool = False,
+) -> frozenset[int]:
+    """Return static ROM byte offsets occupied by Subaru 32-bit descriptor tables."""
+    if img_len <= 0:
+        return frozenset()
+    mod = (definition.rom_id.checksum_module or "").strip().lower()
+    xmlid = definition.rom_id.xmlid
+    offsets: set[int] = set()
+    has_sub_tag = False
+    has_explicit_spec = False
+    has_explicit_invalid = False
+    fallback_count = SUBARU_32BIT_FALLBACK_COUNT
+    for cs in definition.xml_checksums:
+        ctype = (cs.type or "").strip().lower()
+        if not (ctype in SUBARU_32BIT_TYPES or (not ctype and mod in SUBARU_32BIT_TYPES)):
+            continue
+        has_sub_tag = True
+        extra = _xml_extra_map(cs)
+        if "tableaddr" in extra or "table_addr" in extra:
+            has_explicit_spec = True
+            offsets.update(_subaru32_explicit_table_range(extra, xmlid, img_len))
+            continue
+        if "count" in extra:
+            parsed_cnt = _parse_subaru32_fallback_count(extra["count"], xmlid)
+            if parsed_cnt is None:
+                has_explicit_invalid = True
+            else:
+                fallback_count = parsed_cnt
+        if cs.start is not None and cs.end is not None and cs.sum_loc is not None:
+            has_explicit_spec = True
+    if (
+        include_fallback
+        and not has_explicit_spec
+        and not has_explicit_invalid
+        and (mod in SUBARU_32BIT_TYPES or has_sub_tag)
+    ):
+        default_table = SUBARU_32BIT_FALLBACK_TABLES.get(img_len)
+        if default_table is not None:
+            offsets.update(
+                range(
+                    default_table,
+                    min(default_table + fallback_count * SUBARU_32BIT_ENTRY_BYTES, img_len),
+                )
+            )
+    return frozenset(offsets)
 
 
 class Subaru32BitDensoChecksumProvider:
@@ -31,34 +144,14 @@ class Subaru32BitDensoChecksumProvider:
 
     provider_id: str = "subaru-32bit-denso"
     display_name: str = "Subaru 32-bit Denso (0x5AA5A55A)"
-    aliases: tuple[str, ...] = (
-        "subaru-32bit-denso",
-        "subaru-32bit",
-        "subaru_32bit",
-        "subarudbw",
-        "denso-32bit",
-        "subaru32",
-    )
-    _TYPES: frozenset[str] = frozenset(aliases)
+    aliases: tuple[str, ...] = SUBARU_32BIT_ALIASES
+    _TYPES: frozenset[str] = SUBARU_32BIT_TYPES
 
     @staticmethod
-    def _parse_count(count_raw: str | None, xmlid: str, *, default: int = 32) -> int:
-        if count_raw is None:
-            return default
-        text = count_raw.strip()
-        if not text:
-            raise ChecksumError(f"{xmlid}: invalid Subaru 32-bit descriptor count={count_raw!r}")
-        try:
-            val = int(text, 0)
-        except ValueError as exc:
-            raise ChecksumError(
-                f"{xmlid}: invalid Subaru 32-bit descriptor count={count_raw!r}"
-            ) from exc
-        if val <= 0:
-            raise ChecksumError(
-                f"{xmlid}: Subaru 32-bit descriptor count must be positive, got {val}"
-            )
-        return val
+    def _parse_count(
+        count_raw: str | None, xmlid: str, *, default: int = SUBARU_32BIT_DEFAULT_TABLE_COUNT
+    ) -> int:
+        return _parse_subaru32_count(count_raw, xmlid, default=default)
 
     def _check_xml_entry(self, cs: XmlChecksumDef, xmlid: str) -> str:
         """Return ``'valid'``, ``'invalid'``, or ``'neutral'`` for one matching XML tag."""
@@ -100,8 +193,16 @@ class Subaru32BitDensoChecksumProvider:
             return False
         if mod in self._TYPES or has_sub_tag:
             fsize = int(definition.rom_id.file_size or 0)
-            return fsize in (0x80000, 0x100000)
+            return fsize in SUBARU_32BIT_FILE_SIZES
         return False
+
+    def checksum_offsets(
+        self, image: bytes | bytearray, definition: RomDefinition
+    ) -> frozenset[int]:
+        """Return static ROM byte offsets occupied by Subaru 32-bit descriptor tables."""
+        if definition.checksum_layout is not None:
+            return frozenset()
+        return subaru32_descriptor_offsets(definition, len(image), include_fallback=True)
 
     def _resolve_xml_entry(
         self,
@@ -126,7 +227,9 @@ class Subaru32BitDensoChecksumProvider:
                 )
             return tbl_regions, True, fallback_count
         if "count" in extra:
-            fallback_count = self._parse_count(extra["count"], xmlid, default=24)
+            fallback_count = self._parse_count(
+                extra["count"], xmlid, default=SUBARU_32BIT_FALLBACK_COUNT
+            )
         if cs.start is not None and cs.end is not None and cs.sum_loc is not None:
             img_len = len(image)
             end_excl = _normalize_xml_end(cs.start, cs.end, 4, img_len)
@@ -142,7 +245,7 @@ class Subaru32BitDensoChecksumProvider:
         regions: list[tuple[str, int, int, int]] = []
         mod = (definition.rom_id.checksum_module or "").strip().lower()
         has_explicit_spec = False
-        fallback_count = 24
+        fallback_count = SUBARU_32BIT_FALLBACK_COUNT
         for idx, cs in enumerate(definition.xml_checksums):
             ctype = (cs.type or "").strip().lower()
             if not (ctype in self._TYPES or (not ctype and mod in self._TYPES)):
@@ -154,9 +257,7 @@ class Subaru32BitDensoChecksumProvider:
             regions.extend(entry_regions)
 
         if not regions and not has_explicit_spec:
-            default_table = (
-                0xFFBA0 if img_len == 0x100000 else (0x7FBA0 if img_len == 0x80000 else None)
-            )
+            default_table = SUBARU_32BIT_FALLBACK_TABLES.get(img_len)
             if default_table is not None:
                 regions = self._read_descriptor_table(image, default_table, fallback_count)
 

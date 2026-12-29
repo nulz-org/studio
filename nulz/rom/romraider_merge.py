@@ -409,6 +409,19 @@ def _raw_table_has_schema(table: _RawTable) -> bool:
     )
 
 
+def _merge_table_states(
+    merged: _RawTable,
+    child_states: Sequence[tuple[str, str]],
+) -> list[tuple[str, str]]:
+    if not child_states:
+        return merged.states
+    if merged.name.strip().lower() == "checksum fix" and _normalize_table_type(
+        merged.attrs.get("type")
+    ) in (None, "Switch"):
+        return list(child_states)
+    return _merge_named_pairs(merged.states, child_states)
+
+
 def _merge_table(
     parent: _RawTable,
     child: _RawTable,
@@ -427,8 +440,7 @@ def _merge_table(
         merged.scalings = _merge_scalings(
             merged.scalings, child.scalings, scaling_bases=scaling_bases
         )
-    if child.states:
-        merged.states = _merge_named_pairs(merged.states, child.states)
+    merged.states = _merge_table_states(merged, child.states)
     if child.bits:
         merged.bits = _merge_bits_by_position(merged.bits, child.bits)
 
