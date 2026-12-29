@@ -5,6 +5,7 @@ from __future__ import annotations
 import tempfile
 import threading
 import time
+import types
 import unittest
 from collections import deque
 from pathlib import Path
@@ -14,13 +15,14 @@ from unittest import mock
 from PySide6.QtCore import QPoint
 from PySide6.QtWidgets import QFileDialog
 
+from nulz import analytics as dashboard_analytics
 from nulz import events as dashboard_events
 from nulz import replay as dashboard_replay
-from nulz.diagnostics import DiagnosticTargetSpec
+from nulz.diagnostics import DiagnosticTargetSpec, EcuToolsProvider
 from nulz.extensions import default_widget_registry
-from nulz.model import FrameRecord
+from nulz.model import FrameRecord, TelemetryModel
 from nulz.plugins.api import DiagnosticsExtensionProvider
-from nulz.protocols import Obd2Protocol
+from nulz.protocols import Obd2Protocol, default_protocol_registry
 from nulz.protocols.base import ProtocolError
 from nulz.qt_ui.dialogs.dtc_manager_dialog import DtcManagerDialog
 from nulz.qt_ui.dialogs.ecu_tools_dialog import EcuToolsDialog
@@ -993,6 +995,107 @@ class QtWorkbenchDiagnosticsTest(unittest.TestCase):
                 win.shutdown()
                 win.deleteLater()
                 self.app.processEvents()
+
+    def test_readonly_ltv_refresh_button_emits_analytics_on_success_and_failure(self) -> None:
+        model = TelemetryModel()
+        model.ingest_protocol_sample(
+            {"stft_b1": 3.5, "ltft_b1": -1.25},
+            timestamp=1.0,
+            received_monotonic=1.0,
+        )
+        ctrl = types.SimpleNamespace(model=model)
+
+        def _unexpected_connect(_target: DiagnosticTargetSpec) -> TransportConnection:
+            raise AssertionError("read-only LTV refresh must not open a transport connection")
+
+        dlg = EcuToolsDialog(
+            ctrl,
+            protocol_registry=default_protocol_registry(),
+            connection_factory=_unexpected_connect,
+        )
+        try:
+            self.assertIsNotNone(dlg.current_target())
+            model_idx = next(
+                (
+                    i
+                    for i in range(dlg.session_combo.count())
+                    if dlg.session_combo.itemData(i) is None
+                ),
+                -1,
+            )
+            self.assertGreater(model_idx, 0)
+            dlg.session_combo.setCurrentIndex(model_idx)
+            self.assertIsNone(dlg.current_session())
+            self.assertIsNone(dlg.current_target())
+            self.assertTrue(dlg.ltv_btn.isEnabled())
+
+            # 1) Clicking Refresh LTV on the read-only telemetry model emits outcome="ok".
+            with mock.patch.object(dashboard_analytics, "track") as track_mock:
+                dlg.ltv_btn.click()
+            track_mock.assert_called_once_with(
+                "ecu_tools_action", {"action": "read_ltv", "outcome": "ok"}
+            )
+            self.assertIsNotNone(dlg._last_ltv)
+            assert dlg._last_ltv is not None
+            first_snap = dlg._last_ltv
+            self.assertEqual(first_snap.protocol_id, "live_model")
+            self.assertGreaterEqual(dlg.trims_table.rowCount(), 2)
+            self.assertEqual(
+                dlg.status_label.text(), "Read from active live/replay telemetry model"
+            )
+            self.assertEqual(dlg.status_label.toolTip(), "")
+            self.assertTrue(dlg.ltv_btn.isEnabled())
+
+            # 2) An exception while reading model values emits outcome="failed" and sets status.
+            with (
+                mock.patch.object(
+                    model,
+                    "numeric_values",
+                    side_effect=RuntimeError("telemetry model unavailable"),
+                ),
+                mock.patch.object(dashboard_analytics, "track") as track_mock,
+            ):
+                dlg.ltv_btn.click()
+            track_mock.assert_called_once_with(
+                "ecu_tools_action", {"action": "read_ltv", "outcome": "failed"}
+            )
+            self.assertIs(dlg._last_ltv, first_snap)
+            self.assertEqual(
+                dlg.status_label.text(), "Refresh LTV failed: telemetry model unavailable"
+            )
+            self.assertEqual(dlg.status_label.toolTip(), "telemetry model unavailable")
+            self.assertTrue(dlg.ltv_btn.isEnabled())
+
+            # 3) TimeoutError uses format_diagnostic_error consistently with async worker path.
+            with (
+                mock.patch.object(
+                    EcuToolsProvider,
+                    "read_learning_table_values",
+                    side_effect=TimeoutError("model read timed out"),
+                ),
+                mock.patch.object(dashboard_analytics, "track") as track_mock,
+            ):
+                dlg.ltv_btn.click()
+            track_mock.assert_called_once_with(
+                "ecu_tools_action", {"action": "read_ltv", "outcome": "failed"}
+            )
+            self.assertIn("Refresh LTV failed: no response from module", dlg.status_label.text())
+            self.assertEqual(dlg.status_label.toolTip(), "model read timed out")
+
+            # 4) Subsequent successful click clears the error tooltip and emits outcome="ok".
+            with mock.patch.object(dashboard_analytics, "track") as track_mock:
+                dlg.ltv_btn.click()
+            track_mock.assert_called_once_with(
+                "ecu_tools_action", {"action": "read_ltv", "outcome": "ok"}
+            )
+            self.assertEqual(
+                dlg.status_label.text(), "Read from active live/replay telemetry model"
+            )
+            self.assertEqual(dlg.status_label.toolTip(), "")
+        finally:
+            dlg.close()
+            dlg.deleteLater()
+            self.app.processEvents()
 
 
 if __name__ == "__main__":
