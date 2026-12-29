@@ -871,6 +871,207 @@ class TestMultiRomHardeningAndAtomicIo(unittest.TestCase):
         with self.assertRaises(IndexError):
             direct_sess.capture_short_term_baseline("oob-sw")
 
+    def test_save_session_as_handles_path_collisions_and_preserves_invariants(self) -> None:
+        """RomSessionManager.save_session_as enforces unique source_path and preserves undo."""
+        from nulz.rom import RomPathCollisionError, RomSessionManager, SaveSessionAsResult
+        from nulz.rom.checksums import recalculate_rom_definition_checksums
+        from nulz.rom.defs import RomDefinitionPack, XmlChecksumDef
+
+        sub_reg = _subaru_checksum_registry()
+        defn = RomDefinition(
+            rom_id=RomIdDef("COLL", 0, "COLL", file_size=0x40),
+            checksum_layout=None,
+            tables=(
+                TableDef(
+                    id="t1",
+                    type="1D",
+                    name="T1",
+                    category="C",
+                    description="",
+                    address=0x08,
+                    storage_type="uint8",
+                    endian="big",
+                    size_x=1,
+                    size_y=1,
+                ),
+            ),
+            xml_checksums=(XmlChecksumDef(type="subarudbw", start=0x00, end=0x3F, sum_loc=0x3C),),
+        )
+        stock_a = recalculate_rom_definition_checksums(
+            b"COLL" + bytes(0x3C), defn, registry=sub_reg
+        )
+        raw_b = bytearray(stock_a)
+        raw_b[0x08] = 0x55
+        stock_b = recalculate_rom_definition_checksums(bytes(raw_b), defn, registry=sub_reg)
+        pack = RomDefinitionPack(schema_version=1, source_path=None, roms=(defn,))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            p_a = root / "stock.bin"
+            p_b = root / "tune_v1.bin"
+            p_c = root / "peer.bin"
+            p_new = root / "tune_v2.bin"
+            sub_dir = root / "sub"
+            sub_dir.mkdir()
+            p_sub_same_name = sub_dir / "tune_v1.bin"
+
+            p_a.write_bytes(stock_a)
+            p_b.write_bytes(stock_b)
+            p_c.write_bytes(stock_a)
+
+            mgr = RomSessionManager(checksum_registry=sub_reg)
+            sid_a, sess_a = mgr.open_image(p_a, pack, activate=True)
+            sid_b, sess_b = mgr.open_image(p_b, pack, activate=False)
+            sid_c, sess_c = mgr.open_image(p_c, pack, activate=False)
+
+            # Attach compare links: A compares against B; C compares against A.
+            mgr.set_compare_session(sid_a, sid_b)
+            mgr.set_compare_session(sid_c, sid_a)
+
+            sess_a.write_table_cells("t1", {(0, 0): 42.0})
+            self.assertTrue(sess_a.is_dirty)
+
+            # 1) Default on_collision="error" rejects overwriting an open session path before I/O.
+            self.assertEqual([e.session_id for e in mgr.find_path_conflicts(p_b)], [sid_b])
+            self.assertEqual(mgr.find_path_conflicts(p_b, exclude_session_id=sid_b), ())
+            with self.assertRaises(RomPathCollisionError) as ctx:
+                mgr.save_session_as(sid_a, p_b)
+            self.assertEqual(ctx.exception.path, p_b.resolve())
+            self.assertEqual([e.session_id for e in ctx.exception.conflicting_sessions], [sid_b])
+            # Disk and sessions remain completely untouched on collision rejection.
+            self.assertEqual(p_b.read_bytes(), stock_b)
+            self.assertEqual(sess_a.source_path, p_a)
+            self.assertTrue(mgr.has_session(sid_b))
+            self.assertTrue(sess_a.has_compare)
+
+            # 2) Same basename in a different directory is NOT a source_path collision.
+            res_sub = mgr.save_session_as(sid_a, p_sub_same_name)
+            self.assertIsInstance(res_sub, SaveSessionAsResult)
+            self.assertEqual(res_sub.closed_conflicts, ())
+            self.assertEqual(sess_a.source_path, p_sub_same_name.resolve())
+            self.assertEqual(res_sub.label, "tune_v1.bin (2)")
+            self.assertFalse(sess_a.is_dirty)
+            self.assertTrue(mgr.has_session(sid_b))
+            self.assertEqual(sess_c.compare_path, p_sub_same_name.resolve())
+            self.assertIn("tune_v1.bin (2)", sess_c.compare_label)
+
+            # 3) Error during write (directory target) leaves conflicting session intact.
+            with self.assertRaises(OSError):
+                mgr.save_session_as(sid_a, sub_dir, on_collision="replace")
+            self.assertTrue(mgr.has_session(sid_b))
+
+            # 4) on_collision="replace" overwrites p_b, closes sid_b, clears A's compare link to B,
+            #    reclaims clean label "tune_v1.bin", updates C's compare_path, and preserves undo.
+            sess_a.write_table_cells("t1", {(0, 0): 77.0})
+            res_rep = mgr.save_session_as(sid_a, p_b, on_collision="replace")
+            self.assertEqual(res_rep.path.resolve(), p_b.resolve())
+            self.assertEqual([e.session_id for e in res_rep.closed_conflicts], [sid_b])
+            self.assertEqual(res_rep.label, "tune_v1.bin")
+            self.assertFalse(mgr.has_session(sid_b))
+            self.assertEqual(mgr.find_path_conflicts(p_b, exclude_session_id=sid_a), ())
+            self.assertEqual(sess_a.source_path, p_b.resolve())
+            self.assertFalse(sess_a.is_dirty)
+            self.assertFalse(sess_a.has_compare)
+            self.assertEqual(sess_c.compare_path, p_b.resolve())
+            self.assertIn("tune_v1.bin", sess_c.compare_label)
+            self.assertNotIn("(2)", sess_c.compare_label)
+            # Checksum recalculated and synced, stock_bytes baseline and Undo preserved.
+            report = sess_a.verify_checksums(source="current")
+            self.assertIsNotNone(report)
+            assert report is not None
+            self.assertTrue(report.valid)
+            self.assertEqual(p_b.read_bytes(), bytes(sess_a.working))
+            self.assertEqual(sess_a.stock_bytes, stock_a)
+            self.assertTrue(sess_a.can_undo)
+            sess_a.undo()
+            self.assertEqual(sess_a.working[0x08], 42)
+            self.assertTrue(sess_a.is_dirty)
+            self.assertEqual(sess_a.source_path, p_b.resolve())
+
+            # 5) Saving a non-active session onto the active session's path promotes the saved one.
+            mgr.set_active(sid_c)
+            self.assertEqual(mgr.active_session_id, sid_c)
+            res_takeover = mgr.save_session_as(sid_a, p_c, on_collision="replace")
+            self.assertEqual([e.session_id for e in res_takeover.closed_conflicts], [sid_c])
+            self.assertEqual(mgr.active_session_id, sid_a)
+            self.assertEqual(len(mgr), 1)
+
+            # 6) Detached export_file leaves source_path, label, and is_dirty untouched.
+            sess_a.write_table_cells("t1", {(0, 0): 99.0})
+            self.assertTrue(sess_a.is_dirty)
+            out_detached = sess_a.export_file(p_new, recalculate_checksums=True)
+            self.assertTrue(out_detached.is_file())
+            self.assertEqual(sess_a.source_path, p_c.resolve())
+            self.assertTrue(sess_a.is_dirty)
+            self.assertEqual(mgr.entry(sid_a).label, "peer.bin")
+            self.assertEqual(sess_b.source_path, p_b)  # closed session object not mutated
+
+            # 7) Explicit session_id allowlist blocks unapproved open sessions before any disk I/O.
+            p_d = root / "guard.bin"
+            p_d.write_bytes(stock_b)
+            sid_d, _ = mgr.open_image(p_d, pack, activate=False)
+            with self.assertRaises(RomPathCollisionError) as unapproved_ctx:
+                mgr.save_session_as(
+                    sid_a,
+                    p_d,
+                    on_collision=frozenset({"non-matching-id"}),
+                )
+            self.assertEqual(
+                [e.session_id for e in unapproved_ctx.exception.conflicting_sessions], [sid_d]
+            )
+            self.assertEqual(p_d.read_bytes(), stock_b)
+            self.assertTrue(mgr.has_session(sid_d))
+            self.assertEqual(sess_a.source_path, p_c.resolve())
+            self.assertEqual(mgr.entry(sid_a).label, "peer.bin")
+
+            # 8) Case-insensitive collision detection catches deleted open files BEFORE write.
+            from nulz.rom.manager_paths import is_case_insensitive_dir
+
+            if is_case_insensitive_dir(root):
+                p_del = root / "deleted_case.bin"
+                p_del.write_bytes(stock_b)
+                sid_del, _ = mgr.open_image(p_del, pack, activate=False)
+                p_del.unlink()
+                p_del_upper = root / "DELETED_CASE.BIN"
+                self.assertEqual(
+                    [e.session_id for e in mgr.find_path_conflicts(p_del_upper)], [sid_del]
+                )
+                with self.assertRaises(RomPathCollisionError):
+                    mgr.save_session_as(sid_a, p_del_upper, on_collision="error")
+                self.assertFalse(p_del_upper.exists())
+                self.assertEqual(sess_a.source_path, p_c.resolve())
+                self.assertEqual(mgr.entry(sid_a).label, "peer.bin")
+                self.assertTrue(sess_a.is_dirty)
+                mgr.close_session(sid_del)
+
+            # 9) Tilde paths (~/) expand identically for collision checks and atomic write.
+            import os
+            from unittest import mock
+
+            home_dir = root / "fake_home"
+            home_dir.mkdir()
+            home_rom = home_dir / "home_tune.bin"
+            home_rom.write_bytes(stock_b)
+            cwd_dir = root / "work_cwd"
+            cwd_dir.mkdir()
+            prev_cwd = Path.cwd()
+            try:
+                os.chdir(cwd_dir)
+                with mock.patch.dict(os.environ, {"HOME": str(home_dir)}):
+                    sid_h, _ = mgr.open_image(home_rom, pack, activate=False)
+                    res_tilde = mgr.save_session_as(
+                        sid_a,
+                        "~/home_tune.bin",
+                        on_collision=frozenset({sid_h}),
+                    )
+                    self.assertEqual(res_tilde.path.resolve(), home_rom.resolve())
+                    self.assertEqual(sess_a.source_path, home_rom.resolve())
+                    self.assertEqual(home_rom.read_bytes(), bytes(sess_a.working))
+                    self.assertFalse((cwd_dir / "~").exists())
+                    self.assertFalse(mgr.has_session(sid_h))
+            finally:
+                os.chdir(prev_cwd)
+
 
 if __name__ == "__main__":
     unittest.main()

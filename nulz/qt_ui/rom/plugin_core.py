@@ -142,7 +142,7 @@ class _RomPluginCore:
         self.tree_dock.load_defs_requested.connect(self.open_definition_manager)
         self.tree_dock.open_rom_requested.connect(self.prompt_open_rom)
         self.tree_dock.compare_rom_requested.connect(self.prompt_compare_rom)
-        self.tree_dock.export_rom_requested.connect(self.prompt_export_rom)
+        self.tree_dock.export_rom_requested.connect(self.prompt_save_rom_as)
         self.tree_dock.open_params_requested.connect(self.open_params_widget)
         self.tree_dock.diff_requested.connect(self.open_diff_dialog)
         self.tree_dock.info_requested.connect(self.open_info_dialog)
