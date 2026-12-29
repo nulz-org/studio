@@ -25,7 +25,9 @@ if TYPE_CHECKING:
         PluginManifest,
         PresetProvider,
         ProtocolProvider,
+        RomDefinitionOverlayProvider,
         RomFormatProvider,
+        RomImageResolver,
         ServiceActionProvider,
         TransportProvider,
         VehicleDynoProfile,
@@ -242,6 +244,30 @@ class PluginContext:
             "rom_definition_source",
             str(resolved),
             lambda eid=entry_id: self._host.unregister_rom_definition_source(eid),
+        )
+
+    def register_rom_image_resolver(self, resolver: RomImageResolver) -> None:
+        """Register a dynamic ROM image resolver (fingerprint/layout matching and overlays)."""
+        rid = str(getattr(resolver, "resolver_id", "") or "").strip().lower()
+        if not rid:
+            raise ValueError("RomImageResolver.resolver_id cannot be empty")
+        self._host.rom_image_resolvers.register(resolver, replace=False)
+        self._own.track(
+            "rom_image_resolver",
+            rid,
+            lambda r=rid: self._host.rom_image_resolvers.unregister(r),
+        )
+
+    def register_rom_overlay_provider(self, provider: RomDefinitionOverlayProvider) -> None:
+        """Register a ROM definition overlay provider for image-detected patch features."""
+        pid = str(getattr(provider, "provider_id", "") or "").strip().lower()
+        if not pid:
+            raise ValueError("RomDefinitionOverlayProvider.provider_id cannot be empty")
+        self._host.rom_overlay_providers.register(provider, replace=False)
+        self._own.track(
+            "rom_overlay_provider",
+            pid,
+            lambda p=pid: self._host.rom_overlay_providers.unregister(p),
         )
 
     def register_checksum(self, provider: ChecksumProvider) -> None:

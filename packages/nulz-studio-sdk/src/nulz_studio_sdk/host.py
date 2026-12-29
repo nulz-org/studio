@@ -26,7 +26,9 @@ from nulz_studio_sdk.api import (
     PluginManifest,
     PresetRegistry,
     ProtocolRegistry,
+    RomDefinitionOverlayRegistry,
     RomFormatRegistry,
+    RomImageResolverRegistry,
     ServiceActionRegistry,
     TransportRegistry,
     is_api_compatible,
@@ -124,6 +126,8 @@ class PluginHost:
         transports: TransportRegistry | None = None,
         protocols: ProtocolRegistry | None = None,
         rom_formats: RomFormatRegistry | None = None,
+        rom_image_resolvers: RomImageResolverRegistry | None = None,
+        rom_overlay_providers: RomDefinitionOverlayRegistry | None = None,
         checksums: ChecksumRegistry | None = None,
         log_formats: LogFormatRegistry | None = None,
         diagnostics: DiagnosticsRegistry | None = None,
@@ -152,12 +156,14 @@ class PluginHost:
         self.api_version = api_version
         self.entry_point_group = entry_point_group
 
-        self.transports = transports if transports is not None else TransportRegistry()
-        self.protocols = protocols if protocols is not None else ProtocolRegistry()
-        self.rom_formats = rom_formats if rom_formats is not None else RomFormatRegistry()
-        self.checksums = checksums if checksums is not None else ChecksumRegistry()
-        self.log_formats = log_formats if log_formats is not None else LogFormatRegistry()
-        self.diagnostics = diagnostics if diagnostics is not None else DiagnosticsRegistry()
+        self.transports = _reg(transports, TransportRegistry)
+        self.protocols = _reg(protocols, ProtocolRegistry)
+        self.rom_formats = _reg(rom_formats, RomFormatRegistry)
+        self.rom_image_resolvers = _reg(rom_image_resolvers, RomImageResolverRegistry)
+        self.rom_overlay_providers = _reg(rom_overlay_providers, RomDefinitionOverlayRegistry)
+        self.checksums = _reg(checksums, ChecksumRegistry)
+        self.log_formats = _reg(log_formats, LogFormatRegistry)
+        self.diagnostics = _reg(diagnostics, DiagnosticsRegistry)
         self.service_actions = _reg(service_actions, ServiceActionRegistry)
         self.presets = _reg(presets, PresetRegistry)
         self.event_rules = _reg(event_rules, EventRuleRegistry)

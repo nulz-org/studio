@@ -62,10 +62,21 @@ from nulz_studio_sdk.dyno import VehicleDynoProfile
 from nulz_studio_sdk.log_formats import LogFormatProvider, LogFormatRegistry
 from nulz_studio_sdk.protocols import ProtocolProvider, ProtocolRegistry
 from nulz_studio_sdk.rom import (
+    VALID_ROM_MATCH_KINDS,
     ChecksumProvider,
     ChecksumRegistry,
+    OverlayTableSpec,
+    RomDefinitionOverlay,
+    RomDefinitionOverlayProvider,
+    RomDefinitionOverlayRegistry,
+    RomFeatureInfo,
     RomFormatProvider,
     RomFormatRegistry,
+    RomImageResolution,
+    RomImageResolver,
+    RomImageResolverRegistry,
+    RomLiveTuningMeta,
+    RomMatchKind,
 )
 from nulz_studio_sdk.service_action_runner import ServiceActionRunner
 from nulz_studio_sdk.service_actions import (
@@ -92,7 +103,7 @@ from nulz_studio_sdk.transport import TransportProvider, TransportRegistry
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
-SDK_VERSION = "1.4.0"
+SDK_VERSION = "1.5.0"
 PLUGIN_API_VERSION = ".".join(SDK_VERSION.split(".", 2)[:2])
 
 _API_VERSION_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
@@ -334,6 +345,7 @@ class WorkbenchPlugin(Protocol):
 
 __all__ = [
     "PLUGIN_API_VERSION",
+    "VALID_ROM_MATCH_KINDS",
     "AxisBindingRegistry",
     "AxisBindingRule",
     "CanFrameDecoderProvider",
@@ -369,13 +381,23 @@ __all__ = [
     "LogParamAliasRegistry",
     "McpExtensionProvider",
     "McpExtensionRegistry",
+    "OverlayTableSpec",
     "PluginManifest",
     "PresetProvider",
     "PresetRegistry",
     "ProtocolProvider",
     "ProtocolRegistry",
+    "RomDefinitionOverlay",
+    "RomDefinitionOverlayProvider",
+    "RomDefinitionOverlayRegistry",
+    "RomFeatureInfo",
     "RomFormatProvider",
     "RomFormatRegistry",
+    "RomImageResolution",
+    "RomImageResolver",
+    "RomImageResolverRegistry",
+    "RomLiveTuningMeta",
+    "RomMatchKind",
     "ServiceActionCategory",
     "ServiceActionConfirmationError",
     "ServiceActionConflictError",
