@@ -109,111 +109,117 @@ def test_mcp_stdio_cli_subprocess_runs_without_pyside6_and_frozen_command(tmp_pa
         assert replies[1]["id"] == 2 and replies[1]["result"]["isError"] is False
     finally:
         server.stop()
+        ctrl.close(timeout=5.0)
 
 
 def test_mcp_batch_note_widget_and_compact_channels(tmp_path: Path) -> None:
     """Batch manage_widgets, Note widget with image_paths, compact list_channels, widget_catalog."""
     ctrl = DashboardController(settings_path=tmp_path / "settings_batch.json")
-    bridge = HeadlessWorkbenchBridge(ctrl)
-    server = DashboardMcpServer(
-        bridge,
-        auth=AuthStore(config_dir=tmp_path / "cfg_batch"),
-        port=0,
-        write_runtime_file=False,
-        auto_register_repo_proxies=False,
-    )
-    # Minimal 1x1 PNG file for Note image_paths hydration
-    img_path = tmp_path / "sample.png"
-    img_path.write_bytes(
-        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
-        b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc`\x00\x00\x00\x02\x00\x01"
-        b"\xe2!\xbc3\x00\x00\x00\x00IEND\xaeB`\x82"
-    )
-
-    def _call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        resp = server.protocol.handle_payload(
-            {
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "tools/call",
-                "params": {"name": name, "arguments": arguments},
-            }
+    try:
+        bridge = HeadlessWorkbenchBridge(ctrl)
+        server = DashboardMcpServer(
+            bridge,
+            auth=AuthStore(config_dir=tmp_path / "cfg_batch"),
+            port=0,
+            write_runtime_file=False,
+            auto_register_repo_proxies=False,
         )
-        assert isinstance(resp, dict)
-        assert resp["result"]["isError"] is False, resp
-        return json.loads(resp["result"]["content"][0]["text"])
+        # Minimal 1x1 PNG file for Note image_paths hydration
+        img_path = tmp_path / "sample.png"
+        img_path.write_bytes(
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+            b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc`\x00\x00\x00\x02\x00\x01"
+            b"\xe2!\xbc3\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
 
-    # 1. list_channels returns groups list and omits verbose descriptions by default when unfiltered
-    ch_all = _call("list_channels", {})
-    assert isinstance(ch_all.get("groups"), list) and len(ch_all["groups"]) > 0
-    assert ch_all["count"] > 0
-    assert all("description" not in row for row in ch_all["channels"])
+        def _call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+            resp = server.protocol.handle_payload(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": name, "arguments": arguments},
+                }
+            )
+            assert isinstance(resp, dict)
+            assert resp["result"]["isError"] is False, resp
+            return json.loads(resp["result"]["content"][0]["text"])
 
-    # 2. manage_widgets batch adds telemetry + Note widget (with image_paths) in one call
-    batch = _call(
-        "manage_widgets",
-        {
-            "action": "batch",
-            "operations": [
-                {
-                    "action": "add",
-                    "type": "instrument",
-                    "title": "RPM",
-                    "ids": ["rpm"],
-                    "x": 0,
-                    "y": 0,
-                    "w": 4,
-                    "h": 3,
-                },
-                {
-                    "action": "add",
-                    "type": "note",
-                    "title": "Run Notes",
-                    "x": 4,
-                    "y": 0,
-                    "w": 8,
-                    "h": 6,
-                    "options": {
-                        "markdown": "# Checklist\n- [x] Warmup\n\n| A | B |\n|---|---|\n| 1 | 2 |",
-                        "image_paths": [str(img_path)],
+        # 1. list_channels returns groups list and omits verbose descriptions by default
+        ch_all = _call("list_channels", {})
+        assert isinstance(ch_all.get("groups"), list) and len(ch_all["groups"]) > 0
+        assert ch_all["count"] > 0
+        assert all("description" not in row for row in ch_all["channels"])
+
+        # 2. manage_widgets batch adds telemetry + Note widget (with image_paths) in one call
+        batch = _call(
+            "manage_widgets",
+            {
+                "action": "batch",
+                "operations": [
+                    {
+                        "action": "add",
+                        "type": "instrument",
+                        "title": "RPM",
+                        "ids": ["rpm"],
+                        "x": 0,
+                        "y": 0,
+                        "w": 4,
+                        "h": 3,
                     },
-                },
-            ],
-        },
-    )
-    assert batch["action"] == "batch"
-    assert batch["count"] == 2
-    note_id = batch["results"][1]["widget_id"]
+                    {
+                        "action": "add",
+                        "type": "note",
+                        "title": "Run Notes",
+                        "x": 4,
+                        "y": 0,
+                        "w": 8,
+                        "h": 6,
+                        "options": {
+                            "markdown": (
+                                "# Checklist\n- [x] Warmup\n\n| A | B |\n|---|---|\n| 1 | 2 |"
+                            ),
+                            "image_paths": [str(img_path)],
+                        },
+                    },
+                ],
+            },
+        )
+        assert batch["action"] == "batch"
+        assert batch["count"] == 2
+        note_id = batch["results"][1]["widget_id"]
 
-    # 3. get_workspace exposes widget_catalog and strips large data_b64 blobs from note images
-    ws_doc = _call("get_workspace", {})
-    assert any(entry["type"] == "note" for entry in ws_doc["widget_catalog"])
-    assert any(
-        entry["type"] == "romparams" and "category" in entry["options"]
-        for entry in ws_doc["widget_catalog"]
-    )
-    active_tab = next(
-        t for t in ws_doc["workspace"]["tabs"] if t["id"] == ws_doc["workspace"]["active"]
-    )
-    note_w = next(w for w in active_tab["widgets"] if w["id"] == note_id)
-    assert "note-img://" in note_w["options"]["markdown"]
-    assert len(note_w["options"]["images"]) == 1
-    assert note_w["options"]["images"][0]["has_data"] is True
-    assert "data_b64" not in note_w["options"]["images"][0]
+        # 3. get_workspace exposes widget_catalog and strips large data_b64 blobs from note images
+        ws_doc = _call("get_workspace", {})
+        assert any(entry["type"] == "note" for entry in ws_doc["widget_catalog"])
+        assert any(
+            entry["type"] == "romparams" and "category" in entry["options"]
+            for entry in ws_doc["widget_catalog"]
+        )
+        active_tab = next(
+            t for t in ws_doc["workspace"]["tabs"] if t["id"] == ws_doc["workspace"]["active"]
+        )
+        note_w = next(w for w in active_tab["widgets"] if w["id"] == note_id)
+        assert "note-img://" in note_w["options"]["markdown"]
+        assert len(note_w["options"]["images"]) == 1
+        assert note_w["options"]["images"][0]["has_data"] is True
+        assert "data_b64" not in note_w["options"]["images"][0]
 
-    # 4. batch update + remove
-    batch2 = _call(
-        "manage_widgets",
-        {
-            "action": "batch",
-            "operations": [
-                {"action": "update", "widget_id": note_id, "title": "Updated Notes"},
-                {"action": "remove", "widget_id": batch["results"][0]["widget_id"]},
-            ],
-        },
-    )
-    assert batch2["count"] == 2
-    assert batch2["results"][0]["title"] == "Updated Notes"
+        # 4. batch update + remove
+        batch2 = _call(
+            "manage_widgets",
+            {
+                "action": "batch",
+                "operations": [
+                    {"action": "update", "widget_id": note_id, "title": "Updated Notes"},
+                    {"action": "remove", "widget_id": batch["results"][0]["widget_id"]},
+                ],
+            },
+        )
+        assert batch2["count"] == 2
+        assert batch2["results"][0]["title"] == "Updated Notes"
+    finally:
+        ctrl.close(timeout=5.0)
 
 
 def test_mcp_rom_mirror_parity_resync_and_axis_descriptions(tmp_path):
@@ -480,157 +486,166 @@ def test_mcp_round3_schema_gate_toctou_workspace_and_atomic_settings(tmp_path: P
     from nulz.workspace import Workspace
 
     ctrl = DashboardController(settings_path=tmp_path / "settings_r3.json")
-    ctrl.settings = replace(
-        ctrl.settings, agent=replace(ctrl.settings.agent, rom_edit_policy="auto")
-    )
-    session = _make_synthetic_rom_session(tmp_path)
-    bridge = HeadlessWorkbenchBridge(
-        ctrl,
-        rom_session=session,
-        rom_tracker=RomLiveTracker(session),
-        artifacts_dir=tmp_path / "artifacts",
-    )
-    server = DashboardMcpServer(
-        bridge,
-        auth=AuthStore(config_dir=tmp_path / "cfg_r3"),
-        port=0,
-        write_runtime_file=False,
-        auto_register_repo_proxies=False,
-    )
-
-    # 1. Unknown watch/get_rom_tracker_state -> not_found, no tracker poisoning, unwatched=False.
-    w_err = _call_tool(server, "configure_rom_tracker", {"action": "watch", "table_id": "missing"})
-    assert w_err["isError"] is True and "not_found" in w_err["content"][0]["text"]
-    tracker = bridge.rom_tracker()
-    assert tracker is not None
-    assert tracker.tracked_table_ids() == ()
-
-    t_err = _call_tool(server, "get_rom_tracker_state", {"table_id": "missing"})
-    assert t_err["isError"] is True and "not_found" in t_err["content"][0]["text"]
-
-    unwatched = _tool_json(server, "get_rom_tracker_state", {"table_id": "ign_main"})
-    assert unwatched["watched"] is False
-    assert "ign_main" not in tracker._states
-
-    # 2. read_rom_table supports structured delta_stock on BitwiseSwitch.
-    bw_delta = _tool_json(server, "read_rom_table", {"table_id": "bw_flags", "mode": "delta_stock"})
-    assert bw_delta["mode"] == "delta_stock"
-    assert bw_delta["changed"] is False
-    assert bw_delta["changed_bits"] == []
-    assert bw_delta["delta"]["against"] == "stock"
-    assert bw_delta["delta"]["changed_count"] == 0
-
-    # 3. Strict boolean enforcement on export_rom_bin and set_bitwise.
-    exp_err = _call_tool(
-        server, "export_rom_bin", {"output_path": str(tmp_path / "x.bin"), "overwrite": "false"}
-    )
-    assert exp_err["isError"] is True and "validation_error" in exp_err["content"][0]["text"]
-    bw_err = _call_tool(
-        server,
-        "edit_rom_cells",
-        {
-            "table_id": "bw_flags",
-            "op": "set_bitwise",
-            "bit_name": "Bit0",
-            "enabled": "false",
-            "expected_revision": session.revision,
-            "rationale": "test",
-        },
-    )
-    assert bw_err["isError"] is True and "validation_error" in bw_err["content"][0]["text"]
-
-    # 4. TOCTOU session swap during rom_edit_policy="confirm" must fail without mutating new ROM.
-    ctrl.settings = replace(
-        ctrl.settings, agent=replace(ctrl.settings.agent, rom_edit_policy="confirm")
-    )
-    session2 = _make_synthetic_rom_session(tmp_path)
-    assert session2.revision == 0
-
-    def _swap_and_approve(_req: Any) -> bool:
-        bridge.set_rom_session(session2)
-        return True
-
-    bridge.set_rom_edit_confirmer(_swap_and_approve)
-    toctou_res = _call_tool(
-        server,
-        "edit_rom_cells",
-        {
-            "table_id": "ign_main",
-            "op": "set_cells",
-            "updates": [{"row": 0, "col": 0, "value": 42.0}],
-            "expected_revision": 0,
-            "rationale": "toctou test",
-        },
-    )
-    assert toctou_res["isError"] is True
-    assert session2.revision == 0
-    assert session2.read_cell("ign_main", 0, 0) == session2.read_cell(
-        "ign_main", 0, 0, source="stock"
-    )
-    bridge.set_rom_edit_confirmer(None)
-    ctrl.settings = replace(
-        ctrl.settings, agent=replace(ctrl.settings.agent, rom_edit_policy="auto")
-    )
-
-    # 5. manage_widgets rejects bogus widget type / zero dimensions without corrupting workspace.
-    bad_w = _call_tool(
-        server,
-        "manage_widgets",
-        {"action": "add", "type": "bogus_type", "x": 0, "y": 0, "w": 0, "h": -1},
-    )
-    assert bad_w["isError"] is True and "validation_error" in bad_w["content"][0]["text"]
-    Workspace.from_dict(bridge.workspace().to_dict())
-
-    # 6. update_ui_settings is atomic: invalid agent key does not partially persist theme.
-    orig_theme = ctrl.settings.theme
-    bad_ui = _call_tool(
-        server,
-        "update_ui_settings",
-        {"theme": "day" if orig_theme != "day" else "night", "agent": {"forbidden_key": True}},
-    )
-    assert bad_ui["isError"] is True and "validation_error" in bad_ui["content"][0]["text"]
-    assert ctrl.settings.theme == orig_theme
-
-    # 7. Schema-guided poison sweep across all registered tools: 0 internal_error hits.
-    poison = [None, True, "bad", float("nan"), float("inf"), 10**400, [], {}]
-    for spec in server.registry.list_specs():
-        if spec.name in (
-            "monitor_can_bus",
-            "export_rom_bin",
-            "export_replay_excerpt",
-            "send_can_frames",
-        ):
-            continue
-        props = spec.input_schema.get("properties", {})
-        for pname in list(props.keys())[:4]:
-            for pval in poison:
-                res = _call_tool(server, spec.name, {pname: pval})
-                if res.get("isError"):
-                    assert '"internal_error"' not in res["content"][0]["text"], (
-                        spec.name,
-                        pname,
-                        pval,
-                        res,
-                    )
-
-    # 8. HTTP endpoint rejects non-standard JSON NaN constant.
-    server.start()
     try:
-        token = server.auth.token
-        req = Request(
-            f"http://127.0.0.1:{server.port}/mcp",
-            data=(
-                b'{"jsonrpc":"2.0","id":1,"method":"tools/call",'
-                b'"params":{"name":"query_series","arguments":{"t_start":NaN}}}'
-            ),
-            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
-            method="POST",
+        ctrl.settings = replace(
+            ctrl.settings, agent=replace(ctrl.settings.agent, rom_edit_policy="auto")
         )
-        with pytest.raises(HTTPError) as exc_info:
-            urlopen(req, timeout=3.0)  # noqa: S310
-        assert exc_info.value.code == 400
+        session = _make_synthetic_rom_session(tmp_path)
+        bridge = HeadlessWorkbenchBridge(
+            ctrl,
+            rom_session=session,
+            rom_tracker=RomLiveTracker(session),
+            artifacts_dir=tmp_path / "artifacts",
+        )
+        server = DashboardMcpServer(
+            bridge,
+            auth=AuthStore(config_dir=tmp_path / "cfg_r3"),
+            port=0,
+            write_runtime_file=False,
+            auto_register_repo_proxies=False,
+        )
+
+        # 1. Unknown watch/get_rom_tracker_state -> not_found, no tracker poisoning, unwatched=False
+        w_err = _call_tool(
+            server, "configure_rom_tracker", {"action": "watch", "table_id": "missing"}
+        )
+        assert w_err["isError"] is True and "not_found" in w_err["content"][0]["text"]
+        tracker = bridge.rom_tracker()
+        assert tracker is not None
+        assert tracker.tracked_table_ids() == ()
+
+        t_err = _call_tool(server, "get_rom_tracker_state", {"table_id": "missing"})
+        assert t_err["isError"] is True and "not_found" in t_err["content"][0]["text"]
+
+        unwatched = _tool_json(server, "get_rom_tracker_state", {"table_id": "ign_main"})
+        assert unwatched["watched"] is False
+        assert "ign_main" not in tracker._states
+
+        # 2. read_rom_table supports structured delta_stock on BitwiseSwitch.
+        bw_delta = _tool_json(
+            server, "read_rom_table", {"table_id": "bw_flags", "mode": "delta_stock"}
+        )
+        assert bw_delta["mode"] == "delta_stock"
+        assert bw_delta["changed"] is False
+        assert bw_delta["changed_bits"] == []
+        assert bw_delta["delta"]["against"] == "stock"
+        assert bw_delta["delta"]["changed_count"] == 0
+
+        # 3. Strict boolean enforcement on export_rom_bin and set_bitwise.
+        exp_err = _call_tool(
+            server,
+            "export_rom_bin",
+            {"output_path": str(tmp_path / "x.bin"), "overwrite": "false"},
+        )
+        assert exp_err["isError"] is True and "validation_error" in exp_err["content"][0]["text"]
+        bw_err = _call_tool(
+            server,
+            "edit_rom_cells",
+            {
+                "table_id": "bw_flags",
+                "op": "set_bitwise",
+                "bit_name": "Bit0",
+                "enabled": "false",
+                "expected_revision": session.revision,
+                "rationale": "test",
+            },
+        )
+        assert bw_err["isError"] is True and "validation_error" in bw_err["content"][0]["text"]
+
+        # 4. TOCTOU session swap during rom_edit_policy="confirm" must fail without mutating ROM.
+        ctrl.settings = replace(
+            ctrl.settings, agent=replace(ctrl.settings.agent, rom_edit_policy="confirm")
+        )
+        session2 = _make_synthetic_rom_session(tmp_path)
+        assert session2.revision == 0
+
+        def _swap_and_approve(_req: Any) -> bool:
+            bridge.set_rom_session(session2)
+            return True
+
+        bridge.set_rom_edit_confirmer(_swap_and_approve)
+        toctou_res = _call_tool(
+            server,
+            "edit_rom_cells",
+            {
+                "table_id": "ign_main",
+                "op": "set_cells",
+                "updates": [{"row": 0, "col": 0, "value": 42.0}],
+                "expected_revision": 0,
+                "rationale": "toctou test",
+            },
+        )
+        assert toctou_res["isError"] is True
+        assert session2.revision == 0
+        assert session2.read_cell("ign_main", 0, 0) == session2.read_cell(
+            "ign_main", 0, 0, source="stock"
+        )
+        bridge.set_rom_edit_confirmer(None)
+        ctrl.settings = replace(
+            ctrl.settings, agent=replace(ctrl.settings.agent, rom_edit_policy="auto")
+        )
+
+        # 5. manage_widgets rejects bogus widget type / zero dimensions without corrupting workspace
+        bad_w = _call_tool(
+            server,
+            "manage_widgets",
+            {"action": "add", "type": "bogus_type", "x": 0, "y": 0, "w": 0, "h": -1},
+        )
+        assert bad_w["isError"] is True and "validation_error" in bad_w["content"][0]["text"]
+        Workspace.from_dict(bridge.workspace().to_dict())
+
+        # 6. update_ui_settings is atomic: invalid agent key does not partially persist theme.
+        orig_theme = ctrl.settings.theme
+        bad_ui = _call_tool(
+            server,
+            "update_ui_settings",
+            {"theme": "day" if orig_theme != "day" else "night", "agent": {"forbidden_key": True}},
+        )
+        assert bad_ui["isError"] is True and "validation_error" in bad_ui["content"][0]["text"]
+        assert ctrl.settings.theme == orig_theme
+
+        # 7. Schema-guided poison sweep across all registered tools: 0 internal_error hits.
+        poison = [None, True, "bad", float("nan"), float("inf"), 10**400, [], {}]
+        for spec in server.registry.list_specs():
+            if spec.name in (
+                "monitor_can_bus",
+                "export_rom_bin",
+                "export_replay_excerpt",
+                "send_can_frames",
+            ):
+                continue
+            props = spec.input_schema.get("properties", {})
+            for pname in list(props.keys())[:4]:
+                for pval in poison:
+                    res = _call_tool(server, spec.name, {pname: pval})
+                    if res.get("isError"):
+                        assert '"internal_error"' not in res["content"][0]["text"], (
+                            spec.name,
+                            pname,
+                            pval,
+                            res,
+                        )
+
+        # 8. HTTP endpoint rejects non-standard JSON NaN constant.
+        server.start()
+        try:
+            token = server.auth.token
+            req = Request(
+                f"http://127.0.0.1:{server.port}/mcp",
+                data=(
+                    b'{"jsonrpc":"2.0","id":1,"method":"tools/call",'
+                    b'"params":{"name":"query_series","arguments":{"t_start":NaN}}}'
+                ),
+                headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+                method="POST",
+            )
+            with pytest.raises(HTTPError) as exc_info:
+                urlopen(req, timeout=3.0)  # noqa: S310
+            assert exc_info.value.code == 400
+        finally:
+            server.stop()
     finally:
-        server.stop()
+        ctrl.close(timeout=5.0)
 
 
 def test_mcp_step0a2_cross_rom_compare_and_xml_checksum_export(tmp_path):

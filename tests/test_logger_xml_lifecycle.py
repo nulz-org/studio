@@ -11,7 +11,7 @@ from typing import Any
 
 from nulz import replay
 from nulz import settings as dashboard_settings
-from nulz.controller import DashboardController
+from nulz.controller import DashboardController, PumpBudget
 from nulz.diagnostics import DiagnosticTargetSpec
 from nulz.plugins import create_plugin_host
 from nulz.plugins.subaru.plugin import SUBARU_SSM_ECU_TARGET
@@ -111,11 +111,11 @@ class _SimIsoTpProvider(TransportProvider):
 def _wait_until(ctrl: DashboardController, predicate: Any, *, timeout_s: float = 3.0) -> bool:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
-        ctrl.pump_step()
+        ctrl.pump_step(PumpBudget(max_ns=0))
         if predicate():
             return True
         time.sleep(0.01)
-    ctrl.pump_step()
+    ctrl.pump_step(PumpBudget(max_ns=0))
     return bool(predicate())
 
 
@@ -544,7 +544,12 @@ class LoggerXmlLifecycleTests(unittest.TestCase):
                     )
                 )
                 ctrl.load_logger_xml(defn_small)
-                ctrl.pump_step()
+                deadline = time.monotonic() + 2.0
+                res = ctrl.pump_step(PumpBudget(max_ns=0))
+                while res.more_work and time.monotonic() < deadline:
+                    time.sleep(0.001)
+                    res = ctrl.pump_step(PumpBudget(max_ns=0))
+                self.assertFalse(res.more_work)
                 self.assertIsNone(ctrl.model.value("ssm:P2"))
                 self.assertNotIn("P2", ctrl.model.logparam_values)
                 self.assertAlmostEqual(float(ctrl.model.value("ssm:P8") or 0.0), 4000.0, places=1)
@@ -563,7 +568,12 @@ class LoggerXmlLifecycleTests(unittest.TestCase):
                     )
                 )
                 ctrl.clear_logger_xml()
-                ctrl.pump_step()
+                deadline = time.monotonic() + 2.0
+                res = ctrl.pump_step(PumpBudget(max_ns=0))
+                while res.more_work and time.monotonic() < deadline:
+                    time.sleep(0.001)
+                    res = ctrl.pump_step(PumpBudget(max_ns=0))
+                self.assertFalse(res.more_work)
                 self.assertIsNone(ctrl.model.value("ssm:P8"))
                 self.assertNotIn("P8", ctrl.model.logparam_values)
             finally:

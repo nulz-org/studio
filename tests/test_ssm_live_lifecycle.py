@@ -15,7 +15,7 @@ from nulz._protocol_live_helpers import (
     prepare_primary_session_params,
     run_protocol_poll_loop,
 )
-from nulz.controller import DashboardController
+from nulz.controller import DashboardController, PumpBudget
 from nulz.diagnostics import EcuToolsProvider, SsmLtvProfile
 from nulz.inbox import Inbox, Notice, Origin, ProtocolNotice
 from nulz.plugins import create_plugin_host
@@ -72,13 +72,13 @@ def _wait_until(
 ) -> bool:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
-        res = ctrl.pump_step()
+        res = ctrl.pump_step(PumpBudget(max_ns=0))
         if notices is not None and res.notices:
             notices.extend(res.notices)
         if predicate():
             return True
         time.sleep(0.01)
-    res = ctrl.pump_step()
+    res = ctrl.pump_step(PumpBudget(max_ns=0))
     if notices is not None and res.notices:
         notices.extend(res.notices)
     return bool(predicate())

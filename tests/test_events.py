@@ -265,38 +265,41 @@ class LiveMarkerReplayAndCsvExportTest(unittest.TestCase):
                 settings=settings.Settings(record_trc=False),
                 plugin_host=create_plugin_host(include_entry_points=False, plugin_dirs=()),
             )
-            mlg_out = root / "live.mlg"
-            self.assertTrue(ctrl.start_recording(mlg_out))
+            try:
+                mlg_out = root / "live.mlg"
+                self.assertTrue(ctrl.start_recording(mlg_out))
 
-            generator = model.DemoGenerator()
-            origin = controller.Origin("source", 1, ctrl.generation)
-            port = ctrl.inbox.producer(origin)
-            ctrl.active_source_port = port
-            ctrl.set_source_status("connected", "test")
-            ctrl.model.clock = model.FrameClock(clock.monotonic())
+                generator = model.DemoGenerator()
+                origin = controller.Origin("source", 1, ctrl.generation)
+                port = ctrl.inbox.producer(origin)
+                ctrl.active_source_port = port
+                ctrl.set_source_status("connected", "test")
+                ctrl.model.clock = model.FrameClock(clock.monotonic())
 
-            for tick in range(1, 15):
-                elapsed = (tick - 1) * 0.1
-                now = clock.advance(0.1)
-                snap = generator.next_snapshot(timestamp=elapsed, received_monotonic=now)
-                port.post(snap)
-                ctrl.pump(now=now)
-                if tick == 6:
-                    marker = ctrl.mark_now("Peak boost")
-                    self.assertIsNotNone(marker)
-                    assert marker is not None
-                    self.assertEqual(marker.label, "Peak boost")
+                for tick in range(1, 15):
+                    elapsed = (tick - 1) * 0.1
+                    now = clock.advance(0.1)
+                    snap = generator.next_snapshot(timestamp=elapsed, received_monotonic=now)
+                    port.post(snap)
+                    ctrl.pump(now=now)
+                    if tick == 6:
+                        marker = ctrl.mark_now("Peak boost")
+                        self.assertIsNotNone(marker)
+                        assert marker is not None
+                        self.assertEqual(marker.label, "Peak boost")
 
-            # Live 30s history includes decoded and virtual fx channels.
-            win = ctrl.series_window(["engine_rpm", "fx:lambda_eq"], window_seconds=30.0)
-            self.assertGreater(len(win.times), 0)
-            self.assertTrue(any(v is not None for v in win.series["fx:lambda_eq"]))
-            stats = ctrl.range_stats(["engine_rpm"], window_seconds=30.0)
-            self.assertGreater(stats["engine_rpm"].count, 0)
+                # Live 30s history includes decoded and virtual fx channels.
+                win = ctrl.series_window(["engine_rpm", "fx:lambda_eq"], window_seconds=30.0)
+                self.assertGreater(len(win.times), 0)
+                self.assertTrue(any(v is not None for v in win.series["fx:lambda_eq"]))
+                stats = ctrl.range_stats(["engine_rpm"], window_seconds=30.0)
+                self.assertGreater(stats["engine_rpm"].count, 0)
 
-            ctrl.stop_recording()
-            self.assertTrue(ctrl.drain_until_idle(timeout=5.0))
-            ctrl.close(timeout=5.0)
+                ctrl.stop_recording()
+                self.assertTrue(ctrl.drain_until_idle(timeout=5.0))
+                self.assertTrue(ctrl.close(timeout=5.0))
+            finally:
+                ctrl.close(timeout=5.0)
 
             # Live capture stores manual markers natively in .mlg without creating a sidecar.
             self.assertTrue(mlg_out.is_file())
@@ -320,34 +323,37 @@ class LiveMarkerReplayAndCsvExportTest(unittest.TestCase):
                 settings=settings.Settings(record_trc=False),
                 plugin_host=create_plugin_host(include_entry_points=False, plugin_dirs=()),
             )
-            mlg_out = root / "live_rename.mlg"
-            self.assertTrue(ctrl.start_recording(mlg_out))
+            try:
+                mlg_out = root / "live_rename.mlg"
+                self.assertTrue(ctrl.start_recording(mlg_out))
 
-            generator = model.DemoGenerator()
-            origin = controller.Origin("source", 1, ctrl.generation)
-            port = ctrl.inbox.producer(origin)
-            ctrl.active_source_port = port
-            ctrl.set_source_status("connected", "test")
-            ctrl.model.clock = model.FrameClock(clock.monotonic())
+                generator = model.DemoGenerator()
+                origin = controller.Origin("source", 1, ctrl.generation)
+                port = ctrl.inbox.producer(origin)
+                ctrl.active_source_port = port
+                ctrl.set_source_status("connected", "test")
+                ctrl.model.clock = model.FrameClock(clock.monotonic())
 
-            marker = None
-            for tick in range(1, 10):
-                elapsed = (tick - 1) * 0.1
-                now = clock.advance(0.1)
-                snap = generator.next_snapshot(timestamp=elapsed, received_monotonic=now)
-                port.post(snap)
-                ctrl.pump(now=now)
-                if tick == 4:
-                    marker = ctrl.mark_now("Marker 1")
-                elif tick == 6 and marker is not None:
-                    renamed = ctrl.rename_marker(marker, "3rd gear pull")
-                    self.assertIsNotNone(renamed)
-                    assert renamed is not None
-                    self.assertEqual(renamed.label, "3rd gear pull")
+                marker = None
+                for tick in range(1, 10):
+                    elapsed = (tick - 1) * 0.1
+                    now = clock.advance(0.1)
+                    snap = generator.next_snapshot(timestamp=elapsed, received_monotonic=now)
+                    port.post(snap)
+                    ctrl.pump(now=now)
+                    if tick == 4:
+                        marker = ctrl.mark_now("Marker 1")
+                    elif tick == 6 and marker is not None:
+                        renamed = ctrl.rename_marker(marker, "3rd gear pull")
+                        self.assertIsNotNone(renamed)
+                        assert renamed is not None
+                        self.assertEqual(renamed.label, "3rd gear pull")
 
-            ctrl.stop_recording()
-            self.assertTrue(ctrl.drain_until_idle(timeout=5.0))
-            ctrl.close(timeout=5.0)
+                ctrl.stop_recording()
+                self.assertTrue(ctrl.drain_until_idle(timeout=5.0))
+                self.assertTrue(ctrl.close(timeout=5.0))
+            finally:
+                ctrl.close(timeout=5.0)
 
             sidecar = events.sidecar_path(mlg_out)
             self.assertTrue(sidecar.is_file())
@@ -586,36 +592,46 @@ class LiveMarkerReplayAndCsvExportTest(unittest.TestCase):
                 settings=settings.Settings(record_trc=False, unit_system="imperial"),
                 plugin_host=create_plugin_host(include_entry_points=False, plugin_dirs=()),
             )
-            ctrl.history.append(0.0, {"engine_rpm": 1500.0, "coolant_temp_c": 0.0})
-            ctrl.history.append(1.0, {"engine_rpm": 2500.0})
-            ctrl.history.append(2.0, {"engine_rpm": 3500.0, "coolant_temp_c": 100.0})
-            win = ctrl.series_window(("engine_rpm", "coolant_temp_c", "no_such"), 0.0, 2.0)
-            self.assertIsInstance(win.series["engine_rpm"], array)
-            self.assertIsInstance(win.series["coolant_temp_c"], array)
-            self.assertAlmostEqual(float(win.series["coolant_temp_c"][0] or 0.0), 32.0, places=5)
-            self.assertTrue(math.isnan(float(win.series["coolant_temp_c"][1] or 0.0)))
-            self.assertAlmostEqual(float(win.series["coolant_temp_c"][2] or 0.0), 212.0, places=5)
-            self.assertEqual(win.series["no_such"], (None, None, None))
-            sp = ctrl.sparkline_windows(("engine_rpm", "coolant_temp_c"), 0.0, 2.0, max_points=16)
-            self.assertIsInstance(sp["coolant_temp_c"].values, array)
-            self.assertAlmostEqual(float(sp["coolant_temp_c"].values[0] or 0.0), 32.0, places=5)
+            try:
+                ctrl.history.append(0.0, {"engine_rpm": 1500.0, "coolant_temp_c": 0.0})
+                ctrl.history.append(1.0, {"engine_rpm": 2500.0})
+                ctrl.history.append(2.0, {"engine_rpm": 3500.0, "coolant_temp_c": 100.0})
+                win = ctrl.series_window(("engine_rpm", "coolant_temp_c", "no_such"), 0.0, 2.0)
+                self.assertIsInstance(win.series["engine_rpm"], array)
+                self.assertIsInstance(win.series["coolant_temp_c"], array)
+                self.assertAlmostEqual(
+                    float(win.series["coolant_temp_c"][0] or 0.0), 32.0, places=5
+                )
+                self.assertTrue(math.isnan(float(win.series["coolant_temp_c"][1] or 0.0)))
+                self.assertAlmostEqual(
+                    float(win.series["coolant_temp_c"][2] or 0.0), 212.0, places=5
+                )
+                self.assertEqual(win.series["no_such"], (None, None, None))
+                sp = ctrl.sparkline_windows(
+                    ("engine_rpm", "coolant_temp_c"), 0.0, 2.0, max_points=16
+                )
+                self.assertIsInstance(sp["coolant_temp_c"].values, array)
+                self.assertAlmostEqual(float(sp["coolant_temp_c"].values[0] or 0.0), 32.0, places=5)
 
-            sig0 = ctrl.events_signature()
-            self.assertTrue(ctrl.start_recording(Path(directory) / "sig.mlg"))
-            sig1 = ctrl.events_signature()
-            self.assertNotEqual(sig1, sig0)
-            m1 = ctrl.mark_now("First")
-            m2 = ctrl.mark_now("Second")
-            assert m1 is not None and m2 is not None
-            sig2 = ctrl.events_signature()
-            self.assertNotEqual(sig2, sig1)
-            # Renaming a non-last marker changes events_signature() via _live_markers_revision.
-            self.assertIsNotNone(ctrl.rename_marker(m1, "First Renamed"))
-            sig3 = ctrl.events_signature()
-            self.assertNotEqual(sig3, sig2)
-            ctrl.stop_recording()
-            ctrl.new_model()
-            self.assertNotEqual(ctrl.events_signature(), sig3)
+                sig0 = ctrl.events_signature()
+                self.assertTrue(ctrl.start_recording(Path(directory) / "sig.mlg"))
+                sig1 = ctrl.events_signature()
+                self.assertNotEqual(sig1, sig0)
+                m1 = ctrl.mark_now("First")
+                m2 = ctrl.mark_now("Second")
+                assert m1 is not None and m2 is not None
+                sig2 = ctrl.events_signature()
+                self.assertNotEqual(sig2, sig1)
+                # Renaming a non-last marker changes events_signature() via _live_markers_revision.
+                self.assertIsNotNone(ctrl.rename_marker(m1, "First Renamed"))
+                sig3 = ctrl.events_signature()
+                self.assertNotEqual(sig3, sig2)
+                ctrl.stop_recording()
+                ctrl.new_model()
+                self.assertNotEqual(ctrl.events_signature(), sig3)
+                self.assertTrue(ctrl.close(timeout=5.0))
+            finally:
+                ctrl.close(timeout=5.0)
 
 
 if __name__ == "__main__":

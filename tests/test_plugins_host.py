@@ -24,6 +24,26 @@ from nulz.transport.base import (
 from nulz.workspace import TabSpec, Workspace
 
 
+class _FakeClock:
+    def __init__(self, monotonic: float = 100.0, wall_time: float = 1_776_000_000.0) -> None:
+        self._monotonic = monotonic
+        self._wall_time = wall_time
+
+    def monotonic(self) -> float:
+        return self._monotonic
+
+    def wall_time(self) -> float:
+        return self._wall_time
+
+    def strftime(self, fmt: str) -> str:
+        return "2026-12-01_00-00-00"
+
+    def advance(self, seconds: float) -> float:
+        self._monotonic += seconds
+        self._wall_time += seconds
+        return self._monotonic
+
+
 class PluginHostIntegrationTests(unittest.TestCase):
     def test_plugin_sdk_starter_template_and_settings_persistence(self):
         from nulz import settings as dashboard_settings
@@ -264,7 +284,7 @@ VAL_ 384 IgnTiming 0 "TDC" ;
         import zipimport
 
         from nulz import settings as dashboard_settings
-        from nulz.controller import DashboardController
+        from nulz.controller import DashboardController, PumpBudget
         from nulz.model import FrameRecord
         from nulz.plugins import (
             DbcCanPlugin,
@@ -583,7 +603,8 @@ VAL_ 384 IgnTiming 0 "TDC" ;
 
                 port = ctrl.inbox.producer(Origin("source", 1, ctrl.generation))
                 port.post(FrameRecord(100, bytes([42, 138, 0, 0, 0, 0, 0, 0]), 5.0, 5.0))
-                ctrl.pump_step(now=5.0)
+                res = ctrl.pump_step(PumpBudget(max_ns=0), now=5.0)
+                self.assertFalse(res.more_work)
                 temp_val = ctrl.metric_value("dbc:sensor_0x64.temp")
                 assert isinstance(temp_val, (int, float))
                 self.assertAlmostEqual(temp_val, 42.0, places=2)
@@ -599,7 +620,7 @@ VAL_ 384 IgnTiming 0 "TDC" ;
         import zipfile
 
         from nulz import settings as dashboard_settings
-        from nulz.controller import DashboardController
+        from nulz.controller import DashboardController, PumpBudget
         from nulz.inbox import Origin
         from nulz.model import FrameRecord
         from nulz.plugins import (
@@ -673,7 +694,7 @@ VAL_ 384 IgnTiming 0 "TDC" ;
                 assert ctrl.settings.workspace is not None
                 self.assertEqual(ctrl.settings.workspace.tabs[0].widgets[0].type, "acme.gauge")
                 ctrl.store_settings(theme="day")
-                ctrl.flush_settings(timeout=2.0)
+                self.assertTrue(ctrl.flush_settings(timeout=5.0))
                 raw_doc = dashboard_settings.load(
                     s_path,
                     catalog=None,
@@ -705,7 +726,8 @@ VAL_ 384 IgnTiming 0 "TDC" ;
                 t0 = ctrl.clock.monotonic() + 0.05
                 port = ctrl.inbox.producer(Origin("source", 1, ctrl.generation))
                 port.post(FrameRecord(100, bytes([37, 0, 0, 0, 0, 0, 0, 0]), t0, t0))
-                ctrl.pump_step(now=t0)
+                res = ctrl.pump_step(PumpBudget(max_ns=0), now=t0)
+                self.assertFalse(res.more_work)
                 ctrl.stop_recording()
                 self.assertTrue(csv_out.is_file())
                 csv_text = csv_out.read_text(encoding="utf-8")
@@ -839,7 +861,7 @@ VAL_ 384 IgnTiming 0 "TDC" ;
         import stat
         import zipfile
 
-        from nulz.controller import DashboardController
+        from nulz.controller import DashboardController, PumpBudget
         from nulz.inbox import Origin
         from nulz.model import FrameRecord
         from nulz.plugins import create_plugin_host
@@ -1048,13 +1070,16 @@ VAL_ 384 IgnTiming 0 "TDC" ;
             # 6) Neutral apply_hero_keys preserves keys; CAN tap does NOT double-record on
             #    source_state != 'connected', does NOT emit out-of-band MLG rows for
             #    TelemetryMlgRecorder, and unregister_can_protocol_tap preserves replay values.
+            clock = _FakeClock(monotonic=100.0)
             ctrl = DashboardController(
+                clock=clock,
                 settings_path=root / "neutral_r3" / "settings.json",
                 plugin_host=create_plugin_host(include_entry_points=False),
             )
             try:
                 ctrl.apply_hero_keys(["engine_rpm", "coolant_temp_c"])
                 self.assertEqual(ctrl.settings.hero, ("engine_rpm", "coolant_temp_c"))
+                self.assertTrue(ctrl.flush_settings(timeout=5.0))
 
                 tap_param = ProtocolParameter(
                     param_id="eng.rpm",
@@ -1083,13 +1108,16 @@ VAL_ 384 IgnTiming 0 "TDC" ;
                         timestamp=1.0,
                         arbitration_id=0x123,
                         data=b"\x01\x02\x03\x04\x05\x06\x07\x08",
+                        received_monotonic=clock.monotonic(),
                         is_extended_id=False,
                     )
                 )
-                ctrl.pump_step(
-                    now=ctrl.clock.monotonic() + 0.02,
+                res_csv = ctrl.pump_step(
+                    PumpBudget(max_ns=0),
+                    now=clock.advance(0.02),
                     on_record_snapshot=lambda item, now: recorded_csv.append((item, now)),
                 )
+                self.assertFalse(res_csv.more_work)
                 # Exactly ONE call via on_record_snapshot (no duplicate record_snapshot(None, ts)).
                 self.assertEqual(len(recorded_csv), 1)
                 self.assertIsInstance(recorded_csv[0][0], FrameRecord)
@@ -1103,13 +1131,16 @@ VAL_ 384 IgnTiming 0 "TDC" ;
                         timestamp=2.0,
                         arbitration_id=0x123,
                         data=b"\x01\x02\x03\x04\x05\x06\x07\x08",
+                        received_monotonic=clock.monotonic(),
                         is_extended_id=False,
                     )
                 )
-                ctrl.pump_step(
-                    now=ctrl.clock.monotonic() + 0.04,
+                res_mlg = ctrl.pump_step(
+                    PumpBudget(max_ns=0),
+                    now=clock.advance(0.02),
                     on_record_snapshot=lambda item, now: recorded_mlg.append((item, now)),
                 )
+                self.assertFalse(res_mlg.more_work)
                 self.assertEqual(len(recorded_mlg), 1)
                 self.assertIsInstance(recorded_mlg[0][0], FrameRecord)
                 ctrl.recorder = None
@@ -1140,7 +1171,7 @@ VAL_ 384 IgnTiming 0 "TDC" ;
                 assert ctrl.catalog is not None
                 self.assertNotIn("dbc:msg1.sig1", ctrl.catalog)
             finally:
-                ctrl.close(timeout=2.0)
+                ctrl.close(timeout=5.0)
 
     def test_plugin_bundled_rom_definition_discovery_and_explicit_registration(self):
         import json

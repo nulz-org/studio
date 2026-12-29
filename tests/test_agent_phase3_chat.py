@@ -291,6 +291,7 @@ def test_chat_agent_tools_chat_queue_auto_compact_recovery_and_selfcheck(tmp_pat
     finally:
         agent.close()
         server.stop()
+        ctrl.close(timeout=5.0)
 
 
 def test_agent_mcp_http_tool_call_activity_and_acp_permission_for_known_mcp_tools(tmp_path):
@@ -489,6 +490,7 @@ while True:
     finally:
         agent.close()
         server.stop()
+        ctrl.close(timeout=5.0)
 
 
 def test_session_switch_preserves_grant_and_acp_reloads_on_mcp_change(tmp_path):
@@ -566,6 +568,7 @@ def test_session_switch_preserves_grant_and_acp_reloads_on_mcp_change(tmp_path):
     finally:
         agent.close()
         server.stop()
+        ctrl.close(timeout=5.0)
 
     # 2. AcpEngine skips session/load if mcpServers match, and reloads when token/port changes.
     acp_script = tmp_path / "fake_acp_mcp_sig.py"
@@ -846,6 +849,7 @@ def test_session_auto_titling_and_rename_locking(tmp_path: Path) -> None:
     finally:
         agent.close()
         server.stop()
+        ctrl.close(timeout=5.0)
 
 
 def test_queue_autodrain_qa_persistence_agreements_crud_and_selfcheck_tools(tmp_path: Path) -> None:
@@ -1030,6 +1034,7 @@ def test_queue_autodrain_qa_persistence_agreements_crud_and_selfcheck_tools(tmp_
     finally:
         agent.close()
         server.stop()
+        ctrl.close(timeout=5.0)
 
 
 def test_tool_permission_policies_interactive_approval_and_allow_all(tmp_path):
@@ -1248,6 +1253,7 @@ while True:
     finally:
         agent.close()
         server.stop()
+        ctrl.close(timeout=5.0)
 
 
 def test_session_title_refines_when_topic_moves_past_initial_check(tmp_path: Path) -> None:
@@ -1379,3 +1385,4 @@ def test_session_title_refines_when_topic_moves_past_initial_check(tmp_path: Pat
     finally:
         agent.close()
         server.stop()
+        ctrl.close(timeout=5.0)
