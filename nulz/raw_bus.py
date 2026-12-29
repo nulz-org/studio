@@ -24,11 +24,23 @@ if TYPE_CHECKING:
 
     from nulz.model import FrameRecord
 
-DEFAULT_RAW_BUS_CAPACITY = 8192
+DEFAULT_RAW_BUS_CAPACITY = 65536
+DEFAULT_DIAG_RING_CAPACITY = 4096
+DIAG_CAN_ID_MIN = 0x700
+DIAG_CAN_ID_MAX = 0x7FF
+DIAG_EXT_CAN_ID_MIN = 0x18DA0000
+DIAG_EXT_CAN_ID_MAX = 0x18DBFFFF
 MAX_WAIT_SECONDS = 15.0
 MAX_QUERY_FRAMES = 2000
 
 FrameDirection = Literal["rx", "tx"]
+
+
+def is_diagnostic_can_id(arbitration_id: int, *, is_extended_id: bool = False) -> bool:
+    """Return True for standard (0x700..0x7FF) or 29-bit ISO-TP (0x18DA..0x18DB) diag IDs."""
+    if is_extended_id:
+        return DIAG_EXT_CAN_ID_MIN <= arbitration_id <= DIAG_EXT_CAN_ID_MAX
+    return DIAG_CAN_ID_MIN <= arbitration_id <= DIAG_CAN_ID_MAX
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,22 +132,43 @@ def parse_hex_bytes(value: str) -> bytes:
 
 
 class RawBusMonitor:
-    """Bounded thread-safe ring buffer of raw RX/TX/error CAN frames."""
+    """Bounded thread-safe ring buffer of raw RX/TX/error CAN frames.
 
-    def __init__(self, *, capacity: int = DEFAULT_RAW_BUS_CAPACITY) -> None:
+    Maintains a main ring buffer (``capacity`` frames) alongside a dedicated
+    retention ring (``diag_capacity`` frames) for diagnostic arbitration IDs
+    (standard ``0x700..0x7FF`` and 29-bit ISO-TP ``0x18DA0000..0x18DBFFFF``)
+    so multi-turn diagnostic exchanges are not evicted by high-rate broadcast
+    traffic.
+    """
+
+    def __init__(
+        self,
+        *,
+        capacity: int = DEFAULT_RAW_BUS_CAPACITY,
+        diag_capacity: int = DEFAULT_DIAG_RING_CAPACITY,
+    ) -> None:
         if capacity <= 0:
             raise ValueError("capacity must be positive")
+        if diag_capacity < 0:
+            raise ValueError("diag_capacity must be non-negative")
         self._capacity = int(capacity)
+        self._diag_capacity = int(diag_capacity)
         self._cond = threading.Condition(threading.Lock())
         self._frames: deque[RawCanFrame] = deque(maxlen=self._capacity)
+        self._diag_frames: deque[RawCanFrame] = deque(maxlen=self._diag_capacity)
         self._next_seq = 1
         self._dropped_total = 0
+        self._diag_dropped_total = 0
         self._waiters = 0
         self._all_frames_until = 0.0
 
     @property
     def capacity(self) -> int:
         return self._capacity
+
+    @property
+    def diag_capacity(self) -> int:
+        return self._diag_capacity
 
     @property
     def wants_all_frames(self) -> bool:
@@ -148,12 +181,41 @@ class RawBusMonitor:
     def clear(self) -> None:
         with self._cond:
             self._frames.clear()
+            self._diag_frames.clear()
             self._dropped_total = 0
+            self._diag_dropped_total = 0
             self._cond.notify_all()
 
     def latest_seq(self) -> int:
         with self._cond:
             return self._next_seq - 1
+
+    def _collect_frames_locked(self, *, since_seq: int | None = None) -> list[RawCanFrame]:
+        main = self._frames
+        diag = self._diag_frames
+        if not main:
+            if since_seq is None:
+                return list(diag)
+            return [frame for frame in diag if frame.seq > since_seq]
+        main_oldest = main[0].seq
+        if since_seq is not None and since_seq >= main_oldest:
+            recent: list[RawCanFrame] = []
+            for frame in reversed(main):
+                if frame.seq <= since_seq:
+                    break
+                recent.append(frame)
+            recent.reverse()
+            return recent
+        if diag and diag[0].seq < main_oldest:
+            evicted_diag = [
+                frame
+                for frame in diag
+                if frame.seq < main_oldest and (since_seq is None or frame.seq > since_seq)
+            ]
+            if evicted_diag:
+                evicted_diag.extend(main)
+                return evicted_diag
+        return list(main)
 
     def wait_for_frames(
         self,
@@ -166,19 +228,22 @@ class RawBusMonitor:
     ) -> tuple[list[RawCanFrame], int]:
         """Return new RawCanFrame objects strictly after ``since_seq`` and the latest seq."""
         id_set = frozenset(int(v) for v in can_ids) if can_ids is not None else None
-        flt = _FrameFilter(can_ids=id_set, direction=direction, since_seq=since_seq)
         capped = max(1, int(limit))
         deadline = time.monotonic() + max(0.0, float(timeout_s))
         self.touch_consumer()
         with self._cond:
             self._waiters += 1
+            scan_cursor = int(since_seq)
             try:
                 while True:
                     latest = self._next_seq - 1
-                    matched = [frame for frame in self._frames if flt.matches(frame)]
+                    flt = _FrameFilter(can_ids=id_set, direction=direction, since_seq=scan_cursor)
+                    candidates = self._collect_frames_locked(since_seq=scan_cursor)
+                    matched = [frame for frame in candidates if flt.matches(frame)]
                     if matched:
                         selected = matched[:capped]
                         return selected, selected[-1].seq
+                    scan_cursor = latest
                     remaining = deadline - time.monotonic()
                     if remaining <= 0.0:
                         return [], latest
@@ -219,6 +284,17 @@ class RawBusMonitor:
             )
             self._next_seq += 1
             self._frames.append(entry)
+            if (
+                self._diag_capacity > 0
+                and not entry.is_error_frame
+                and is_diagnostic_can_id(
+                    entry.arbitration_id,
+                    is_extended_id=entry.is_extended_id,
+                )
+            ):
+                if len(self._diag_frames) >= self._diag_capacity:
+                    self._diag_dropped_total += 1
+                self._diag_frames.append(entry)
             if self._waiters > 0:
                 self._cond.notify_all()
             return entry
@@ -270,10 +346,14 @@ class RawBusMonitor:
         )
         with self._cond:
             buffered = len(self._frames)
+            diag_buffered = len(self._diag_frames)
             latest = self._next_seq - 1
             oldest = self._frames[0].seq if self._frames else None
+            diag_oldest = self._diag_frames[0].seq if self._diag_frames else None
             dropped = self._dropped_total
-            matched = [frame for frame in self._frames if flt.matches(frame)]
+            diag_dropped = self._diag_dropped_total
+            candidates = self._collect_frames_locked(since_seq=since_seq)
+        matched = [frame for frame in candidates if flt.matches(frame)]
         truncated = len(matched) > capped_limit
         selected = matched[-capped_limit:] if since_seq is None else matched[:capped_limit]
         return {
@@ -281,6 +361,9 @@ class RawBusMonitor:
             "latest_seq": latest,
             "oldest_seq": oldest,
             "buffered_frames": buffered,
+            "diag_buffered_frames": diag_buffered,
+            "diag_oldest_seq": diag_oldest,
+            "diag_dropped_total": diag_dropped,
             "dropped_total": dropped,
             "matched_count": len(matched),
             "truncated": truncated,
@@ -296,9 +379,10 @@ class RawBusMonitor:
         extended: bool | None = None,
         window_s: float | None = None,
     ) -> dict[str, Any]:
+        self.touch_consumer()
         id_set = frozenset(int(v) for v in can_ids) if can_ids is not None else None
         with self._cond:
-            frames = list(self._frames)
+            frames = self._collect_frames_locked()
             latest = self._next_seq - 1
             dropped = self._dropped_total
         if window_s is not None and window_s > 0 and frames:
@@ -333,39 +417,45 @@ class RawBusMonitor:
         timeout_s: float = 5.0,
         max_frames: int = 16,
     ) -> dict[str, Any]:
+        self.touch_consumer()
         bounded_timeout = max(0.05, min(MAX_WAIT_SECONDS, float(timeout_s)))
         bounded_max = max(1, min(MAX_QUERY_FRAMES, int(max_frames)))
         id_set = frozenset(int(v) for v in can_ids) if can_ids is not None else None
         deadline = time.monotonic() + bounded_timeout
 
         with self._cond:
+            self._waiters += 1
             cursor = (self._next_seq - 1) if since_seq is None else int(since_seq)
             collected: list[RawCanFrame] = []
-            while True:
-                if self._frames:
-                    flt = _FrameFilter(
-                        can_ids=id_set,
-                        id_min=id_min,
-                        id_max=id_max,
-                        extended=extended,
-                        direction=direction,
-                        include_errors=include_errors,
-                        since_seq=cursor,
-                        payload_prefix=payload_prefix,
-                    )
-                    for frame in self._frames:
-                        if flt.matches(frame):
-                            collected.append(frame)
-                            if len(collected) >= bounded_max:
-                                break
-                    cursor = self._next_seq - 1
-                if collected:
-                    break
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                self._cond.wait(timeout=remaining)
-            latest = self._next_seq - 1
+            try:
+                while True:
+                    candidates = self._collect_frames_locked(since_seq=cursor)
+                    if candidates:
+                        flt = _FrameFilter(
+                            can_ids=id_set,
+                            id_min=id_min,
+                            id_max=id_max,
+                            extended=extended,
+                            direction=direction,
+                            include_errors=include_errors,
+                            since_seq=cursor,
+                            payload_prefix=payload_prefix,
+                        )
+                        for frame in candidates:
+                            if flt.matches(frame):
+                                collected.append(frame)
+                                if len(collected) >= bounded_max:
+                                    break
+                        cursor = self._next_seq - 1
+                    if collected:
+                        break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    self._cond.wait(timeout=remaining)
+                latest = self._next_seq - 1
+            finally:
+                self._waiters -= 1
 
         return {
             "source": "live",

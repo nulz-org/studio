@@ -34,6 +34,7 @@ from nulz.mcp.tools_diagnostics_runtime import (
     _tx_ids_for_session,
     _tx_ids_for_targets,
 )
+from nulz.mcp.tools_service_actions import register_service_action_tools
 from nulz.protocols.base import DtcEntry, ProtocolError, ProtocolSession, encode_j2012_dtc
 from nulz.transport.base import (
     TransportConnection,
@@ -641,7 +642,8 @@ def _handle_clear_dtcs(bridge: WorkbenchBridge, args: dict[str, Any]) -> dict[st
 
 
 def register_diagnostics_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> None:
-    """Register diagnostic DTC and Freeze Frame MCP tools."""
+    """Register diagnostic DTC, Freeze Frame, and read-only Service Action MCP tools."""
+    register_service_action_tools(registry, bridge)
     registry.register(
         ToolSpec(
             name="list_diagnostic_targets",

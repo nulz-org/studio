@@ -644,6 +644,8 @@ class _ControllerSourcesMixin(_ControllerHost):
                 record=False,
                 emit_snapshot=False,
             ):
+                self._can_tap_frame_counts[tid] = self._can_tap_frame_counts.get(tid, 0) + 1
+                self._can_tap_last_seen_monotonic[tid] = frame_now
                 tap_updated = True
         return tap_updated
 

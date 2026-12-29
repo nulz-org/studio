@@ -221,9 +221,30 @@ class _ControllerSessionsMixin(_ControllerLoggerXmlMixin):
         """Return currently registered diagnostic protocol channel definitions."""
         return tuple(self._protocol_channel_defs.values())
 
+    def _init_can_protocol_taps_state(self) -> None:
+        self._can_protocol_taps = {}
+        self._can_tap_frame_counts = {}
+        self._can_tap_last_seen_monotonic = {}
+
+    def _reset_can_tap_stats(self) -> None:
+        self._can_tap_frame_counts.clear()
+        self._can_tap_last_seen_monotonic.clear()
+
     def active_protocol_sessions(self) -> tuple[str, ...]:
         """Return IDs of currently attached diagnostic protocol polling sessions."""
         return tuple(self._protocol_sessions.keys())
+
+    def active_can_protocol_taps(self) -> tuple[str, ...]:
+        """Return IDs of currently registered passive live-CAN protocol taps."""
+        return tuple(self._can_protocol_taps.keys())
+
+    def can_protocol_tap_stats(self, tap_id: str) -> tuple[int, float | None]:
+        """Return ``(decoded_frame_count, last_seen_monotonic)`` for a CAN protocol tap."""
+        tid = str(tap_id).strip()
+        return (
+            self._can_tap_frame_counts.get(tid, 0),
+            self._can_tap_last_seen_monotonic.get(tid),
+        )
 
     def _has_active_initialized_protocol_session(self) -> bool:
         with self._protocol_sessions_lock:
@@ -363,6 +384,8 @@ class _ControllerSessionsMixin(_ControllerLoggerXmlMixin):
         new_keys = {ch.key for ch in ch_tuple}
         new_lps = {ch.logparam for ch in ch_tuple if ch.logparam is not None and ch.logparam}
         self._can_protocol_taps[tid] = (decoder_fn, ch_tuple)
+        self._can_tap_frame_counts.pop(tid, None)
+        self._can_tap_last_seen_monotonic.pop(tid, None)
         self._static_protocol_channel_defs[tid] = {ch.key: ch for ch in ch_tuple}
         self._protocol_keys[tid] = new_keys
         self._protocol_logparams[tid] = new_lps
@@ -390,6 +413,8 @@ class _ControllerSessionsMixin(_ControllerLoggerXmlMixin):
             or tid in self._protocol_keys
         )
         self._can_protocol_taps.pop(tid, None)
+        self._can_tap_frame_counts.pop(tid, None)
+        self._can_tap_last_seen_monotonic.pop(tid, None)
         removed_defs = self._static_protocol_channel_defs.pop(tid, {})
         removed_keys = self._protocol_keys.pop(tid, set())
         removed_lps = self._protocol_logparams.pop(tid, set())

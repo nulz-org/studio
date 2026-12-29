@@ -157,6 +157,10 @@ class _ControllerReplayMixin(_ControllerHost):
             cloned._last_snapshot_monotonic = float(cloned._last_snapshot_monotonic) + dt  # noqa: SLF001
         cloned._snapshot_times = deque(t + dt for t in cloned._snapshot_times)  # noqa: SLF001
         cloned._frame_times = deque(t + dt for t in cloned._frame_times)  # noqa: SLF001
+        cloned._decoder_last_seen_monotonic = {  # noqa: SLF001
+            k: v + dt
+            for k, v in cloned._decoder_last_seen_monotonic.items()  # noqa: SLF001
+        }
         self.model = cloned
         self._eval_numeric_cache = None
         self.data_epoch += 1
