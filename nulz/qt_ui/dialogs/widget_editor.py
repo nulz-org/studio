@@ -402,12 +402,17 @@ class WidgetEditorDialog(QDialog):
             for tid, name in matching:
                 self.rom_table_combo.addItem(name, tid)
             cur_tid = (
-                str(self._editing.options.get("table_id", "")) if self._editing is not None else ""
+                str(self._editing.options.get("table_id", ""))
+                if self._editing is not None and self._editing.type == wtype
+                else ""
             )
             if cur_tid:
                 idx = self.rom_table_combo.findData(cur_tid)
                 if idx >= 0:
                     self.rom_table_combo.setCurrentIndex(idx)
+                else:
+                    self.rom_table_combo.addItem(f"{cur_tid} (not in open ROM)", cur_tid)
+                    self.rom_table_combo.setCurrentIndex(self.rom_table_combo.count() - 1)
         self._update_auto_title_placeholder()
         if matching:
             self.rom_hint_label.setText(

@@ -11,6 +11,7 @@ from nulz.mcp._protocol_state import (
     resolve_protocol_state,
     resolve_registered_protocols,
 )
+from nulz.mcp._workspace_read import build_workspace_snapshot, parse_workspace_scope_args
 from nulz.mcp.errors import ValidationError
 from nulz.mcp.protocol import READ_ONLY_ANNOTATIONS, ToolRegistry, ToolSpec
 from nulz.mcp.read_result import ReadResults, extract_read_page, read_page_schema_properties
@@ -37,81 +38,6 @@ _VALID_STATE_SECTIONS = frozenset(
         "all",
     }
 )
-
-_WIDGET_CATALOG: list[dict[str, Any]] = [
-    {
-        "type": "instrument",
-        "default": [4, 3],
-        "channels": "1",
-        "options": "face ('history'|'plain'), min, max, alerts, alert_mode ('any'|'all')",
-    },
-    {
-        "type": "scale",
-        "default": [4, 3],
-        "channels": "1",
-        "options": "face ('scale'), min, max, alerts, alert_mode ('any'|'all')",
-    },
-    {
-        "type": "plot",
-        "default": [14, 9],
-        "channels": "many",
-        "options": (
-            "yMode ('auto'|'shared'|'normalized'), panes (list[list[key]]), "
-            "alerts, alert_mode ('any'|'all')"
-        ),
-    },
-    {
-        "type": "table",
-        "default": [7, 9],
-        "channels": "many",
-        "options": (
-            "paired (bool), extrema (bool), mean (bool), history (bool), "
-            "alerts, alert_mode ('any'|'all')"
-        ),
-    },
-    {
-        "type": "bars",
-        "default": [7, 6],
-        "channels": "many",
-        "options": (
-            "orientation ('vertical'|'horizontal'), "
-            "scaleMode ('auto'|'fixed'|'per-channel'), min, max, alerts, alert_mode ('any'|'all')"
-        ),
-    },
-    {
-        "type": "timers",
-        "default": [10, 5],
-        "channels": "0",
-        "options": "ranges ([{from, to}])",
-    },
-    {
-        "type": "note",
-        "default": [8, 8],
-        "channels": "0",
-        "options": (
-            "markdown (GFM string with tables/checklists/rom:// links), "
-            "images ([{id,name,mime,data_b64}]), image_paths ([local file paths])"
-        ),
-    },
-    {
-        "type": "rom3d",
-        "default": [14, 10],
-        "channels": "0",
-        "options": "table_id, fit_to_card (bool)",
-    },
-    {
-        "type": "rom2d",
-        "default": [12, 7],
-        "channels": "0",
-        "options": "table_id, fit_to_card (bool)",
-    },
-    {
-        "type": "romparams",
-        "default": [10, 9],
-        "channels": "0",
-        "options": "category (string prefix, e.g. 'Rotational Idle')",
-    },
-]
 
 
 def _finite_or_none(value: object) -> object:
@@ -304,28 +230,6 @@ def _workspace_summary(ws: Workspace) -> dict[str, Any]:
         ],
         "virtuals_count": len(ws.virtuals),
     }
-
-
-def _strip_large_blobs(ws_dict: dict[str, Any]) -> dict[str, Any]:
-    for tab in ws_dict.get("tabs", ()):
-        for widget in tab.get("widgets", ()):
-            opts = widget.get("options")
-            if (
-                widget.get("type") == "note"
-                and isinstance(opts, dict)
-                and isinstance(opts.get("images"), list)
-            ):
-                opts["images"] = [
-                    {
-                        "id": str(im.get("id", "")),
-                        "name": str(im.get("name", "")),
-                        "mime": str(im.get("mime", "image/png")),
-                        "has_data": bool(im.get("data_b64")),
-                    }
-                    for im in opts["images"]
-                    if isinstance(im, dict)
-                ]
-    return ws_dict
 
 
 def _handle_get_dashboard_state(bridge: WorkbenchBridge, args: dict[str, Any]) -> dict[str, Any]:
@@ -577,28 +481,17 @@ def _handle_list_virtuals(bridge: WorkbenchBridge) -> dict[str, Any]:
     return bridge.invoke(_collect)
 
 
-def _handle_get_workspace(bridge: WorkbenchBridge) -> dict[str, Any]:
+def _handle_get_workspace(bridge: WorkbenchBridge, args: dict[str, Any]) -> dict[str, Any]:
+    tab_id, active_only = parse_workspace_scope_args(args)
+
     def _collect() -> dict[str, Any]:
-        ctrl = bridge.controller()
-        ws = bridge.workspace()
-        focus = bridge.ui_focus()
-        return {
-            "workspace": _strip_large_blobs(ws.to_dict()),
-            "widget_catalog": _WIDGET_CATALOG,
-            "grid_cols": 28,
-            "ui": focus.to_dict(),
-            "presets": [
-                {"id": p.id, "name": p.name, "tabs_count": len(p.workspace.tabs)}
-                for p in ctrl.settings.presets
-            ],
-            "settings": {
-                "theme": ctrl.settings.theme,
-                "ui_rate": ctrl.settings.ui_rate,
-                "dock_widths": dict(ctrl.settings.dock_widths),
-                "record_trc": ctrl.settings.record_trc,
-                "show_fps_overlay": ctrl.settings.show_fps_overlay,
-            },
-        }
+        return build_workspace_snapshot(
+            bridge.controller(),
+            bridge.workspace(),
+            bridge.ui_focus(),
+            tab_id=tab_id,
+            active_only=active_only,
+        )
 
     return bridge.invoke(_collect)
 
@@ -757,12 +650,35 @@ def register_read_state_tools(
         ToolSpec(
             name="get_workspace",
             description=(
-                "Return complete workbench layout (tabs, widgets, channels, alerts, options), "
-                "UI focus, presets, and presentation settings."
+                "Return workbench layout (tabs, widgets, channels, alerts, options), UI focus, "
+                "dynamic grid_cols, widget catalog with min-size hints, presets, and settings. "
+                "Pass tab_id or active_only=true for a compact single-tab payload."
             ),
-            input_schema={"type": "object", "properties": {}, "additionalProperties": False},
-            handler=lambda _args: _handle_get_workspace(bridge),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "tab_id": {
+                        "type": "string",
+                        "description": (
+                            "Optional tab ID to inspect; returns a compact single-tab payload."
+                        ),
+                    },
+                    "active_only": {
+                        "type": "boolean",
+                        "description": (
+                            "When true, return a compact payload scoped to the active tab only."
+                        ),
+                    },
+                },
+                "additionalProperties": False,
+            },
+            handler=lambda args: _handle_get_workspace(bridge, args),
             read_only=True,
             annotations=READ_ONLY_ANNOTATIONS,
+            activity_label=lambda a: (
+                f"get_workspace(tab={a['tab_id']})"
+                if a.get("tab_id")
+                else ("get_workspace(active)" if a.get("active_only") else "get_workspace")
+            ),
         )
     )

@@ -23,6 +23,7 @@ from nulz.mcp.tools_read_rom_live import (
     serialize_table_live_tuning,
 )
 from nulz.mcp.tools_read_state import _finite_or_none, _paginated_read, _rom_summary
+from nulz.rom.card_options import x_axis_metadata
 from nulz.rom.checksums import ChecksumError
 from nulz.rom.engine import RomSession, match_compatible_scaling
 from nulz.rom.ops import compute_view_matrix
@@ -129,24 +130,25 @@ def _produce_list_rom_tables(bridge: WorkbenchBridge, filters: dict[str, Any]) -
                 continue
             if search and not tbl.matches_query(search):
                 continue
-            rows.append(
-                {
-                    "id": tbl.id,
-                    "name": tbl.name,
-                    "category": tbl.category,
-                    "type": tbl.type,
-                    "address": f"0x{tbl.address:X}",
-                    "rows": tbl.rows,
-                    "cols": tbl.cols,
-                    "unit": _table_unit(session, tbl),
-                    "modified_cells": mod_n,
-                    "has_mirrors": bool(tbl.has_mirrors),
-                    "copy_count": int(tbl.copy_count),
-                    "x_axis": serialize_list_axis(session, tbl, "x"),
-                    "y_axis": serialize_list_axis(session, tbl, "y"),
-                    "live_tuning": serialize_table_live_tuning(tbl, mgr=lt_mgr, session=session),
-                }
-            )
+            entry: dict[str, Any] = {
+                "id": tbl.id,
+                "name": tbl.name,
+                "category": tbl.category,
+                "type": tbl.type,
+                "address": f"0x{tbl.address:X}",
+                "rows": tbl.rows,
+                "cols": tbl.cols,
+                "unit": _table_unit(session, tbl),
+                "modified_cells": mod_n,
+                "has_mirrors": bool(tbl.has_mirrors),
+                "copy_count": int(tbl.copy_count),
+                "x_axis": serialize_list_axis(session, tbl, "x"),
+                "y_axis": serialize_list_axis(session, tbl, "y"),
+                "live_tuning": serialize_table_live_tuning(tbl, mgr=lt_mgr, session=session),
+            }
+            if tbl.is_2d or tbl.x_axis is not None:
+                entry.update(x_axis_metadata(session, tbl))
+            rows.append(entry)
         return {
             "rom_id": session.definition.rom_id.xmlid,
             "revision": session.revision,
