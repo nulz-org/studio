@@ -23,10 +23,20 @@ from nulz.qt_ui.theme import (
 )
 
 if TYPE_CHECKING:
+    from nulz.inbox import Notice
     from nulz.qt_ui.shell import DashboardMainWindow
     from nulz.replay import ReplayProgress
 
 LOG = dashboard_log.logger()
+
+
+def _notice_toast_key(notice: Notice) -> str | None:
+    if notice.kind == "protocol" and notice.origin is not None:
+        return (
+            f"protocol:{notice.origin.resource}:"
+            f"{notice.origin.instance_id}:{notice.origin.generation}"
+        )
+    return None
 
 
 class _ShellRuntimeMixin(_ShellThemeMixin):
@@ -104,7 +114,7 @@ class _ShellRuntimeMixin(_ShellThemeMixin):
                 self._show_connection_error_toast(notice.detail, play_cue=False)
                 has_error_notice = True
                 continue
-            self.toasts.push(notice.detail)
+            self.toasts.push(notice.detail, toast_key=_notice_toast_key(notice))
             if notice.severity == "error":
                 has_error_notice = True
         if has_error_notice:

@@ -401,6 +401,7 @@ class _ControllerSessionsMixin(_ControllerHost):
             ecu_id=ecu_id,
             protocol_prefix=protocol_prefix,
             unit_system="metric",
+            allow_unfiltered=True,
         )
         self._logger_xml_channel_defs = {ch.key: ch for ch in params}
         self._rebuild_protocol_channel_defs()
@@ -429,6 +430,13 @@ class _ControllerSessionsMixin(_ControllerHost):
                     interval=interval,
                     clock=self.clock.monotonic,
                     poll_timeout_s=0.35,
+                    on_poll_error=lambda exc, attempt, limit: self.log.warning(
+                        "protocol session %s transient poll error (%d/%d): %s",
+                        sid,
+                        attempt,
+                        limit,
+                        exc,
+                    ),
                 )
             except Exception as exc:  # noqa: BLE001
                 if not stop_ev.is_set():

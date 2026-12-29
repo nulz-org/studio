@@ -69,6 +69,12 @@ class ProtocolTargetReady:
 
 
 @dataclass(frozen=True, slots=True)
+class ProtocolNotice:
+    severity: NoticeSeverity
+    detail: str
+
+
+@dataclass(frozen=True, slots=True)
 class WriterReady:
     output: Path | None = None
 
@@ -98,6 +104,7 @@ InboxEvent = (
     | ExternalSensorSample
     | ProtocolSample
     | ProtocolTargetReady
+    | ProtocolNotice
     | SourceStatus
     | ControlStatus
     | EcuIdentity

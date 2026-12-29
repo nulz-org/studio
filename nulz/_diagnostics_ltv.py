@@ -236,6 +236,14 @@ def _poll_ssm_live_trims(
     notes: list[str] = []
     if session.logger_def is None:
         return summary, notes
+    if session.init_info is None:
+        try:
+            session.ecu_init(timeout_s=timeout_s)
+        except ProtocolError as exc:
+            if has_profile_data:
+                notes.append(f"Optional live trim init failed: {exc}")
+                return summary, notes
+            raise
     avail = session.available_parameters()
     tokens = ("learning", "correction", "iam", "knock", "trim")
     interesting = [
@@ -606,7 +614,6 @@ class EcuToolsProvider:
         ssm_profile: SsmLtvProfile | None = None,
         timeout_s: float = 1.0,
     ) -> LearningTableSnapshot:
-        ecu_id = session.ecu_id
         af_bands: list[LtvBand] = []
         knock_grid: LtvGrid | None = None
 
@@ -619,6 +626,7 @@ class EcuToolsProvider:
                 timeout_s=timeout_s,
                 has_profile_data=bool(af_bands or knock_grid is not None),
             )
+            ecu_id = session.ecu_id
 
         note = "; ".join(notes)
         if not note and not (summary or af_bands or knock_grid):

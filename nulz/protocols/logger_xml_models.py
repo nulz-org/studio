@@ -74,9 +74,13 @@ def _capability_matches(
     capability_bytes: bytes | None,
     byte_index: int | None,
     bit_index: int | None,
+    *,
+    allow_unfiltered: bool = False,
 ) -> bool:
-    if capability_bytes is None or byte_index is None or bit_index is None:
+    if byte_index is None or bit_index is None:
         return True
+    if capability_bytes is None:
+        return allow_unfiltered
     # RomRaider ecubyteindex indexes into ecuInitBytes (SSM ECU Init response payload[1:]
     # after 0xEA/0xFF, where bytes 0..2 are SSM ID, 3..7 are ECU ID, and 8+ are capability bytes).
     if byte_index < 0 or byte_index >= len(capability_bytes):
@@ -386,6 +390,7 @@ class LoggerXmlDefinition:
         unit_system: str,
         target_mask: int | None,
         include_computed: bool,
+        allow_unfiltered: bool,
         seen_keys: set[str],
     ) -> list[LoggerResolvedItem]:
         out: list[LoggerResolvedItem] = []
@@ -394,7 +399,12 @@ class LoggerXmlDefinition:
                 continue
             if not include_computed and p.address is None:
                 continue
-            if not _capability_matches(capability_bytes, p.ecu_byte_index, p.ecu_bit):
+            if not _capability_matches(
+                capability_bytes,
+                p.ecu_byte_index,
+                p.ecu_bit,
+                allow_unfiltered=allow_unfiltered,
+            ):
                 continue
             pp = p.to_protocol_parameter(
                 protocol_prefix=protocol_prefix,
@@ -434,13 +444,19 @@ class LoggerXmlDefinition:
         capability_bytes: bytes | None,
         protocol_prefix: str,
         target_mask: int | None,
+        allow_unfiltered: bool,
         seen_keys: set[str],
     ) -> list[LoggerResolvedItem]:
         out: list[LoggerResolvedItem] = []
         for sw in self.switches:
             if target_mask is not None and not (sw.target & target_mask):
                 continue
-            if not _capability_matches(capability_bytes, sw.ecu_byte_index, sw.effective_ecu_bit):
+            if not _capability_matches(
+                capability_bytes,
+                sw.ecu_byte_index,
+                sw.effective_ecu_bit,
+                allow_unfiltered=allow_unfiltered,
+            ):
                 continue
             sp = sw.to_protocol_parameter(protocol_prefix=protocol_prefix)
             if sp.key not in seen_keys:
@@ -458,6 +474,7 @@ class LoggerXmlDefinition:
         include_switches: bool = True,
         target_mask: int | None = None,
         include_computed: bool = False,
+        allow_unfiltered: bool = False,
     ) -> tuple[LoggerResolvedItem, ...]:
         """Resolve active ``(ProtocolParameter, defn)`` pairs matching ECU/target/capabilities."""
         seen_keys: set[str] = set()
@@ -467,6 +484,7 @@ class LoggerXmlDefinition:
             unit_system=unit_system,
             target_mask=target_mask,
             include_computed=include_computed,
+            allow_unfiltered=allow_unfiltered,
             seen_keys=seen_keys,
         )
         if ecu_id is not None and ecu_id:
@@ -485,6 +503,7 @@ class LoggerXmlDefinition:
                     capability_bytes=capability_bytes,
                     protocol_prefix=protocol_prefix,
                     target_mask=target_mask,
+                    allow_unfiltered=allow_unfiltered,
                     seen_keys=seen_keys,
                 )
             )
@@ -500,6 +519,7 @@ class LoggerXmlDefinition:
         include_switches: bool = True,
         target_mask: int | None = None,
         include_computed: bool = False,
+        allow_unfiltered: bool = False,
     ) -> tuple[ProtocolParameter, ...]:
         """Resolve active ``P*``, ECU-matched ``E*``, and ``S*`` parameters."""
         return tuple(
@@ -512,6 +532,7 @@ class LoggerXmlDefinition:
                 include_switches=include_switches,
                 target_mask=target_mask,
                 include_computed=include_computed,
+                allow_unfiltered=allow_unfiltered,
             )
         )
 
