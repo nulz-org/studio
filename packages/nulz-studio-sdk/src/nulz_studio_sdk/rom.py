@@ -7,6 +7,19 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
+from nulz_studio_sdk.rom_overlays import (
+    VALID_ROM_MATCH_KINDS,
+    OverlayTableSpec,
+    RomDefinitionOverlay,
+    RomDefinitionOverlayProvider,
+    RomDefinitionOverlayRegistry,
+    RomFeatureInfo,
+    RomImageResolution,
+    RomImageResolver,
+    RomImageResolverRegistry,
+    RomLiveTuningMeta,
+    RomMatchKind,
+)
 from nulz_studio_sdk.rom_supersession import (
     LiveTuningRomMeta,
     LiveTuningTableMeta,
@@ -124,6 +137,12 @@ class TableDefProtocol(Protocol):
     def live_tuning(self) -> LiveTuningTableMeta | None: ...
 
     @property
+    def feature_id(self) -> str | None: ...
+
+    @property
+    def compare_base_table_id(self) -> str | None: ...
+
+    @property
     def element_width(self) -> int: ...
 
     @property
@@ -186,6 +205,18 @@ class RomDefinitionProtocol(Protocol):
 
     @property
     def live_tuning(self) -> LiveTuningRomMeta | None: ...
+
+    @property
+    def detected_features(self) -> tuple[RomFeatureInfo, ...]: ...
+
+    @property
+    def match_kind(self) -> str: ...
+
+    @property
+    def code_layout_id(self) -> str: ...
+
+    @property
+    def checksum_layout_id(self) -> str: ...
 
     def table_by_id(self, table_id: str) -> TableDefProtocol | None: ...
 
@@ -422,6 +453,7 @@ class RomFormatRegistry:
 
 
 __all__ = [
+    "VALID_ROM_MATCH_KINDS",
     "AxisDef",
     "AxisDefProtocol",
     "ByteChange",
@@ -432,13 +464,23 @@ __all__ = [
     "ChecksumReport",
     "LiveTuningRomMeta",
     "LiveTuningTableMeta",
+    "OverlayTableSpec",
     "PluginRomDefSource",
     "RomDefinition",
+    "RomDefinitionOverlay",
+    "RomDefinitionOverlayProvider",
+    "RomDefinitionOverlayRegistry",
     "RomDefinitionProtocol",
+    "RomFeatureInfo",
     "RomFormatProvider",
     "RomFormatRegistry",
     "RomIdDef",
     "RomIdDefProtocol",
+    "RomImageResolution",
+    "RomImageResolver",
+    "RomImageResolverRegistry",
+    "RomLiveTuningMeta",
+    "RomMatchKind",
     "RomSession",
     "RomSessionProtocol",
     "RomSupersession",

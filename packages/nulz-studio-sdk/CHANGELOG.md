@@ -5,6 +5,17 @@ All notable changes to `nulz-studio-sdk` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.0] - 2026-12-30
+
+### Added
+- Dynamic ROM image resolution and additive definition overlay contracts (`RomFeatureInfo`, `OverlayTableSpec`, `RomDefinitionOverlay`, `RomImageResolution`, `RomMatchKind`, `VALID_ROM_MATCH_KINDS`, `RomLiveTuningMeta`, `RomImageResolver`, `RomImageResolverRegistry`, `RomDefinitionOverlayProvider`, `RomDefinitionOverlayRegistry`).
+- `PluginContext.register_rom_image_resolver()` and `PluginContext.register_rom_overlay_provider()` with scoped ownership rollback, `PluginHost.rom_image_resolvers` / `PluginHost.rom_overlay_providers`, and contract verification coverage for `rom_image_resolver` and `rom_overlay_provider` capabilities.
+- `TableDefProtocol.feature_id` / `compare_base_table_id` and `RomDefinitionProtocol.detected_features` / `match_kind` / `code_layout_id` / `checksum_layout_id` structural properties.
+
+### Changed
+- Raised `_MAX_ZIP_MEMBERS` in `host_loader.py` from `512` to `4096` so sharded plugin data packs can distribute per-layout definition and overlay shards without monolithic bundling.
+- Gated `LiveTuningRegistry.for_rom()` strictly on `rom_def.live_tuning is not None`.
+
 ## [1.4.0] - 2026-12-29
 
 ### Added
@@ -43,6 +54,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - Hardened contract import auditing for thread safety, clean scope teardown, strict PEP 440 version parity, and fail-closed oversized zip archive handling.
 
+[1.5.0]: https://github.com/nulz-org/studio/compare/sdk-v1.4.0...sdk-v1.5.0
 [1.4.0]: https://github.com/nulz-org/studio/compare/sdk-v1.3.1...sdk-v1.4.0
 [1.3.1]: https://github.com/nulz-org/studio/compare/sdk-v1.3.0...sdk-v1.3.1
 [1.3.0]: https://github.com/nulz-org/studio/compare/sdk-v1.2.0...sdk-v1.3.0

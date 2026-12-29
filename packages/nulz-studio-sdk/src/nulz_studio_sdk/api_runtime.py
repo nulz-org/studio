@@ -152,6 +152,8 @@ class LiveTuningRegistry:
         rom_def: Any,  # noqa: ANN401
     ) -> tuple[LiveTuningProvider, ...]:
         """Return registered providers whose ``supports_rom(rom_def)`` returns True."""
+        if rom_def is None or getattr(rom_def, "live_tuning", None) is None:
+            return ()
         matched: list[LiveTuningProvider] = []
         for provider in self.providers():
             supports_fn = getattr(provider, "supports_rom", None)

@@ -125,6 +125,8 @@ class MyPlugin:
 | `register_demo_source(provider)` | `demo_source` | RX-only synthetic CAN frame or snapshot demo telemetry generator |
 | `register_rom_format(provider)` | `rom_format` | ROM definition loader (JSON, XML, custom) |
 | `register_rom_definition_source(path)` | `rom_definition_source` | Bundled ROM definition pack (`.json`, `.xml`, `.zip`, or split folder) |
+| `register_rom_image_resolver(resolver)` | `rom_image_resolver` | Dynamic ROM image identification (fingerprint/layout matching and overlays) |
+| `register_rom_overlay_provider(provider)` | `rom_overlay_provider` | Image-detected feature overlays (display renames, patch tables, Live Tuning metadata) |
 | `register_checksum(provider)` | `checksum` | ECU checksum verification and recalculation |
 | `register_log_format(provider)` | `log_format` | Replay/export log reader/writer |
 | `register_logparam_aliases(mapping)` | `logparam_alias` | External logger parameter ID -> canonical channel key map |

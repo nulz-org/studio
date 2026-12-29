@@ -24,7 +24,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterable
 
 _MAX_MANIFEST_BYTES = 256 * 1024
-_MAX_ZIP_MEMBERS = 512
+_MAX_ZIP_MEMBERS = 4096
 _MAX_ZIP_TOTAL_BYTES = 32 * 1024 * 1024
 
 
