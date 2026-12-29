@@ -9,6 +9,11 @@ from typing import Literal
 
 from nulz import units as unit_conv
 from nulz.protocols.base import ConversionSpec, ProtocolParameter
+from nulz.protocols.logger_xml_computed import (
+    CompiledComputedExpr,
+    can_resolve_ref_unit,
+    compile_computed_expr,
+)
 from nulz.rom.defs import eval_scaling_expr, normalize_endian, normalize_storage_type
 
 _FORMAT_DECIMALS_RE = re.compile(r"\.([0#]+)")
@@ -389,7 +394,6 @@ class LoggerXmlDefinition:
         protocol_prefix: str,
         unit_system: str,
         target_mask: int | None,
-        include_computed: bool,
         allow_unfiltered: bool,
         seen_keys: set[str],
     ) -> list[LoggerResolvedItem]:
@@ -397,7 +401,7 @@ class LoggerXmlDefinition:
         for p in self.parameters:
             if target_mask is not None and not (p.target & target_mask):
                 continue
-            if not include_computed and p.address is None:
+            if p.address is None:
                 continue
             if not _capability_matches(
                 capability_bytes,
@@ -413,6 +417,105 @@ class LoggerXmlDefinition:
             if pp.key not in seen_keys:
                 seen_keys.add(pp.key)
                 out.append((pp, p))
+        return out
+
+    def _computed_candidates(  # noqa: PLR0913
+        self,
+        *,
+        capability_bytes: bytes | None,
+        protocol_prefix: str,
+        unit_system: str,
+        target_mask: int | None,
+        allow_unfiltered: bool,
+        seen_keys: set[str],
+    ) -> list[tuple[LoggerParamDef, CompiledComputedExpr, tuple[str, ...]]]:
+        candidates: list[tuple[LoggerParamDef, CompiledComputedExpr, tuple[str, ...]]] = []
+        for p in self.parameters:
+            if p.address is not None or not p.depends_refs:
+                continue
+            if target_mask is not None and not (p.target & target_mask):
+                continue
+            if not _capability_matches(
+                capability_bytes,
+                p.ecu_byte_index,
+                p.ecu_bit,
+                allow_unfiltered=allow_unfiltered,
+            ):
+                continue
+            if f"{protocol_prefix}:{p.id}" in seen_keys:
+                continue
+            conv = p.select_conversion(unit_system=unit_system)
+            try:
+                compiled = compile_computed_expr(conv.expr, p.depends_refs)
+            except ValueError:
+                continue
+            req_ids = tuple(dict.fromkeys((*p.depends_refs, *compiled.param_ids)))
+            candidates.append((p, compiled, req_ids))
+        return candidates
+
+    @staticmethod
+    def _computed_deps_ready(
+        compiled: CompiledComputedExpr,
+        req_ids: tuple[str, ...],
+        by_id: dict[str, LoggerResolvedItem],
+        by_id_ci: dict[str, LoggerResolvedItem],
+    ) -> bool:
+        if not all((dep_id in by_id or dep_id.lower() in by_id_ci) for dep_id in req_ids):
+            return False
+        for ref in compiled.refs:
+            dep_item = by_id.get(ref.param_id) or by_id_ci.get(ref.param_id.lower())
+            if dep_item is None or not can_resolve_ref_unit(
+                dep_item[1], ref.unit, by_id=by_id, by_id_ci=by_id_ci
+            ):
+                return False
+        return True
+
+    def _collect_computed_params(  # noqa: PLR0913
+        self,
+        resolved_items: list[LoggerResolvedItem],
+        *,
+        capability_bytes: bytes | None,
+        protocol_prefix: str,
+        unit_system: str,
+        target_mask: int | None,
+        allow_unfiltered: bool,
+        seen_keys: set[str],
+    ) -> list[LoggerResolvedItem]:
+        by_id: dict[str, LoggerResolvedItem] = {item[1].id: item for item in resolved_items}
+        by_id_ci: dict[str, LoggerResolvedItem] = {
+            item[1].id.lower(): item for item in resolved_items
+        }
+        pending = self._computed_candidates(
+            capability_bytes=capability_bytes,
+            protocol_prefix=protocol_prefix,
+            unit_system=unit_system,
+            target_mask=target_mask,
+            allow_unfiltered=allow_unfiltered,
+            seen_keys=seen_keys,
+        )
+        out: list[LoggerResolvedItem] = []
+        while pending:
+            next_pending: list[tuple[LoggerParamDef, CompiledComputedExpr, tuple[str, ...]]] = []
+            progressed = False
+            for p, compiled, req_ids in pending:
+                if f"{protocol_prefix}:{p.id}" in seen_keys:
+                    continue
+                if self._computed_deps_ready(compiled, req_ids, by_id, by_id_ci):
+                    pp = p.to_protocol_parameter(
+                        protocol_prefix=protocol_prefix,
+                        unit_system=unit_system,
+                    )
+                    seen_keys.add(pp.key)
+                    item: LoggerResolvedItem = (pp, p)
+                    out.append(item)
+                    by_id[p.id] = item
+                    by_id_ci.setdefault(p.id.lower(), item)
+                    progressed = True
+                else:
+                    next_pending.append((p, compiled, req_ids))
+            if not progressed:
+                break
+            pending = next_pending
         return out
 
     def _collect_ecu_params(
@@ -473,7 +576,7 @@ class LoggerXmlDefinition:
         unit_system: str = "metric",
         include_switches: bool = True,
         target_mask: int | None = None,
-        include_computed: bool = False,
+        include_computed: bool = True,
         allow_unfiltered: bool = False,
     ) -> tuple[LoggerResolvedItem, ...]:
         """Resolve active ``(ProtocolParameter, defn)`` pairs matching ECU/target/capabilities."""
@@ -483,7 +586,6 @@ class LoggerXmlDefinition:
             protocol_prefix=protocol_prefix,
             unit_system=unit_system,
             target_mask=target_mask,
-            include_computed=include_computed,
             allow_unfiltered=allow_unfiltered,
             seen_keys=seen_keys,
         )
@@ -507,6 +609,18 @@ class LoggerXmlDefinition:
                     seen_keys=seen_keys,
                 )
             )
+        if include_computed:
+            out.extend(
+                self._collect_computed_params(
+                    out,
+                    capability_bytes=capability_bytes,
+                    protocol_prefix=protocol_prefix,
+                    unit_system=unit_system,
+                    target_mask=target_mask,
+                    allow_unfiltered=allow_unfiltered,
+                    seen_keys=seen_keys,
+                )
+            )
         return tuple(out)
 
     def parameters_for_ecu(  # noqa: PLR0913
@@ -518,7 +632,7 @@ class LoggerXmlDefinition:
         unit_system: str = "metric",
         include_switches: bool = True,
         target_mask: int | None = None,
-        include_computed: bool = False,
+        include_computed: bool = True,
         allow_unfiltered: bool = False,
     ) -> tuple[ProtocolParameter, ...]:
         """Resolve active ``P*``, ECU-matched ``E*``, and ``S*`` parameters."""

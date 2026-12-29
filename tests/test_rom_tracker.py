@@ -704,6 +704,151 @@ class RomLiveTrackerTest(unittest.TestCase):
         tr.observe({"flow_pct_ch": 50.0}, 3.0)
         self.assertAlmostEqual(tr.state_for("t_flow_ck").fx or -1.0, 2.0, places=4)
 
+    def test_e32_to_p200_fallback_alias_precedence_and_narrowness(self) -> None:
+        sc_load = ScalingDef(units="g/rev", expression="x/100", to_raw="x*100", format="0.00")
+        sc_rpm = ScalingDef(units="RPM", expression="x", to_raw="x", format="0")
+        ax_e32 = AxisDef(
+            kind="rom",
+            name="Engine Load",
+            address=0x10,
+            storage_type="uint16",
+            endian="big",
+            length=4,
+            scaling=sc_load,
+            static_values=None,
+            logparam="E32",
+        )
+        ax_e56 = AxisDef(
+            kind="rom",
+            name="Requested Torque",
+            address=0x10,
+            storage_type="uint16",
+            endian="big",
+            length=4,
+            scaling=sc_load,
+            static_values=None,
+            logparam="E56",
+        )
+        ax_rpm = AxisDef(
+            kind="rom",
+            name="Engine Speed",
+            address=0x20,
+            storage_type="uint16",
+            endian="big",
+            length=4,
+            scaling=sc_rpm,
+            static_values=None,
+            logparam="P8",
+        )
+        t_load = TableDef(
+            id="t_e32",
+            type="3D",
+            name="Primary Fuel",
+            category="Fuel",
+            description="",
+            address=0x40,
+            storage_type="uint8",
+            endian="big",
+            size_x=4,
+            size_y=4,
+            scaling=ScalingDef(),
+            x_axis=ax_e32,
+            y_axis=ax_rpm,
+        )
+        t_other = TableDef(
+            id="t_e56",
+            type="3D",
+            name="Torque Map",
+            category="Torque",
+            description="",
+            address=0x40,
+            storage_type="uint8",
+            endian="big",
+            size_x=4,
+            size_y=4,
+            scaling=ScalingDef(),
+            x_axis=ax_e56,
+            y_axis=ax_rpm,
+        )
+        buf = bytearray(0x80)
+        struct.pack_into(">HHHH", buf, 0x10, 50, 100, 150, 200)  # 0.50 .. 2.00 g/rev
+        struct.pack_into(">HHHH", buf, 0x20, 1000, 2000, 3000, 4000)
+        for i in range(16):
+            buf[0x40 + i] = 10 + i
+        sess = RomSession(
+            RomDefinition(RomIdDef("E32T", 0, "", file_size=0x80), None, (t_load, t_other)),
+            bytes(buf),
+        )
+        tr = RomLiveTracker(sess)
+        tr.watch_table("t_e32")
+        tr.watch_table("t_e56")
+        self.assertEqual(tr.binding_for("t_e32").x_channel, "E32")
+
+        # 1. When E32 is absent and P200 is present, E32 falls back to P200.
+        tr.observe({"P200": 1.50, "P8": 3000.0}, 1.0)
+        st = tr.state_for("t_e32")
+        self.assertEqual((st.active_r, st.active_c), (2, 2))
+        self.assertAlmostEqual(st.x_val or 0.0, 1.50, places=4)
+        # Unrelated E* axis (E56) must NOT fall back to P200.
+        self.assertIsNone(tr.state_for("t_e56").active_c)
+
+        # 2. When both E32 and P200 are present, E32 always takes precedence.
+        tr.observe({"E32": 0.50, "P200": 2.00, "P8": 2000.0}, 2.0)
+        self.assertEqual((st.active_r, st.active_c), (1, 0))
+        self.assertAlmostEqual(st.x_val or 0.0, 0.50, places=4)
+
+        # 3. Prefixed ssm:E32 binding falls back to ssm:P200 when absent.
+        tr.set_binding("t_e32", x_channel="ssm:E32", y_channel="P8", overlay_channel=None)
+        tr.observe({"ssm:P200": 2.00, "P8": 4000.0}, 3.0)
+        self.assertEqual((st.active_r, st.active_c), (3, 3))
+        self.assertAlmostEqual(st.x_val or 0.0, 2.00, places=4)
+
+        # 4. Catalog-backed lookup: values containing only ssm:P200 (no bare P200) still resolve
+        #    for logparam="E32" via catalog.resolve_logparam("P200").
+        from nulz.channels import ChannelCatalog, ChannelSpec
+
+        class _CatalogOnlyCtrl:
+            def __init__(self, cat: ChannelCatalog) -> None:
+                self.catalog = cat
+
+            def add_snapshot_listener(self, listener) -> None:
+                del listener
+
+            def remove_snapshot_listener(self, listener) -> None:
+                del listener
+
+        cat = ChannelCatalog(
+            (
+                ChannelSpec(
+                    key="ssm:P200",
+                    label="Engine Load (Calculated)",
+                    group="SSM Parameters",
+                    unit="g/rev",
+                    base_unit="g/rev",
+                    digits=2,
+                    numeric=True,
+                    logparam="P200",
+                ),
+                ChannelSpec(
+                    key="ssm:P8",
+                    label="Engine Speed",
+                    group="SSM Parameters",
+                    unit="RPM",
+                    base_unit="RPM",
+                    digits=0,
+                    numeric=True,
+                    logparam="P8",
+                ),
+            )
+        )
+        tr_cat = RomLiveTracker(sess)
+        tr_cat.attach_controller(_CatalogOnlyCtrl(cat))
+        tr_cat.watch_table("t_e32")
+        tr_cat.observe({"ssm:P200": 1.00, "ssm:P8": 2000.0}, 1.0)
+        st_cat = tr_cat.state_for("t_e32")
+        self.assertEqual((st_cat.active_r, st_cat.active_c), (1, 1))
+        self.assertAlmostEqual(st_cat.x_val or 0.0, 1.00, places=4)
+
 
 if __name__ == "__main__":
     unittest.main()

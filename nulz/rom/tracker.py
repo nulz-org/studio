@@ -37,6 +37,13 @@ if TYPE_CHECKING:
     from nulz.rom.engine import RomSession
     from nulz.rom.models import TableDef
 
+# Narrow RomRaider logparam fallback: SSM2 over CAN sessions without RAM reads
+# lack E32 (Engine Load Direct, g/rev) and expose calculated P200 (g/rev) instead.
+_LOGPARAM_FALLBACK_ALIASES: dict[str, tuple[str, ...]] = {
+    "e32": ("P200",),
+    "ssm:e32": ("ssm:P200", "P200"),
+}
+
 
 class _ControllerLike(Protocol):
     @property
@@ -445,6 +452,35 @@ class RomLiveTracker:
                         src_unit = cat.base_unit_for(mapped)
         return src_unit
 
+    @staticmethod
+    def channel_fallback_candidates(ch_key: str) -> tuple[str, ...]:
+        """Return ``ch_key`` followed by any narrow fallback aliases (e.g. ``E32 -> P200``)."""
+        cleaned = str(ch_key or "").strip()
+        if not cleaned:
+            return ()
+        return (cleaned, *_LOGPARAM_FALLBACK_ALIASES.get(cleaned.lower(), ()))
+
+    def _lookup_live_channel(
+        self,
+        ch_key: str,
+        values: Mapping[str, float],
+    ) -> tuple[str, str, float] | None:
+        cat = self._active_catalog()
+        for candidate in self.channel_fallback_candidates(ch_key):
+            resolved_key = candidate
+            raw = values.get(resolved_key)
+            if raw is None and cat is not None:
+                mapped = cat.resolve_logparam(candidate)
+                if mapped is not None and mapped in values:
+                    resolved_key = mapped
+                    raw = values.get(mapped)
+            if raw is None:
+                continue
+            val = float(raw)
+            if math.isfinite(val):
+                return candidate, resolved_key, val
+        return None
+
     def _resolve_live_value(
         self,
         ch_key: str | None,
@@ -455,22 +491,12 @@ class RomLiveTracker:
     ) -> float | None:
         if ch_key is None or not ch_key:
             return None
-        resolved_key = ch_key
-        raw = values.get(resolved_key)
-        if raw is None:
-            cat = self._active_catalog()
-            if cat is not None:
-                mapped = cat.resolve_logparam(ch_key)
-                if mapped is not None and mapped in values:
-                    resolved_key = mapped
-                    raw = values.get(mapped)
-        if raw is None:
+        found = self._lookup_live_channel(ch_key, values)
+        if found is None:
             return None
-        val = float(raw)
-        if not math.isfinite(val):
-            return None
+        source_key, resolved_key, val = found
         if target_unit:
-            src_unit = self._resolve_source_unit(ch_key, resolved_key, channel_units)
+            src_unit = self._resolve_source_unit(source_key, resolved_key, channel_units)
             if src_unit:
                 val = dashboard_units.convert_value(val, src_unit, target_unit)
         return val if math.isfinite(val) else None
