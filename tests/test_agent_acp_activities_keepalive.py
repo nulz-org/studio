@@ -460,11 +460,14 @@ def test_chat_agent_acp_persists_all_tools_in_chat_json_without_permission_dupli
     tmp_path: Path,
 ) -> None:
     """End-to-end ACP turn persists read_file, search_web, run_command, and MCP tools cleanly."""
+    sync_dir = tmp_path / "sync"
+    sync_dir.mkdir()
     acp_script = tmp_path / "fake_acp_tools.py"
     acp_script.write_text(
-        """import json, sys, time
-from urllib.request import Request, urlopen
-
+        f"import json, sys, time\nfrom pathlib import Path\n"
+        f"from urllib.request import Request, urlopen\n\n"
+        f"SYNC_DIR = Path({json.dumps(str(sync_dir))})\n"
+        """
 def send(obj):
     sys.stdout.write(json.dumps(obj) + "\\n")
     sys.stdout.flush()
@@ -475,6 +478,7 @@ def recv():
 
 mcp_url = ""
 mcp_auth = ""
+turn_idx = 0
 
 while True:
     msg = recv()
@@ -494,6 +498,7 @@ while True:
     elif method == "session/set_config_option":
         send({"jsonrpc": "2.0", "id": mid, "result": {"ok": True}})
     elif method == "session/prompt":
+        turn_idx += 1
         sid = params.get("sessionId")
 
         # 1. read_file (auto-allowed, no permission request)
@@ -594,6 +599,12 @@ while True:
                 "rawOutput": {"stdout": "calibrated-ok\\n", "stderr": "", "exitCode": 0},
             },
         }})
+        # Wait until the ACP reader thread has recorded tc-cmd completion before
+        # issuing the out-of-band local MCP HTTP call in step 4.
+        cmd_flag = SYNC_DIR / f"cmd_done_{turn_idx}.flag"
+        sync_deadline = time.monotonic() + 5.0
+        while not cmd_flag.exists() and time.monotonic() < sync_deadline:
+            time.sleep(0.005)
 
         # 4. Dashboard MCP tool call (goes through local MCP HTTP AND emits ACP notifications)
         send({"jsonrpc": "2.0", "method": "session/update", "params": {
@@ -663,7 +674,20 @@ while True:
     agent = ChatAgent(server, store=store)
     agent.set_interactive_permissions(True)
     events: list[AgentEvent] = []
-    agent.subscribe(events.append)
+    cmd_done_turns = 0
+
+    def _on_event(ev: AgentEvent) -> None:
+        nonlocal cmd_done_turns
+        events.append(ev)
+        if (
+            ev.kind == "tool_activity"
+            and ev.payload.get("tool") == "run_command"
+            and ev.payload.get("status") == "done"
+        ):
+            cmd_done_turns += 1
+            (sync_dir / f"cmd_done_{cmd_done_turns}.flag").write_text("ok", encoding="utf-8")
+
+    agent.subscribe(_on_event)
 
     try:
         # Turn 1: approve run_command with "allow_all_session" to verify no Allow All boilerplate.
