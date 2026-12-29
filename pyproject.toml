@@ -1,7 +1,7 @@
 [project]
 name = "nulz"
 version = "0.0.0"
-description = "Universal multi-ECU telemetry, ROM calibration, flashing, log analysis, and AI/MCP workbench"
+description = "Extensible desktop ECU workbench for ROM calibration, live tuning, telemetry, diagnostics, and flashing"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.11,<3.12"
