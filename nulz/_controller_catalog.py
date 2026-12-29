@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from collections import deque
 from collections.abc import Mapping
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from nulz import channels as dashboard_channels
@@ -34,6 +34,21 @@ if TYPE_CHECKING:
 
     from nulz.protocols import ProtocolParameter
     from nulz.transport import ExternalChannelDef
+
+
+@dataclass(frozen=True)
+class _PluginChannelMeta:
+    """Cached plugin channel descriptions, aliases, and CAN decoder specs."""
+
+    descriptions: dict[str, str]
+    aliases: dict[str, str]
+    decoder_channels: tuple[dashboard_channels.ChannelSpec, ...]
+    descriptions_sig: tuple[tuple[str, str], ...]
+    aliases_sig: tuple[tuple[str, str], ...]
+
+
+def _same_identities(left: tuple[object, ...], right: tuple[object, ...]) -> bool:
+    return len(left) == len(right) and all(a is b for a, b in zip(left, right, strict=True))
 
 
 def _spec_from_decoder_item(
@@ -164,7 +179,7 @@ class _ControllerCatalogMixin(_ControllerHost):
             self.hero_history.clear()
             self.data_epoch += 1
         if "workspace" in changes or "plugin_settings" in changes or units_changed:
-            self.sync_workspace_runtime()
+            self.sync_workspace_runtime(refresh_plugin_metadata=("plugin_settings" in changes))
         if self.settings_path is None:
             return None
         self._ensure_settings_writer().submit(self.settings_path, self.settings)
@@ -217,18 +232,65 @@ class _ControllerCatalogMixin(_ControllerHost):
                 result.append(spec)
         return result
 
-    def _can_decoder_channels(self) -> tuple[dashboard_channels.ChannelSpec, ...]:
+    def _can_decoder_channels(
+        self,
+        *,
+        extra_desc: Mapping[str, str] | None = None,
+        extra_aliases: Mapping[str, str] | None = None,
+    ) -> tuple[dashboard_channels.ChannelSpec, ...]:
         """Collect ``ChannelSpec`` descriptors from registered CAN frame decoders."""
-        extra_desc = self._plugin_channel_descriptions()
-        extra_aliases = self._plugin_channel_aliases()
+        desc = self._plugin_channel_descriptions() if extra_desc is None else extra_desc
+        aliases = self._plugin_channel_aliases() if extra_aliases is None else extra_aliases
         specs: list[dashboard_channels.ChannelSpec] = []
         seen: set[str] = set()
         for decoder in self.plugin_host.can_decoders.providers():
-            for spec in self._collect_decoder_specs(decoder, extra_desc, extra_aliases):
+            for spec in self._collect_decoder_specs(decoder, desc, aliases):
                 if spec.key not in seen:
                     seen.add(spec.key)
                     specs.append(spec)
         return tuple(specs)
+
+    def _on_plugin_unloading(self, plugin_id: str) -> None:
+        self.watch_manager.on_plugin_unloading(plugin_id)
+        self._plugin_channel_meta_cache = None
+
+    def _plugin_channel_metadata(self, *, force_refresh: bool = False) -> _PluginChannelMeta:
+        preset_providers = self.plugin_host.presets.providers()
+        decoders = self.plugin_host.can_decoders.providers()
+        telemetry_defs = tuple(getattr(d, "telemetry_def", None) for d in decoders)
+        cached = getattr(self, "_plugin_channel_meta_cache", None)
+        if (
+            not force_refresh
+            and isinstance(cached, tuple)
+            and len(cached) == 5
+            and cached[0] is self.plugin_host
+            and _same_identities(cached[1], preset_providers)
+            and _same_identities(cached[2], decoders)
+            and _same_identities(cached[3], telemetry_defs)
+            and isinstance(cached[4], _PluginChannelMeta)
+        ):
+            return cached[4]
+        extra_desc = self._plugin_channel_descriptions()
+        extra_aliases = self._plugin_channel_aliases()
+        decoder_channels = self._can_decoder_channels(
+            extra_desc=extra_desc,
+            extra_aliases=extra_aliases,
+        )
+        meta = _PluginChannelMeta(
+            descriptions=extra_desc,
+            aliases=extra_aliases,
+            decoder_channels=decoder_channels,
+            descriptions_sig=tuple(sorted(extra_desc.items())),
+            aliases_sig=tuple(sorted(extra_aliases.items())),
+        )
+        self._plugin_channel_meta_cache = (
+            self.plugin_host,
+            preset_providers,
+            decoders,
+            telemetry_defs,
+            meta,
+        )
+        return meta
 
     def _filtered_protocol_channels(
         self,
@@ -259,15 +321,15 @@ class _ControllerCatalogMixin(_ControllerHost):
         include_live_sessions: bool = True,
     ) -> dashboard_channels.ChannelCatalog:
         """Build the non-virtual base catalog of core, plugin, external, and protocol channels."""
+        plugin_meta = self._plugin_channel_metadata()
         plugin_lps = self.plugin_host.logparam_aliases.all()
         base_cat = dashboard_channels.ChannelCatalog.default(
-            extra_descriptions=self._plugin_channel_descriptions(),
-            extra_aliases=self._plugin_channel_aliases(),
+            extra_descriptions=plugin_meta.descriptions,
+            extra_aliases=plugin_meta.aliases,
             extra_logparams=plugin_lps,
         )
-        decoder_channels = self._can_decoder_channels()
-        if decoder_channels:
-            base_cat = base_cat.with_channels(decoder_channels)
+        if plugin_meta.decoder_channels:
+            base_cat = base_cat.with_channels(plugin_meta.decoder_channels)
         watch_channels = (
             self.watch_manager.active_channel_specs()
             if include_live_sessions and hasattr(self, "watch_manager")
@@ -338,7 +400,7 @@ class _ControllerCatalogMixin(_ControllerHost):
             if spec.numeric and (not spec.key.startswith("watch:") or spec.key in active_watch)
         )
 
-    def sync_workspace_runtime(self) -> None:
+    def sync_workspace_runtime(self, *, refresh_plugin_metadata: bool = False) -> None:
         """Rebuild channel catalog, virtual engine, and custom timer ranges from settings."""
         if hasattr(self, "watch_manager"):
             self.watch_manager.drain_pending_model_purge()
@@ -347,7 +409,7 @@ class _ControllerCatalogMixin(_ControllerHost):
             preset_registry=self.plugin_host.presets,
         )
         virtuals = workspace.virtuals
-        decoder_channels = self._can_decoder_channels()
+        plugin_meta = self._plugin_channel_metadata(force_refresh=refresh_plugin_metadata)
         watch_rev = self.watch_manager.revision if hasattr(self, "watch_manager") else 0
         self._last_watch_runtime_rev = watch_rev
         watch_channels = (
@@ -361,16 +423,16 @@ class _ControllerCatalogMixin(_ControllerHost):
         channel_units = dict(getattr(self.settings, "channel_units", {}) or {})
         catalog_sig = (
             virtuals,
-            decoder_channels,
+            plugin_meta.decoder_channels,
             watch_channels,
             ext_channels,
             proto_channels,
-            tuple(sorted(self._replay_logparam_aliases.items())),
-            tuple(sorted(self.plugin_host.logparam_aliases.all().items())),
-            tuple(sorted(self._plugin_channel_descriptions().items())),
-            tuple(sorted(self._plugin_channel_aliases().items())),
+            dict(self._replay_logparam_aliases),
+            self.plugin_host.logparam_aliases.all(),
+            plugin_meta.descriptions_sig,
+            plugin_meta.aliases_sig,
             unit_system,
-            tuple(sorted(channel_units.items())),
+            channel_units,
         )
         if catalog_sig != getattr(self, "_workspace_catalog_sig", None):
             self._workspace_catalog_sig = catalog_sig

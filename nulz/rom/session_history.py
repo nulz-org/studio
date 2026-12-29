@@ -40,6 +40,36 @@ if TYPE_CHECKING:
     from nulz.rom.models import RomDefinition, TableDef
     from nulz.rom.scaling import ScalingDef
 
+_BYTE_DIFF_CHUNK = 16384
+_BYTE_DIFF_LO7 = int.from_bytes(b"\x7f" * _BYTE_DIFF_CHUNK, "little")
+_BYTE_DIFF_HI1 = int.from_bytes(b"\x80" * _BYTE_DIFF_CHUNK, "little")
+
+
+def _count_differing_bytes(working: bytearray, stock_bytes: bytes) -> int:
+    """Count differing bytes between equal-length buffers using fast C equality + SWAR XOR."""
+    n = len(working)
+    if n != len(stock_bytes):
+        raise ValueError(f"ROM buffer length mismatch: working={n}, stock={len(stock_bytes)}")
+    if working == stock_bytes:
+        return 0
+    total = 0
+    chunk = _BYTE_DIFF_CHUNK
+    for offset in range(0, n, chunk):
+        end = offset + chunk
+        cw = working[offset:end]
+        cs = stock_bytes[offset:end]
+        if cw != cs:
+            seg_len = len(cw)
+            if seg_len == chunk:
+                lo7 = _BYTE_DIFF_LO7
+                hi1 = _BYTE_DIFF_HI1
+            else:
+                lo7 = int.from_bytes(b"\x7f" * seg_len, "little")
+                hi1 = int.from_bytes(b"\x80" * seg_len, "little")
+            diff = int.from_bytes(cw, "little") ^ int.from_bytes(cs, "little")
+            total += ((((diff & lo7) + lo7) | diff) & hi1).bit_count()
+    return total
+
 
 def _capture_table_baseline(working: bytearray, tbl: TableDef) -> dict[int, bytes]:
     buf_len = len(working)
@@ -322,6 +352,8 @@ class _RomSessionBase:
         self._axis_cache: dict[tuple[str, str, ImageSource], tuple[float | str, ...]] = {}
         self._modified_cells_cache: dict[str, frozenset[tuple[int, int]]] = {}
         self._modified_counts_cache: dict[str, int] | None = None
+        self._modified_byte_count_cache: tuple[int, int] | None = None
+        self._stock_diff_table_count_cache: tuple[int, int] | None = None
         self._compare_counts_cache: tuple[tuple[object, ...], dict[str, int]] | None = None
         self._active_table_scalings: dict[str, ScalingDef] = {}
         self._active_axis_scalings: dict[tuple[str, str], ScalingDef] = {}
@@ -590,7 +622,12 @@ class _RomSessionBase:
         return sum(counts.values()) if counts is not None else 0
 
     def modified_byte_count(self) -> int:
-        return sum(1 for a, b in zip(self.working, self.stock_bytes, strict=True) if a != b)
+        cached = self._modified_byte_count_cache
+        if cached is not None and cached[0] == self._revision:
+            return cached[1]
+        count = _count_differing_bytes(self.working, self.stock_bytes)
+        self._modified_byte_count_cache = (self._revision, count)
+        return count
 
     def verify_checksums(self, *, source: ImageSource = "current") -> ChecksumReport | None:
         if self.checksum_provider is not None:

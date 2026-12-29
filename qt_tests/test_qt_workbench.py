@@ -138,7 +138,11 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 self.assertEqual(win.dock_host.dock_widths()["channels"], 244)
                 win.channel_dock.refresh_values(win.controller)
                 win.channel_dock.search_input.setText("rpm")
+                self.assertTrue(win.channel_dock._search_timer.isActive())
+                win.channel_dock._rebuild_tree()
+                self.assertFalse(win.channel_dock._search_timer.isActive())
                 self.assertGreater(win.channel_dock.tree.topLevelItemCount(), 0)
+                self.assertIn("engine_rpm", win.channel_dock._channel_items)
 
                 catalog = win.controller.catalog
                 assert catalog is not None

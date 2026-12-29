@@ -914,6 +914,9 @@ def test_qt_multi_address_bitwise_switch_search_and_isolation(qt_app, tmp_path):
 
         # Search by bit description finds Misfire group via P0301-P0306 in ROM tree dock.
         plugin.tree_dock.search_input.setText("P0301-P0306")
+        assert plugin.tree_dock._search_timer.isActive()
+        plugin.tree_dock.rebuild_tree()
+        assert not plugin.tree_dock._search_timer.isActive()
         qt_app.processEvents()
         assert "dtc:mis" in plugin.tree_dock._table_items
         assert "dtc:cat" not in plugin.tree_dock._table_items

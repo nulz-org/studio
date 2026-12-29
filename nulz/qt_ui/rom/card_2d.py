@@ -289,18 +289,9 @@ class Rom2DWidgetCard(_RomTableCardBase):
         super().resizeEvent(event)
         self._sync_table_canvas_geometry()
 
-    def update_spec(self, spec: WidgetSpec) -> None:
-        super().update_spec(spec)
-        new_tid = str(spec.options.get("table_id", ""))
-        if new_tid != self._table_id:
-            self._table_id = new_tid
-            self.curve_canvas.set_table_id(new_tid)
-            self.table_canvas.set_table_id(new_tid)
-        self._last_meta_sig = None
-        self._last_render_sig = None
-        self._ensure_watched()
-        self._update_meta()
-        self._update_canvases()
+    def _apply_table_id(self, table_id: str) -> None:
+        self.curve_canvas.set_table_id(table_id)
+        self.table_canvas.set_table_id(table_id)
 
     def _on_live_toggled(self, *, checked: bool) -> None:
         self.curve_canvas.set_show_live(enabled=checked)
@@ -344,9 +335,12 @@ class Rom2DWidgetCard(_RomTableCardBase):
         self.unit_label.setText(unit or "raw")
         self.unit_label.show()
 
-        if not (self.spec.title or "").strip():
+        custom_title = (self.spec.title or "").strip()
+        if not custom_title:
             self._title_label.setText(tbl.name)
             self._title_label.setToolTip(tbl.name)
+        else:
+            self._title_label.setToolTip(custom_title)
 
         tbl_parts = [
             f"{tbl.name} ({tbl.cols} pts {tbl.storage_type})",
@@ -427,6 +421,7 @@ class Rom2DWidgetCard(_RomTableCardBase):
             self.table_canvas.view_mode,
             session.has_compare,
             session.compare_label,
+            self.spec.title,
             badge,
         )
         if sig != self._last_meta_sig:

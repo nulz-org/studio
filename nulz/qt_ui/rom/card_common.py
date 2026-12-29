@@ -6,7 +6,7 @@ import contextlib
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSignalBlocker, Qt
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
@@ -80,6 +80,7 @@ class _RomTableCardBase(WidgetCardBase):
     mirror_badge: QPushButton
     unit_label: QPushButton
     view_mode_btn: QPushButton
+    fit_btn: QPushButton
     cmp_pill: QLabel
 
     def __init__(  # noqa: PLR0913
@@ -144,6 +145,49 @@ class _RomTableCardBase(WidgetCardBase):
 
     def _update_canvases(self) -> None:
         raise NotImplementedError
+
+    def _apply_table_id(self, table_id: str) -> None:
+        raise NotImplementedError
+
+    def _sync_tb_styles(self) -> None:
+        raise NotImplementedError
+
+    def _format_title(self, spec: WidgetSpec) -> str:
+        custom = (spec.title or "").strip()
+        if custom:
+            return custom
+        tid = str(spec.options.get("table_id", ""))
+        if hasattr(self, "_get_session") and tid:
+            session = self._get_session()
+            if session is not None:
+                with contextlib.suppress(KeyError):
+                    return session.table(tid).name
+        return super()._format_title(spec)
+
+    def update_spec(self, spec: WidgetSpec) -> None:
+        prev_options = self.spec.options
+        super().update_spec(spec)
+        new_tid = str(spec.options.get("table_id", ""))
+        tid_changed = new_tid != self._table_id
+        if tid_changed:
+            self._table_id = new_tid
+            self._apply_table_id(new_tid)
+        new_fit = bool(spec.options.get("fit_to_card", False))
+        fit_changed = new_fit != self._fit_to_card
+        if fit_changed:
+            self._fit_to_card = new_fit
+            with QSignalBlocker(self.fit_btn):
+                self.fit_btn.setChecked(new_fit)
+            self._sync_tb_styles()
+            self._sync_table_scroll_size()
+        options_changed = tid_changed or fit_changed or spec.options != prev_options
+        if options_changed:
+            self._last_meta_sig = None
+            self._last_render_sig = None
+        self._ensure_watched()
+        self._update_meta()
+        if options_changed:
+            self._update_canvases()
 
     def set_view_mode(self, mode: TableViewMode) -> None:
         raise NotImplementedError

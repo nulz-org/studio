@@ -46,8 +46,11 @@ from PySide6.QtWidgets import (
 from nulz.qt_ui.icons import render_icon
 from nulz.qt_ui.theme import DARK_THEME, ThemeTokens, scaled_px
 from nulz.rom.live_tuning import LiveSyncState
+from nulz.rom.manager import ManagedRomSession, find_matching_table
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from nulz.rom.defs import TableDef
     from nulz.rom.engine import RomSession
 
@@ -471,3 +474,34 @@ class _DraggableRomTree(QTreeWidget):
                     self._press_pos = None
                     return
         super().mouseMoveEvent(event)
+
+
+def _can_copy_into_target(session: RomSession | None, tbl: TableDef) -> bool:
+    if session is None:
+        return False
+    return tbl.is_switch or (
+        tbl.storage_type != "bloblist"
+        and (tbl.is_bitwise or session.active_scaling(tbl.id).is_writable)
+    )
+
+
+def _find_copy_sources(
+    session: RomSession | None,
+    open_sessions: Sequence[ManagedRomSession],
+    tbl: TableDef,
+) -> list[ManagedRomSession]:
+    if session is None or not _can_copy_into_target(session, tbl):
+        return []
+    matches: list[ManagedRomSession] = []
+    for entry in open_sessions:
+        if entry.session is session:
+            continue
+        cand = find_matching_table(tbl, entry.session.definition)
+        if cand is None:
+            continue
+        if cand.is_switch != tbl.is_switch or cand.is_bitwise != tbl.is_bitwise:
+            continue
+        if not tbl.is_switch and cand.storage_type == "bloblist":
+            continue
+        matches.append(entry)
+    return matches

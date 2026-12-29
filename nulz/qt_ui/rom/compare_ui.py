@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Literal
 from PySide6.QtWidgets import QMenu, QPushButton
 
 from nulz.qt_ui.rom.heatmap import set_tb_active
-from nulz.rom.ops import compute_diff_summary, read_compare_axis_values
+from nulz.rom.ops import compute_stock_diff_table_count, read_compare_axis_values
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -136,9 +136,9 @@ def stock_diff_badge_count(session: RomSession | None, mod_cells: int) -> int:
     """Return modified cell count, or differing table count when only axes/raw bytes changed."""
     if mod_cells > 0:
         return mod_cells
-    if session is not None and session.working != session.stock_bytes:
-        return len(compute_diff_summary(session, against="stock"))
-    return 0
+    if session is None:
+        return 0
+    return compute_stock_diff_table_count(session)
 
 
 def format_axis_tick(

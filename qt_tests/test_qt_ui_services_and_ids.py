@@ -806,6 +806,9 @@ def test_showing_channels_dock_refreshes_values_immediately(tmp_path: Path) -> N
         assert win.controller.catalog is not None
         assert "coolant_temp_c" in win.channel_dock._channel_items
         item, spec = win.channel_dock._channel_items["coolant_temp_c"]
+        group_item = item.parent()
+        assert group_item is not None
+        group_item.setExpanded(True)
         assert item.text(1) == ""
         assert win._last_dock_refresh_mono == 0.0
 

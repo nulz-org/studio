@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QPoint, QSignalBlocker, QSize, Qt, Signal
+from PySide6.QtCore import QPoint, QSignalBlocker, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QApplication,
@@ -30,9 +30,11 @@ from nulz.qt_ui.rom.tree_widgets import (
     _apply_tree_item_visuals,
     _build_category_hierarchy,
     _build_icon_palette,
+    _can_copy_into_target,
     _CategoryTreeNode,
     _DraggableRomTree,
     _ElidedPushButton,
+    _find_copy_sources,
     _format_cat_label,
     _rank_category_name,
     _RomTreeItemDelegate,
@@ -51,7 +53,6 @@ from nulz.qt_ui.rom.ui_helpers import (
 from nulz.qt_ui.theme import DARK_THEME, MONO_CSS, ThemeTokens, scaled_px
 from nulz.qt_ui.ui_ids import set_ui_ids
 from nulz.rom.live_tuning import LiveSyncState, LiveTuningManagerProtocol
-from nulz.rom.manager import ManagedRomSession, find_matching_table
 from nulz.rom.ops import compare_table_availability, compute_compare_counts
 
 if TYPE_CHECKING:
@@ -59,6 +60,7 @@ if TYPE_CHECKING:
 
     from nulz.rom.defs import TableDef
     from nulz.rom.engine import RomSession
+    from nulz.rom.manager import ManagedRomSession
 
 
 class RomCalibrationTreeDock(QFrame):
@@ -92,6 +94,10 @@ class RomCalibrationTreeDock(QFrame):
         self._table_items: dict[str, QTreeWidgetItem] = {}
         self._cat_items: list[tuple[QTreeWidgetItem, str, int, list[str]]] = []
         self._has_user_tree_state: bool = False
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(120)
+        self._search_timer.timeout.connect(self.rebuild_tree)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -231,7 +237,8 @@ class RomCalibrationTreeDock(QFrame):
         self.search_input.setFixedHeight(26)
         self.search_input.setPlaceholderText("Filter maps...")
         self.search_input.setClearButtonEnabled(True)
-        self.search_input.textChanged.connect(self.rebuild_tree)
+        self.search_input.textChanged.connect(self._schedule_search_rebuild)
+        self.search_input.returnPressed.connect(self.rebuild_tree)
         search_row.addWidget(self.search_input, 1)
 
         self.user_level_combo = QComboBox(parent)
@@ -386,7 +393,11 @@ class RomCalibrationTreeDock(QFrame):
             return
         self.refresh_modified_state()
 
+    def _schedule_search_rebuild(self, _text: str = "") -> None:
+        self._search_timer.start()
+
     def set_session(self, session: RomSession | None) -> None:
+        self._search_timer.stop()
         self._session = session
         self._has_user_tree_state = False
         self._sync_buttons()
@@ -639,6 +650,7 @@ class RomCalibrationTreeDock(QFrame):
             self._table_items[tbl.id] = child
 
     def rebuild_tree(self) -> None:
+        self._search_timer.stop()
         prev_expanded: set[str] = set()
         prev_sel_tid: str | None = None
         prev_scroll = 0
@@ -687,31 +699,6 @@ class RomCalibrationTreeDock(QFrame):
         if preserve_state and prev_scroll > 0:
             self.tree.verticalScrollBar().setValue(prev_scroll)
 
-    def _can_copy_into_target(self, tbl: TableDef) -> bool:
-        if self._session is None:
-            return False
-        return tbl.is_switch or (
-            tbl.storage_type != "bloblist"
-            and (tbl.is_bitwise or self._session.active_scaling(tbl.id).is_writable)
-        )
-
-    def _find_copy_sources(self, tbl: TableDef) -> list[ManagedRomSession]:
-        if self._session is None or not self._can_copy_into_target(tbl):
-            return []
-        matches: list[ManagedRomSession] = []
-        for entry in self._open_sessions:
-            if entry.session is self._session:
-                continue
-            cand = find_matching_table(tbl, entry.session.definition)
-            if cand is None:
-                continue
-            if cand.is_switch != tbl.is_switch or cand.is_bitwise != tbl.is_bitwise:
-                continue
-            if not tbl.is_switch and cand.storage_type == "bloblist":
-                continue
-            matches.append(entry)
-        return matches
-
     def _open_tree_context_menu(self, pos: QPoint) -> None:
         if self._session is None:
             return
@@ -736,14 +723,14 @@ class RomCalibrationTreeDock(QFrame):
         )
         if (
             self._session.has_compare
-            and self._can_copy_into_target(tbl)
+            and _can_copy_into_target(self._session, tbl)
             and compare_table_availability(self._session, table_id)[0]
         ):
             menu.addAction(
                 "Copy Table From Compare ROM",
                 lambda tid=table_id: self.table_copy_from_compare_requested.emit(tid),
             )
-        other_matches = self._find_copy_sources(tbl)
+        other_matches = _find_copy_sources(self._session, self._open_sessions, tbl)
         if other_matches:
             copy_menu = menu.addMenu("Copy Table From Open ROM")
             for entry in other_matches:

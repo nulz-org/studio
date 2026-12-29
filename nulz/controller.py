@@ -379,12 +379,12 @@ class DashboardController(
         self._last_watch_runtime_rev = -1
         add_pre_unload = getattr(self.plugin_host, "add_pre_unload_listener", None)
         if callable(add_pre_unload):
-            add_pre_unload(self.watch_manager.on_plugin_unloading)
+            add_pre_unload(self._on_plugin_unloading)
 
     def on_plugins_reloaded(self) -> None:
         """Reset transient plugin-backed managers after a live plugin reload."""
         self.watch_manager.on_plugins_reloaded()
-        self.sync_workspace_runtime()
+        self.sync_workspace_runtime(refresh_plugin_metadata=True)
 
     def _init_recording_and_replay_state(self) -> None:
         self.player: ReplayPlayer | None = None
