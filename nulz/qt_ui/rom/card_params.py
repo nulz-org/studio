@@ -6,38 +6,11 @@ import contextlib
 import math
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QSignalBlocker, Qt
-from PySide6.QtWidgets import (
-    QFrame,
-    QHBoxLayout,
-    QLabel,
-    QLineEdit,
-    QMenu,
-    QMessageBox,
-    QPushButton,
-    QSizePolicy,
-    QVBoxLayout,
-    QWidget,
-)
+from PySide6.QtCore import QSignalBlocker, QTimer
+from PySide6.QtWidgets import QLineEdit, QMenu, QWidget
 
-from nulz.qt_ui.rom.card_params_compare import (
-    ScalarRowContext,
-    allow_compare_modes,
-    apply_cmp_badge,
-    apply_scalar_expression,
-    apply_switch_combo_state,
-    compare_session_signature,
-    filter_toggle_btn_style,
-    populate_param_unit_menu,
-    resolve_non_scalar_badge,
-    resolve_param_compare_info,
-    resolve_raw_hex_display,
-    resolve_scalar_presentation,
-    resolve_switch_display_state,
-    sync_bitwise_row,
-    sync_compare_bar_controls,
-    table_byte_ranges,
-)
+from nulz.qt_ui.rom import card_params_bitwise as _bw
+from nulz.qt_ui.rom import card_params_compare as _cmp
 from nulz.qt_ui.rom.card_params_rows import (
     _ParamRowEventFilter,
     _ParamRowRef,
@@ -84,7 +57,15 @@ class RomParamsWidgetCard(_RomParamsCardBase):
             get_live_tuning=get_live_tuning,
             parent=parent,
         )
-        self.search_input.textChanged.connect(self.rebuild_list)
+        self._filter_state = _bw.ParamFilterState()
+        self._pending_edited_text: str | None = None
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(_bw.SEARCH_DEBOUNCE_MS)
+        self._search_timer.timeout.connect(self._apply_search_filter)
+        self.search_input.textEdited.connect(self._on_search_text_edited)
+        self.search_input.textChanged.connect(self._on_search_text_changed)
+        self.search_input.returnPressed.connect(self._flush_search_filter)
         self.mod_only_btn.toggled.connect(lambda c: self._on_mod_toggled(checked=c))
         self.cmp_diff_only_btn.toggled.connect(lambda c: self._on_cmp_diff_toggled(checked=c))
         self.view_mode_btn.clicked.connect(self._open_view_mode_popup)
@@ -98,17 +79,13 @@ class RomParamsWidgetCard(_RomParamsCardBase):
             )
         )
         self.cmp_diff_only_btn.setStyleSheet(
-            filter_toggle_btn_style(self._theme, checked=False, accent=self._theme.cyan)
+            _cmp.filter_toggle_btn_style(self._theme, checked=False, accent=self._theme.cyan)
         )
         self.rebuild_list()
 
     def _sync_compare_bar(self, session: RomSession | None) -> None:
-        sync_compare_bar_controls(
-            self.cmp_diff_only_btn,
-            self.view_mode_btn,
-            session,
-            self._view_mode,
-            self._theme,
+        _cmp.sync_compare_bar_controls(
+            self.cmp_diff_only_btn, self.view_mode_btn, session, self._view_mode, self._theme
         )
 
     def set_view_mode(self, mode: TableViewMode) -> None:
@@ -117,7 +94,7 @@ class RomParamsWidgetCard(_RomParamsCardBase):
         self._sync_compare_bar(self._get_session())
         if not changed:
             return
-        if self._row_refs:
+        if self._filter_state.built_row_refs:
             self.sync_values_in_place()
         else:
             self.rebuild_list()
@@ -133,7 +110,7 @@ class RomParamsWidgetCard(_RomParamsCardBase):
             self.view_mode_btn,
             self._view_mode,
             self._request_view_mode,
-            allow_compare_modes=allow_compare_modes(self._get_session()),
+            allow_compare_modes=_cmp.allow_compare_modes(self._get_session()),
         )
 
     def update_spec(self, spec: WidgetSpec) -> None:
@@ -142,6 +119,18 @@ class RomParamsWidgetCard(_RomParamsCardBase):
         if new_cat != self._category_filter:
             self._category_filter = new_cat
             self.rebuild_list()
+
+    def _focus_visible_control(self, table_id: str) -> None:
+        for tid, default_ctrl in self._param_controls:
+            if tid == table_id:
+                ctrl = _bw.resolve_visible_control(tid, default_ctrl, self._row_refs)
+                if ctrl is None:
+                    break
+                ctrl.setFocus()
+                if isinstance(ctrl, QLineEdit):
+                    ctrl.selectAll()
+                self._scroll_area.ensureWidgetVisible(ctrl)
+                break
 
     def focus_parameter(self, table_id: str) -> None:
         self._active_tid = table_id
@@ -153,13 +142,7 @@ class RomParamsWidgetCard(_RomParamsCardBase):
                     self._collapsed.discard(tbl.category)
                     self.rebuild_list()
                 self._set_inspector(tbl)
-        for tid, ctrl in self._param_controls:
-            if tid == table_id:
-                ctrl.setFocus()
-                if isinstance(ctrl, QLineEdit):
-                    ctrl.selectAll()
-                self._scroll_area.ensureWidgetVisible(ctrl)
-                break
+        self._focus_visible_control(table_id)
         self._update_active_row_styles()
 
     def extra_menu_actions(self, menu: QMenu) -> None:
@@ -174,7 +157,7 @@ class RomParamsWidgetCard(_RomParamsCardBase):
             cmp_menu,
             self._view_mode,
             self._request_view_mode,
-            allow_compare_modes=allow_compare_modes(session),
+            allow_compare_modes=_cmp.allow_compare_modes(session),
         )
 
         if self._category_filter:
@@ -184,11 +167,10 @@ class RomParamsWidgetCard(_RomParamsCardBase):
         diff_act = menu.addAction("ROM Diff Summary...", self._open_diff_summary)
         diff_act.setEnabled(session is not None)
         if session is not None and self._active_tid is not None and self._active_tid:
-            menu.addAction(
-                "Active Parameter Properties & Raw Hex...",
-                self._open_active_properties,
+            menu.addAction("Active Parameter Properties & Raw Hex...", self._open_active_properties)
+            _cmp.populate_param_unit_menu(
+                menu, session, self._active_tid, self._select_param_scaling
             )
-            populate_param_unit_menu(menu, session, self._active_tid, self._select_param_scaling)
         rev_act = menu.addAction("Revert Visible Parameters to Stock", self._revert_all_params)
         rev_act.setEnabled(session is not None and self._view_mode == "current")
 
@@ -226,29 +208,14 @@ class RomParamsWidgetCard(_RomParamsCardBase):
         session = self._get_session()
         if session is None:
             return
-        win = self.window()
-        rom_plugin = getattr(win, "rom_plugin", None)
+        rom_plugin = getattr(self.window(), "rom_plugin", None)
         open_fn = getattr(rom_plugin, "open_table_widget", None)
-        on_jump: Callable[[str], None] | None = None
-        if callable(open_fn):
-
-            def _jump(tid: str) -> None:
-                open_fn(tid)
-
-            on_jump = _jump
         copy_fn = getattr(rom_plugin, "copy_table_from_compare", None)
-        on_copy: Callable[[str], object] | None = None
-        if callable(copy_fn):
-
-            def _copy(tid: str) -> object:
-                return copy_fn(tid)
-
-            on_copy = _copy
         dlg = RomDiffSummaryDialog(
             session,
             on_changed=self._on_rom_edited,
-            on_jump=on_jump,
-            on_copy_from_compare=on_copy,
+            on_jump=open_fn if callable(open_fn) else None,
+            on_copy_from_compare=copy_fn if callable(copy_fn) else None,
             parent=self,
         )
         dlg.exec()
@@ -274,34 +241,19 @@ class RomParamsWidgetCard(_RomParamsCardBase):
             and self._matches_category(tbl.category)
             and session.is_table_modified(tbl.id)
         ]
-        if not param_ids:
-            return
-        ans = QMessageBox.question(
-            self,
-            "Revert Parameters",
-            f"Revert {len(param_ids)} modified parameter(s) to stock?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if ans != QMessageBox.StandardButton.Yes:
-            return
-        changed = False
-        for tid in param_ids:
-            if session.revert_table(tid):
-                changed = True
-        if changed:
+        if _bw.confirm_and_revert_params(self, session, param_ids):
             self._on_rom_edited()
             self.rebuild_list()
 
     def _on_cmp_diff_toggled(self, *, checked: bool) -> None:
         self.cmp_diff_only_btn.setStyleSheet(
-            filter_toggle_btn_style(self._theme, checked=checked, accent=self._theme.cyan)
+            _cmp.filter_toggle_btn_style(self._theme, checked=checked, accent=self._theme.cyan)
         )
         self.rebuild_list()
 
     def _on_mod_toggled(self, *, checked: bool) -> None:
         self.mod_only_btn.setStyleSheet(
-            filter_toggle_btn_style(self._theme, checked=checked, accent=self._theme.amber)
+            _cmp.filter_toggle_btn_style(self._theme, checked=checked, accent=self._theme.amber)
         )
         self.rebuild_list()
 
@@ -317,20 +269,94 @@ class RomParamsWidgetCard(_RomParamsCardBase):
             f"font-family: {MONO_CSS}; font-size: {scaled_px(10)}px;"
         )
         self.cmp_diff_only_btn.setStyleSheet(
-            filter_toggle_btn_style(
+            _cmp.filter_toggle_btn_style(
                 theme, checked=self.cmp_diff_only_btn.isChecked(), accent=theme.cyan
             )
         )
         self._on_mod_toggled(checked=self.mod_only_btn.isChecked())
 
     def _toggle_section(self, category: str) -> None:
-        if category in self._collapsed:
-            self._collapsed.remove(category)
-        else:
-            self._collapsed.add(category)
+        self._collapsed.symmetric_difference_update((category,))
         self.rebuild_list()
 
+    def _on_search_text_edited(self, text: str) -> None:
+        if text.strip().lower() == self._filter_state.applied_query:
+            self._pending_edited_text = None
+            self._search_timer.stop()
+            return
+        self._pending_edited_text = text
+        self._search_timer.start()
+
+    def _on_search_text_changed(self, text: str) -> None:
+        if self._pending_edited_text == text:
+            self._pending_edited_text = None
+            return
+        self._pending_edited_text = None
+        self._flush_search_filter()
+
+    def _flush_search_filter(self) -> None:
+        self._search_timer.stop()
+        self._apply_search_filter()
+
+    def _apply_search_filter(self) -> None:
+        query = self.search_input.text().strip().lower()
+        if query == self._filter_state.applied_query:
+            return
+        session = self._get_session()
+        mod_only = self.mod_only_btn.isChecked()
+        cmp_only = bool(
+            session is not None and session.has_compare and self.cmp_diff_only_btn.isChecked()
+        )
+        if (
+            session is not None
+            and self._last_session_id == id(session)
+            and self._filter_state.can_filter_in_place(query, mod_only=mod_only, cmp_only=cmp_only)
+        ):
+            self._filter_rows_in_place(session, query)
+            return
+        self.rebuild_list()
+
+    def _update_active_row_styles(self) -> None:
+        _bw.update_active_row_styles(
+            self._row_frames, self._filter_state, self._active_tid, self._theme
+        )
+
+    def _filter_rows_in_place(self, session: RomSession, query: str) -> None:
+        if (
+            session.revision != self._last_revision
+            or _cmp.compare_session_signature(session, self._view_mode) != self._last_compare_sig
+        ):
+            self.sync_values_in_place()
+        visible_refs, first_tbl = _bw.apply_in_place_param_filter(
+            session,
+            query=query,
+            view_mode=self._view_mode,
+            theme=self._theme,
+            container=self._container,
+            container_layout=self._container_layout,
+            row_frames=self._row_frames,
+            filter_state=self._filter_state,
+            resolve_compare=_cmp.resolve_param_compare_info,
+            resolve_bitwise_states=_cmp.resolve_bitwise_display_states,
+        )
+        self._row_refs = visible_refs
+        self._filter_state.applied_query = query
+        if first_tbl is not None:
+            chosen = (
+                visible_refs[self._active_tid]["tbl"]
+                if self._active_tid is not None and self._active_tid in visible_refs
+                else first_tbl
+            )
+            self._set_inspector(chosen, preserve_bit=True)
+        else:
+            self._clear_inspector()
+            self._update_active_row_styles()
+        if isinstance(self._container, _bw.ParamsScrollContainer):
+            self._container.invalidate_height_hint()
+        self._scroll_area.verticalScrollBar().setValue(0)
+
     def rebuild_list(self) -> None:
+        self._search_timer.stop()
         if self._rebuilding:
             return
         self._rebuilding = True
@@ -342,56 +368,32 @@ class RomParamsWidgetCard(_RomParamsCardBase):
     def _detach_old_container(self) -> None:
         # Block signals on old editors before hiding/detaching so focus loss
         # never commits stale text from a previous ROM into a newly opened ROM.
-        for ref in self._row_refs.values():
-            ed = ref.get("edit")
-            if ed is not None:
-                ed.blockSignals(True)  # noqa: FBT003
-                if ed.hasFocus():
-                    ed.clearFocus()
-            combo = ref.get("combo")
-            if combo is not None:
-                combo.blockSignals(True)  # noqa: FBT003
-            for _bname, chk in ref.get("checks", ()):
-                chk.blockSignals(True)  # noqa: FBT003
+        _bw.block_row_signals(self._filter_state.built_row_refs.values() or self._row_refs.values())
         old = self._scroll_area.takeWidget()
         old.hide()
         old.setParent(None)
         old.deleteLater()
-        self._container = QWidget(self._scroll_area)
-        self._container_layout = QVBoxLayout(self._container)
-        self._container_layout.setContentsMargins(0, 0, 0, 0)
-        self._container_layout.setSpacing(0)
+        self._container, self._container_layout = _bw.create_params_container(
+            self._scroll_area, self._theme
+        )
         self._param_controls = []
         self._row_frames = {}
         self._row_refs = {}
+        self._filter_state.reset_built()
 
-    def _add_section_header(self, category: str, count: int, *, is_collapsed: bool) -> None:
-        t = self._theme
-        sec_wrap = QFrame(self._container)
-        sec_wrap.setObjectName("ParamSecHeader")
-        sec_wrap.setFixedHeight(24)
-        sec_wrap.setStyleSheet(
-            f"QFrame#ParamSecHeader {{ background-color: {t.panel_head}; "
-            f"border-top: 1px solid {t.thin}; border-bottom: 1px solid {t.thin}; }}"
+    def _add_section_header(
+        self, category: str, table_ids: tuple[str, ...], *, is_collapsed: bool
+    ) -> None:
+        entry = _bw.build_section_header(
+            self._container,
+            category,
+            self._theme,
+            is_collapsed=is_collapsed,
+            table_ids=table_ids,
+            on_toggle=self._toggle_section,
         )
-        sh = QHBoxLayout(sec_wrap)
-        sh.setContentsMargins(8, 0, 8, 0)
-        sh.setSpacing(4)
-        caret = "\u25b8" if is_collapsed else "\u25be"
-        sec_btn = QPushButton(f"{caret}  {category}", sec_wrap)
-        sec_btn.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        sec_btn.setStyleSheet(
-            f"text-align: left; border: none; background: transparent; padding: 0; "
-            f"color: {t.text}; font-size: 11px; font-weight: 700;"
-        )
-        sec_btn.clicked.connect(lambda _c=False, cat=category: self._toggle_section(cat))
-        sh.addWidget(sec_btn, 1)
-        cnt_lbl = QLabel(str(count), sec_wrap)
-        cnt_lbl.setStyleSheet(
-            f"color: {t.muted}; font-family: {MONO_CSS}; font-size: 10px; border: none;"
-        )
-        sh.addWidget(cnt_lbl)
-        self._container_layout.addWidget(sec_wrap)
+        self._filter_state.built_sections.append(entry)
+        self._container_layout.addWidget(entry.header_frame)
 
     def _collect_grouped_params(
         self,
@@ -401,24 +403,16 @@ class RomParamsWidgetCard(_RomParamsCardBase):
     ) -> dict[str, list[TableDef]]:
         query = self.search_input.text().strip().lower()
         mod_only = self.mod_only_btn.isChecked()
-        cmp_only = cmp_counts is not None
-        grouped: dict[str, list[TableDef]] = {}
-        for tbl in session.definition.tables:
-            if not tbl.is_param or not self._matches_category(tbl.category):
-                continue
-            if mod_only and mod_counts.get(tbl.id, 0) == 0:
-                continue
-            if cmp_counts is not None and cmp_counts.get(tbl.id, 0) == 0:
-                continue
-            if query and not tbl.matches_query(query):
-                continue
-            grouped.setdefault(tbl.category, []).append(tbl)
-        if (
-            self._defaults_collapsed_session != id(session)
-            and not query
-            and not mod_only
-            and not cmp_only
-            and not self._category_filter
+        grouped = _bw.collect_grouped_params(
+            session,
+            matches_category=self._matches_category,
+            query=query,
+            mod_only=mod_only,
+            mod_counts=mod_counts,
+            cmp_counts=cmp_counts,
+        )
+        if self._defaults_collapsed_session != id(session) and not (
+            query or mod_only or cmp_counts is not None or self._category_filter
         ):
             self._defaults_collapsed_session = id(session)
             for cat in grouped:
@@ -431,36 +425,27 @@ class RomParamsWidgetCard(_RomParamsCardBase):
             return
         target_tid = self._pending_focus_tid
         self._pending_focus_tid = None
-        for tid, ctrl in self._param_controls:
-            if tid == target_tid:
-                ctrl.setFocus()
-                if isinstance(ctrl, QLineEdit):
-                    ctrl.selectAll()
-                self._scroll_area.ensureWidgetVisible(ctrl)
-                break
+        self._focus_visible_control(target_tid)
 
     def _rebuild_list_impl(self) -> None:
         self._detach_old_container()
         session = self._get_session()
         if session is None:
             self._sync_compare_bar(None)
-            lbl = QLabel("Open a ROM (.bin) to inspect parameters", self._container)
-            lbl.setProperty("role", "muted")
-            lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            lbl.setStyleSheet("padding: 14px;")
-            self._container_layout.addWidget(lbl)
-            self._container_layout.addStretch(1)
-            self._scroll_area.setWidget(self._container)
+            _bw.populate_empty_params_state(
+                self._container, self._container_layout, self._scroll_area
+            )
             self._clear_inspector()
             self._last_session_id = None
             self._last_revision = -1
-            self._last_compare_sig = compare_session_signature(None, self._view_mode)
+            self._last_compare_sig = _cmp.compare_session_signature(None, self._view_mode)
+            self._filter_state.applied_query = self.search_input.text().strip().lower()
             return
 
         same_session = self._last_session_id == id(session)
         self._last_session_id = id(session)
         self._last_revision = session.revision
-        self._last_compare_sig = compare_session_signature(session, self._view_mode)
+        self._last_compare_sig = _cmp.compare_session_signature(session, self._view_mode)
         mod_counts = session.modified_table_counts()
         self._sync_compare_bar(session)
         query = self.search_input.text().strip().lower()
@@ -471,15 +456,26 @@ class RomParamsWidgetCard(_RomParamsCardBase):
 
         live_ctx = self._live_badge_context(session)
         first_tbl: TableDef | None = None
+        any_collapsed = False
         for category, tables in grouped.items():
             if first_tbl is None and tables:
                 first_tbl = tables[0]
             is_collapsed = (category in self._collapsed) and not (query or mod_only or cmp_only)
-            self._add_section_header(category, len(tables), is_collapsed=is_collapsed)
+            any_collapsed = any_collapsed or is_collapsed
+            self._add_section_header(
+                category, tuple(tbl.id for tbl in tables), is_collapsed=is_collapsed
+            )
             if not is_collapsed:
                 for tbl in tables:
                     self._add_param_row(tbl, live_ctx, is_modified=mod_counts.get(tbl.id, 0) > 0)
 
+        self._filter_state.record_built_rows(self._row_refs)
+        self._filter_state.mark_built(
+            query=query,
+            mod_only=mod_only,
+            cmp_only=cmp_only,
+            has_unbuilt_collapsed=any_collapsed,
+        )
         if first_tbl is not None:
             chosen = next(
                 (tb for tlist in grouped.values() for tb in tlist if tb.id == self._active_tid),
@@ -495,28 +491,20 @@ class RomParamsWidgetCard(_RomParamsCardBase):
 
     def refresh_live_state(self) -> None:
         session = self._get_session()
-        if session is None or not self._row_refs:
+        built = self._filter_state.built_row_refs
+        if session is None or not built:
             return
         live_ctx = self._live_badge_context(session)
-        for ref in self._row_refs.values():
+        for ref in built.values():
             badge = ref.get("live_badge")
             tbl = ref.get("tbl")
             if badge is not None and tbl is not None:
                 self._apply_live_badge(badge, tbl, live_ctx)
 
     def _resolve_sync_targets(self, only_table_id: str | None) -> list[tuple[str, _ParamRowRef]]:
-        if only_table_id is None or only_table_id not in self._row_refs:
-            return list(self._row_refs.items())
-        edited_ranges = table_byte_ranges(self._row_refs[only_table_id]["tbl"])
-        targets: list[tuple[str, _ParamRowRef]] = []
-        for tid, ref in self._row_refs.items():
-            if tid == only_table_id or any(
-                o_start < e_end and e_start < o_end
-                for o_start, o_end in table_byte_ranges(ref["tbl"])
-                for e_start, e_end in edited_ranges
-            ):
-                targets.append((tid, ref))
-        return targets
+        return _bw.resolve_sync_targets(
+            self._filter_state.built_row_refs, only_table_id, _cmp.table_byte_ranges
+        )
 
     def _sync_scalar_row(
         self,
@@ -534,8 +522,8 @@ class RomParamsWidgetCard(_RomParamsCardBase):
         ref["name_lbl"].setToolTip(help_txt)
         ref["help_btn"].setToolTip(help_txt)
         cur_txt = scaling.format_value(session.read_cell(tid, 0, 0))
-        pres = resolve_scalar_presentation(
-            ScalarRowContext(
+        pres = _cmp.resolve_scalar_presentation(
+            _cmp.ScalarRowContext(
                 cur_txt=cur_txt,
                 scaling_writable=scaling.is_writable,
                 is_modified=is_mod,
@@ -558,7 +546,7 @@ class RomParamsWidgetCard(_RomParamsCardBase):
         edit.setStyleSheet(
             self._scalar_edit_style(is_modified=is_mod, color_override=pres.value_color)
         )
-        apply_cmp_badge(ref["cmp_badge"], pres.badge)
+        _cmp.apply_cmp_badge(ref["cmp_badge"], pres.badge)
 
     def _sync_switch_row(
         self,
@@ -568,14 +556,16 @@ class RomParamsWidgetCard(_RomParamsCardBase):
         cmp_info: ParamCompareInfo | None,
     ) -> None:
         editable = self._view_mode == "current"
-        disp_name, unk_lbl = resolve_switch_display_state(session, tid, self._view_mode, cmp_info)
+        disp_name, unk_lbl = _cmp.resolve_switch_display_state(
+            session, tid, self._view_mode, cmp_info
+        )
         if ref.get("kind") == "switch_seg":
             for sname, is_on, btn in ref.get("buttons", ()):
                 active = disp_name is not None and sname.casefold() == disp_name.casefold()
                 btn.setStyleSheet(self._switch_btn_style(active=active, is_on=is_on))
                 btn.setEnabled(editable)
         else:
-            apply_switch_combo_state(
+            _cmp.apply_switch_combo_state(
                 ref["combo"], state_name=disp_name, unknown_label=unk_lbl, enabled=editable
             )
 
@@ -592,24 +582,26 @@ class RomParamsWidgetCard(_RomParamsCardBase):
             return
         cmp_only = cmp_info if session.has_compare else None
         if kind is not None:
-            apply_cmp_badge(
+            _cmp.apply_cmp_badge(
                 ref["cmp_badge"],
-                resolve_non_scalar_badge(kind, self._view_mode, cmp_only, self._theme),
+                _cmp.resolve_non_scalar_badge(kind, self._view_mode, cmp_only, self._theme),
             )
         if kind == "bitwise":
-            sync_bitwise_row(
+            _cmp.sync_bitwise_row(
                 session,
                 tid,
                 ref=ref,
                 view_mode=self._view_mode,
                 cmp_info=cmp_info,
                 theme=self._theme,
-                query=self.search_input.text(),
+                query=self._filter_state.applied_query,
             )
         elif kind in ("switch_seg", "switch_combo"):
             self._sync_switch_row(session, tid, ref, cmp_info)
         elif kind == "raw_hex":
-            ref["raw_lbl"].setText(resolve_raw_hex_display(session, tid, self._view_mode, cmp_info))
+            ref["raw_lbl"].setText(
+                _cmp.resolve_raw_hex_display(session, tid, self._view_mode, cmp_info)
+            )
 
     def sync_values_in_place(self, *, only_table_id: str | None = None) -> None:
         """Update parameter values and modified/compare badges without rebuilding widgets."""
@@ -618,20 +610,20 @@ class RomParamsWidgetCard(_RomParamsCardBase):
             session is None
             or self.mod_only_btn.isChecked()
             or self.cmp_diff_only_btn.isChecked()
-            or not self._row_refs
+            or not self._filter_state.built_row_refs
         ):
             self.rebuild_list()
             return
         self._last_session_id = id(session)
         self._last_revision = session.revision
-        self._last_compare_sig = compare_session_signature(session, self._view_mode)
+        self._last_compare_sig = _cmp.compare_session_signature(session, self._view_mode)
         mod_counts = session.modified_table_counts()
         self._sync_compare_bar(session)
         live_ctx = self._live_badge_context(session)
         for tid, ref in self._resolve_sync_targets(only_table_id):
             tbl = ref["tbl"]
             is_mod = mod_counts.get(tid, 0) > 0
-            cmp_info = resolve_param_compare_info(session, tid, self._view_mode)
+            cmp_info = _cmp.resolve_param_compare_info(session, tid, self._view_mode)
             is_cmp_diff = bool(session.has_compare and cmp_info is not None and cmp_info.differs)
             if is_mod != ref["modified"] or is_cmp_diff != ref.get("cmp_differs", False):
                 ref["modified"] = is_mod
@@ -649,10 +641,11 @@ class RomParamsWidgetCard(_RomParamsCardBase):
             self._set_inspector(self._row_refs[self._active_tid]["tbl"], preserve_bit=True)
 
     def _jump_focus(self, current_idx: int, delta: int) -> None:
-        if not self._param_controls:
+        ctrl = _bw.resolve_next_visible_control(
+            self._param_controls, self._row_refs, current_idx, delta
+        )
+        if ctrl is None:
             return
-        nxt = max(0, min(len(self._param_controls) - 1, current_idx + delta))
-        _tid, ctrl = self._param_controls[nxt]
         ctrl.setFocus()
         if isinstance(ctrl, QLineEdit):
             ctrl.selectAll()
@@ -768,7 +761,7 @@ class RomParamsWidgetCard(_RomParamsCardBase):
         if expr == eff_scaling.format_value(cur_val):
             return
         try:
-            changed = apply_scalar_expression(session, table_id, eff_scaling, expr)
+            changed = _cmp.apply_scalar_expression(session, table_id, eff_scaling, expr)
         except (KeyError, ValueError, ZeroDivisionError, IndexError, OverflowError):
             self._reset_scalar_text(table_id, edit, eff_scaling)
             return
@@ -787,7 +780,7 @@ class RomParamsWidgetCard(_RomParamsCardBase):
         session = self._get_session()
         cur_id = id(session) if session is not None else None
         cur_rev = session.revision if session is not None else -1
-        cur_cmp_sig = compare_session_signature(session, self._view_mode)
+        cur_cmp_sig = _cmp.compare_session_signature(session, self._view_mode)
         if cur_id != self._last_session_id:
             self.rebuild_list()
         elif cur_rev != self._last_revision or cur_cmp_sig != self._last_compare_sig:
