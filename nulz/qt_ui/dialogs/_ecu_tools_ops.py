@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, TypeVar
 
 from PySide6.QtCore import QObject, Signal
 
+from nulz import analytics as dashboard_analytics
 from nulz.diagnostics import (
     DiagnosticTargetSpec,
     EcuToolsProvider,
@@ -248,7 +249,16 @@ def start_refresh_ltv_worker(dlg: EcuToolsDialog) -> None:
 
     tgt = dlg.current_target()
     if tgt is None:
-        snap = EcuToolsProvider(None).read_learning_table_values(model=model)
+        try:
+            snap = EcuToolsProvider(None).read_learning_table_values(model=model)
+        except Exception as exc:  # noqa: BLE001
+            dashboard_analytics.track(
+                "ecu_tools_action", {"action": "read_ltv", "outcome": "failed"}
+            )
+            u_msg, tech = format_diagnostic_error(exc, action="Refresh LTV")
+            dlg._set_status(u_msg or "Refresh LTV failed.", tech)  # noqa: SLF001
+            return
+        dashboard_analytics.track("ecu_tools_action", {"action": "read_ltv", "outcome": "ok"})
         dlg._apply_ltv_snapshot(snap, snap.note or f"LTV updated ({snap.protocol_id}).")  # noqa: SLF001
         return
     if not dlg._ensure_bus_available():  # noqa: SLF001
