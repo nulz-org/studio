@@ -17,12 +17,14 @@ from nulz.qt_ui.rom.plugin_compare import _RomPluginCompareBase
 from nulz.qt_ui.rom.plugin_core import ROM_DOCK_ID
 from nulz.rom.def_manager import DefinitionManager, DefinitionSourceEntry
 from nulz.rom.defs import RomDefinitionPack, default_definition_pack_path
+from nulz.rom.manager import RomPathCollisionError
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from nulz.rom.codec import MirrorMismatch
     from nulz.rom.engine import RomSession
+    from nulz.rom.manager import ManagedRomSession
 
 
 class _RomPluginSessionsBase(_RomPluginCompareBase):
@@ -405,7 +407,9 @@ class _RomPluginSessionsBase(_RomPluginCompareBase):
         clicked = box.clickedButton()
         if clicked is save_btn:
             return all(
-                self.save_rom(entry.session_id, interactive=True) is not None for entry in dirty
+                self.save_rom(entry.session_id, interactive=True) is not None
+                for entry in dirty
+                if self.session_manager.has_session(entry.session_id)
             )
         return clicked is discard_btn and clicked is not cancel_btn
 
@@ -459,6 +463,174 @@ class _RomPluginSessionsBase(_RomPluginCompareBase):
                 return False, False
         return True, need_resync
 
+    def _confirm_save_path_collision(
+        self,
+        target_path: Path | str,
+        conflicts: Sequence[ManagedRomSession],
+    ) -> bool:
+        if not conflicts:
+            return True
+        dest_name = Path(target_path).name or str(target_path)
+        dirty_conflicts = [entry for entry in conflicts if entry.is_dirty]
+        active_entry = self.session_manager.active_entry
+        conflict_ids = {entry.session_id for entry in conflicts}
+        clears_compare = bool(
+            active_entry is not None and active_entry.compare_session_id in conflict_ids
+        )
+        box = QMessageBox(self.window)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle("Target ROM Already Open")
+        if len(conflicts) == 1:
+            box.setText(
+                f"File {dest_name} is already open in another ROM session "
+                f"({conflicts[0].display_title()})."
+            )
+        else:
+            box.setText(
+                f"File {dest_name} is already open in {len(conflicts)} other ROM session(s)."
+            )
+        info_lines: list[str] = []
+        if dirty_conflicts:
+            dirty_list = "\n".join(
+                f"- {entry.display_title()} ({self._dirty_summary_text(entry.session)})"
+                for entry in dirty_conflicts
+            )
+            info_lines.append(
+                "Overwriting this file will close the conflicting open session(s) and discard "
+                "their unsaved changes, then bind the saved session to this file:\n\n" + dirty_list
+            )
+        else:
+            info_lines.append(
+                "Overwriting this file will close the conflicting open session(s) and "
+                "bind the saved session to this file."
+            )
+        if clears_compare:
+            info_lines.append("The active Compare link to the closed session will also be cleared.")
+        box.setInformativeText("\n\n".join(info_lines))
+        replace_label = (
+            "Overwrite and Discard Other" if dirty_conflicts else "Overwrite and Close Other"
+        )
+        replace_role = (
+            QMessageBox.ButtonRole.DestructiveRole
+            if dirty_conflicts
+            else QMessageBox.ButtonRole.AcceptRole
+        )
+        replace_btn = box.addButton(replace_label, replace_role)
+        cancel_btn = box.addButton(QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(cancel_btn)
+        box.exec()
+        return box.clickedButton() is replace_btn
+
+    def _sync_ui_after_save(
+        self,
+        sid: str,
+        target: RomSession,
+        out: Path,
+        *,
+        prev_active: RomSession | None,
+        prev_had_compare: bool,
+    ) -> None:
+        active = self.session
+        active_changed = active is not prev_active
+        lost_compare = (
+            not active_changed
+            and prev_had_compare
+            and not (active is not None and active.has_compare)
+        )
+        if (active is None or active_changed or lost_compare) and (
+            active is None or not active.has_compare
+        ):
+            self.set_compare_view("current")
+        if active_changed:
+            self.tracker.set_session(active)
+            self._sync_live_tuning_for_active_session()
+            self.tree_dock.set_session(active)
+            if active is not None:
+                self._autobind_rom_placeholders()
+        if sid == self.session_manager.active_session_id:
+            self.window.controller.store_settings(last_rom_path=str(out.resolve()))
+            self.window.controller.flush_settings()
+        self._refresh_open_cards()
+        self._refresh_chrome(tree_mode="rebuild" if (active_changed or lost_compare) else "badges")
+        self.window.update_ecu_identity_label()
+        if target.has_checksum_provider:
+            self.window.toasts.push(f"Saved verified ROM \u00b7 {out.name}")
+        else:
+            self.window.toasts.push(f"Saved ROM (checksums not recalculated) \u00b7 {out.name}")
+
+    def _resolve_save_collisions(
+        self,
+        sid: str,
+        target_path: Path,
+        *,
+        interactive: bool,
+        approved_ids: frozenset[str] = frozenset(),
+    ) -> frozenset[str] | None:
+        conflicts = self.session_manager.find_path_conflicts(target_path, exclude_session_id=sid)
+        unapproved = tuple(c for c in conflicts if c.session_id not in approved_ids)
+        if not unapproved:
+            return approved_ids
+        if not interactive:
+            raise RomPathCollisionError(target_path.resolve(), unapproved)
+        if not self._confirm_save_path_collision(target_path, unapproved):
+            return None
+        return approved_ids | {c.session_id for c in unapproved}
+
+    def _save_session_to_path(
+        self,
+        sid: str,
+        target_path: Path | str,
+        *,
+        interactive: bool,
+        error_title: str,
+        remember_export_dir: bool = False,
+    ) -> Path | None:
+        normalized_path = Path(target_path).expanduser()
+        entry = self.session_manager.entry(sid)
+        target = entry.session
+        approved_ids = self._resolve_save_collisions(sid, normalized_path, interactive=interactive)
+        if approved_ids is None:
+            return None
+
+        ok, need_resync = self._preflight_save_checks(
+            target, interactive=interactive, action_verb="Save"
+        )
+        if not ok:
+            return None
+        approved_ids = self._resolve_save_collisions(
+            sid, normalized_path, interactive=interactive, approved_ids=approved_ids
+        )
+        if approved_ids is None:
+            return None
+        if need_resync and target.resync_mirrors():
+            self._on_rom_edited()
+        if remember_export_dir:
+            self.window.remember_dialog_dir("export_rom", str(normalized_path))
+
+        prev_active = self.session
+        prev_had_compare = bool(prev_active is not None and prev_active.has_compare)
+        try:
+            result = self.session_manager.save_session_as(
+                sid,
+                normalized_path,
+                recalculate_checksums=True,
+                on_collision=approved_ids or "error",
+            )
+        except Exception as exc:
+            if interactive:
+                QMessageBox.critical(self.window, error_title, str(exc))
+                return None
+            raise
+
+        self._sync_ui_after_save(
+            sid,
+            target,
+            result.path,
+            prev_active=prev_active,
+            prev_had_compare=prev_had_compare,
+        )
+        return result.path
+
     def save_rom(self, session_id: str | None = None, *, interactive: bool = True) -> Path | None:
         sid = session_id or self.session_manager.active_session_id
         if sid is None:
@@ -469,26 +641,12 @@ class _RomPluginSessionsBase(_RomPluginCompareBase):
             if interactive:
                 return self.prompt_save_rom_as(session_id=sid)
             raise ValueError("ROM session has no source_path; use save_as() or export_rom().")
-        ok, need_resync = self._preflight_save_checks(
-            target, interactive=interactive, action_verb="Save"
+        return self._save_session_to_path(
+            sid,
+            target.source_path,
+            interactive=interactive,
+            error_title="Save ROM Failed",
         )
-        if not ok:
-            return None
-        if need_resync and target.resync_mirrors():
-            self._on_rom_edited()
-        try:
-            out = target.save(recalculate_checksums=True)
-        except Exception as exc:
-            if interactive:
-                QMessageBox.critical(self.window, "Save ROM Failed", str(exc))
-                return None
-            raise
-        self._refresh_chrome(tree_mode="badges")
-        if target.has_checksum_provider:
-            self.window.toasts.push(f"Saved verified ROM \u00b7 {out.name}")
-        else:
-            self.window.toasts.push(f"Saved ROM (checksums not recalculated) \u00b7 {out.name}")
-        return out
 
     def prompt_save_rom_as(self, session_id: str | None = None) -> Path | None:
         sid = session_id or self.session_manager.active_session_id
@@ -515,27 +673,13 @@ class _RomPluginSessionsBase(_RomPluginCompareBase):
         )
         if not chosen:
             return None
-        ok, need_resync = self._preflight_save_checks(target, interactive=True, action_verb="Save")
-        if not ok:
-            return None
-        if need_resync and target.resync_mirrors():
-            self._on_rom_edited()
-        self.window.remember_dialog_dir("export_rom", chosen)
-        try:
-            out = target.save_as(chosen, recalculate_checksums=True)
-        except Exception as exc:  # noqa: BLE001
-            QMessageBox.critical(self.window, "Save ROM As Failed", str(exc))
-            return None
-        self.session_manager.rename_session(sid, out.name)
-        if sid == self.session_manager.active_session_id:
-            self.window.controller.store_settings(last_rom_path=str(out.resolve()))
-            self.window.controller.flush_settings()
-        self._refresh_chrome(tree_mode="badges")
-        if target.has_checksum_provider:
-            self.window.toasts.push(f"Saved verified ROM \u00b7 {out.name}")
-        else:
-            self.window.toasts.push(f"Saved ROM (checksums not recalculated) \u00b7 {out.name}")
-        return out
+        return self._save_session_to_path(
+            sid,
+            chosen,
+            interactive=True,
+            error_title="Save ROM As Failed",
+            remember_export_dir=True,
+        )
 
     def export_rom(self, path: Path | str) -> Path:
         if self.session is None:
@@ -618,7 +762,7 @@ class _RomPluginSessionsBase(_RomPluginCompareBase):
         initial = str(Path(start_dir) / default_name) if start_dir else default_name
         chosen, _ = self.window.services.dialogs.save_file(
             self.window,
-            "Export Modified ROM (.bin)",
+            "Export ROM Copy (.bin)",
             initial,
             "ROM Images (*.bin)",
         )

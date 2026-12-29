@@ -202,12 +202,14 @@ class RomCalibrationTreeDock(QFrame):
         self.compare_btn.clicked.connect(self.compare_rom_requested.emit)
         quick.addWidget(self.compare_btn, 4)
 
-        self.export_btn = _ElidedPushButton("Export", parent)
+        self.export_btn = _ElidedPushButton("Save As", parent)
         self.export_btn.setIconSize(QSize(13, 13))
         self.export_btn.setFixedHeight(26)
-        self.export_btn.setToolTip("Export modified ROM image (.bin)")
+        self.export_btn.setToolTip(
+            "Save active ROM to a .bin image and switch active session to it (Ctrl+Shift+S)"
+        )
         self.export_btn.clicked.connect(self.export_rom_requested.emit)
-        quick.addWidget(self.export_btn, 3)
+        quick.addWidget(self.export_btn, 4)
         return quick
 
     def _build_rom_selector_bar(self, parent: QWidget) -> QWidget:
@@ -330,7 +332,7 @@ class RomCalibrationTreeDock(QFrame):
         for btn, icon_name in (
             (self.open_btn, "folderOpen"),
             (self.compare_btn, "compare"),
-            (self.export_btn, "exportUp"),
+            (self.export_btn, "export"),
             (self.diff_btn, "diff"),
             (self.defs_btn, "defs"),
             (self.info_btn, "info"),

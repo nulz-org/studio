@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
@@ -14,8 +15,12 @@ from nulz.rom.codec import (
     match_table_in_definition,
 )
 from nulz.rom.engine import RomSession
+from nulz.rom.manager_paths import paths_equal as _paths_equal
+from nulz.rom.manager_paths import resolve_path as _resolve_path
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from nulz.rom.checksums import ChecksumRegistry
     from nulz.rom.models import RomDefinition, RomDefinitionPack, TableDef
 
@@ -57,6 +62,31 @@ class CrossRomCopyResult:
     cells_copied: int
     axes_copied: tuple[str, ...] = ()
     warnings: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class SaveSessionAsResult:
+    """Outcome of saving and rebinding a managed ROM session to a destination path."""
+
+    path: Path
+    label: str
+    closed_conflicts: tuple[ManagedRomSession, ...] = ()
+
+
+class RomPathCollisionError(ValueError):
+    """Raised when saving/rebinding a ROM path collides with other open ROM sessions."""
+
+    def __init__(
+        self,
+        path: Path,
+        conflicting_sessions: tuple[ManagedRomSession, ...],
+    ) -> None:
+        self.path = path
+        self.conflicting_sessions = conflicting_sessions
+        titles = ", ".join(entry.display_title() for entry in self.conflicting_sessions)
+        super().__init__(
+            f"ROM image path {self.path} is already open in another session ({titles})."
+        )
 
 
 def find_matching_table(source_tbl: TableDef, target_def: RomDefinition) -> TableDef | None:
@@ -428,6 +458,9 @@ class RomSessionManager:
     def __len__(self) -> int:
         return len(self._order)
 
+    def has_session(self, session_id: str) -> bool:
+        return session_id in self._entries
+
     def entry(self, session_id: str) -> ManagedRomSession:
         item = self._entries.get(session_id)
         if item is None:
@@ -437,25 +470,48 @@ class RomSessionManager:
     def get(self, session_id: str) -> RomSession:
         return self.entry(session_id).session
 
+    def find_path_conflicts(
+        self,
+        path: Path | str,
+        *,
+        exclude_session_id: str | None = None,
+    ) -> tuple[ManagedRomSession, ...]:
+        """Return open sessions bound to ``path``, excluding ``exclude_session_id``."""
+        target = _resolve_path(path)
+        if target is None:
+            return ()
+        conflicts: list[ManagedRomSession] = []
+        for entry in self.sessions:
+            if exclude_session_id is not None and entry.session_id == exclude_session_id:
+                continue
+            src = entry.session.source_path
+            if src is None:
+                continue
+            resolved_src = _resolve_path(src)
+            if resolved_src is not None and _paths_equal(resolved_src, target):
+                conflicts.append(entry)
+        return tuple(conflicts)
+
     def find_by_path(
         self,
         path: Path | str,
         *,
         definition: RomDefinition | None = None,
     ) -> ManagedRomSession | None:
-        try:
-            target = Path(path).expanduser().resolve()
-        except (OSError, RuntimeError):
+        target = _resolve_path(path)
+        if target is None:
             return None
         for entry in self.sessions:
-            if entry.session.source_path is not None:
-                try:
-                    if entry.session.source_path.expanduser().resolve() == target and (
-                        definition is None or entry.session.definition == definition
-                    ):
-                        return entry
-                except (OSError, RuntimeError):
-                    continue
+            src = entry.session.source_path
+            if src is None:
+                continue
+            resolved_src = _resolve_path(src)
+            if (
+                resolved_src is not None
+                and _paths_equal(resolved_src, target)
+                and (definition is None or entry.session.definition == definition)
+            ):
+                return entry
         return None
 
     def open_session(
@@ -519,6 +575,68 @@ class RomSessionManager:
         item = self.entry(session_id)
         self._active_id = item.session_id
         return item.session
+
+    def _close_conflicting_sessions(
+        self,
+        owner_session_id: str,
+        conflicts: Sequence[ManagedRomSession],
+    ) -> tuple[ManagedRomSession, ...]:
+        closed: list[ManagedRomSession] = []
+        active_was_closed = False
+        for conflict in conflicts:
+            if conflict.session_id == owner_session_id or conflict.session_id not in self._entries:
+                continue
+            if conflict.session_id == self._active_id:
+                active_was_closed = True
+            self.close_session(conflict.session_id)
+            closed.append(conflict)
+        if active_was_closed and owner_session_id in self._entries:
+            self._active_id = owner_session_id
+        return tuple(closed)
+
+    def save_session_as(
+        self,
+        session_id: str,
+        output_path: Path | str,
+        *,
+        recalculate_checksums: bool = True,
+        verify_mirrors: bool = True,
+        on_collision: Literal["error", "replace"] | AbstractSet[str] = "error",
+    ) -> SaveSessionAsResult:
+        """Atomically save and rebind ``session_id`` to ``output_path`` with collision handling.
+
+        ``on_collision`` may be ``"error"`` (reject any colliding open session), ``"replace"``
+        (close any colliding open session after atomic write), or a set of approved colliding
+        ``session_id`` values (close only those sessions; reject any unapproved collision before
+        writing).
+        """
+        is_allowlist = isinstance(on_collision, AbstractSet)
+        if not is_allowlist and on_collision not in ("error", "replace"):
+            raise ValueError(f"Unsupported on_collision policy: {on_collision!r}")
+        item = self.entry(session_id)
+        normalized_path = Path(output_path).expanduser()
+        pre_conflicts = self.find_path_conflicts(normalized_path, exclude_session_id=session_id)
+        if pre_conflicts:
+            resolved = _resolve_path(normalized_path) or normalized_path
+            if on_collision == "error":
+                raise RomPathCollisionError(resolved, pre_conflicts)
+            if is_allowlist:
+                unapproved = tuple(c for c in pre_conflicts if c.session_id not in on_collision)
+                if unapproved:
+                    raise RomPathCollisionError(resolved, unapproved)
+
+        out = item.session.save_as(
+            normalized_path,
+            recalculate_checksums=recalculate_checksums,
+            verify_mirrors=verify_mirrors,
+        )
+
+        closed: tuple[ManagedRomSession, ...] = ()
+        if pre_conflicts:
+            closed = self._close_conflicting_sessions(session_id, pre_conflicts)
+
+        label = self.rename_session(session_id, out.name)
+        return SaveSessionAsResult(path=out, label=label, closed_conflicts=closed)
 
     def rename_session(self, session_id: str, base_label: str) -> str:
         item = self.entry(session_id)
