@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from nulz import settings as dashboard_settings
     from nulz import units as dashboard_units
     from nulz import virtuals as dashboard_virtuals
+    from nulz._controller_catalog import _PluginChannelMeta
     from nulz._controller_protocol_live import (
         ConnectionMode,
         ProtocolSessionMeta,
@@ -245,6 +246,16 @@ class _ControllerHost:
         _live_mlg_path: Path | None
         _live_trc_path: Path | None
         _workspace_catalog_sig: object
+        _plugin_channel_meta_cache: (
+            tuple[
+                PluginHost,
+                tuple[object, ...],
+                tuple[object, ...],
+                tuple[object, ...],
+                _PluginChannelMeta,
+            ]
+            | None
+        )
         _eval_numeric_cache: (
             tuple[
                 TelemetryModel,
@@ -322,7 +333,8 @@ class _ControllerHost:
         ) -> bool: ...
         def _flush_pending_can_snapshot_for_stop(self) -> None: ...
 
-        def sync_workspace_runtime(self) -> None: ...
+        def sync_workspace_runtime(self, *, refresh_plugin_metadata: bool = False) -> None: ...
+        def _on_plugin_unloading(self, plugin_id: str) -> None: ...
         def ensure_timer_ranges(self, ranges: Iterable[tuple[float, float]]) -> bool: ...
         def store_settings(self, **changes: object) -> OSError | None: ...
         def set_source_status(self, state: str, detail: str) -> None: ...

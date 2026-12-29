@@ -626,3 +626,18 @@ def compute_diff_summary(
         if summary is not None:
             summaries.append(summary)
     return summaries
+
+
+def compute_stock_diff_table_count(session: RomSession) -> int:
+    """Return cached count of tables differing from stock, keyed by ``session.revision``."""
+    rev = session.revision
+    cached = session._stock_diff_table_count_cache  # noqa: SLF001
+    if cached is not None and cached[0] == rev:
+        return cached[1]
+    count = (
+        0
+        if session.working == session.stock_bytes
+        else len(compute_diff_summary(session, against="stock"))
+    )
+    session._stock_diff_table_count_cache = (rev, count)  # noqa: SLF001
+    return count

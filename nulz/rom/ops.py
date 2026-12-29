@@ -22,6 +22,7 @@ from nulz.rom.ops_view import (
     TableViewMode,
     _compute_cross_rom_diff_summary,
     compute_diff_summary,
+    compute_stock_diff_table_count,
     compute_view_matrix,
 )
 
@@ -589,6 +590,7 @@ __all__ = [
     "compare_table_availability",
     "compute_compare_counts",
     "compute_diff_summary",
+    "compute_stock_diff_table_count",
     "compute_view_matrix",
     "copy_selection_tsv",
     "export_table_csv",

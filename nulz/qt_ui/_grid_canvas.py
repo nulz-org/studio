@@ -202,7 +202,8 @@ class WorkspaceGridCanvas(QWidget):
         ):
             if existing.theme is not self._theme:
                 existing.set_theme(self._theme)
-            existing.update_spec(spec)
+            if reused_from_cache or existing.spec != spec:
+                existing.update_spec(spec)
             if reused_from_cache or existing.isHidden():
                 existing.show()
             return existing

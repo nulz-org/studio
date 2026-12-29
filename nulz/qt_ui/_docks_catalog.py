@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QMimeData, QPoint, Qt, Signal
+from PySide6.QtCore import QMimeData, QPoint, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QDrag, QKeyEvent, QMouseEvent
 from PySide6.QtWidgets import (
     QFrame,
@@ -31,6 +31,7 @@ if TYPE_CHECKING:
 
 _GROUP_TITLE_ROLE = Qt.ItemDataRole.UserRole + 1
 CHANNEL_MIME_TYPE = "application/x-nulz-channel-key"
+_SEARCH_DEBOUNCE_MS = 120
 
 
 def _format_catalog_value(val: object, spec: ChannelSpec) -> str:
@@ -133,7 +134,12 @@ class ChannelCatalogDock(QFrame):
         self.setObjectName("ChannelCatalogDock")
         self._theme: ThemeTokens = DARK_THEME
         self._catalog: ChannelCatalog | None = None
+        self._last_controller: DashboardController | None = None
         self._channel_items: dict[str, tuple[QTreeWidgetItem, ChannelSpec]] = {}
+        self._group_rows: list[
+            tuple[QTreeWidgetItem, list[tuple[str, QTreeWidgetItem, ChannelSpec]]]
+        ] = []
+        self._rebuilding_tree = False
         self._expanded_groups: set[str] = {
             "Virtual (fx)",
             "Dynamic Watch",
@@ -143,31 +149,19 @@ class ChannelCatalogDock(QFrame):
         }
         self._had_dynamic_watch_group = False
         self._last_needle = ""
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(_SEARCH_DEBOUNCE_MS)
+        self._search_timer.timeout.connect(self._rebuild_tree)
+        self._deferred_refresh_timer = QTimer(self)
+        self._deferred_refresh_timer.setSingleShot(True)
+        self._deferred_refresh_timer.setInterval(0)
+        self._deferred_refresh_timer.timeout.connect(self._run_deferred_refresh)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
-
-        self._head_bar = QWidget(self)
-        self._head_bar.setObjectName("WidgetHead")
-        self._head_bar.setFixedHeight(scaled_px(24))
-        header = QHBoxLayout(self._head_bar)
-        header.setContentsMargins(9, 0, 4, 0)
-        header.setSpacing(6)
-        self._title_lbl = QLabel("Channels")
-        self._title_lbl.setStyleSheet(f"font-weight: 600; font-size: {scaled_px(12)}px;")
-        header.addWidget(self._title_lbl)
-        header.addStretch(1)
-
-        self.close_btn = QPushButton()
-        self.close_btn.setObjectName("DockCloseBtn")
-        self.close_btn.setFixedSize(scaled_px(20), scaled_px(18))
-        self.close_btn.setToolTip("Hide Channel Catalog (Ctrl+K)")
-        self.close_btn.clicked.connect(self.close_requested.emit)
-        header.addWidget(self.close_btn)
-        # Hidden when hosted inside DockHost (which provides the side panel header).
-        self._head_bar.hide()
-        layout.addWidget(self._head_bar)
+        layout.addWidget(self._build_header_bar())
 
         inner = QVBoxLayout()
         inner.setContentsMargins(6, 6, 6, 6)
@@ -176,11 +170,13 @@ class ChannelCatalogDock(QFrame):
         self.search_input = QLineEdit()
         self.search_input.setPlaceholderText("Search channels or aliases...")
         self.search_input.setClearButtonEnabled(True)
-        self.search_input.textChanged.connect(self._rebuild_tree)
+        self.search_input.textChanged.connect(self._schedule_search_rebuild)
+        self.search_input.returnPressed.connect(self._rebuild_tree)
         inner.addWidget(self.search_input)
 
         self.tree = _DraggableChannelTree(self)
         self.tree.channel_activated.connect(self.channel_add_requested.emit)
+        self.tree.itemExpanded.connect(self._on_group_expanded)
         self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.tree.customContextMenuRequested.connect(self._open_channel_context_menu)
         inner.addWidget(self.tree, 1)
@@ -200,6 +196,28 @@ class ChannelCatalogDock(QFrame):
         )
 
         self.set_theme(DARK_THEME)
+
+    def _build_header_bar(self) -> QWidget:
+        self._head_bar = QWidget(self)
+        self._head_bar.setObjectName("WidgetHead")
+        self._head_bar.setFixedHeight(scaled_px(24))
+        header = QHBoxLayout(self._head_bar)
+        header.setContentsMargins(9, 0, 4, 0)
+        header.setSpacing(6)
+        self._title_lbl = QLabel("Channels")
+        self._title_lbl.setStyleSheet(f"font-weight: 600; font-size: {scaled_px(12)}px;")
+        header.addWidget(self._title_lbl)
+        header.addStretch(1)
+
+        self.close_btn = QPushButton()
+        self.close_btn.setObjectName("DockCloseBtn")
+        self.close_btn.setFixedSize(scaled_px(20), scaled_px(18))
+        self.close_btn.setToolTip("Hide Channel Catalog (Ctrl+K)")
+        self.close_btn.clicked.connect(self.close_requested.emit)
+        header.addWidget(self.close_btn)
+        # Hidden when hosted inside DockHost (which provides the side panel header).
+        self._head_bar.hide()
+        return self._head_bar
 
     def _build_action_buttons(self) -> QVBoxLayout:
         actions = QVBoxLayout()
@@ -300,7 +318,12 @@ class ChannelCatalogDock(QFrame):
         self.close_btn.setIcon(render_icon("close", theme.soft, scaled_px(13)))
         self._rebuild_tree()
 
+    def _schedule_search_rebuild(self, _text: str = "") -> None:
+        self._search_timer.start()
+
     def set_catalog(self, catalog: ChannelCatalog | None) -> None:
+        self._search_timer.stop()
+        self._deferred_refresh_timer.stop()
         self._catalog = catalog
         self._rebuild_tree()
 
@@ -342,6 +365,7 @@ class ChannelCatalogDock(QFrame):
         parent = QTreeWidgetItem([f"{title} ({len(specs)})", ""])
         parent.setData(0, _GROUP_TITLE_ROLE, title)
         parent.setFlags(Qt.ItemFlag.ItemIsEnabled)
+        rows: list[tuple[str, QTreeWidgetItem, ChannelSpec]] = []
         for spec in specs:
             child = QTreeWidgetItem([spec.label, ""])
             child.setData(0, Qt.ItemDataRole.UserRole, spec.key)
@@ -358,60 +382,106 @@ class ChannelCatalogDock(QFrame):
             )
             parent.addChild(child)
             self._channel_items[spec.key] = (child, spec)
+            rows.append((spec.key, child, spec))
         self.tree.addTopLevelItem(parent)
+        self._group_rows.append((parent, rows))
         parent.setExpanded(expanded or bool(needle))
 
-    def _rebuild_tree(self) -> None:
-        self._capture_expanded_groups()
-        self.tree.clear()
-        self._channel_items.clear()
-        if self._catalog is None:
-            self._had_dynamic_watch_group = False
-            self._last_needle = ""
-            return
-        needle = self.search_input.text().strip().lower()
-        groups: dict[str, list[ChannelSpec]] = {}
-        virtual_specs: list[ChannelSpec] = []
-        for spec in self._catalog:
-            if not self._matches(spec, needle):
-                continue
-            if spec.is_virtual:
-                virtual_specs.append(spec)
-            else:
-                groups.setdefault(spec.group, []).append(spec)
-        has_watch_group = "Dynamic Watch" in groups
-        if has_watch_group and not self._had_dynamic_watch_group:
-            self._expanded_groups.add("Dynamic Watch")
-        self._had_dynamic_watch_group = has_watch_group
-        self._add_catalog_group(
-            "Virtual (fx)",
-            virtual_specs,
-            expanded=("Virtual (fx)" in self._expanded_groups),
-            needle=needle,
-        )
-        if "Dynamic Watch" in groups:
+    def _rebuild_tree(self, *, refresh_expanded: bool = True) -> None:
+        self._search_timer.stop()
+        self._rebuilding_tree = True
+        try:
+            self._capture_expanded_groups()
+            self.tree.clear()
+            self._channel_items.clear()
+            self._group_rows.clear()
+            if self._catalog is None:
+                self._had_dynamic_watch_group = False
+                self._last_needle = ""
+                return
+            needle = self.search_input.text().strip().lower()
+            groups: dict[str, list[ChannelSpec]] = {}
+            virtual_specs: list[ChannelSpec] = []
+            for spec in self._catalog:
+                if not self._matches(spec, needle):
+                    continue
+                if spec.is_virtual:
+                    virtual_specs.append(spec)
+                else:
+                    groups.setdefault(spec.group, []).append(spec)
+            has_watch_group = "Dynamic Watch" in groups
+            if has_watch_group and not self._had_dynamic_watch_group:
+                self._expanded_groups.add("Dynamic Watch")
+            self._had_dynamic_watch_group = has_watch_group
             self._add_catalog_group(
-                "Dynamic Watch",
-                groups.pop("Dynamic Watch"),
-                expanded=("Dynamic Watch" in self._expanded_groups),
+                "Virtual (fx)",
+                virtual_specs,
+                expanded=("Virtual (fx)" in self._expanded_groups),
                 needle=needle,
             )
-        for group_name, specs in groups.items():
-            self._add_catalog_group(
-                group_name,
-                specs,
-                expanded=(group_name in self._expanded_groups),
-                needle=needle,
-            )
-        self._last_needle = needle
+            if "Dynamic Watch" in groups:
+                self._add_catalog_group(
+                    "Dynamic Watch",
+                    groups.pop("Dynamic Watch"),
+                    expanded=("Dynamic Watch" in self._expanded_groups),
+                    needle=needle,
+                )
+            for group_name, specs in groups.items():
+                self._add_catalog_group(
+                    group_name,
+                    specs,
+                    expanded=(group_name in self._expanded_groups),
+                    needle=needle,
+                )
+            self._last_needle = needle
+        finally:
+            self._rebuilding_tree = False
+        if (
+            refresh_expanded
+            and self._last_controller is not None
+            and self._last_controller.catalog is self._catalog
+        ):
+            self._refresh_expanded_groups(self._last_controller)
 
-    def refresh_values(self, controller: DashboardController) -> None:
-        """Update live value column for visible catalog rows without rebuilding the tree."""
-        if controller.catalog is not self._catalog:
-            self.set_catalog(controller.catalog)
-        if not self._channel_items:
-            return
-        for key, (item, spec) in self._channel_items.items():
+    @staticmethod
+    def _refresh_rows(
+        controller: DashboardController,
+        rows: list[tuple[str, QTreeWidgetItem, ChannelSpec]],
+    ) -> None:
+        for key, item, spec in rows:
             txt = _format_catalog_value(controller.metric_value(key), spec)
             if item.text(1) != txt:
                 item.setText(1, txt)
+
+    def _refresh_expanded_groups(self, controller: DashboardController) -> None:
+        for parent, rows in self._group_rows:
+            if not parent.isExpanded():
+                continue
+            self._refresh_rows(controller, rows)
+
+    def _run_deferred_refresh(self) -> None:
+        if self._last_controller is not None:
+            self.refresh_values(self._last_controller)
+
+    def _on_group_expanded(self, item: QTreeWidgetItem) -> None:
+        if self._rebuilding_tree or self._last_controller is None:
+            return
+        if self._last_controller.catalog is not self._catalog:
+            self._deferred_refresh_timer.start()
+            return
+        for parent, rows in self._group_rows:
+            if parent is item:
+                self._refresh_rows(self._last_controller, rows)
+                return
+
+    def refresh_values(self, controller: DashboardController) -> None:
+        """Update live value column for expanded catalog rows without rebuilding the tree."""
+        self._last_controller = controller
+        self._deferred_refresh_timer.stop()
+        if controller.catalog is not self._catalog:
+            self._search_timer.stop()
+            self._catalog = controller.catalog
+            self._rebuild_tree(refresh_expanded=False)
+        if not self._group_rows:
+            return
+        self._refresh_expanded_groups(controller)
