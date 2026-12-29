@@ -447,6 +447,53 @@ def apply_dock_theme(dock: QFrame, refs: _DockChromeRefs, theme: ThemeTokens) ->
             w.set_theme(theme)
 
 
+def cancel_feed_widget_render(widget: QWidget) -> None:
+    """Stop any pending streaming render timer on a feed widget before disposal."""
+    if isinstance(widget, (_MessageBubble, _WorkGroupWidget)):
+        widget.cancel_pending_render()
+
+
+def dispose_feed_widget(layout: QVBoxLayout, widget: QWidget) -> None:
+    """Cancel pending streaming renders and detach a widget from the chat feed layout."""
+    cancel_feed_widget_render(widget)
+    layout.removeWidget(widget)
+    widget.hide()
+    widget.setParent(None)
+    widget.deleteLater()
+
+
+def clear_feed_layout(layout: QVBoxLayout) -> None:
+    """Cancel pending renders and dispose every feed item above the trailing stretch."""
+    while layout.count() > 1:
+        item = layout.takeAt(0)
+        if item is None:
+            break
+        widget = item.widget()
+        if widget is not None:
+            cancel_feed_widget_render(widget)
+            widget.hide()
+            widget.setParent(None)
+            widget.deleteLater()
+
+
+def cancel_layout_renders(layout: QVBoxLayout) -> None:
+    """Cancel pending streaming render timers on every widget currently in the feed."""
+    for idx in range(layout.count()):
+        item = layout.itemAt(idx)
+        widget = item.widget() if item is not None else None
+        if widget is not None:
+            cancel_feed_widget_render(widget)
+
+
+def set_compact_btn_busy(compact_btn: QPushButton, *, busy: bool) -> None:
+    """Toggle the Compact link button between idle and busy styling."""
+    compact_btn.setEnabled(not busy)
+    compact_btn.setText("Compacting..." if busy else "Compact")
+    compact_btn.setProperty("busy", "true" if busy else "false")
+    compact_btn.style().unpolish(compact_btn)
+    compact_btn.style().polish(compact_btn)
+
+
 def sync_composer_buttons(
     refs: _DockChromeRefs,
     theme: ThemeTokens,
