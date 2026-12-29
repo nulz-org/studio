@@ -8,10 +8,24 @@ from typing import TYPE_CHECKING, Any, Literal
 from nulz.mcp.errors import NotFoundError, ValidationError
 from nulz.mcp.protocol import READ_ONLY_ANNOTATIONS, ToolRegistry, ToolSpec
 from nulz.mcp.read_result import ReadResults, read_page_schema_properties
+from nulz.mcp.tools_read_rom_diff import (
+    get_rom_diff_input_schema,
+    produce_filtered_rom_diff,
+    register_diff_rom_bytes_tool,
+)
+from nulz.mcp.tools_read_rom_live import (
+    axis_channel_key,
+    read_non_numeric_delta,
+    resolve_live_tuning_manager,
+    serialize_axis_live_tuning,
+    serialize_list_axis,
+    serialize_runtime_live_tuning,
+    serialize_table_live_tuning,
+)
 from nulz.mcp.tools_read_state import _finite_or_none, _paginated_read, _rom_summary
 from nulz.rom.checksums import ChecksumError
 from nulz.rom.engine import RomSession, match_compatible_scaling
-from nulz.rom.ops import compute_diff_summary, compute_view_matrix
+from nulz.rom.ops import compute_view_matrix
 
 if TYPE_CHECKING:
     from nulz.mcp.bridge import WorkbenchBridge
@@ -86,6 +100,7 @@ def _handle_get_rom_info(bridge: WorkbenchBridge) -> dict[str, Any]:
             "mismatch_count": len(mismatches),
             "mismatches": [m.describe() for m in mismatches],
         }
+        info["live_tuning"] = serialize_runtime_live_tuning(bridge, session, include_rom_meta=True)
         return info
 
     return bridge.invoke(_collect)
@@ -102,6 +117,7 @@ def _produce_list_rom_tables(bridge: WorkbenchBridge, filters: dict[str, Any]) -
         if session is None:
             raise NotFoundError("No ROM image is currently loaded.")
         mod_counts = session.modified_table_counts()
+        lt_mgr = resolve_live_tuning_manager(bridge, session)
         rows = []
         for tbl in session.definition.tables:
             mod_n = mod_counts.get(tbl.id, 0)
@@ -126,11 +142,15 @@ def _produce_list_rom_tables(bridge: WorkbenchBridge, filters: dict[str, Any]) -
                     "modified_cells": mod_n,
                     "has_mirrors": bool(tbl.has_mirrors),
                     "copy_count": int(tbl.copy_count),
+                    "x_axis": serialize_list_axis(session, tbl, "x"),
+                    "y_axis": serialize_list_axis(session, tbl, "y"),
+                    "live_tuning": serialize_table_live_tuning(tbl, mgr=lt_mgr, session=session),
                 }
             )
         return {
             "rom_id": session.definition.rom_id.xmlid,
             "revision": session.revision,
+            "live_tuning": serialize_runtime_live_tuning(bridge, session, mgr=lt_mgr),
             "count": len(rows),
             "tables": rows,
         }
@@ -178,17 +198,27 @@ def _serialize_available_bits(tbl: TableDef) -> list[dict[str, Any]]:
     return avail_bits
 
 
-def _read_non_numeric_table(
+def _read_non_numeric_table(  # noqa: PLR0913
     session: RomSession,
     tbl: TableDef,
     table_id: str,
     mode: str,
     src: Literal["current", "stock", "compare"],
+    *,
+    bridge: WorkbenchBridge,
 ) -> dict[str, Any]:
     if mode in {"delta_stock", "delta_compare"}:
-        raise ValidationError(
-            f"mode {mode!r} is only supported on numeric 1D/2D/3D tables "
-            f"(not {tbl.type}/{tbl.storage_type})"
+        delta_mode: Literal["delta_stock", "delta_compare"] = (
+            "delta_stock" if mode == "delta_stock" else "delta_compare"
+        )
+        return read_non_numeric_delta(
+            session,
+            tbl,
+            table_id,
+            delta_mode,
+            bridge=bridge,
+            resolve_compare_table=_resolve_blob_compare_table,
+            serialize_available_bits=_serialize_available_bits,
         )
     try:
         state_name: str | None = None
@@ -211,6 +241,7 @@ def _read_non_numeric_table(
     except (IndexError, ValueError) as exc:
         raise ValidationError(str(exc)) from exc
 
+    lt_mgr = resolve_live_tuning_manager(bridge, session)
     out: dict[str, Any] = {
         "rom_id": session.definition.rom_id.xmlid,
         "revision": session.revision,
@@ -228,12 +259,32 @@ def _read_non_numeric_table(
             "cols": len(raw_bytes),
             "unit": "",
             "description": meta_tbl.description,
+            "live_tuning": serialize_table_live_tuning(
+                meta_tbl, mgr=lt_mgr, session=meta_sess, include_protocol_meta=True
+            ),
         },
+        "live_tuning": serialize_runtime_live_tuning(bridge, session, mgr=lt_mgr),
         "mode": mode,
         "row_slice": [0, 1],
         "col_slice": [0, len(raw_bytes)],
-        "x_axis": {"name": None, "unit": "", "description": "", "mirrors": [], "values": []},
-        "y_axis": {"name": None, "unit": "", "description": "", "mirrors": [], "values": []},
+        "x_axis": {
+            "name": None,
+            "unit": "",
+            "channel_key": None,
+            "description": "",
+            "mirrors": [],
+            "live_tuning": None,
+            "values": [],
+        },
+        "y_axis": {
+            "name": None,
+            "unit": "",
+            "channel_key": None,
+            "description": "",
+            "mirrors": [],
+            "live_tuning": None,
+            "values": [],
+        },
         "raw_hex": raw_bytes.hex(" ").upper(),
         "values": [[int(b) for b in raw_bytes]],
         "modified_cells": mod_cells,
@@ -353,6 +404,8 @@ def _read_numeric_table(
     tbl: TableDef,
     table_id: str,
     filters: dict[str, Any],
+    *,
+    bridge: WorkbenchBridge,
 ) -> dict[str, Any]:
     mode = str(filters.get("mode", "current"))
     src: Literal["current", "stock", "compare"] = (
@@ -413,6 +466,7 @@ def _read_numeric_table(
     mod_cells = sorted(
         [r, c] for r, c in meta_sess.modified_cells(meta_tbl.id) if r0 <= r < r1 and c0 <= c < c1
     )
+    lt_mgr = resolve_live_tuning_manager(bridge, session)
     res_out: dict[str, Any] = {
         "rom_id": session.definition.rom_id.xmlid,
         "revision": session.revision,
@@ -430,26 +484,34 @@ def _read_numeric_table(
             "cols": total_cols,
             "unit": _table_unit(session, tbl),
             "description": meta_tbl.description,
+            "live_tuning": serialize_table_live_tuning(
+                meta_tbl, mgr=lt_mgr, session=meta_sess, include_protocol_meta=True
+            ),
         },
+        "live_tuning": serialize_runtime_live_tuning(bridge, session, mgr=lt_mgr),
         "mode": mode,
         "row_slice": [r0, r1],
         "col_slice": [c0, c1],
         "x_axis": {
             "name": meta_tbl.x_axis.name if meta_tbl.x_axis is not None else None,
             "unit": x_unit,
+            "channel_key": axis_channel_key(meta_tbl.x_axis),
             "description": meta_tbl.x_axis.description if meta_tbl.x_axis is not None else "",
             "mirrors": (
                 [f"0x{a:X}" for a in meta_tbl.x_axis.mirrors] if meta_tbl.x_axis is not None else []
             ),
+            "live_tuning": serialize_axis_live_tuning(meta_tbl.x_axis),
             "values": x_vals_safe,
         },
         "y_axis": {
             "name": meta_tbl.y_axis.name if meta_tbl.y_axis is not None else None,
             "unit": y_unit,
+            "channel_key": axis_channel_key(meta_tbl.y_axis),
             "description": meta_tbl.y_axis.description if meta_tbl.y_axis is not None else "",
             "mirrors": (
                 [f"0x{a:X}" for a in meta_tbl.y_axis.mirrors] if meta_tbl.y_axis is not None else []
             ),
+            "live_tuning": serialize_axis_live_tuning(meta_tbl.y_axis),
             "values": y_vals_safe,
         },
         "values": sliced,
@@ -482,60 +544,14 @@ def _produce_read_rom_table(bridge: WorkbenchBridge, filters: dict[str, Any]) ->
             "stock" if mode == "stock" else ("compare" if mode == "compare" else "current")
         )
         if tbl.is_switch or tbl.is_bitwise or tbl.storage_type == "bloblist":
-            return _read_non_numeric_table(session, tbl, table_id, mode, src)
-        return _read_numeric_table(session, tbl, table_id, filters)
+            return _read_non_numeric_table(session, tbl, table_id, mode, src, bridge=bridge)
+        return _read_numeric_table(session, tbl, table_id, filters, bridge=bridge)
 
     return bridge.invoke(_collect)
 
 
 def _produce_get_rom_diff(bridge: WorkbenchBridge, filters: dict[str, Any]) -> dict[str, Any]:
-    against = filters.get("against", "stock")
-    if against not in {"stock", "compare"}:
-        raise ValidationError("against must be 'stock' or 'compare'")
-    against_lit: Literal["stock", "compare"] = "compare" if against == "compare" else "stock"
-
-    def _collect() -> dict[str, Any]:
-        session = bridge.rom_session()
-        if session is None:
-            raise NotFoundError("No ROM image is currently loaded.")
-        if against_lit == "compare" and not session.has_compare:
-            raise ValidationError("No compare ROM is loaded.")
-        diffs = compute_diff_summary(session, against=against_lit)
-        return {
-            "rom_id": session.definition.rom_id.xmlid,
-            "revision": session.revision,
-            "against": against_lit,
-            "changed_tables": len(diffs),
-            "tables": [
-                {
-                    "table_id": d.table_id,
-                    "name": d.name,
-                    "category": d.category,
-                    "type": d.type,
-                    "changed_cells": d.changed_cells,
-                    "total_cells": d.total_cells,
-                    "changed_axes": list(d.changed_axes),
-                    "min_delta": (
-                        round(d.min_delta, 6)
-                        if (d.min_delta is not None and math.isfinite(d.min_delta))
-                        else None
-                    ),
-                    "max_delta": (
-                        round(d.max_delta, 6)
-                        if (d.max_delta is not None and math.isfinite(d.max_delta))
-                        else None
-                    ),
-                    "mean_delta": (
-                        round(d.mean_delta, 6)
-                        if (d.mean_delta is not None and math.isfinite(d.mean_delta))
-                        else None
-                    ),
-                }
-                for d in diffs
-            ],
-        }
-
-    return bridge.invoke(_collect)
+    return produce_filtered_rom_diff(bridge, filters)
 
 
 def _handle_get_rom_tracker_state(bridge: WorkbenchBridge, args: dict[str, Any]) -> dict[str, Any]:
@@ -626,7 +642,8 @@ def register_read_rom_tools(
             name="get_rom_info",
             description=(
                 "Return loaded ROM identity, definition pack metadata, checksum report, "
-                "compare status, revision, and undo/redo depths."
+                "compare status, Live Tuning metadata and runtime state, revision, and "
+                "undo/redo depths."
             ),
             input_schema={"type": "object", "properties": {}, "additionalProperties": False},
             handler=lambda _args: _handle_get_rom_info(bridge),
@@ -717,16 +734,10 @@ def register_read_rom_tools(
             name="get_rom_diff",
             description=(
                 "Return per-table diff summary of the loaded ROM session against stock or "
-                "compare ROM."
+                "compare ROM, with optional category/search/kind filters, compact summary mode, "
+                "and unmapped byte diff preview."
             ),
-            input_schema={
-                "type": "object",
-                "properties": {
-                    "against": {"type": "string", "enum": ["stock", "compare"]},
-                    **page_props,
-                },
-                "additionalProperties": False,
-            },
+            input_schema=get_rom_diff_input_schema(page_props),
             handler=lambda args: _paginated_read(
                 read_results,
                 "get_rom_diff",
@@ -737,6 +748,8 @@ def register_read_rom_tools(
             annotations=READ_ONLY_ANNOTATIONS,
         )
     )
+
+    register_diff_rom_bytes_tool(registry, bridge, read_results)
 
     registry.register(
         ToolSpec(

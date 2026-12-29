@@ -32,6 +32,7 @@ from nulz.rom.live_tuning import (
     LiveTuningError,
     LiveTuningManagerProtocol,
     LiveTuningStatus,
+    find_live_tuning_provider,
 )
 
 if TYPE_CHECKING:
@@ -269,25 +270,7 @@ class _RomPluginLiveBase(_RomPluginCore):
         self.window.toasts.push(f"{prefix}: {text}")
 
     def _find_live_tuning_provider(self, session: RomSession | None) -> object | None:
-        registry = (
-            getattr(self.window.plugin_host, "live_tuning_providers", None)
-            if session is not None
-            else None
-        )
-        if session is None or registry is None:
-            return None
-        for_rom = getattr(registry, "for_rom", None)
-        if callable(for_rom):
-            matches = tuple(_iter_non_text(for_rom(session.definition)))
-            return matches[0] if matches else None
-        providers_fn = getattr(registry, "providers", None)
-        if session.definition.live_tuning is None or not callable(providers_fn):
-            return None
-        for provider in _iter_non_text(providers_fn()):
-            supports = getattr(provider, "supports_rom", None)
-            if callable(supports) and supports(session.definition):
-                return provider
-        return None
+        return find_live_tuning_provider(self.window.plugin_host, session)
 
     def has_live_tuning_provider(self, session: RomSession | None) -> bool:
         return self._find_live_tuning_provider(session) is not None

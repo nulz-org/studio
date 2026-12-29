@@ -512,9 +512,13 @@ def test_mcp_round3_schema_gate_toctou_workspace_and_atomic_settings(tmp_path: P
     assert unwatched["watched"] is False
     assert "ign_main" not in tracker._states
 
-    # 2. read_rom_table rejects delta_stock on BitwiseSwitch.
-    bw_delta = _call_tool(server, "read_rom_table", {"table_id": "bw_flags", "mode": "delta_stock"})
-    assert bw_delta["isError"] is True and "validation_error" in bw_delta["content"][0]["text"]
+    # 2. read_rom_table supports structured delta_stock on BitwiseSwitch.
+    bw_delta = _tool_json(server, "read_rom_table", {"table_id": "bw_flags", "mode": "delta_stock"})
+    assert bw_delta["mode"] == "delta_stock"
+    assert bw_delta["changed"] is False
+    assert bw_delta["changed_bits"] == []
+    assert bw_delta["delta"]["against"] == "stock"
+    assert bw_delta["delta"]["changed_count"] == 0
 
     # 3. Strict boolean enforcement on export_rom_bin and set_bitwise.
     exp_err = _call_tool(

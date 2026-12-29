@@ -119,12 +119,17 @@ def _parse_live_tuning_table_meta(
     proto_meta = raw.get("protocol_meta")
     if proto_meta is not None and not isinstance(proto_meta, Mapping):
         raise ValueError("live_tuning.protocol_meta must be a mapping")
+    proto_meta_dict = dict(proto_meta or {})
+    if "capability" not in proto_meta_dict and raw.get("capability") is not None:
+        cap = str(raw["capability"]).strip()
+        if cap:
+            proto_meta_dict["capability"] = cap
     return LiveTuningTableMeta(
         live_tunable=live_tunable,
         mode=mode,
         axis_mono=str(axis_mono_raw) if axis_mono_raw is not None else None,
         context_selector=dict(ctx_sel or {}),
-        protocol_meta=dict(proto_meta or {}),
+        protocol_meta=proto_meta_dict,
     )
 
 

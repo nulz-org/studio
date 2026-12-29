@@ -204,6 +204,75 @@ def test_agent_plugin_serves_mcp_over_qt_bridge_and_reads_rom_focus(qt_app, tmp_
             window.shutdown()
 
 
+def test_qt_bridge_exposes_live_tuning_manager_to_mcp(qt_app, tmp_path):
+    from qt_tests._rom_live_tuning_helpers import MockLiveTuningManager
+
+    plan = cli.parse_cli(
+        [
+            "--demo",
+            "--no-auto-connect",
+            "--no-log-file",
+            "--settings",
+            str(tmp_path / "settings_lt.json"),
+        ]
+    )
+    assert isinstance(plan, cli.LaunchDashboard)
+    window = DashboardMainWindow(plan)
+    try:
+        rom_plugin = install_rom_plugin(window)
+        pack_path, rom_path = create_synthetic_rom_and_pack(tmp_path, prefix="lt")
+        rom_plugin.load_definition_pack(pack_path, persist=False)
+        rom_plugin.open_rom(rom_path)
+        assert rom_plugin.session is not None
+        mgr = MockLiveTuningManager(rom_plugin.session, window.controller)
+        mgr.arm()
+        rom_plugin.set_live_tuning_manager(mgr)
+
+        agent_plugin = install_agent_plugin(
+            window,
+            config_dir=tmp_path / "mcp_cfg_lt",
+            auto_start=False,
+            write_runtime_file=False,
+        )
+        assert agent_plugin.bridge.live_tuning_manager() is mgr
+        agent_plugin.server.preferred_port = 0
+        url = agent_plugin.start_server()
+        assert url is not None
+
+        box: dict[str, dict[str, Any]] = {}
+        errors: list[BaseException] = []
+
+        def _client() -> None:
+            try:
+                box["info"] = post_mcp(
+                    url,
+                    agent_plugin.auth.token,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {"name": "get_rom_info", "arguments": {}},
+                    },
+                )
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        worker = threading.Thread(target=_client, daemon=True)
+        worker.start()
+        while worker.is_alive():
+            qt_app.processEvents()
+            worker.join(timeout=0.02)
+        assert not errors, errors
+
+        info_doc = json.loads(box["info"]["result"]["content"][0]["text"])
+        assert info_doc["live_tuning"]["armed"] is True
+        assert info_doc["live_tuning"]["active"] is True
+        assert info_doc["live_tuning"]["fingerprint_hex"] == "A1B2C3D4"
+    finally:
+        if not window.closed:
+            window.shutdown()
+
+
 def test_phase2_can_confirm_dialog_and_qt_rom_edit_and_screenshot(qt_app, tmp_path):
     # 1. CanTxConfirmDialog: normal vs dangerous UDS SIDs
     safe_frames = (CanTxFrameSpec(0x7E0, bytes.fromhex("02 22 01 00 00 00 00 00")),)

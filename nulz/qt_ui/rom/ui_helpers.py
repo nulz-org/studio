@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Protocol, cast, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
-from nulz.rom.live_tuning import LiveSyncState, LiveTuningManagerProtocol, LiveTuningStatus
+from nulz.rom.live_tuning import (
+    LiveTuningManagerProtocol,
+    LiveTuningStatus,
+    is_live_tuning_active,
+    is_live_tuning_status_active,
+    safe_live_status,
+    safe_table_live_state,
+)
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-
     from PySide6.QtWidgets import QWidget
 
-    from nulz.rom.defs import TableDef
     from nulz.rom.engine import RomSession
 
 
@@ -88,54 +92,15 @@ class LiveTuningUiState:
     active: bool
 
 
-def safe_live_status(mgr: LiveTuningManagerProtocol | None) -> LiveTuningStatus:
-    """Read ``LiveTuningStatus`` from ``mgr`` whether exposed as a property or method."""
-    if mgr is None:
-        return LiveTuningStatus()
-    raw: object = getattr(mgr, "status", None)
-    if callable(raw):
-        res = raw()
-        return res if isinstance(res, LiveTuningStatus) else LiveTuningStatus()
-    if isinstance(raw, LiveTuningStatus):
-        return raw
-    return LiveTuningStatus()
-
-
-def is_live_tuning_status_active(status: LiveTuningStatus) -> bool:
-    """Return True when live tuning is armed or has active/diverged ECU RAM state."""
-    return bool(
-        status.armed
-        or status.locked_keep_ram
-        or status.ram_diverged
-        or status.active_allocation_count > 0
-    )
-
-
-def is_live_tuning_active(
-    mgr: LiveTuningManagerProtocol | None,
-    session: RomSession | None,
-) -> bool:
-    """Return True when ``mgr`` matches ``session`` and has active live-tuning or RAM state."""
-    if mgr is None or session is None or mgr.session is not session:
-        return False
-    return bool(getattr(mgr, "armed", False)) or is_live_tuning_status_active(safe_live_status(mgr))
-
-
-def safe_table_live_state(
-    mgr: LiveTuningManagerProtocol | None,
-    session: RomSession | None,
-    tbl: TableDef,
-) -> LiveSyncState:
-    """Query the live-sync state of ``tbl`` safely when ``mgr`` matches ``session``."""
-    if mgr is None or session is None or mgr.session is not session:
-        return LiveSyncState.IDLE
-    try:
-        return mgr.table_state(tbl)
-    except KeyError:
-        return LiveSyncState.IDLE
-    except TypeError:
-        table_state_fn = cast("Callable[[object], LiveSyncState]", mgr.table_state)
-        try:
-            return table_state_fn(tbl.id)
-        except (KeyError, TypeError):
-            return LiveSyncState.IDLE
+__all__ = [
+    "LiveTuningUiState",
+    "attach_rom_table_to_chat",
+    "has_agent_plugin",
+    "is_live_tuning_active",
+    "is_live_tuning_status_active",
+    "push_window_toast",
+    "remember_window_dialog_dir",
+    "safe_live_status",
+    "safe_table_live_state",
+    "window_dialog_dir",
+]
