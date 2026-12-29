@@ -4,8 +4,8 @@
 
 # nulz studio
 
-**Fair-source universal ECU workbench for ROM calibration, live tuning, telemetry, diagnostics, and flashing.**
-Edit multi-ROM calibrations side by side, tune live in ECU RAM, stream and replay vehicle bus data, diagnose vehicle modules, and flash ECUs from one desktop workspace.
+**Extensible desktop ECU workbench for macOS, Windows, and Linux.**
+Edit ROMs, tune live, log and replay vehicle buses, run diagnostics, and flash ECUs – all in one app, with support for any ECU via external plugins.
 
 <br>
 
@@ -20,7 +20,17 @@ Edit multi-ROM calibrations side by side, tune live in ECU RAM, stream and repla
 > to drive. Keep verified stock backups and validate changes on a bench before
 > road use.
 
-**Contents:** [Features](#features) · [Hardware, protocols & formats](#hardware-protocols--formats) · [Architecture & safety](#architecture--safety) · [Quick start](#quick-start) · [Plugin ecosystem](#plugin-ecosystem) · [Documentation](#documentation) · [Versioning policy](#versioning-policy) · [License](#license)
+**Contents:** [Motivation](#motivation) · [Features](#features) · [Hardware, protocols & formats](#hardware-protocols--formats) · [Architecture & safety](#architecture--safety) · [Quick start](#quick-start) · [Plugin ecosystem](#plugin-ecosystem) · [Documentation](#documentation) · [Versioning policy](#versioning-policy) · [License](#license)
+
+## Motivation
+
+Most ECU tools are tied to one vendor or vehicle family, run only on Windows, and are hard to extend. If you work across different ECUs or reverse-engineer stock firmware, you usually end up switching between separate loggers, ROM editors, flashers, and one-off scripts.
+
+`nulz studio` is a cross-platform desktop app for macOS, Windows, and Linux that handles the shared parts out of the box: adapters, live telemetry and replay, 2D/3D ROM editing, live tuning, diagnostics, flashing, and local AI/MCP. ECU-specific support goes into external plugins built with [`nulz-studio-sdk`](packages/nulz-studio-sdk), so you can plug in almost anything:
+
+- **Your own reverse-engineered OEM ECU** – add your protocol, checksums, ROM definitions, memory watches, and flasher without writing a GUI.
+- **Proprietary standalone ECUs** – write an adapter for Link, MoTeC, or similar controllers.
+- **Open-source ECUs** – connect rusEFI, MegaSquirt, Speeduino, and similar projects in the same app.
 
 ## Features
 
@@ -72,6 +82,8 @@ Download the latest release from [GitHub Releases](https://github.com/nulz-org/s
 
 - **Windows**: `nulz-v<version>-windows-x64-setup.exe`
 - **macOS**: `nulz-v<version>-macos-arm64.zip`
+
+Linux runs [from source](#2-running-from-source); prebuilt packages are coming soon.
 
 ### 2. Running from source
 
