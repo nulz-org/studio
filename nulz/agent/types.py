@@ -344,9 +344,10 @@ class ToolActivityRecord:
     arguments_preview: str = ""
     result_preview: str = ""
     error: str = ""
+    call_id: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             "tool": self.tool,
             "label": self.label,
             "status": self.status,
@@ -355,6 +356,9 @@ class ToolActivityRecord:
             "result_preview": self.result_preview,
             "error": self.error,
         }
+        if self.call_id:
+            data["call_id"] = self.call_id
+        return data
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ToolActivityRecord:
@@ -366,6 +370,7 @@ class ToolActivityRecord:
             arguments_preview=str(data.get("arguments_preview", "")),
             result_preview=str(data.get("result_preview", "")),
             error=str(data.get("error", "")),
+            call_id=str(data.get("call_id", "")),
         )
 
 

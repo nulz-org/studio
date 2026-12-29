@@ -50,7 +50,24 @@ from nulz.agent.types import ContextUsage, ModelCatalog, ModelOption
 _logger = logging.getLogger(__name__)
 
 ACP_ENGINES: frozenset[str] = frozenset({"antigravity", "cursor", "opencode", "kimi"})
-KEEPALIVE_TTL_S = 300.0
+KEEPALIVE_TTL_S = 7200.0
+_CANCEL_SETTLE_GRACE_S = 0.25
+
+
+def _reject_stale_server_request(method: str, _params: dict[str, Any]) -> dict[str, Any]:
+    if method == "session/request_permission":
+        return {"outcome": {"outcome": "cancelled"}}
+    return {}
+
+
+def _should_recycle_after_error(rpc: StdioJsonRpcClient, error: Exception) -> bool:
+    if not rpc.alive:
+        return True
+    msg = str(error).lower()
+    return any(
+        needle in msg
+        for needle in ("idle timeout", "timed out", "failed writing", "not running", "closed")
+    )
 
 
 class AcpEngine:
@@ -62,6 +79,7 @@ class AcpEngine:
         *,
         cursor_store_base: Path | None = None,
         opencode_http_url: str | None = None,
+        keepalive_ttl_s: float | None = None,
     ) -> None:
         if engine_name not in ACP_ENGINES:
             raise ValueError(f"Unsupported ACP engine: {engine_name!r}")
@@ -70,7 +88,11 @@ class AcpEngine:
         self._opencode_http = (
             OpenCodeHttpHelper(base_url=opencode_http_url) if engine_name == "opencode" else None
         )
+        self._keepalive_ttl_s = (
+            max(0.0, float(keepalive_ttl_s)) if keepalive_ttl_s is not None else None
+        )
         self._lock = threading.Lock()
+        self._close_epoch = 0
         self._rpc: StdioJsonRpcClient | None = None
         self._proc_sig: tuple[Any, ...] | None = None
         self._last_used: float = 0.0
@@ -88,6 +110,35 @@ class AcpEngine:
             env_extra.setdefault("KIMI_CODE_TRUST_WORKSPACE", "1")
         return args, env_extra
 
+    def _spawn_initialized_rpc(
+        self,
+        binary: str,
+        args: list[str],
+        env_extra: dict[str, str],
+        cwd: Path | None,
+    ) -> StdioJsonRpcClient:
+        env = build_subprocess_env(extra_env=env_extra)
+        cmd = build_cli_command(binary, args, env=env)
+        proc = spawn_cli_process(cmd, cwd=cwd, env=env)
+        rpc = StdioJsonRpcClient(proc, name=f"{self.engine_name}-acp")
+        try:
+            rpc.request(
+                "initialize",
+                {
+                    "protocolVersion": 1,
+                    "clientInfo": {"name": PRODUCT_SLUG, "version": __version__},
+                    "clientCapabilities": {
+                        "fs": {"readTextFile": False, "writeTextFile": False},
+                        "terminal": False,
+                    },
+                },
+                timeout_s=20.0,
+            )
+        except Exception:
+            rpc.close()
+            raise
+        return rpc
+
     def _ensure_client(self, config: EngineConfig) -> tuple[StdioJsonRpcClient, str, str]:
         resolved = resolve_engine_binary_info(
             self.engine_name, configured_path=config.binary_override
@@ -103,39 +154,41 @@ class AcpEngine:
         sig = (binary, tuple(args), config.mcp_scope, str(config.cwd) if config.cwd else "")
         with self._lock:
             now = time.monotonic()
+            ttl = KEEPALIVE_TTL_S if self._keepalive_ttl_s is None else self._keepalive_ttl_s
             if (
                 self._rpc is not None
                 and self._rpc.alive
                 and self._proc_sig == sig
-                and (now - self._last_used) < KEEPALIVE_TTL_S
+                and (now - self._last_used) < ttl
             ):
                 self._last_used = now
                 return self._rpc, binary, binary_source
-            self._close_rpc_locked()
-            env = build_subprocess_env(extra_env=env_extra)
-            cmd = build_cli_command(binary, args, env=env)
-            proc = spawn_cli_process(cmd, cwd=config.cwd, env=env)
-            rpc = StdioJsonRpcClient(proc, name=f"{self.engine_name}-acp")
-            try:
-                rpc.request(
-                    "initialize",
-                    {
-                        "protocolVersion": 1,
-                        "clientInfo": {"name": PRODUCT_SLUG, "version": __version__},
-                        "clientCapabilities": {
-                            "fs": {"readTextFile": False, "writeTextFile": False},
-                            "terminal": False,
-                        },
-                    },
-                    timeout_s=20.0,
-                )
-            except Exception:
-                rpc.close()
-                raise
-            self._rpc = rpc
-            self._proc_sig = sig
-            self._last_used = now
-            return rpc, binary, binary_source
+            spawn_epoch = self._close_epoch
+            stale_rpc = self._detach_rpc_locked()
+        if stale_rpc is not None:
+            stale_rpc.close()
+
+        rpc = self._spawn_initialized_rpc(binary, args, env_extra, config.cwd)
+        closing_extra: StdioJsonRpcClient | None = None
+        closed_race = False
+        chosen = rpc
+        with self._lock:
+            if self._close_epoch != spawn_epoch:
+                closed_race = True
+                closing_extra = rpc
+            elif self._rpc is not None and self._rpc.alive and self._proc_sig == sig:
+                chosen = self._rpc
+                closing_extra = rpc
+            else:
+                closing_extra = self._detach_rpc_locked()
+                self._rpc = rpc
+                self._proc_sig = sig
+                self._last_used = time.monotonic()
+        if closing_extra is not None:
+            closing_extra.close()
+        if closed_race:
+            raise EngineError(f"{self.engine_name} ACP engine closed during initialization.")
+        return chosen, binary, binary_source
 
     def _new_acp_session(
         self,
@@ -278,8 +331,7 @@ class AcpEngine:
         if session_id is not None and session_id:
             mcp_changed = self._active_mcp_sig is not None and mcp_sig != self._active_mcp_sig
             if session_id == self._active_session_id and mcp_changed:
-                with self._lock:
-                    self._close_rpc_locked()
+                self._recycle_rpc(rpc)
                 rpc, binary, _source = self._ensure_client(config)
                 rpc.set_handlers(
                     on_notification=buf.handle_notification,
@@ -297,6 +349,10 @@ class AcpEngine:
                         timeout_s=20.0,
                     )
                 except EngineError as err:
+                    rpc.set_handlers(
+                        on_notification=None,
+                        on_server_request=_reject_stale_server_request,
+                    )
                     if looks_like_missing_thread(str(err)):
                         raise EngineError(str(err), recoverable_thread=True) from err
                     raise
@@ -387,6 +443,60 @@ class AcpEngine:
             ) from error
         return resp, False
 
+    def _execute_prompt_turn(
+        self,
+        rpc: StdioJsonRpcClient,
+        binary: str,
+        config: EngineConfig,
+        request: EngineTurnRequest,
+        buf: AcpTurnBuffer,
+    ) -> tuple[Any, bool, str, str]:
+        active_rpc = rpc
+        should_recycle = False
+        clean_finish = False
+        session_id = request.thread_id or ""
+        active_rpc.set_handlers(
+            on_notification=buf.handle_notification,
+            on_server_request=lambda m, p: handle_acp_server_request(m, p, config, request),
+        )
+        try:
+            active_rpc, binary, session_id = self._prepare_acp_session(
+                active_rpc, binary, config, request, buf
+            )
+            if self._is_cancelled(request):
+                clean_finish = active_rpc.alive
+                return {}, True, session_id, binary
+            prompt_blocks = self._build_prompt_blocks(request)
+            buf.prompt_active = True
+            _req_id, fut = active_rpc.request_async(
+                "session/prompt",
+                {"sessionId": session_id, "prompt": prompt_blocks},
+            )
+            resp, stopped = self._await_prompt_response(active_rpc, request, fut)
+            if stopped:
+                with suppress(Exception):
+                    fut.result(timeout=_CANCEL_SETTLE_GRACE_S)
+                should_recycle = not fut.done() or not active_rpc.alive
+                clean_finish = not should_recycle
+            else:
+                clean_finish = active_rpc.alive
+        except Exception as err:
+            should_recycle = _should_recycle_after_error(active_rpc, err)
+            raise
+        finally:
+            buf.prompt_active = False
+            active_rpc.set_handlers(
+                on_notification=None,
+                on_server_request=_reject_stale_server_request,
+            )
+            if should_recycle:
+                self._recycle_rpc(active_rpc)
+            elif clean_finish:
+                with self._lock:
+                    if self._rpc is active_rpc:
+                        self._last_used = time.monotonic()
+        return resp, stopped, session_id, binary
+
     def run_turn(
         self,
         config: EngineConfig,
@@ -407,22 +517,9 @@ class AcpEngine:
             thinking_parts=[],
             usage_box=[],
         )
-        rpc.set_handlers(
-            on_notification=buf.handle_notification,
-            on_server_request=lambda m, p: handle_acp_server_request(m, p, config, request),
+        resp, stopped, session_id, binary = self._execute_prompt_turn(
+            rpc, binary, config, request, buf
         )
-        rpc, binary, session_id = self._prepare_acp_session(rpc, binary, config, request, buf)
-        if self._is_cancelled(request):
-            self._last_used = time.monotonic()
-            return EngineTurnResult(text="", thread_id=session_id, stopped=True)
-        prompt_blocks = self._build_prompt_blocks(request)
-
-        buf.prompt_active = True
-        _req_id, fut = rpc.request_async(
-            "session/prompt",
-            {"sessionId": session_id, "prompt": prompt_blocks},
-        )
-        resp, stopped = self._await_prompt_response(rpc, request, fut)
 
         if isinstance(resp, dict):
             if resp.get("stopReason") in {"cancelled", "interrupted"}:
@@ -436,7 +533,6 @@ class AcpEngine:
         if usage is None and not stopped:
             usage = self._fallback_context_usage(session_id, binary, config, cb)
 
-        self._last_used = time.monotonic()
         return EngineTurnResult(
             text="".join(buf.text_parts),
             thinking="".join(buf.thinking_parts),
@@ -613,17 +709,31 @@ class AcpEngine:
             except Exception:
                 _logger.debug("Ignoring ACP session/cancel error", exc_info=True)
 
-    def _close_rpc_locked(self) -> None:
-        if self._rpc is not None:
-            self._rpc.close()
-            self._rpc = None
+    def _detach_rpc_locked(
+        self,
+        *,
+        only_if: StdioJsonRpcClient | None = None,
+    ) -> StdioJsonRpcClient | None:
+        rpc = self._rpc
+        if only_if is not None and rpc is not only_if:
+            return None
+        self._rpc = None
         self._active_session_id = None
         self._active_mcp_sig = None
         self._proc_sig = None
+        return rpc
+
+    def _recycle_rpc(self, target: StdioJsonRpcClient) -> None:
+        with self._lock:
+            detached = self._detach_rpc_locked(only_if=target)
+        (detached or target).close()
 
     def close(self) -> None:
         with self._lock:
-            self._close_rpc_locked()
+            self._close_epoch += 1
+            rpc = self._detach_rpc_locked()
+        if rpc is not None:
+            rpc.close()
         if self._opencode_http is not None:
             self._opencode_http.close()
 

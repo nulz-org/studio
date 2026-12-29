@@ -109,6 +109,7 @@ class ChatAgent:
         self._grants_by_session: dict[str, ConnectionGrant] = {}
         self._grant: ConnectionGrant | None = None
         self._worker: threading.Thread | None = None
+        self._closing_threads: list[threading.Thread] = []
         self._cancel_requested = threading.Event()
         self._queue = ChatQueue()
         self._model_catalog_cache: dict[tuple[str, str], ModelCatalog] = {}
@@ -272,19 +273,39 @@ class ChatAgent:
         self._emit("agreements_changed", {"agreements": [a.to_dict() for a in meta.agreements]})
         return meta
 
-    def delete_session(self, session_id: str) -> bool:
-        if session_id == self._active_session_id and self.is_busy:
-            self.stop()
+    def _close_engine_background(self, engine: AgentEngine) -> None:
+        t = threading.Thread(
+            target=_safe_call,
+            args=("engine close on session delete", engine.close),
+            daemon=True,
+            name="agent-engine-close",
+        )
         with self._lock:
+            self._closing_threads = [th for th in self._closing_threads if th.is_alive()]
+            self._closing_threads.append(t)
+        t.start()
+
+    def delete_session(self, session_id: str) -> bool:
+        with self._lock:
+            deleting_active = session_id == self._active_session_id
+        if deleting_active and self.is_busy:
+            self.stop()
+        closing_engine: AgentEngine | None = None
+        with self._lock:
+            deleting_active = session_id == self._active_session_id
             revoked_grant = self._grants_by_session.pop(session_id, None)
             if self._grant is revoked_grant:
                 self._grant = None
+            if deleting_active and self._engine is not None:
+                closing_engine, self._engine, self._engine_name = self._engine, None, ""
+        if closing_engine is not None:
+            self._close_engine_background(closing_engine)
         self._permissions.revoke_session_grants(session_id)
         if revoked_grant is not None:
             _safe_call("grant revoke", revoked_grant.revoke)
         self._auto_title.cancel_pending(session_id)
         deleted = self.store.delete_session(session_id)
-        if session_id == self._active_session_id:
+        if deleting_active:
             remaining = self.store.list_sessions()
             if remaining:
                 self.select_session(remaining[0].id)
@@ -756,13 +777,14 @@ class ChatAgent:
         self._auto_title.close()
         self.stop()
         with self._lock:
-            engine = self._engine
-            self._engine = None
+            engine, self._engine, self._grant = self._engine, None, None
             grants = list(self._grants_by_session.values())
             self._grants_by_session.clear()
-            self._grant = None
+            closing, self._closing_threads = self._closing_threads, []
         if engine is not None:
             _safe_call("engine close", engine.close)
+        for th in closing:
+            th.join(timeout=3.0)
         for grant in grants:
             _safe_call("grant revoke on close", grant.revoke)
 

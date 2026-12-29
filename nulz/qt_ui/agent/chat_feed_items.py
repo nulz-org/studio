@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from nulz.agent.engine import sanitize_single_line
 from nulz.qt_ui.agent.chat_widgets import (
     _AutoHeightBrowser,
     _ElidedChipButton,
@@ -156,13 +157,25 @@ class _WorkStepItem(QWidget):
         act = self._activity
         if act is None:
             return "Tool call"
+        tool_text = sanitize_single_line(act.tool) or "Tool call"
+        label_text = sanitize_single_line(act.label)
+        err_single = sanitize_single_line(act.error) if act.error else ""
+        headline = (
+            label_text
+            if (
+                label_text
+                and label_text != err_single
+                and label_text.lower().startswith(tool_text.lower())
+            )
+            else tool_text
+        )
         dur = _format_duration_ms(act.duration_ms)
         suffix = f" ({dur})" if dur else ""
         if act.status == "error":
-            return f"{act.tool} · error{suffix}"
+            return f"{headline} · error{suffix}"
         if act.status == "running":
-            return f"{act.tool}..."
-        return f"{act.tool}{suffix}"
+            return f"{headline}..."
+        return f"{headline}{suffix}"
 
     def _refresh_header(self) -> None:
         t = self._theme
@@ -315,22 +328,42 @@ class _WorkGroupWidget(QFrame):
                 self._mount_step_widget(step)
         self._refresh_summary()
 
-    def add_tool_activity(self, rec: ToolActivityRecord) -> None:
-        if self._expanded and self._step_widgets and self._step_widgets[-1].kind == "thinking":
-            self._step_widgets[-1].flush_pending_render()
-        if rec.status != "running":
+    def _find_running_step_index(self, rec: ToolActivityRecord) -> int | None:
+        if rec.call_id:
             for idx in range(len(self._steps) - 1, -1, -1):
                 step = self._steps[idx]
                 if (
                     step["kind"] == "tool"
-                    and step["activity"].tool == rec.tool
                     and step["activity"].status == "running"
+                    and step["activity"].call_id == rec.call_id
                 ):
-                    step["activity"] = rec
-                    if self._expanded and idx < len(self._step_widgets):
-                        self._step_widgets[idx].update_activity(rec)
-                    self._refresh_summary()
-                    return
+                    return idx
+        if rec.status == "running":
+            return None
+        match_idx: int | None = None
+        for idx in range(len(self._steps) - 1, -1, -1):
+            step = self._steps[idx]
+            if (
+                step["kind"] == "tool"
+                and step["activity"].tool == rec.tool
+                and step["activity"].status == "running"
+            ):
+                if step["activity"].label == rec.label:
+                    return idx
+                if match_idx is None:
+                    match_idx = idx
+        return match_idx
+
+    def add_tool_activity(self, rec: ToolActivityRecord) -> None:
+        if self._expanded and self._step_widgets and self._step_widgets[-1].kind == "thinking":
+            self._step_widgets[-1].flush_pending_render()
+        match_idx = self._find_running_step_index(rec)
+        if match_idx is not None:
+            self._steps[match_idx]["activity"] = rec
+            if self._expanded and match_idx < len(self._step_widgets):
+                self._step_widgets[match_idx].update_activity(rec)
+            self._refresh_summary()
+            return
         step = {"kind": "tool", "activity": rec}
         self._steps.append(step)
         if self._expanded:
