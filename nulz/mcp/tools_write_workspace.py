@@ -2,20 +2,23 @@
 
 from __future__ import annotations
 
-import base64
 import copy
-import mimetypes
-import uuid
 from dataclasses import replace
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from nulz.mcp._workspace_widgets import (
+    apply_replace_layout,
+    apply_widget_add,
+    apply_widget_batch,
+    apply_widget_update,
+    parse_strict_position,
+    widget_rect_dict,
+)
 from nulz.mcp.errors import McpToolError, NotFoundError, ValidationError
 from nulz.mcp.protocol import ToolRegistry, ToolSpec
 from nulz.mcp.tools_write_common import (
     _parse_cell_coords,
     _require_rom_session,
-    _require_strict_int,
     _validate_workspace_or_raise,
     _widget_registry,
     _workspace_with_tab,
@@ -30,15 +33,13 @@ from nulz.workspace import (
     WidgetSpec,
     Workspace,
     find_free_rect,
+    grid_cols_for,
     neutral_default_workspace,
     new_id,
 )
 
 if TYPE_CHECKING:
-    from nulz.extensions import WidgetRegistry
     from nulz.mcp.bridge import WorkbenchBridge
-
-_MAX_NOTE_IMAGE_BYTES = 8 * 1024 * 1024
 
 
 def _mutate_existing_tab(
@@ -139,187 +140,6 @@ def _handle_manage_tabs(bridge: WorkbenchBridge, args: dict[str, Any]) -> dict[s
     return bridge.invoke(_run)
 
 
-def _load_note_image_entry(raw_p: object) -> tuple[dict[str, str], str]:
-    if not isinstance(raw_p, str) or "\x00" in raw_p or not raw_p.strip():
-        raise ValidationError(f"Invalid note image path: {raw_p!r}")
-    try:
-        p = Path(raw_p).expanduser().resolve()
-        if not p.is_file():
-            raise McpToolError(f"Note image file not found: {p}")
-        if p.stat().st_size > _MAX_NOTE_IMAGE_BYTES:
-            raise ValidationError(f"Note image file too large (>8 MiB): {p.name}")
-        with p.open("rb") as fh:
-            data = fh.read(_MAX_NOTE_IMAGE_BYTES + 1)
-    except OSError as exc:
-        raise ValidationError(f"Cannot read note image {raw_p!r}: {exc}") from exc
-    if len(data) > _MAX_NOTE_IMAGE_BYTES:
-        raise ValidationError(f"Note image file too large (>8 MiB): {p.name}")
-    mime = mimetypes.guess_type(p.name)[0] or "image/png"
-    if not mime.startswith("image/"):
-        mime = "image/png"
-    img_id = f"img-{uuid.uuid4().hex[:8]}"
-    entry = {
-        "id": img_id,
-        "name": p.name,
-        "mime": mime,
-        "data_b64": base64.b64encode(data).decode("ascii"),
-    }
-    return entry, f"![{p.name}](note-img://{img_id})"
-
-
-def _hydrate_note_options(w_type: str, opts: dict[str, Any]) -> dict[str, Any]:
-    if w_type != "note":
-        return opts
-    raw_paths = opts.pop("image_paths", None)
-    if not isinstance(raw_paths, list) or not raw_paths:
-        return opts
-    images = [dict(im) for im in opts.get("images", ()) if isinstance(im, dict)]
-    md = str(opts.get("markdown", ""))
-    added_refs: list[str] = []
-    for raw_p in raw_paths[:16]:
-        entry, ref = _load_note_image_entry(raw_p)
-        images.append(entry)
-        added_refs.append(ref)
-    if added_refs:
-        snippet = "\n".join(added_refs)
-        opts["markdown"] = f"{md.rstrip()}\n\n{snippet}" if md.strip() else snippet
-    opts["images"] = images[:24]
-    return opts
-
-
-def _apply_widget_add(
-    tab_id: str,
-    cur_widgets: list[WidgetSpec],
-    item: dict[str, Any],
-    *,
-    widget_registry: WidgetRegistry,
-) -> tuple[list[WidgetSpec], dict[str, Any]]:
-    if len(cur_widgets) >= MAX_WIDGETS_PER_TAB:
-        raise ValidationError(f"Maximum of {MAX_WIDGETS_PER_TAB} widgets per tab reached.")
-    w_type = str(item.get("type", "instrument")).strip()
-    type_spec = widget_registry.get(w_type)
-    if type_spec is None:
-        raise ValidationError(f"Unknown widget type: {w_type!r}")
-    dw = _require_strict_int(item.get("w", type_spec.default_w), "widget w")
-    dh = _require_strict_int(item.get("h", type_spec.default_h), "widget h")
-    if dw <= 0 or dh <= 0 or dw > GRID_COLS:
-        raise ValidationError(f"Invalid widget dimensions w={dw}, h={dh} (grid cols={GRID_COLS}).")
-    if "x" in item and "y" in item:
-        wx = _require_strict_int(item["x"], "widget x")
-        wy = _require_strict_int(item["y"], "widget y")
-        if wx < 0 or wy < 0 or wx + dw > GRID_COLS:
-            raise ValidationError(f"Widget position x={wx}, y={wy}, w={dw} out of grid bounds.")
-        collides = any(
-            wx < existing.x + existing.w
-            and existing.x < wx + dw
-            and wy < existing.y + existing.h
-            and existing.y < wy + dh
-            for existing in cur_widgets
-        )
-        if collides:
-            rect = find_free_rect(cur_widgets, dw, dh, max_cols=GRID_COLS)
-            wx, wy = (rect.x, rect.y) if rect is not None else (wx, wy)
-    else:
-        rect = find_free_rect(cur_widgets, dw, dh, max_cols=GRID_COLS)
-        wx, wy = (rect.x, rect.y) if rect is not None else (0, 0)
-    ids = tuple(str(ch) for ch in (item.get("ids") or ()))
-    title = str(item.get("title", "")).strip() or (ids[0] if ids else type_spec.label)
-    options = _hydrate_note_options(w_type, dict(item.get("options") or {}))
-    spec = WidgetSpec(
-        id=new_id("w"),
-        type=w_type,
-        title=title,
-        ids=ids,
-        x=wx,
-        y=wy,
-        w=dw,
-        h=dh,
-        options=options,
-    )
-    cur_widgets.append(spec)
-    return cur_widgets, {
-        "action": "add",
-        "tab_id": tab_id,
-        "widget_id": spec.id,
-        "type": spec.type,
-        "title": spec.title,
-        "rect": {"x": spec.x, "y": spec.y, "w": spec.w, "h": spec.h},
-    }
-
-
-def _apply_widget_update(
-    tab_id: str, cur_widgets: list[WidgetSpec], item: dict[str, Any]
-) -> tuple[list[WidgetSpec], dict[str, Any]]:
-    wid = str(item.get("widget_id", "")).strip()
-    idx = next((i for i, w in enumerate(cur_widgets) if w.id == wid), -1)
-    if idx < 0:
-        raise McpToolError(f"Widget {wid!r} not found on tab {tab_id!r}.")
-    target = cur_widgets[idx]
-    next_type = str(item.get("type", target.type))
-    new_opts = copy.deepcopy(target.options)
-    if isinstance(item.get("options"), dict):
-        new_opts.update(item["options"])
-    new_opts = _hydrate_note_options(next_type, new_opts)
-    updated = WidgetSpec(
-        id=target.id,
-        type=next_type,
-        title=str(item.get("title", target.title)),
-        ids=tuple(str(c) for c in item["ids"]) if "ids" in item else target.ids,
-        x=int(item.get("x", target.x)),
-        y=int(item.get("y", target.y)),
-        w=int(item.get("w", target.w)),
-        h=int(item.get("h", target.h)),
-        options=new_opts,
-    )
-    cur_widgets[idx] = updated
-    return cur_widgets, {
-        "action": "update",
-        "tab_id": tab_id,
-        "widget_id": updated.id,
-        "type": updated.type,
-        "title": updated.title,
-    }
-
-
-def _apply_widget_batch(
-    bridge: WorkbenchBridge, ws: Workspace, tab: TabSpec, ops: object
-) -> dict[str, Any]:
-    if not isinstance(ops, list) or not ops:
-        raise ValidationError("operations must be a non-empty list for action='batch'.")
-    w_reg = _widget_registry(bridge)
-    cur_widgets = list(tab.widgets)
-    results: list[dict[str, Any]] = []
-    for idx, op_item in enumerate(ops):
-        if not isinstance(op_item, dict):
-            raise ValidationError(f"operations[{idx}] must be an object.")
-        sub = str(op_item.get("action", "")).strip()
-        if sub == "add":
-            cur_widgets, res = _apply_widget_add(
-                tab.id, cur_widgets, op_item, widget_registry=w_reg
-            )
-            results.append(res)
-        elif sub == "update":
-            cur_widgets, res = _apply_widget_update(tab.id, cur_widgets, op_item)
-            results.append(res)
-        elif sub == "remove":
-            wid = str(op_item.get("widget_id", "")).strip()
-            before = len(cur_widgets)
-            cur_widgets = [w for w in cur_widgets if w.id != wid]
-            if len(cur_widgets) == before:
-                raise McpToolError(f"Widget {wid!r} not found on tab {tab.id!r}.")
-            results.append({"action": "remove", "tab_id": tab.id, "widget_id": wid})
-        else:
-            raise ValidationError(f"operations[{idx}].action must be 'add', 'update', or 'remove'.")
-    next_ws = _validate_workspace_or_raise(
-        _workspace_with_tab(
-            ws, tab.id, TabSpec(id=tab.id, name=tab.name, widgets=tuple(cur_widgets))
-        ),
-        registry=w_reg,
-    )
-    bridge.commit_workspace(next_ws, notice=f"Updated {len(results)} widgets · {tab.name}")
-    return {"action": "batch", "tab_id": tab.id, "count": len(results), "results": results}
-
-
 def _handle_open_rom_table_widget(bridge: WorkbenchBridge, args: dict[str, Any]) -> dict[str, Any]:
     table_id = str(args.get("table_id", "")).strip()
     if not table_id:
@@ -367,7 +187,8 @@ def _mutate_existing_widget(
     if action == "duplicate":
         if len(tab.widgets) >= MAX_WIDGETS_PER_TAB:
             raise ValidationError(f"Maximum of {MAX_WIDGETS_PER_TAB} widgets per tab reached.")
-        rect = find_free_rect(tab.widgets, target.w, target.h, max_cols=GRID_COLS)
+        scan_cols = grid_cols_for(tab.widgets, min_cols=GRID_COLS)
+        rect = find_free_rect(tab.widgets, target.w, target.h, max_cols=scan_cols)
         nx, ny = (rect.x, rect.y) if rect is not None else (target.x, target.y + target.h)
         cloned = WidgetSpec(
             id=new_id("w"),
@@ -387,22 +208,74 @@ def _mutate_existing_widget(
             registry=_widget_registry(bridge),
         )
         bridge.commit_workspace(next_ws)
-        return {"action": "duplicate", "tab_id": tab.id, "widget_id": cloned.id}
+        return {
+            "action": "duplicate",
+            "tab_id": tab.id,
+            "widget_id": cloned.id,
+            "rect": widget_rect_dict(cloned),
+        }
+    w_reg = _widget_registry(bridge)
     cur_widgets = list(tab.widgets)
-    cur_widgets, res = _apply_widget_update(tab.id, cur_widgets, args)
+    cur_widgets, res = apply_widget_update(tab.id, cur_widgets, args, widget_registry=w_reg)
     next_ws = _validate_workspace_or_raise(
         _workspace_with_tab(
             ws, tab.id, TabSpec(id=tab.id, name=tab.name, widgets=tuple(cur_widgets))
         ),
-        registry=_widget_registry(bridge),
+        registry=w_reg,
     )
     bridge.commit_workspace(next_ws)
     return res
 
 
+def _resolve_target_tab(ws: Workspace, args: dict[str, Any]) -> TabSpec:
+    raw_tab_id = args.get("tab_id")
+    if raw_tab_id is not None and not isinstance(raw_tab_id, str):
+        raise ValidationError("tab_id must be a string.")
+    explicit_tab_id = raw_tab_id.strip() if isinstance(raw_tab_id, str) else ""
+    if explicit_tab_id:
+        tab = next((t for t in ws.tabs if t.id == explicit_tab_id), None)
+        if tab is None:
+            raise NotFoundError(f"Unknown tab_id: {explicit_tab_id!r}")
+        return tab
+    if ws.active_tab is None:
+        raise McpToolError("No workspace tab exists; create a tab first.")
+    return ws.active_tab
+
+
+def _handle_widget_add(
+    bridge: WorkbenchBridge, ws: Workspace, tab: TabSpec, args: dict[str, Any]
+) -> dict[str, Any]:
+    w_reg = _widget_registry(bridge)
+    strict_pos = parse_strict_position(args, default=False)
+    cur_widgets, res = apply_widget_add(
+        tab.id,
+        list(tab.widgets),
+        args,
+        widget_registry=w_reg,
+        strict_position=strict_pos,
+    )
+    next_ws = _validate_workspace_or_raise(
+        _workspace_with_tab(
+            ws, tab.id, TabSpec(id=tab.id, name=tab.name, widgets=tuple(cur_widgets))
+        ),
+        registry=w_reg,
+    )
+    bridge.commit_workspace(next_ws, notice=f"Added widget · {res['title']}")
+    return res
+
+
 def _handle_manage_widgets(bridge: WorkbenchBridge, args: dict[str, Any]) -> dict[str, Any]:
     action = str(args.get("action", "")).strip()
-    valid = {"add", "update", "remove", "duplicate", "focus", "open_rom_table", "batch"}
+    valid = {
+        "add",
+        "update",
+        "remove",
+        "duplicate",
+        "focus",
+        "open_rom_table",
+        "batch",
+        "replace_layout",
+    }
     if action not in valid:
         raise ValidationError(f"action must be one of {sorted(valid)}")
 
@@ -418,25 +291,16 @@ def _handle_manage_widgets(bridge: WorkbenchBridge, args: dict[str, Any]) -> dic
             return {"action": "focus", "widget_id": wid, "focused": True}
 
         ws = bridge.workspace()
-        tab_id = str(args.get("tab_id", "")).strip() or (ws.active_tab_id or "")
-        tab = next((t for t in ws.tabs if t.id == tab_id), ws.active_tab)
-        if tab is None:
-            raise McpToolError("No workspace tab exists; create a tab first.")
-
+        tab = _resolve_target_tab(ws, args)
+        if action == "replace_layout":
+            return apply_replace_layout(bridge, ws, tab, args.get("widgets"))
         if action == "batch":
-            return _apply_widget_batch(bridge, ws, tab, args.get("operations"))
-        if action == "add":
-            w_reg = _widget_registry(bridge)
-            cur_widgets = list(tab.widgets)
-            cur_widgets, res = _apply_widget_add(tab.id, cur_widgets, args, widget_registry=w_reg)
-            next_ws = _validate_workspace_or_raise(
-                _workspace_with_tab(
-                    ws, tab.id, TabSpec(id=tab.id, name=tab.name, widgets=tuple(cur_widgets))
-                ),
-                registry=w_reg,
+            strict_pos = parse_strict_position(args, default=False)
+            return apply_widget_batch(
+                bridge, ws, tab, args.get("operations"), strict_position=strict_pos
             )
-            bridge.commit_workspace(next_ws, notice=f"Added widget · {res['title']}")
-            return res
+        if action == "add":
+            return _handle_widget_add(bridge, ws, tab, args)
         return _mutate_existing_widget(bridge, ws, tab, action, args)
 
     return bridge.invoke(_run)
@@ -564,12 +428,16 @@ def register_write_workspace_tools(registry: ToolRegistry, bridge: WorkbenchBrid
         ToolSpec(
             name="manage_widgets",
             description=(
-                "Add, update, remove, duplicate, focus, or batch-mutate widgets on the 28-col "
-                "workspace, or open a ROM table widget. Types: instrument, scale, plot, table, "
-                "bars, timers, note, rom3d, rom2d, romparams. Key options: romparams={category}, "
-                "table={paired,extrema,mean,history}, plot={yMode,panes}, "
-                "note={markdown,images,image_paths}, "
-                "alerts=[{channel,op,value,value_max?}], alert_mode=('any'|'all')."
+                "Add, update, remove, duplicate, focus, batch-mutate, or atomically replace_layout "
+                "widgets on the dynamic 28..112-col workspace, or open a ROM table widget. "
+                "Types: instrument, scale, plot, table, bars, timers, note, rom3d, rom2d, "
+                "romparams. Key options: rom2d={table_id,display_mode,fit_to_card,crosshair}, "
+                "rom3d={table_id,display_mode,fit_to_card,heatmap,crosshair,trail,cell_overlay}, "
+                "romparams={category}, table={paired,extrema,mean,history}, plot={yMode,panes}, "
+                "note={markdown,images,image_paths}, alerts=[{channel,op,value,value_max?}], "
+                "alert_mode=('any'|'all'). Pass strict_position=true on add/batch or use "
+                "action='replace_layout' for deterministic overlap-checked layouts without silent "
+                "relocation."
             ),
             input_schema={
                 "type": "object",
@@ -585,6 +453,7 @@ def register_write_workspace_tools(registry: ToolRegistry, bridge: WorkbenchBrid
                             "focus",
                             "open_rom_table",
                             "batch",
+                            "replace_layout",
                         ],
                     },
                     "tab_id": {"type": "string"},
@@ -605,11 +474,27 @@ def register_write_workspace_tools(registry: ToolRegistry, bridge: WorkbenchBrid
                     "w": {"type": "integer"},
                     "h": {"type": "integer"},
                     "options": {"type": "object"},
+                    "strict_position": {
+                        "type": "boolean",
+                        "description": (
+                            "When true on add/batch, require explicit x/y, disable silent "
+                            "collision relocation, and validate final overlap atomically."
+                        ),
+                    },
                     "operations": {
                         "type": "array",
                         "description": (
                             "List of {action: 'add'|'update'|'remove', ...} items for "
                             "action='batch'."
+                        ),
+                        "items": {"type": "object"},
+                    },
+                    "widgets": {
+                        "type": "array",
+                        "description": (
+                            "Target widget list for action='replace_layout'. Items with "
+                            "widget_id preserve and update existing widgets on the tab; items "
+                            "without widget_id create new widgets at explicit x/y."
                         ),
                         "items": {"type": "object"},
                     },

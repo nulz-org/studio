@@ -44,7 +44,7 @@ from nulz.rom.live_tuning import LiveSyncState, LiveTuningManagerProtocol
 from nulz.rom.ops import compare_table_availability
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
 
     from nulz.channels import ChannelCatalog
     from nulz.rom.defs import AxisDef, TableDef
@@ -75,6 +75,7 @@ class _RomTableCardBase(WidgetCardBase):
 
     table_canvas: _RomTableCanvas
     _table_scroll: QScrollArea
+    _toolbar_wrap: QWidget
     stack: QStackedWidget
     live_sync_badge: QLabel
     mirror_badge: QPushButton
@@ -82,6 +83,8 @@ class _RomTableCardBase(WidgetCardBase):
     view_mode_btn: QPushButton
     fit_btn: QPushButton
     cmp_pill: QLabel
+    dirty_label: QLabel
+    live_readout: QLabel
 
     def __init__(  # noqa: PLR0913
         self,
@@ -103,6 +106,7 @@ class _RomTableCardBase(WidgetCardBase):
         self._on_view_mode_changed = on_view_mode_changed
         self._get_live_tuning = get_live_tuning
         self._live_active: bool = False
+        self._syncing_options: bool = False
         self._table_id = str(spec.options.get("table_id", ""))
         self._fit_to_card: bool = bool(spec.options.get("fit_to_card", False))
         self._last_meta_sig: tuple[object, ...] | None = None
@@ -164,6 +168,101 @@ class _RomTableCardBase(WidgetCardBase):
                     return session.table(tid).name
         return super()._format_title(spec)
 
+    def _apply_display_options_from_spec(
+        self, options: Mapping[str, object], *, initial: bool = False
+    ) -> bool:
+        del options, initial
+        return False
+
+    def _persist_option_changes(self, updates: Mapping[str, object]) -> None:
+        if self._syncing_options or not updates:
+            return
+        opts = dict(self.spec.options)
+        changed = False
+        for key, val in updates.items():
+            if key not in opts or opts[key] != val:
+                opts[key] = val
+                changed = True
+        if changed:
+            self.spec = replace(self.spec, options=opts)
+            self.options_updated.emit(self.spec.id, opts)
+
+    def _open_unit_menu(self) -> None:
+        raise NotImplementedError
+
+    def _build_common_toolbar_badges(
+        self, bar: QHBoxLayout, *, include_dirty: bool = False
+    ) -> None:
+        self.live_sync_badge = QLabel("", self._toolbar_wrap)
+        self.live_sync_badge.setObjectName("RomLiveSyncBadge")
+        self.live_sync_badge.hide()
+        bar.addWidget(self.live_sync_badge)
+
+        self.mirror_badge = QPushButton("", self._toolbar_wrap)
+        self.mirror_badge.setObjectName("RomMirrorBadge")
+        self.mirror_badge.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.mirror_badge.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.mirror_badge.clicked.connect(self._show_mirror_popover)
+        self.mirror_badge.hide()
+        bar.addWidget(self.mirror_badge)
+
+        self.cmp_pill = QLabel("", self._toolbar_wrap)
+        self.cmp_pill.hide()
+        bar.addWidget(self.cmp_pill)
+
+        self.unit_label = QPushButton("", self._toolbar_wrap)
+        self.unit_label.setObjectName("RomUnitBtn")
+        self.unit_label.setFlat(True)
+        self.unit_label.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.unit_label.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.unit_label.setToolTip("Click to switch display units (Metric / Imperial / Raw)")
+        self.unit_label.clicked.connect(self._open_unit_menu)
+        bar.addWidget(self.unit_label)
+
+        if include_dirty:
+            self.dirty_label = QLabel("", self._toolbar_wrap)
+            self.dirty_label.hide()
+            bar.addWidget(self.dirty_label)
+
+        self.live_readout = QLabel("", self._toolbar_wrap)
+        bar.addWidget(self.live_readout)
+
+    def _sync_title_and_unit_meta(self, session: RomSession, tbl: TableDef) -> str:
+        unit = session.active_scaling(tbl.id).units
+        self.unit_label.setText(unit or "raw")
+        self.unit_label.show()
+        custom_title = (self.spec.title or "").strip()
+        if not custom_title:
+            self._title_label.setText(tbl.name)
+            self._title_label.setToolTip(tbl.name)
+        else:
+            self._title_label.setToolTip(custom_title)
+        return unit
+
+    def _apply_common_toolbar_styles(self, theme: ThemeTokens) -> None:
+        self._toolbar_wrap.setStyleSheet(
+            f"QWidget#RomToolbarWrap {{ background-color: {theme.panel_head}; "
+            f"border-bottom: 1px solid {theme.thin}; }}"
+        )
+        fs10 = scaled_px(10)
+        min_uh = scaled_px(16)
+        max_uh = scaled_px(20)
+        self.unit_label.setStyleSheet(
+            f"QPushButton#RomUnitBtn {{ color: {theme.muted}; font-family: {MONO_CSS}; "
+            f"font-size: {fs10}px; background: transparent; border: 1px solid transparent; "
+            f"border-radius: 2px; padding: 0px 4px; min-height: {min_uh}px; "
+            f"max-height: {max_uh}px; }} "
+            f"QPushButton#RomUnitBtn:hover {{ background-color: {theme.raised}; "
+            f"border-color: {theme.line}; }}"
+        )
+        self._apply_cmp_pill_style(theme)
+        self.live_readout.setStyleSheet(
+            f"color: {theme.cyan}; font-family: {MONO_CSS}; font-size: {fs10}px; font-weight: 600;"
+        )
+        btn_s = scaled_px(16)
+        self._title_help_btn.setFixedSize(btn_s, btn_s)
+        self._title_help_btn.setStyleSheet("")
+
     def update_spec(self, spec: WidgetSpec) -> None:
         prev_options = self.spec.options
         super().update_spec(spec)
@@ -180,7 +279,12 @@ class _RomTableCardBase(WidgetCardBase):
                 self.fit_btn.setChecked(new_fit)
             self._sync_tb_styles()
             self._sync_table_scroll_size()
-        options_changed = tid_changed or fit_changed or spec.options != prev_options
+        self._syncing_options = True
+        try:
+            disp_changed = self._apply_display_options_from_spec(spec.options, initial=False)
+        finally:
+            self._syncing_options = False
+        options_changed = tid_changed or fit_changed or disp_changed or spec.options != prev_options
         if options_changed:
             self._last_meta_sig = None
             self._last_render_sig = None
@@ -382,11 +486,8 @@ class _RomTableCardBase(WidgetCardBase):
     def _persist_fit_option(self, *, checked: bool) -> None:
         self._fit_to_card = bool(checked)
         self._sync_table_scroll_size()
-        opts = dict(self.spec.options)
-        if opts.get("fit_to_card") != self._fit_to_card:
-            opts["fit_to_card"] = self._fit_to_card
-            self.spec = replace(self.spec, options=opts)
-            self.options_updated.emit(self.spec.id, opts)
+        if self.spec.options.get("fit_to_card") != self._fit_to_card:
+            self._persist_option_changes({"fit_to_card": self._fit_to_card})
 
     def _static_render_signature(
         self, ctx: WidgetRenderContext, session: RomSession | None

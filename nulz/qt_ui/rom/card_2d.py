@@ -10,7 +10,6 @@ from typing import TYPE_CHECKING
 from PySide6.QtCore import QSignalBlocker, Qt
 from PySide6.QtWidgets import (
     QHBoxLayout,
-    QLabel,
     QMenu,
     QPushButton,
     QScrollArea,
@@ -24,12 +23,17 @@ from nulz.qt_ui.rom.card_common import _RomTableCardBase
 from nulz.qt_ui.rom.compare_ui import populate_compare_view_menu
 from nulz.qt_ui.rom.heatmap import set_tb_active
 from nulz.qt_ui.rom.table_canvas import _RomTableCanvas
-from nulz.qt_ui.theme import MONO_CSS, ThemeTokens, current_ui_scale, scaled_px
+from nulz.qt_ui.theme import ThemeTokens, current_ui_scale
 from nulz.qt_ui.ui_ids import set_ui_ids
+from nulz.rom.card_options import (
+    Rom2DDisplayMode,
+    is_discrete_x_axis,
+    normalize_rom2d_display_mode,
+)
 from nulz.rom.tracker import RomLiveTracker, convert_axis_live_value, interpolate_map_output
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
 
     from PySide6.QtGui import QResizeEvent
 
@@ -89,7 +93,11 @@ class Rom2DWidgetCard(_RomTableCardBase):
             )
         )
 
-        self._sync_tb_styles()
+        self._syncing_options = True
+        try:
+            self._apply_display_options_from_spec(spec.options, initial=True)
+        finally:
+            self._syncing_options = False
         self._ensure_watched()
         self._update_meta()
         self._sync_table_canvas_geometry()
@@ -135,34 +143,7 @@ class Rom2DWidgetCard(_RomTableCardBase):
         return self._toolbar_wrap
 
     def _build_toolbar_badges(self, bar: QHBoxLayout) -> None:
-        self.live_sync_badge = QLabel("", self._toolbar_wrap)
-        self.live_sync_badge.setObjectName("RomLiveSyncBadge")
-        self.live_sync_badge.hide()
-        bar.addWidget(self.live_sync_badge)
-
-        self.mirror_badge = QPushButton("", self._toolbar_wrap)
-        self.mirror_badge.setObjectName("RomMirrorBadge")
-        self.mirror_badge.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.mirror_badge.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.mirror_badge.clicked.connect(self._show_mirror_popover)
-        self.mirror_badge.hide()
-        bar.addWidget(self.mirror_badge)
-
-        self.cmp_pill = QLabel("", self._toolbar_wrap)
-        self.cmp_pill.hide()
-        bar.addWidget(self.cmp_pill)
-
-        self.unit_label = QPushButton("", self._toolbar_wrap)
-        self.unit_label.setObjectName("RomUnitBtn")
-        self.unit_label.setFlat(True)
-        self.unit_label.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.unit_label.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.unit_label.setToolTip("Click to switch display units (Metric / Imperial / Raw)")
-        self.unit_label.clicked.connect(self._open_unit_menu)
-        bar.addWidget(self.unit_label)
-
-        self.live_readout = QLabel("", self._toolbar_wrap)
-        bar.addWidget(self.live_readout)
+        self._build_common_toolbar_badges(bar, include_dirty=False)
 
     def _build_canvas_stack(
         self,
@@ -265,18 +246,54 @@ class Rom2DWidgetCard(_RomTableCardBase):
         rev_act = menu.addAction("Revert Entire Table to Stock", self._revert_table)
         rev_act.setEnabled(is_current)
 
+    def _effective_display_mode(self, options: Mapping[str, object]) -> Rom2DDisplayMode:
+        explicit = normalize_rom2d_display_mode(options.get("display_mode"))
+        if explicit is not None:
+            return explicit
+        session = self._get_session()
+        if session is not None and self._table_id:
+            with contextlib.suppress(KeyError):
+                if is_discrete_x_axis(session.table(self._table_id)):
+                    return "table"
+        return "curve"
+
+    def _apply_view_state(self, *, is_table: bool) -> None:
+        if self.view_toggle_btn.isChecked() != is_table:
+            with QSignalBlocker(self.view_toggle_btn):
+                self.view_toggle_btn.setChecked(is_table)
+        self.view_toggle_btn.setText("Curve" if is_table else "Table")
+        self.fit_btn.setVisible(is_table)
+        self.stack.setCurrentIndex(1 if is_table else 0)
+        self._sync_tb_styles()
+        if is_table:
+            self._sync_table_canvas_geometry()
+
+    def _apply_display_options_from_spec(
+        self, options: Mapping[str, object], *, initial: bool = False
+    ) -> bool:
+        changed = False
+        want_table = self._effective_display_mode(options) == "table"
+        if initial or want_table != self.view_toggle_btn.isChecked():
+            self._apply_view_state(is_table=want_table)
+            changed = True
+        want_crosshair = bool(options.get("crosshair", True))
+        if initial or want_crosshair != self.live_btn.isChecked():
+            with QSignalBlocker(self.live_btn):
+                self.live_btn.setChecked(want_crosshair)
+            self.curve_canvas.set_show_live(enabled=want_crosshair)
+            self.table_canvas.set_crosshair(want_crosshair)
+            self._sync_tb_styles()
+            changed = True
+        return changed
+
     def _sync_tb_styles(self) -> None:
         set_tb_active(self.view_toggle_btn, active=self.view_toggle_btn.isChecked())
         set_tb_active(self.live_btn, active=self.live_btn.isChecked())
         set_tb_active(self.fit_btn, active=self.fit_btn.isChecked())
 
     def _on_view_toggled(self, *, checked: bool) -> None:
-        self.view_toggle_btn.setText("Curve" if checked else "Table")
-        self.fit_btn.setVisible(checked)
-        self.stack.setCurrentIndex(1 if checked else 0)
-        self._sync_tb_styles()
-        if checked:
-            self._sync_table_canvas_geometry()
+        self._apply_view_state(is_table=checked)
+        self._persist_option_changes({"display_mode": "table" if checked else "curve"})
 
     def _on_fit_toggled(self, checked: bool) -> None:  # noqa: FBT001
         self._persist_fit_option(checked=checked)
@@ -305,6 +322,8 @@ class Rom2DWidgetCard(_RomTableCardBase):
             with QSignalBlocker(self.live_btn):
                 self.live_btn.setChecked(val)
         self._sync_tb_styles()
+        if not self._syncing_options and bool(self.spec.options.get("crosshair", True)) != val:
+            self._persist_option_changes({"crosshair": val})
 
     def _clear_stale_meta(self) -> None:
         self._last_meta_sig = None
@@ -329,18 +348,16 @@ class Rom2DWidgetCard(_RomTableCardBase):
     ) -> None:
         t = self._theme
         self._apply_live_sync_badge(tbl, badge, t)
-        active_sc = session.active_scaling(tbl.id)
         x_sc = session.active_axis_scaling(tbl.id, "x") if tbl.x_axis is not None else None
-        unit = active_sc.units
-        self.unit_label.setText(unit or "raw")
-        self.unit_label.show()
-
-        custom_title = (self.spec.title or "").strip()
-        if not custom_title:
-            self._title_label.setText(tbl.name)
-            self._title_label.setToolTip(tbl.name)
-        else:
-            self._title_label.setToolTip(custom_title)
+        unit = self._sync_title_and_unit_meta(session, tbl)
+        if normalize_rom2d_display_mode(self.spec.options.get("display_mode")) is None:
+            want_table = is_discrete_x_axis(tbl)
+            if want_table != self.view_toggle_btn.isChecked():
+                self._syncing_options = True
+                try:
+                    self._apply_view_state(is_table=want_table)
+                finally:
+                    self._syncing_options = False
 
         tbl_parts = [
             f"{tbl.name} ({tbl.cols} pts {tbl.storage_type})",
@@ -435,28 +452,7 @@ class Rom2DWidgetCard(_RomTableCardBase):
 
     def set_theme(self, theme: ThemeTokens) -> None:
         super().set_theme(theme)
-        self._toolbar_wrap.setStyleSheet(
-            f"QWidget#RomToolbarWrap {{ background-color: {theme.panel_head}; "
-            f"border-bottom: 1px solid {theme.thin}; }}"
-        )
-        fs10 = scaled_px(10)
-        min_uh = scaled_px(16)
-        max_uh = scaled_px(20)
-        self.unit_label.setStyleSheet(
-            f"QPushButton#RomUnitBtn {{ color: {theme.muted}; font-family: {MONO_CSS}; "
-            f"font-size: {fs10}px; background: transparent; border: 1px solid transparent; "
-            f"border-radius: 2px; padding: 0px 4px; min-height: {min_uh}px; "
-            f"max-height: {max_uh}px; }} "
-            f"QPushButton#RomUnitBtn:hover {{ background-color: {theme.raised}; "
-            f"border-color: {theme.line}; }}"
-        )
-        self._apply_cmp_pill_style(theme)
-        self.live_readout.setStyleSheet(
-            f"color: {theme.cyan}; font-family: {MONO_CSS}; font-size: {fs10}px; font-weight: 600;"
-        )
-        btn_s = scaled_px(16)
-        self._title_help_btn.setFixedSize(btn_s, btn_s)
-        self._title_help_btn.setStyleSheet("")
+        self._apply_common_toolbar_styles(theme)
         self.curve_canvas.set_theme(theme)
         self.table_canvas.set_theme(theme)
         self._last_meta_sig = None

@@ -377,6 +377,22 @@ def _collect_dyno_options(dlg: WidgetEditorDialog) -> dict[str, object]:
     return {}
 
 
+def _collect_rom_card_options(dlg: WidgetEditorDialog, wtype: str) -> dict[str, object]:
+    tid = dlg.rom_table_combo.currentData()
+    new_tid = str(tid) if isinstance(tid, str) else ""
+    if dlg._editing is not None and dlg._editing.type == wtype:  # noqa: SLF001
+        result: dict[str, object] = {
+            str(k): v
+            for k, v in dlg._editing.options.items()  # noqa: SLF001
+        }
+        prev_tid = str(result.get("table_id") or "")
+        if wtype == "rom2d" and prev_tid != new_tid:
+            result.pop("display_mode", None)
+        result["table_id"] = new_tid
+        return result
+    return {"table_id": new_tid}
+
+
 def _collect_type_options(dlg: WidgetEditorDialog, wtype: str) -> dict[str, object]:
     result: dict[str, object] = {}
     if wtype in {"instrument", "scale"}:
@@ -399,8 +415,7 @@ def _collect_type_options(dlg: WidgetEditorDialog, wtype: str) -> dict[str, obje
     elif wtype == "timers":
         result = {"ranges": [r.to_dict() for r in dlg._ranges]}  # noqa: SLF001
     elif wtype in {"rom3d", "rom2d"}:
-        tid = dlg.rom_table_combo.currentData()
-        result = {"table_id": str(tid) if isinstance(tid, str) else ""}
+        result = _collect_rom_card_options(dlg, wtype)
     elif wtype == "note":
         result = {
             "markdown": dlg.note_markdown_edit.toPlainText(),

@@ -10,6 +10,7 @@ from nulz.extensions import (
     MenuItemSpec,
     WidgetTypeSpec,
 )
+from nulz.rom.card_options import sanitize_rom2d_options, sanitize_rom3d_options
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -35,6 +36,7 @@ ROM_WIDGET_SPECS: tuple[WidgetTypeSpec, ...] = (
         requires_channels=False,
         supports_alerts=False,
         compact=False,
+        validate_options=sanitize_rom3d_options,
     ),
     WidgetTypeSpec(
         type_id="rom2d",
@@ -48,6 +50,7 @@ ROM_WIDGET_SPECS: tuple[WidgetTypeSpec, ...] = (
         requires_channels=False,
         supports_alerts=False,
         compact=False,
+        validate_options=sanitize_rom2d_options,
     ),
     WidgetTypeSpec(
         type_id="romparams",

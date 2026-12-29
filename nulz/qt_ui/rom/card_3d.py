@@ -28,10 +28,14 @@ from nulz.qt_ui.rom.heatmap import set_tb_active
 from nulz.qt_ui.rom.help_popover import show_help_popover
 from nulz.qt_ui.rom.table_canvas import _RomTableCanvas
 from nulz.qt_ui.theme import MONO_CSS, ThemeTokens, current_ui_scale, scaled_px
+from nulz.rom.card_options import (
+    normalize_rom3d_cell_overlay,
+    normalize_rom3d_display_mode,
+)
 from nulz.rom.tracker import RomLiveTracker, convert_axis_live_value, interpolate_map_output
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
 
     from nulz.channels import ChannelCatalog
     from nulz.qt_ui.grid import WidgetRenderContext
@@ -84,7 +88,11 @@ class Rom3DWidgetCard(_RomTableCardBase):
         vbox.addWidget(self._build_canvas_stack(get_session, get_tracker), 1)
         tag_rom3d_card(self)
 
-        self._sync_tb_styles()
+        self._syncing_options = True
+        try:
+            self._apply_display_options_from_spec(spec.options, initial=True)
+        finally:
+            self._syncing_options = False
         self._ensure_watched()
         self._update_meta()
         self._sync_table_canvas_size()
@@ -151,38 +159,7 @@ class Rom3DWidgetCard(_RomTableCardBase):
         return self._toolbar_wrap
 
     def _build_toolbar_badges(self, bar: QHBoxLayout) -> None:
-        self.live_sync_badge = QLabel("", self._toolbar_wrap)
-        self.live_sync_badge.setObjectName("RomLiveSyncBadge")
-        self.live_sync_badge.hide()
-        bar.addWidget(self.live_sync_badge)
-
-        self.mirror_badge = QPushButton("", self._toolbar_wrap)
-        self.mirror_badge.setObjectName("RomMirrorBadge")
-        self.mirror_badge.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.mirror_badge.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.mirror_badge.clicked.connect(self._show_mirror_popover)
-        self.mirror_badge.hide()
-        bar.addWidget(self.mirror_badge)
-
-        self.cmp_pill = QLabel("", self._toolbar_wrap)
-        self.cmp_pill.hide()
-        bar.addWidget(self.cmp_pill)
-
-        self.unit_label = QPushButton("", self._toolbar_wrap)
-        self.unit_label.setObjectName("RomUnitBtn")
-        self.unit_label.setFlat(True)
-        self.unit_label.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.unit_label.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.unit_label.setToolTip("Click to switch display units (Metric / Imperial / Raw)")
-        self.unit_label.clicked.connect(self._open_unit_menu)
-        bar.addWidget(self.unit_label)
-
-        self.dirty_label = QLabel("", self._toolbar_wrap)
-        self.dirty_label.hide()
-        bar.addWidget(self.dirty_label)
-
-        self.live_readout = QLabel("", self._toolbar_wrap)
-        bar.addWidget(self.live_readout)
+        self._build_common_toolbar_badges(bar, include_dirty=True)
 
     def _build_caption_bar(self) -> QWidget:
         self._caption_wrap = QWidget(self.body)
@@ -373,6 +350,54 @@ class Rom3DWidgetCard(_RomTableCardBase):
     def _apply_projection_from_menu(self, proj: str) -> None:
         self.proj_btn.setChecked(proj == "iso")
 
+    def _apply_surface_view_state(self, *, is_surface: bool, focus: bool = False) -> None:
+        if self.surface_btn.isChecked() != is_surface:
+            with QSignalBlocker(self.surface_btn):
+                self.surface_btn.setChecked(is_surface)
+        self.surface_btn.setText("Table" if is_surface else "3D")
+        self.stack.setCurrentIndex(1 if is_surface else 0)
+        self._caption_wrap.setVisible(not is_surface)
+        self.fit_btn.setVisible(not is_surface)
+        if is_surface:
+            self._position_cam_overlay()
+            if focus:
+                self.surface_canvas.setFocus()
+        else:
+            self._sync_table_canvas_size()
+            if focus:
+                self.table_canvas.setFocus()
+        self._sync_tb_styles()
+
+    def _apply_display_options_from_spec(
+        self, options: Mapping[str, object], *, initial: bool = False
+    ) -> bool:
+        changed = False
+        want_heat = bool(options.get("heatmap", True))
+        if initial or want_heat != self.table_canvas.gradient_enabled:
+            self.table_canvas.set_gradient(want_heat)
+            changed = True
+        want_cross = bool(options.get("crosshair", True))
+        if initial or want_cross != self.table_canvas.crosshair_enabled:
+            self.table_canvas.set_crosshair(want_cross)
+            changed = True
+        want_trail = bool(options.get("trail", True))
+        if initial or want_trail != self.table_canvas.snake_trail_enabled:
+            self.table_canvas.set_snake_trail(want_trail)
+            changed = True
+        want_overlay = normalize_rom3d_cell_overlay(options.get("cell_overlay")) or "hits"
+        if initial or want_overlay != self.table_canvas.hit_mode:
+            self.table_canvas.set_hit_mode(want_overlay)
+            changed = True
+        want_surface = (
+            normalize_rom3d_display_mode(options.get("display_mode")) or "table"
+        ) == "surface"
+        if initial or want_surface != self.surface_btn.isChecked():
+            self._apply_surface_view_state(is_surface=want_surface, focus=False)
+            changed = True
+        if changed:
+            self._sync_buttons_from_canvas()
+        return changed
+
     def _sync_buttons_from_canvas(self) -> None:
         for btn, val in (
             (self.heat_btn, self.table_canvas.gradient_enabled),
@@ -389,6 +414,20 @@ class Rom3DWidgetCard(_RomTableCardBase):
             "Hits" if hm == "hits" else ("Log Avg" if hm == "avg" else "Hits:Off")
         )
         self._sync_tb_styles()
+        if self._syncing_options:
+            return
+        updates: dict[str, object] = {}
+        if bool(self.spec.options.get("heatmap", True)) != self.table_canvas.gradient_enabled:
+            updates["heatmap"] = self.table_canvas.gradient_enabled
+        if bool(self.spec.options.get("crosshair", True)) != self.table_canvas.crosshair_enabled:
+            updates["crosshair"] = self.table_canvas.crosshair_enabled
+        if bool(self.spec.options.get("trail", True)) != self.table_canvas.snake_trail_enabled:
+            updates["trail"] = self.table_canvas.snake_trail_enabled
+        cur_overlay = normalize_rom3d_cell_overlay(self.spec.options.get("cell_overlay")) or "hits"
+        if cur_overlay != hm:
+            updates["cell_overlay"] = hm
+        if updates:
+            self._persist_option_changes(updates)
 
     def _sync_tb_styles(self) -> None:
         set_tb_active(self.surface_btn, active=self.surface_btn.isChecked())
@@ -486,17 +525,8 @@ class Rom3DWidgetCard(_RomTableCardBase):
         self._sync_tb_styles()
 
     def _on_surface_toggled(self, *, checked: bool) -> None:
-        self.surface_btn.setText("Table" if checked else "3D")
-        self.stack.setCurrentIndex(1 if checked else 0)
-        self._caption_wrap.setVisible(not checked)
-        self.fit_btn.setVisible(not checked)
-        if checked:
-            self._position_cam_overlay()
-            self.surface_canvas.setFocus()
-        else:
-            self._sync_table_canvas_size()
-            self.table_canvas.setFocus()
-        self._sync_tb_styles()
+        self._apply_surface_view_state(is_surface=checked, focus=True)
+        self._persist_option_changes({"display_mode": "surface" if checked else "table"})
 
     def _clear_stale_meta(self) -> None:
         self._last_meta_sig = None
@@ -581,18 +611,8 @@ class Rom3DWidgetCard(_RomTableCardBase):
     ) -> None:
         t = self._theme
         self._apply_live_sync_badge(tbl, badge, t)
-        active_sc = session.active_scaling(tbl.id)
         x_sc = session.active_axis_scaling(tbl.id, "x") if tbl.x_axis is not None else None
-        unit = active_sc.units
-        self.unit_label.setText(unit or "raw")
-        self.unit_label.show()
-
-        custom_title = (self.spec.title or "").strip()
-        if not custom_title:
-            self._title_label.setText(tbl.name)
-            self._title_label.setToolTip(tbl.name)
-        else:
-            self._title_label.setToolTip(custom_title)
+        unit = self._sync_title_and_unit_meta(session, tbl)
 
         cap_l = f"{tbl.name} ({unit})" if unit else tbl.name
         x_name = tbl.x_axis.name if tbl.x_axis else ""
@@ -699,42 +719,23 @@ class Rom3DWidgetCard(_RomTableCardBase):
 
     def set_theme(self, theme: ThemeTokens) -> None:
         super().set_theme(theme)
-        self._toolbar_wrap.setStyleSheet(
-            f"QWidget#RomToolbarWrap {{ background-color: {theme.panel_head}; "
-            f"border-bottom: 1px solid {theme.thin}; }}"
-        )
+        self._apply_common_toolbar_styles(theme)
         self._caption_wrap.setStyleSheet(
             f"QWidget#RomCaptionWrap {{ background-color: {theme.bg}; "
             f"border-bottom: 1px solid {theme.thin}; }}"
         )
+        fs10 = scaled_px(10)
         cap_style = (
             f"color: {theme.soft}; font-family: {MONO_CSS}; "
-            f"font-size: {scaled_px(10)}px; border: none; background: transparent;"
+            f"font-size: {fs10}px; border: none; background: transparent;"
         )
         self._cap_left.setStyleSheet(cap_style)
         self._cap_right.setStyleSheet(cap_style)
-        fs10 = scaled_px(10)
-        min_uh = scaled_px(16)
-        max_uh = scaled_px(20)
-        self.unit_label.setStyleSheet(
-            f"QPushButton#RomUnitBtn {{ color: {theme.muted}; font-family: {MONO_CSS}; "
-            f"font-size: {fs10}px; background: transparent; border: 1px solid transparent; "
-            f"border-radius: 2px; padding: 0px 4px; min-height: {min_uh}px; "
-            f"max-height: {max_uh}px; }} "
-            f"QPushButton#RomUnitBtn:hover {{ background-color: {theme.raised}; "
-            f"border-color: {theme.line}; }}"
-        )
-        self._apply_cmp_pill_style(theme)
         self.dirty_label.setStyleSheet(
             f"color: {theme.amber}; font-family: {MONO_CSS}; font-size: {fs10}px; font-weight: 700;"
         )
-        self.live_readout.setStyleSheet(
-            f"color: {theme.cyan}; font-family: {MONO_CSS}; font-size: {fs10}px; font-weight: 600;"
-        )
         btn_s = scaled_px(16)
-        self._title_help_btn.setFixedSize(btn_s, btn_s)
         self._x_help_btn.setFixedSize(btn_s, btn_s)
-        self._title_help_btn.setStyleSheet("")
         self._x_help_btn.setStyleSheet("")
         self._style_cam_overlay()
         self.table_canvas.set_theme(theme)
