@@ -177,7 +177,8 @@ def test_live_tuning_provider_lookup_sync_badges_and_flash_only_rejection(qt_app
             assert_rendered_non_blank(render_to_image(card_live_3d))
             assert_rendered_non_blank(render_to_image(plugin.tree_dock))
 
-        # Edit a cell on the flash_only 2D table -> LOCAL ONLY with zero ECU writes or toasts.
+        # Edit a cell on the flash_only 2D table -> LOCAL ONLY (amber badge + clear non-blocking
+        # toast notice) with zero ECU writes and no error alarm.
         toasts: list[str] = []
         orig_push = window.toasts.push
 
@@ -199,10 +200,86 @@ def test_live_tuning_provider_lookup_sync_badges_and_flash_only_rejection(qt_app
             assert mgr.write_count == writes_before
             assert not mgr.status.ram_diverged
             assert card_flash_2d.live_sync_badge.text() == "LOCAL ONLY"
+            assert window.theme.amber in card_flash_2d.live_sync_badge.styleSheet()
+            assert "not written to ecu ram" in card_flash_2d.live_sync_badge.toolTip().lower()
             assert "[LOCAL]" in plugin.tree_dock._table_items[flash_2d.id].text(0)
             assert "[FAILED]" not in plugin.tree_dock._table_items[flash_2d.id].text(0)
             assert plugin.live_status_pill.text() == "Live \u00b7 2/8"
-            assert toasts == []
+            assert len(toasts) == 1
+            assert flash_2d.name in toasts[0]
+            assert "local rom buffer" in toasts[0].lower()
+            assert "not written to ecu ram" in toasts[0].lower()
+
+            # Repeated edits to the same flash-only table while toast is active do not spam.
+            assert session.write_table_cells(
+                flash_2d.id,
+                {(0, 1): session.read_cell(flash_2d.id, 0, 1) + sc_flash.fine_step()},
+                label="Flash-only edit 2",
+            )
+            qt_app.processEvents()
+            assert len(toasts) == 1
+
+            # Editing a different flash-only table updates the notice with its name.
+            flash_scalar = session.table("tbl-flash-scalar")
+            orig_fs_val = session.read_cell(flash_scalar.id, 0, 0)
+            assert session.write_table_cells(
+                flash_scalar.id,
+                {(0, 0): orig_fs_val + 1.0},
+                label="Flash-only scalar edit",
+            )
+            qt_app.processEvents()
+            assert len(toasts) == 2
+            assert flash_scalar.name in toasts[-1]
+
+            # Reverting the active flash-only table back to stock dismisses without new notice.
+            assert session.revert_table(flash_scalar.id)
+            qt_app.processEvents()
+            assert len(toasts) == 2
+
+            # Editing a flash-only axis on a live-tunable table warns clearly.
+            orig_ax_val = float(session.read_axis_values(live_2d.id, "x")[0])
+            assert session.write_axis_values(live_2d.id, "x", {0: orig_ax_val + 50.0})
+            qt_app.processEvents()
+            assert len(toasts) == 3
+            assert live_2d.name in toasts[-1]
+            assert "axis" in toasts[-1].lower()
+            assert "not written to ecu ram" in toasts[-1].lower()
+
+            # Undoing the flash-only axis edit dismisses the active toast and clears the key.
+            assert session.undo() is not None
+            qt_app.processEvents()
+            assert not window.toasts.has_toast("rom.live.flash_only")
+            assert plugin._last_flash_only_notice_key == ""
+
+            # Combined edit modifying live cell while restoring flash-only axis to stock does
+            # not push a false axis flash-only notice.
+            assert session.write_axis_values(live_2d.id, "x", {0: orig_ax_val + 50.0})
+            qt_app.processEvents()
+            window.toasts.clear()
+            toasts_before_combo = len(toasts)
+            changed_combo, _axes_copied = session.write_table_and_axes(
+                live_2d.id,
+                {(0, 1): session.read_cell(live_2d.id, 0, 1) + sc_live.fine_step()},
+                axis_updates={"x": {0: orig_ax_val}},
+                label="Live cell edit + axis restore",
+            )
+            assert changed_combo
+            qt_app.processEvents()
+            assert len(toasts) == toasts_before_combo
+            assert not window.toasts.has_toast("rom.live.flash_only")
+
+            # Reverting all changes dismisses an active flash-only table toast and clears key.
+            assert session.write_table_cells(
+                flash_2d.id,
+                {(0, 2): session.read_cell(flash_2d.id, 0, 2) + sc_flash.fine_step()},
+                label="Flash-only edit before revert_all",
+            )
+            qt_app.processEvents()
+            assert window.toasts.has_toast("rom.live.flash_only")
+            assert session.revert_all()
+            qt_app.processEvents()
+            assert not window.toasts.has_toast("rom.live.flash_only")
+            assert plugin._last_flash_only_notice_key == ""
 
             # Real CAN/ECU write error on live-tunable table fails closed -> FAILED + toast.
             mgr.fail_next_live_write = "ECU CAN write timeout (0x0100)"
@@ -216,6 +293,18 @@ def test_live_tuning_provider_lookup_sync_badges_and_flash_only_rejection(qt_app
             assert card_live_2d.live_sync_badge.text() == "FAILED"
             assert "[FAILED]" in plugin.tree_dock._table_items[live_2d.id].text(0)
             assert any("CAN write timeout" in m for m in toasts)
+
+            # While Live Edit is disarmed, editing a flash-only table does not emit a live toast.
+            plugin.disarm_live_tuning(revert=False, interactive=False)
+            qt_app.processEvents()
+            toasts.clear()
+            assert session.write_table_cells(
+                flash_2d.id,
+                {(0, 2): session.read_cell(flash_2d.id, 0, 2) + sc_flash.fine_step()},
+                label="Offline flash-only edit",
+            )
+            qt_app.processEvents()
+            assert toasts == []
     finally:
         window.shutdown()
         window.close()

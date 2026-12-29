@@ -76,8 +76,8 @@ def live_badge_presentation(
         if (is_modified and live_armed) or sync_state == LiveSyncState.FAILED:
             return (
                 "LOCAL ONLY",
-                theme.muted,
-                "Edited locally only (flash-only table; requires flashing ROM to apply to ECU)",
+                theme.amber,
+                "Edited locally in ROM buffer only (not written to ECU RAM; flash ROM to apply)",
             )
         return ("FLASH-ONLY", theme.muted, "Flash-only: changes require flashing ROM to ECU")
     if sync_state == LiveSyncState.FAILED:

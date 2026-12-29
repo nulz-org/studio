@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import contextlib
+import inspect
 import time
+from collections.abc import Iterable
 from typing import TYPE_CHECKING, Protocol
 
-from PySide6.QtCore import QObject, Qt, Signal
+from PySide6.QtCore import QObject, QPoint, Qt, Signal
 from PySide6.QtWidgets import (
+    QApplication,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -22,6 +25,7 @@ from PySide6.QtWidgets import (
 
 from nulz.qt_ui.icons import render_pixmap
 from nulz.qt_ui.theme import MONO_CSS, scaled_px
+from nulz.rom.codec import Transaction
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -30,6 +34,7 @@ if TYPE_CHECKING:
 
     from nulz.qt_ui.rom.ui_helpers import LiveTuningUiState
     from nulz.qt_ui.shell import DashboardMainWindow
+    from nulz.rom.defs import AxisDef, TableDef
     from nulz.rom.engine import RomSession
     from nulz.rom.live_tuning import (
         LiveAllocationItem,
@@ -37,6 +42,35 @@ if TYPE_CHECKING:
         LiveTuningManagerProtocol,
         LiveTuningStatus,
     )
+
+_FLASH_ONLY_TOAST_KEY = "rom.live.flash_only"
+_HARD_ERROR_MARKERS = (
+    "refused",
+    "unmapped",
+    "unknown rom",
+    "diverged",
+    "rejected",
+    "timeout",
+    "failed",
+    "out of range",
+    "denied",
+)
+
+
+def _iter_non_text(raw: object) -> Iterable[object]:
+    if isinstance(raw, Iterable) and not isinstance(raw, (str, bytes)):
+        return raw
+    return ()
+
+
+def _call_manager_disarm(mgr: LiveTuningManagerProtocol, *, revert: bool) -> LiveTuningStatus:
+    use_lock_keep_ram = False
+    with contextlib.suppress(TypeError, ValueError):
+        sig = inspect.signature(mgr.disarm)
+        use_lock_keep_ram = "lock_keep_ram" in sig.parameters
+    if use_lock_keep_ram:
+        return mgr.disarm(revert=revert, lock_keep_ram=not revert)
+    return mgr.disarm(revert=revert)
 
 
 class _LiveTuningSignalBridge(QObject):
@@ -81,8 +115,206 @@ class _LivePopoverHost(Protocol):
 
 
 def _is_flash_only_notice(text: str) -> bool:
+    """Return True only for benign flash-only notices (never fail-closed refusal/error text)."""
     low = str(text or "").strip().lower()
-    return bool(low and ("flash_only" in low or "flash-only" in low))
+    if not low or ("flash_only" not in low and "flash-only" not in low):
+        return False
+    return not any(marker in low for marker in _HARD_ERROR_MARKERS)
+
+
+def _is_benign_flash_only_status(status: LiveTuningStatus) -> bool:
+    """Return True when ``status.last_error`` is a non-fatal flash-only notice."""
+    if status.ram_diverged or not status.last_error:
+        return False
+    return _is_flash_only_notice(status.last_error)
+
+
+def _format_flash_only_notice(
+    table_name: str | None = None,
+    *,
+    axis_name: str | None = None,
+) -> str:
+    has_table = table_name is not None and bool(table_name)
+    has_axis = axis_name is not None and bool(axis_name)
+    if has_table and has_axis:
+        return (
+            f"{table_name} ({axis_name} axis) is flash-only: edit saved to local ROM buffer only "
+            "(not written to ECU RAM; flash ROM to apply)."
+        )
+    if has_table:
+        return (
+            f"{table_name} is flash-only: edit saved to local ROM buffer only "
+            "(not written to ECU RAM; flash ROM to apply)."
+        )
+    return (
+        "Flash-only edit: saved to local ROM buffer only "
+        "(not written to ECU RAM; flash ROM to apply)."
+    )
+
+
+def _ranges_overlap(start_a: int, len_a: int, start_b: int, len_b: int) -> bool:
+    return start_a < start_b + len_b and start_b < start_a + len_a
+
+
+def _is_axis_live_tunable(ax: AxisDef) -> bool:
+    return ax.live_tuning is not None and ax.live_tuning.is_live_tunable
+
+
+def _axis_differs_from_stock(session: RomSession, ax: AxisDef) -> bool:
+    if ax.address is None:
+        return False
+    ax_len = max(1, ax.byte_length)
+    buf_len = len(session.working)
+    for base in ax.all_addresses:
+        end = base + ax_len
+        if (
+            base >= 0
+            and end <= buf_len
+            and session.working[base:end] != session.stock_bytes[base:end]
+        ):
+            return True
+    return False
+
+
+def _tx_touches_axis(tx: Transaction, ax: AxisDef) -> bool:
+    if ax.address is None:
+        return False
+    ax_len = max(1, ax.byte_length)
+    return any(
+        _ranges_overlap(ch.offset, max(1, len(ch.after)), base, ax_len)
+        for ch in tx.changes
+        for base in ax.all_addresses
+    )
+
+
+def _table_axes(tbl: TableDef) -> tuple[tuple[str, AxisDef], ...]:
+    axes: list[tuple[str, AxisDef]] = []
+    if tbl.x_axis is not None:
+        axes.append(("x", tbl.x_axis))
+    if tbl.y_axis is not None:
+        axes.append(("y", tbl.y_axis))
+    return tuple(axes)
+
+
+def _modified_flash_only_targets(session: RomSession | None) -> dict[str, str]:
+    """Return ``{notice_key: display_label}`` for all modified flash-only tables and axes."""
+    if session is None:
+        return {}
+    targets: dict[str, str] = {}
+    for tbl in session.definition.tables:
+        is_live = tbl.live_tuning is not None and tbl.live_tuning.is_live_tunable
+        if not is_live:
+            if session.is_table_modified(tbl.id) or any(
+                _axis_differs_from_stock(session, ax) for _k, ax in _table_axes(tbl)
+            ):
+                targets[tbl.id] = tbl.name
+            continue
+        for ax_key, ax in _table_axes(tbl):
+            if (
+                ax.address is not None
+                and not _is_axis_live_tunable(ax)
+                and _axis_differs_from_stock(session, ax)
+            ):
+                targets[f"{tbl.id}:{ax_key}"] = f"{tbl.name} ({ax.name} axis)"
+    return targets
+
+
+def _flash_only_notice_for_transaction(
+    session: RomSession,
+    tx: object,
+) -> tuple[str, str] | None:
+    """Return ``(notice_key, message)`` if ``tx`` leaves local-only edits on a flash-only target."""
+    if not isinstance(tx, Transaction) or not tx.changes or tx.table_id is None or not tx.table_id:
+        return None
+    try:
+        tbl = session.table(tx.table_id)
+    except KeyError:
+        return None
+    is_live = tbl.live_tuning is not None and tbl.live_tuning.is_live_tunable
+    if not is_live:
+        if session.is_table_modified(tbl.id) or any(
+            _tx_touches_axis(tx, ax) and _axis_differs_from_stock(session, ax)
+            for _k, ax in _table_axes(tbl)
+        ):
+            return (tbl.id, _format_flash_only_notice(tbl.name))
+        return None
+    for ax_key, ax in _table_axes(tbl):
+        if (
+            ax.address is not None
+            and not _is_axis_live_tunable(ax)
+            and _tx_touches_axis(tx, ax)
+            and _axis_differs_from_stock(session, ax)
+        ):
+            return (f"{tbl.id}:{ax_key}", _format_flash_only_notice(tbl.name, axis_name=ax.name))
+    return None
+
+
+def _reposition_popover_to_anchor(anchor_widget: QWidget, popover: QWidget) -> None:
+    anchor = anchor_widget.mapToGlobal(anchor_widget.rect().bottomLeft())
+    pos = QPoint(anchor.x(), anchor.y() + 4)
+    screens = QApplication.screens()
+    screen = QApplication.screenAt(anchor) or (screens[0] if screens else None)
+    if screen is not None:
+        avail = screen.availableGeometry()
+        w = popover.sizeHint().width()
+        h = popover.sizeHint().height()
+        if pos.x() + w > avail.right() - 6:
+            pos.setX(max(avail.left() + 6, avail.right() - w - 6))
+        if pos.y() + h > avail.bottom() - 6:
+            pos.setY(
+                max(
+                    avail.top() + 6,
+                    anchor_widget.mapToGlobal(QPoint(0, 0)).y() - h - 4,
+                )
+            )
+    popover.move(pos)
+
+
+def _format_name_preview(items: Iterable[str], *, limit: int) -> str:
+    seq = tuple(items)
+    preview = ", ".join(seq[:limit])
+    if len(seq) > limit:
+        preview += f", +{len(seq) - limit} more"
+    return preview
+
+
+def _pill_badge_state(st: LiveTuningStatus, *, is_dark: bool) -> tuple[str, str, str]:
+    if st.ram_diverged:
+        return ("Live \u00b7 Diverged", "#ef4444" if is_dark else "#dc2626", "Diverged")
+    if st.armed:
+        return (
+            f"Live \u00b7 {_pill_resource_badge(st)}",
+            "#22c55e" if is_dark else "#16a34a",
+            f"Enabled ({_format_resource_summary(st, sep=', ')})",
+        )
+    if st.locked_keep_ram:
+        return (
+            "Live \u00b7 RAM active",
+            "#f59e0b" if is_dark else "#d97706",
+            "RAM active (until ignition off)",
+        )
+    return ("Live", "#6b7280" if is_dark else "#9ca3af", "Off")
+
+
+def _live_status_pill_presentation(
+    st: LiveTuningStatus,
+    *,
+    is_dark: bool,
+) -> tuple[str, str, str]:
+    """Return ``(text, dot_hex, tooltip)`` for the topbar Live Edit status pill."""
+    text, dot_col, status_desc = _pill_badge_state(st, is_dark=is_dark)
+    tip_lines = [f"Live Edit: {status_desc}"]
+    if st.fingerprint_hex:
+        tip_lines.append(f"ECU Fingerprint: {st.fingerprint_hex}")
+    if st.allocations:
+        alloc_names = _format_name_preview(
+            (f"{a.item_id} {a.table_name} ({a.length} B)" for a in st.allocations),
+            limit=6,
+        )
+        tip_lines.append(f"Active RAM allocations: {alloc_names}")
+    if st.last_error and not _is_benign_flash_only_status(st):
+        tip_lines.append(f"Last error: {st.last_error}")
+    return text, dot_col, "\n".join(tip_lines)
 
 
 def _format_resource_summary(status: LiveTuningStatus, *, sep: str = "  \u00b7  ") -> str:
@@ -438,7 +670,7 @@ class _LiveTuningPopover(QFrame):
         self._add_resource_section(ui_state)
         self._add_allocations_section(st, ui_state.mgr)
 
-        if st.last_error and not _is_flash_only_notice(st.last_error):
+        if st.last_error and not _is_benign_flash_only_status(st):
             err_col = "#ef4444" if t.is_dark else "#dc2626"
             err_lbl = QLabel(st.last_error, self)
             err_lbl.setWordWrap(True)

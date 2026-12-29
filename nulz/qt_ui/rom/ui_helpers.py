@@ -92,6 +92,19 @@ class LiveTuningUiState:
     active: bool
 
 
+def safe_live_error_text(mgr: LiveTuningManagerProtocol | None) -> str:
+    """Read the last error string from ``mgr`` or its status snapshot safely."""
+    if mgr is None:
+        return ""
+    direct = getattr(mgr, "last_error", "")
+    if direct:
+        return str(direct)
+    try:
+        return str(safe_live_status(mgr).last_error or "")
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 __all__ = [
     "LiveTuningUiState",
     "attach_rom_table_to_chat",
@@ -100,6 +113,7 @@ __all__ = [
     "is_live_tuning_status_active",
     "push_window_toast",
     "remember_window_dialog_dir",
+    "safe_live_error_text",
     "safe_live_status",
     "safe_table_live_state",
     "window_dialog_dir",

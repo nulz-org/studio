@@ -716,7 +716,104 @@ def test_live_popover_ram_active_unmap_disabled_autohide_toggle_and_cancel_menu_
         qt_app.processEvents()
         assert pop._rebuild_gen == gen_before + 1
 
-        # Flash-only notice in status.last_error does NOT trigger lock-failure toast.
+        # Armed status carrying a benign flash_only notice surfaces one non-blocking notice toast,
+        # and re-applying the same status after dismiss does not spam.
+        toasts.clear()
+        armed_flash_notice = LiveTuningStatus(
+            armed=True,
+            connected=True,
+            allocations=mgr.status.allocations,
+            resources=mgr.status.resources,
+            last_error="table is flash_only",
+        )
+        with mock.patch.object(
+            window.toasts, "push", side_effect=lambda m, *a, **kw: toasts.append(m)
+        ):
+            plugin._apply_live_tuning_status(mgr, armed_flash_notice)
+            window.toasts.dismiss("rom.live.flash_only")
+            plugin._apply_live_tuning_status(mgr, armed_flash_notice)
+        assert len(toasts) == 1
+        assert "local rom buffer" in toasts[0].lower()
+        assert "not written to ecu ram" in toasts[0].lower()
+
+        # Fail-closed refusal / ram_diverged mentioning flash_only is NEVER treated as benign:
+        # it pushes the real error toast, shows Last error in pill tooltip, and renders error UI.
+        toasts.clear()
+        fail_closed_err = (
+            "Refused live edit on flash_only / unmapped region: unknown ROM range (0x00500)."
+        )
+        diverged_status = LiveTuningStatus(
+            armed=False,
+            connected=True,
+            ram_diverged=True,
+            allocations=mgr.status.allocations,
+            resources=mgr.status.resources,
+            last_error=fail_closed_err,
+        )
+        with (
+            mock.patch.object(
+                window.toasts, "push", side_effect=lambda m, *a, **kw: toasts.append(m)
+            ),
+            mock.patch.object(
+                type(mgr), "status", new_callable=mock.PropertyMock, return_value=diverged_status
+            ),
+        ):
+            plugin._close_live_popover()
+            plugin._apply_live_tuning_status(mgr, diverged_status)
+            qt_app.processEvents()
+            assert any("Refused live edit" in m for m in toasts)
+            assert f"Last error: {fail_closed_err}" in plugin.live_status_pill.toolTip()
+            plugin._on_live_pill_clicked()
+            qt_app.processEvents()
+            div_pop = plugin._live_popover
+            assert div_pop is not None
+            assert any(fail_closed_err in lbl.text() for lbl in div_pop.findChildren(QLabel))
+            plugin._close_live_popover()
+
+        # Synchronous manager emitting a benign flash_only status inside its session transaction
+        # callback (before _on_live_session_transaction) must produce a single named toast.
+        toasts.clear()
+        window.toasts.clear()
+        orig_mgr_on_tx = mgr._on_transaction
+        flash_2d = session.table("tbl-flash-2d")
+        sc_flash = session.active_scaling(flash_2d.id)
+
+        def _sync_flash_status_on_tx(tx, kind):
+            orig_mgr_on_tx(tx, kind)
+            if tx.table_id == flash_2d.id:
+                mgr._last_error = "table is flash_only"
+                mgr._emit()
+
+        orig_push = window.toasts.push
+        with (
+            mock.patch.object(mgr, "_on_transaction", side_effect=_sync_flash_status_on_tx),
+            mock.patch.object(
+                window.toasts,
+                "push",
+                side_effect=lambda m, *a, **kw: (toasts.append(m), orig_push(m, *a, **kw))[1],
+            ),
+        ):
+            # Re-register transaction listener to use the patched wrapper before plugin's hook.
+            session.remove_transaction_listener(orig_mgr_on_tx)
+            session.remove_transaction_listener(plugin._on_live_session_transaction)
+            session.add_transaction_listener(mgr._on_transaction)
+            session.add_transaction_listener(plugin._on_live_session_transaction)
+            try:
+                assert session.write_table_cells(
+                    flash_2d.id,
+                    {(0, 0): session.read_cell(flash_2d.id, 0, 0) + sc_flash.fine_step()},
+                    label="Sync flash-only status edit",
+                )
+                qt_app.processEvents()
+            finally:
+                session.remove_transaction_listener(mgr._on_transaction)
+                session.remove_transaction_listener(plugin._on_live_session_transaction)
+                session.add_transaction_listener(orig_mgr_on_tx)
+                session.add_transaction_listener(plugin._on_live_session_transaction)
+        assert len(toasts) == 1
+        assert flash_2d.name in toasts[0]
+
+        # Flash-only notice in status.last_error does NOT trigger lock-failure toast on disarm.
         toasts.clear()
         flash_notice_status = LiveTuningStatus(
             armed=False,

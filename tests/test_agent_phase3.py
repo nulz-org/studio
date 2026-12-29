@@ -1163,3 +1163,32 @@ def test_chat_agent_load_models_cache_isolated_by_binary_override(tmp_path):
     finally:
         agent.close()
         server.stop()
+
+
+def test_base_system_prompt_encodes_diagnostic_and_mcp_first_guidance() -> None:
+    from nulz.agent.system_prompt import BASE_SYSTEM_PROMPT, build_system_prompt
+
+    prompt = build_system_prompt(prompt_fragments=())
+    assert BASE_SYSTEM_PROMPT.strip() in prompt
+    low = prompt.lower()
+
+    # Rely on inline confirmation card instead of redundant text confirmations for read-only probes.
+    assert "send_can_frames" in prompt
+    assert "inline confirmation card" in low
+    assert "redundant plain-text confirmation" in low
+
+    # Do not interleave slow web searches with send_can_frames / monitor_can_bus capture.
+    assert "monitor_can_bus" in prompt
+    assert "expect_response" in prompt
+    assert "web search" in low
+    assert "ring-buffer eviction" in low
+
+    # Explicitly tag unverified / cross-model diagnostic identifiers.
+    assert "iolid" in low
+    assert "unverified" in low
+    assert "cross-model" in low or "cross-platform" in low
+
+    # Prefer native Studio MCP tools over ad-hoc shell/script fallbacks.
+    assert "prefer native" in low
+    assert "shell" in low
+    assert "script" in low

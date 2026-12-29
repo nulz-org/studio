@@ -107,6 +107,10 @@ class _RomPluginCore:
         self._live_snapshot_subscribed: bool = False
         self._live_popover: _LiveTuningPopover | None = None
         self._last_live_error_toasted: str = ""
+        self._last_flash_only_notice_key: str = ""
+        self._last_flash_only_status_error: str = ""
+        self._pending_flash_only_status_error: str = ""
+        self._last_tx_revision_seen: int = -1
         self._last_telemetry_ctx: dict[str, object] | None = None
         self._using_autoloaded_defs: bool = False
 
