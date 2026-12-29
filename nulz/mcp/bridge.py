@@ -25,6 +25,7 @@ if TYPE_CHECKING:
 
     from nulz.controller import DashboardController
     from nulz.raw_bus import RawBusMonitor
+    from nulz.rom.live_tuning import LiveTuningManagerProtocol
     from nulz.workspace import Workspace
 
 T = TypeVar("T")
@@ -293,6 +294,8 @@ class WorkbenchBridge(Protocol):
 
     def rom_tracker(self) -> RomLiveTracker | None: ...
 
+    def live_tuning_manager(self) -> LiveTuningManagerProtocol | None: ...
+
     def raw_bus_monitor(self) -> RawBusMonitor: ...
 
     def ui_focus(self) -> UiFocusSnapshot: ...
@@ -403,6 +406,7 @@ class HeadlessWorkbenchBridge:
         workspace: Workspace | None = None,
         rom_session: RomSession | None = None,
         rom_tracker: RomLiveTracker | None = None,
+        live_tuning: LiveTuningManagerProtocol | None = None,
         rom_pack: RomDefinitionPack | None = None,
         ui_focus: UiFocusSnapshot | None = None,
         can_tx_confirmer: Callable[[CanTxConfirmationRequest], CanTxApprovalDecision] | None = None,
@@ -417,6 +421,7 @@ class HeadlessWorkbenchBridge:
         self._rom_pack = rom_pack
         self._rom_session = rom_session
         self._rom_tracker = rom_tracker
+        self._live_tuning = live_tuning
         self._ui_focus = ui_focus or UiFocusSnapshot(theme=controller.settings.theme)
         self._can_tx_gate = CanTxGate()
         self._source_stop_cb = self._on_source_stop
@@ -440,6 +445,9 @@ class HeadlessWorkbenchBridge:
 
     def set_rom_tracker(self, tracker: RomLiveTracker | None) -> None:
         self._rom_tracker = tracker
+
+    def set_live_tuning_manager(self, manager: LiveTuningManagerProtocol | None) -> None:
+        self._live_tuning = manager
 
     def set_workspace(self, workspace: Workspace) -> None:
         self._workspace = workspace
@@ -507,6 +515,9 @@ class HeadlessWorkbenchBridge:
 
     def rom_tracker(self) -> RomLiveTracker | None:
         return self._rom_tracker
+
+    def live_tuning_manager(self) -> LiveTuningManagerProtocol | None:
+        return self._live_tuning
 
     def raw_bus_monitor(self) -> RawBusMonitor:
         return self._controller.raw_bus_monitor

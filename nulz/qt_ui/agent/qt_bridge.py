@@ -26,6 +26,7 @@ from nulz.mcp.errors import BridgeClosedError, McpToolError
 from nulz.qt_ui.agent.can_confirm_dialog import CanTxConfirmDialog
 from nulz.rom.defs import RomDefinitionPack, default_definition_pack_path
 from nulz.rom.engine import RomSession
+from nulz.rom.live_tuning import LiveTuningManagerProtocol
 from nulz.rom.tracker import RomLiveTracker
 
 if TYPE_CHECKING:
@@ -197,6 +198,11 @@ class QtWorkbenchBridge(QObject):
         rom_plugin = getattr(self.window, "rom_plugin", None)
         tracker = getattr(rom_plugin, "tracker", None)
         return tracker if isinstance(tracker, RomLiveTracker) else None
+
+    def live_tuning_manager(self) -> LiveTuningManagerProtocol | None:
+        rom_plugin = getattr(self.window, "rom_plugin", None)
+        mgr = getattr(rom_plugin, "live_tuning", None)
+        return mgr if isinstance(mgr, LiveTuningManagerProtocol) else None
 
     def raw_bus_monitor(self) -> RawBusMonitor:
         return self.window.controller.raw_bus_monitor
