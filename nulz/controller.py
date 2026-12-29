@@ -93,7 +93,6 @@ if TYPE_CHECKING:
     from nulz.plugins.api_runtime import DemoSourceProvider
     from nulz.plugins.host import PluginHost
     from nulz.protocols import (
-        LoggerXmlDefinition,
         ProtocolParameter,
         ProtocolRegistry,
         ProtocolSample,
@@ -260,6 +259,7 @@ class DashboardController(
         )
         self._init_session_registries()
         self._init_recording_and_replay_state()
+        self._autoload_configured_logger_xml()
         self.sync_workspace_runtime()
 
     def _init_runtime_state(
@@ -360,7 +360,6 @@ class DashboardController(
         self._protocol_by_origin: dict[Origin, str] = {}
         self._protocol_keys: dict[str, set[str]] = {}
         self._protocol_logparams: dict[str, set[str]] = {}
-        self._logger_xml_channel_defs: dict[str, ProtocolParameter] = {}
         self._static_protocol_channel_defs: dict[str, dict[str, ProtocolParameter]] = {}
         self._can_protocol_taps: dict[
             str,
@@ -372,7 +371,7 @@ class DashboardController(
         self._replay_channel_defs: dict[str, ProtocolParameter] = {}
         self._replay_logparam_aliases: dict[str, str] = {}
         self._protocol_channel_defs: dict[str, ProtocolParameter] = {}
-        self._logger_xml_def: LoggerXmlDefinition | None = None
+        self._init_logger_xml_state()
         self._protocol_seq = 0
         self._init_protocol_live_state()
         self.watch_manager = DynamicWatchManager(self)

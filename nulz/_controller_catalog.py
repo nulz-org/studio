@@ -170,11 +170,14 @@ class _ControllerCatalogMixin(_ControllerHost):
         prev_unit_sys = getattr(self.settings, "unit_system", dashboard_units.DEFAULT_UNIT_SYSTEM)
         prev_ch_units = dict(getattr(self.settings, "channel_units", {}) or {})
         self.settings = replace(self.settings, **changes)
+        new_unit_sys = getattr(self.settings, "unit_system", dashboard_units.DEFAULT_UNIT_SYSTEM)
+        unit_sys_changed = new_unit_sys != prev_unit_sys
         units_changed = (
-            getattr(self.settings, "unit_system", dashboard_units.DEFAULT_UNIT_SYSTEM)
-            != prev_unit_sys
+            unit_sys_changed
             or dict(getattr(self.settings, "channel_units", {}) or {}) != prev_ch_units
         )
+        if unit_sys_changed:
+            self._refresh_logger_xml_units()
         if units_changed:
             self.hero_history.clear()
             self.data_epoch += 1
@@ -300,13 +303,20 @@ class _ControllerCatalogMixin(_ControllerHost):
     ) -> tuple[ProtocolParameter, ...]:
         if include_replay and include_live_sessions:
             return tuple(self._protocol_channel_defs.values())
-        merged: dict[str, ProtocolParameter] = dict(self._logger_xml_channel_defs)
+        include_offline = not (
+            include_live_sessions and self._has_active_initialized_protocol_session()
+        )
+        merged: dict[str, ProtocolParameter] = (
+            dict(self._logger_xml_channel_defs) if include_offline else {}
+        )
         for tap_defs in self._static_protocol_channel_defs.values():
             merged.update(tap_defs)
         if include_replay:
             merged.update(self._replay_channel_defs)
         if include_live_sessions:
-            for other_sid, (other_sess, _ev, _th, _p, _orig) in self._protocol_sessions.items():
+            with self._protocol_sessions_lock:
+                session_items = tuple(self._protocol_sessions.items())
+            for other_sid, (other_sess, _ev, _th, _p, _orig) in session_items:
                 for ch in other_sess.channel_defs():
                     merged[ch.key] = ch
                 for k in self._protocol_keys.get(other_sid, ()):

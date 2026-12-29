@@ -33,6 +33,7 @@ from nulz.protocols.logger_xml_models import (
     LoggerXmlDefinition,
     _normalize_logger_storage_type,
     decode_logger_raw_bytes,
+    format_logger_xml_summary,
 )
 from nulz.rom.defs import (
     MAX_DEF_FILE_BYTES,
@@ -477,6 +478,7 @@ __all__ = [
     "LoggerXmlDefinition",
     "RomRaiderLoggerXmlProvider",
     "decode_logger_raw_bytes",
+    "format_logger_xml_summary",
     "load_logger_xml",
     "parse_logger_xml_bytes",
 ]

@@ -707,6 +707,20 @@ def decode_logger_raw_bytes(
     return float(int.from_bytes(raw, byteorder=byteorder, signed=st.startswith("int")))
 
 
+def format_logger_xml_summary(defn: LoggerXmlDefinition) -> str:
+    """Format a concise human-readable summary of a loaded RomRaider ``logger.xml``."""
+    proto = defn.protocol_id or "SSM"
+    header = f"{proto} v{defn.version}" if defn.version else proto
+    p_cnt = len(defn.parameters)
+    e_cnt = len(defn.ecu_params)
+    s_cnt = len(defn.switches)
+    d_cnt = len(defn.dtcodes)
+    p_lbl = "param" if p_cnt == 1 else "params"
+    s_lbl = "switch" if s_cnt == 1 else "switches"
+    d_lbl = "DTC" if d_cnt == 1 else "DTCs"
+    return f"{header} \u00b7 {p_cnt} {p_lbl}, {e_cnt} extended, {s_cnt} {s_lbl}, {d_cnt} {d_lbl}"
+
+
 __all__ = [
     "LoggerConversionDef",
     "LoggerDtcDef",
@@ -717,4 +731,5 @@ __all__ = [
     "LoggerSwitchDef",
     "LoggerXmlDefinition",
     "decode_logger_raw_bytes",
+    "format_logger_xml_summary",
 ]

@@ -8,6 +8,7 @@ import threading
 from typing import TYPE_CHECKING, Any, cast
 
 from nulz import analytics as dashboard_analytics
+from nulz import units as dashboard_units
 from nulz._controller_host import _ControllerHost
 from nulz._protocol_live_helpers import (
     ConnectionMode,
@@ -19,6 +20,7 @@ from nulz._protocol_live_helpers import (
     _provider_supports_target,
     _validate_transport_capabilities,
     prepare_primary_session_params,
+    resolve_protocol_sample_for_ingest,
     run_protocol_poll_loop,
 )
 from nulz.diagnostics import (
@@ -403,6 +405,7 @@ class _ControllerProtocolLiveMixin(_ControllerHost):
         sync: _ProtocolSessionSync,
         port: ProducerPort,
         interval: float,
+        uses_controller_logger_def: bool = True,
     ) -> None:
         lock_held = False
         conn: TransportConnection | None = None
@@ -442,6 +445,7 @@ class _ControllerProtocolLiveMixin(_ControllerHost):
                     poll_interval_s=interval,
                     sync=sync,
                     channel_defs=channel_defs,
+                    uses_controller_logger_def=uses_controller_logger_def,
                 )
             )
             run_protocol_poll_loop(
@@ -559,12 +563,14 @@ class _ControllerProtocolLiveMixin(_ControllerHost):
             transport_options=self.transport_options,
         )
         session_opts: dict[str, Any] = dict(target.protocol_options or {})
-        if (
-            target.protocol_id.strip().lower() == "ssm"
-            and "logger_def" not in session_opts
-            and self._logger_xml_def is not None
-        ):
-            session_opts["logger_def"] = self._logger_xml_def
+        uses_controller_logger_def = "logger_def" not in session_opts
+        if target.protocol_id.strip().lower() == "ssm":
+            if uses_controller_logger_def and self._logger_xml_def is not None:
+                session_opts["logger_def"] = self._logger_xml_def
+            if "unit_system" not in session_opts:
+                session_opts["unit_system"] = dashboard_units.normalize_unit_system(
+                    getattr(self.settings, "unit_system", dashboard_units.DEFAULT_UNIT_SYSTEM)
+                )
 
         self._primary_protocol_connecting_gen = gen
         self._primary_protocol_connect_stop = stop_ev
@@ -592,6 +598,7 @@ class _ControllerProtocolLiveMixin(_ControllerHost):
                 "sync": sync,
                 "port": port,
                 "interval": interval,
+                "uses_controller_logger_def": uses_controller_logger_def,
             },
             daemon=True,
             name=f"proto-live-{sid}",
@@ -624,7 +631,11 @@ class _ControllerProtocolLiveMixin(_ControllerHost):
         ecu_info = cast("EcuInfo | None", event.ecu_info)
 
         self._clear_connect_state()
-        ch_defs = tuple(event.channel_defs)
+        ch_defs = self._reconcile_ready_session_logger_def(
+            session,
+            tuple(event.channel_defs),
+            uses_controller_logger_def=event.uses_controller_logger_def,
+        )
         self._protocol_keys[sid] = set()
         self._protocol_logparams[sid] = set()
         self._protocol_by_origin[envelope.origin] = sid
@@ -639,6 +650,7 @@ class _ControllerProtocolLiveMixin(_ControllerHost):
             ecu_info=ecu_info,
             poll_interval_s=event.poll_interval_s,
             channel_defs=ch_defs,
+            uses_controller_logger_def=event.uses_controller_logger_def,
         )
         with self._protocol_sessions_lock:
             self._protocol_session_sync[sid] = sync
@@ -729,13 +741,15 @@ class _ControllerProtocolLiveMixin(_ControllerHost):
             return False
         with self._protocol_sessions_lock:
             entry = self._protocol_sessions.get(sid)
-        known_keys = self._protocol_keys.get(sid, set())
-        extra_defs = (
-            entry[0].channel_defs()
-            if entry is not None
-            and any(not k.startswith("watch:") and k not in known_keys for k in event.values)
-            else ()
+        resolved_event, extra_defs = resolve_protocol_sample_for_ingest(
+            entry[0] if entry is not None else None,
+            event,
+            known_keys=self._protocol_keys.get(sid, set()),
+            known_logparams=self._protocol_logparams.get(sid, set()),
         )
+        if resolved_event is None:
+            return False
+        event = resolved_event
         if sid == self._primary_protocol_session_id:
             target_thr = self.protocol_gap_threshold_s()
             cur_thr = self.history.gap_threshold

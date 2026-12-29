@@ -5,7 +5,7 @@ from __future__ import annotations
 import threading
 from typing import TYPE_CHECKING
 
-from nulz._controller_host import _ControllerHost
+from nulz._controller_logger_xml import _ControllerLoggerXmlMixin
 from nulz._protocol_live_helpers import (
     ProtocolSessionMeta,
     _cleanup_session_and_connection,
@@ -15,13 +15,6 @@ from nulz._protocol_live_helpers import (
     signal_session_detach,
 )
 from nulz.inbox import Origin, ProducerPort, WorkerExited
-from nulz.protocols import (
-    LoggerXmlDefinition,
-    ProtocolParameter,
-    ProtocolSample,
-    ProtocolSession,
-    RomRaiderLoggerXmlProvider,
-)
 from nulz.transport import (
     ExternalChannelDef,
     ExternalSensorConnection,
@@ -35,13 +28,17 @@ from nulz.transport.external_sensors import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
-    from pathlib import Path
 
     from nulz.model import FrameRecord
+    from nulz.protocols import (
+        ProtocolParameter,
+        ProtocolSample,
+        ProtocolSession,
+    )
     from nulz.transport.base import TransportConnection
 
 
-class _ControllerSessionsMixin(_ControllerHost):
+class _ControllerSessionsMixin(_ControllerLoggerXmlMixin):
     """Auxiliary external sensor and diagnostic protocol session lifecycle management."""
 
     def external_sensor_channels(self) -> tuple[ExternalChannelDef, ...]:
@@ -228,9 +225,16 @@ class _ControllerSessionsMixin(_ControllerHost):
         """Return IDs of currently attached diagnostic protocol polling sessions."""
         return tuple(self._protocol_sessions.keys())
 
-    @property
-    def logger_xml_definition(self) -> LoggerXmlDefinition | None:
-        return self._logger_xml_def
+    def _has_active_initialized_protocol_session(self) -> bool:
+        with self._protocol_sessions_lock:
+            sessions = tuple(entry[0] for entry in self._protocol_sessions.values())
+        for sess in sessions:
+            if getattr(sess, "requires_init_discovery", False):
+                if getattr(sess, "init_info", None) is not None or bool(sess.channel_defs()):
+                    return True
+            else:
+                return True
+        return False
 
     def _register_protocol_channel_defs(
         self,
@@ -247,16 +251,28 @@ class _ControllerSessionsMixin(_ControllerHost):
             if self._protocol_channel_defs.get(ch.key) != ch:
                 self._protocol_channel_defs[ch.key] = ch
                 changed = True
+        if session_id is not None and self._has_active_initialized_protocol_session():
+            before = self._protocol_channel_defs
+            self._rebuild_protocol_channel_defs()
+            if self._protocol_channel_defs != before:
+                changed = True
         if changed:
             self._rebuild_external_runtime()
         return changed
 
-    def _rebuild_protocol_channel_defs(self) -> None:
-        merged: dict[str, ProtocolParameter] = dict(self._logger_xml_channel_defs)
+    def _rebuild_protocol_channel_defs(self, *, sync_offline_units: bool = True) -> None:
+        include_offline = not self._has_active_initialized_protocol_session()
+        if include_offline and sync_offline_units:
+            self._sync_offline_logger_xml_units_if_needed()
+        merged: dict[str, ProtocolParameter] = (
+            dict(self._logger_xml_channel_defs) if include_offline else {}
+        )
         for tap_defs in self._static_protocol_channel_defs.values():
             merged.update(tap_defs)
         merged.update(self._replay_channel_defs)
-        for other_sid, (other_sess, _ev, _th, _p, _orig) in self._protocol_sessions.items():
+        with self._protocol_sessions_lock:
+            session_items = tuple(self._protocol_sessions.items())
+        for other_sid, (other_sess, _ev, _th, _p, _orig) in session_items:
             for ch in other_sess.channel_defs():
                 merged[ch.key] = ch
             for k in self._protocol_keys.get(other_sid, ()):
@@ -271,7 +287,9 @@ class _ControllerSessionsMixin(_ControllerHost):
     ) -> tuple[set[str], set[str]]:
         still_keys: set[str] = set()
         still_lps: set[str] = set()
-        for other_sid, (other_sess, _ev, _th, _p, _orig) in self._protocol_sessions.items():
+        with self._protocol_sessions_lock:
+            session_items = tuple(self._protocol_sessions.items())
+        for other_sid, (other_sess, _ev, _th, _p, _orig) in session_items:
             for ch in other_sess.channel_defs():
                 still_keys.add(ch.key)
                 if ch.logparam is not None and ch.logparam:
@@ -314,8 +332,13 @@ class _ControllerSessionsMixin(_ControllerHost):
         if stale_keys or stale_lps:
             if replay_active:
                 replay_keys = set(self._replay_channel_defs.keys())
+                replay_lps = set(self._replay_logparam_aliases.keys()) | {
+                    ch.logparam
+                    for ch in self._replay_channel_defs.values()
+                    if ch.logparam is not None and ch.logparam
+                }
                 stale_keys -= replay_keys
-                stale_lps -= replay_keys
+                stale_lps -= replay_lps
             if stale_keys or stale_lps:
                 self.model.clear_protocol_values(stale_keys, logparams=stale_lps)
 
@@ -382,31 +405,6 @@ class _ControllerSessionsMixin(_ControllerHost):
         self._rebuild_external_runtime()
         self.data_epoch += 1
         return True
-
-    def load_logger_xml(
-        self,
-        source: str | Path | LoggerXmlDefinition,
-        *,
-        ecu_id: str | None = None,
-        protocol_id: str = "SSM",
-        protocol_prefix: str = "ssm",
-    ) -> LoggerXmlDefinition:
-        """Load a RomRaider ``logger_*.xml`` definition and expose parameters in ChannelCatalog."""
-        if isinstance(source, LoggerXmlDefinition):
-            defn = source
-        else:
-            defn = RomRaiderLoggerXmlProvider().load_file(source, protocol_id=protocol_id)
-        self._logger_xml_def = defn
-        params = defn.parameters_for_ecu(
-            ecu_id=ecu_id,
-            protocol_prefix=protocol_prefix,
-            unit_system="metric",
-            allow_unfiltered=True,
-        )
-        self._logger_xml_channel_defs = {ch.key: ch for ch in params}
-        self._rebuild_protocol_channel_defs()
-        self._rebuild_external_runtime()
-        return defn
 
     def _make_protocol_poll_thread(  # noqa: PLR0913
         self,
@@ -521,7 +519,6 @@ class _ControllerSessionsMixin(_ControllerHost):
                 if not meta.channel_defs:
                     meta.channel_defs = ch_defs
                 self._protocol_session_meta[sid] = meta
-            self._register_protocol_channel_defs(ch_defs, session_id=sid)
             if start_thread:
                 origin = Origin("protocol", seq, self.generation)
                 port = self.inbox.producer(origin)
@@ -542,6 +539,7 @@ class _ControllerSessionsMixin(_ControllerHost):
             with self._protocol_sessions_lock:
                 self._protocol_session_sync[sid] = sync
                 self._protocol_sessions[sid] = (session, stop_ev, worker, port, origin)
+            self._register_protocol_channel_defs(ch_defs, session_id=sid)
             if worker is not None:
                 worker.start()
         except Exception:

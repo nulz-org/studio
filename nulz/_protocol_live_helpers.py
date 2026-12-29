@@ -54,6 +54,7 @@ class ProtocolSessionMeta:
     last_cycle_s: float = 0.0
     smoothed_cycle_s: float = 0.0
     channel_defs: tuple[ProtocolParameter, ...] = ()
+    uses_controller_logger_def: bool = True
 
 
 class _ProtocolSessionSync:
@@ -627,6 +628,59 @@ def _validate_transport_capabilities(
             "",
         )
     return True, "", hint
+
+
+def filter_protocol_sample_to_known(
+    sample: ProtocolSample,
+    *,
+    allowed_keys: set[str] | frozenset[str],
+    allowed_logparams: set[str] | frozenset[str],
+) -> ProtocolSample | None:
+    """Filter non-``watch:`` sample keys and logparams to active session definitions."""
+    values = sample.values
+    lps = sample.logparam_values
+    vals_ok = all(k.startswith("watch:") or k in allowed_keys for k in values)
+    lps_ok = all(lp in allowed_logparams for lp in lps)
+    if vals_ok and lps_ok:
+        return sample
+    filtered_vals = (
+        values
+        if vals_ok
+        else {k: v for k, v in values.items() if k.startswith("watch:") or k in allowed_keys}
+    )
+    filtered_lps = lps if lps_ok else {lp: v for lp, v in lps.items() if lp in allowed_logparams}
+    if not filtered_vals and not filtered_lps:
+        return None
+    return ProtocolSample(
+        protocol_id=sample.protocol_id,
+        timestamp=sample.timestamp,
+        values=filtered_vals,
+        logparam_values=filtered_lps,
+    )
+
+
+def resolve_protocol_sample_for_ingest(
+    session: ProtocolSession | None,
+    sample: ProtocolSample,
+    *,
+    known_keys: set[str],
+    known_logparams: set[str],
+) -> tuple[ProtocolSample | None, tuple[ProtocolParameter, ...]]:
+    """Filter stale keys for logger-reconfigurable sessions or fetch new channel defs."""
+    if session is not None and callable(getattr(session, "set_logger_def", None)):
+        filtered = filter_protocol_sample_to_known(
+            sample,
+            allowed_keys=known_keys,
+            allowed_logparams=known_logparams,
+        )
+        return filtered, ()
+    extra_defs = (
+        session.channel_defs()
+        if session is not None
+        and any(not k.startswith("watch:") and k not in known_keys for k in sample.values)
+        else ()
+    )
+    return sample, extra_defs
 
 
 def _provider_supports_target(

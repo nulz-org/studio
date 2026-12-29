@@ -2,19 +2,25 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
+from nulz.protocols import LoggerXmlDefinition, format_logger_xml_summary
 from nulz.qt_ui.dialogs._settings_dialog_pages import (
     SettingsDialogResult,
     _display_label_for_device,
     collect_provider_options,
     resolve_connection_bitrate,
 )
-from nulz.qt_ui.dialogs._settings_dialog_telemetry import selected_connect_mode
+from nulz.qt_ui.dialogs._settings_dialog_telemetry import (
+    selected_connect_mode,
+    sync_logger_xml_ui,
+    validate_logger_xml_input,
+)
 from nulz.settings import (
     DEFAULT_UI_RATE,
     normalize_log_level,
+    normalize_path_str,
     normalize_sound_overrides,
     normalize_sound_scheme,
     normalize_toolbar_button_style,
@@ -52,6 +58,8 @@ class GeneralSettingsValues:
     skipped_version: str
     log_level: str
     telemetry_enabled: bool = True
+    logger_xml_path: str = ""
+    logger_xml_def: object | None = None
 
 
 @dataclass(frozen=True)
@@ -94,6 +102,8 @@ def general_settings_from_result(res: SettingsDialogResult) -> GeneralSettingsVa
         skipped_version=res.skipped_version,
         log_level=res.log_level,
         telemetry_enabled=bool(res.telemetry_enabled),
+        logger_xml_path=normalize_path_str(res.logger_xml_path),
+        logger_xml_def=res.logger_xml_def,
     )
 
 
@@ -161,6 +171,8 @@ def collect_general_settings(dlg: SettingsDialog) -> GeneralSettingsValues:
         skipped_version=dlg._skipped_version,  # noqa: SLF001
         log_level=normalize_log_level(dlg.log_level_combo.currentData()),
         telemetry_enabled=dlg.telemetry_check.isChecked(),
+        logger_xml_path=normalize_path_str(dlg.logger_xml_path_edit.text()),
+        logger_xml_def=dlg._validated_logger_xml_def,  # noqa: SLF001
     )
 
 
@@ -239,11 +251,25 @@ def _persist_dirty_general_settings(
     cb = dlg._on_persist_general_settings  # noqa: SLF001
     if cb is None:
         return
+    logger_changed = (
+        general.logger_xml_path != dlg._initial_logger_xml_path  # noqa: SLF001
+        or dlg._logger_xml_touched  # noqa: SLF001
+    )
     cb(general)
-    dlg._initial_general_values = general  # noqa: SLF001
+    dlg._initial_general_values = replace(general, logger_xml_def=None)  # noqa: SLF001
     dlg._initial_theme = general.theme  # noqa: SLF001
     dlg._initial_scale = general.ui_scale  # noqa: SLF001
     dlg._last_previewed = (general.theme, general.ui_scale)  # noqa: SLF001
+    if logger_changed:
+        dlg._initial_logger_xml_path = general.logger_xml_path  # noqa: SLF001
+        dlg._initial_logger_xml_error = ""  # noqa: SLF001
+        if isinstance(general.logger_xml_def, LoggerXmlDefinition):
+            dlg._initial_logger_xml_summary = format_logger_xml_summary(general.logger_xml_def)  # noqa: SLF001
+        elif not general.logger_xml_path:
+            dlg._initial_logger_xml_summary = ""  # noqa: SLF001
+        dlg._logger_xml_touched = False  # noqa: SLF001
+        dlg._validated_logger_xml_def = None  # noqa: SLF001
+        sync_logger_xml_ui(dlg)
 
 
 def _persist_dirty_connection_settings(
@@ -260,13 +286,21 @@ def _persist_dirty_connection_settings(
 
 def apply_settings_dialog(dlg: SettingsDialog) -> None:
     """Apply Settings sections cleanly without unrelated Connection failures blocking saves."""
+    validated_logger_path, parsed_logger_def, logger_err = validate_logger_xml_input(dlg)
+    if validated_logger_path is None:
+        dlg._show_section_error(  # noqa: SLF001
+            dlg._telemetry_tab_index,  # noqa: SLF001
+            logger_err,
+            dlg.logger_xml_path_edit,
+        )
+        return
+    if validated_logger_path != dlg.logger_xml_path_edit.text():
+        dlg.logger_xml_path_edit.setText(validated_logger_path)
+    dlg._validated_logger_xml_def = parsed_logger_def  # noqa: SLF001
     general = collect_general_settings(dlg)
     conn, conn_err, conn_focus = validate_connection_inputs_quiet(dlg)
     conn_modified = snapshot_connection_ui(dlg) != dlg._initial_conn_ui_snapshot  # noqa: SLF001
-    conn_tab_active = dlg.nav_list.currentRow() in {
-        dlg._conn_tab_index,  # noqa: SLF001
-        dlg._telemetry_tab_index,  # noqa: SLF001
-    }
+    conn_tab_active = dlg.nav_list.currentRow() == dlg._conn_tab_index  # noqa: SLF001
 
     if conn is not None:
         provider_id, interface, channel, channel_label, bitrate = conn
@@ -339,6 +373,8 @@ def apply_settings_dialog(dlg: SettingsDialog) -> None:
         connect_mode=conn_values.connect_mode,
         connect_target_id=conn_values.connect_target_id,
         connection_updated=connection_updated,
+        logger_xml_path=general.logger_xml_path,
+        logger_xml_def=general.logger_xml_def,
     )
     dlg._committed = True  # noqa: SLF001
     dlg.accept()

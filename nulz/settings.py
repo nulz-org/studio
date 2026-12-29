@@ -339,6 +339,7 @@ def normalize(  # noqa: PLR0913
         active_preset_name=normalize_path_str(doc.get("active_preset_name"))[:120],
         logs_dir=normalize_path_str(doc.get("logs_dir")),
         last_defs_path=normalize_path_str(doc.get("last_defs_path")),
+        logger_xml_path=normalize_path_str(doc.get("logger_xml_path")),
         definition_sources=parsed_def_sources,
         definition_sources_configured=(
             doc.get("definition_sources_configured") is True or bool(parsed_def_sources)
@@ -434,6 +435,7 @@ def to_document(settings: Settings) -> dict[str, Any]:
         "active_preset_name": normalize_path_str(settings.active_preset_name)[:120],
         "logs_dir": normalize_path_str(settings.logs_dir),
         "last_defs_path": normalize_path_str(settings.last_defs_path),
+        "logger_xml_path": normalize_path_str(settings.logger_xml_path),
         "definition_sources": [
             {"path": item.path, "enabled": bool(item.enabled)}
             for item in normalize_definition_sources(settings.definition_sources)

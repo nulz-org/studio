@@ -18,6 +18,7 @@ from nulz import settings as dashboard_settings
 from nulz.controller import default_recording_name, format_replay_time
 from nulz.qt_ui._shell_protocol_menu import (
     find_live_polling_target,
+    open_load_logger_xml_dialog,
     open_protocol_parameters_dialog,
     populate_diagnostic_polling_menu,
     reconnect_primary_protocol_if_active,
@@ -417,6 +418,9 @@ class _ShellSessionsMixin:
 
     def open_protocol_parameters_dialog(self: DashboardMainWindow) -> bool:
         return open_protocol_parameters_dialog(self)
+
+    def open_load_logger_xml_dialog(self: DashboardMainWindow) -> bool:
+        return open_load_logger_xml_dialog(self)
 
     def _rebuild_diag_polling_menu(self: DashboardMainWindow) -> None:
         menu = getattr(self, "_diag_polling_menu", None)

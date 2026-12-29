@@ -120,6 +120,7 @@ def _sync_tools_and_watch_actions(
         "tools.dtc_manager",
         "tools.ecu_tools",
         "tools.service_functions",
+        "tools.load_logger_xml",
         "tools.plugins",
         "tools.protocol",
         "rec.trc",

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QSignalBlocker
@@ -9,18 +10,25 @@ from PySide6.QtWidgets import (
     QButtonGroup,
     QComboBox,
     QFormLayout,
+    QFrame,
+    QHBoxLayout,
     QLabel,
+    QLineEdit,
+    QPushButton,
     QRadioButton,
     QVBoxLayout,
     QWidget,
 )
 
 from nulz.diagnostics import BUILTIN_OBD2_TARGET, DiagnosticTargetSpec
+from nulz.protocols import LoggerXmlDefinition, RomRaiderLoggerXmlProvider
 from nulz.qt_ui.dialogs._settings_dialog_conn import provider_supports_live_can
+from nulz.qt_ui.services import resolve_dialog_service
 from nulz.qt_ui.theme import configure_form_layout
+from nulz.settings import normalize_path_str
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
     from nulz.qt_ui.dialogs.settings_dialog import SettingsDialog
 
@@ -33,6 +41,156 @@ _POLLING_HINT = (
     "Works on stock vehicles without CAN broadcast definitions."
 )
 _DEMO_HINT = "Offline simulated telemetry for testing layouts and widgets without a vehicle."
+_LOGGER_XML_HINT = (
+    "App-wide RomRaider logger.xml definitions saved in settings.json and autoloaded "
+    "on startup for diagnostic polling and offline channel browsing."
+)
+
+
+def init_telemetry_options(  # noqa: PLR0913
+    dlg: SettingsDialog,
+    *,
+    connect_mode: str,
+    connect_target_id: str,
+    live_polling_targets: Sequence[DiagnosticTargetSpec],
+    validate_protocol_target: (
+        Callable[[DiagnosticTargetSpec, str, str], tuple[bool, str, str]] | None
+    ),
+    logger_xml_path: str = "",
+    logger_xml_summary: str = "",
+    logger_xml_error: str = "",
+    logger_xml_start_dir: str = "",
+) -> None:
+    """Initialize Telemetry source and RomRaider logger.xml state on ``SettingsDialog``."""
+    dlg._initial_connect_mode = (  # noqa: SLF001
+        "protocol" if str(connect_mode or "").strip().lower() == "protocol" else "can"
+    )
+    dlg._initial_connect_target_id = str(connect_target_id or "").strip()  # noqa: SLF001
+    dlg._live_polling_targets = tuple(live_polling_targets)  # noqa: SLF001
+    dlg._validate_protocol_target = validate_protocol_target  # noqa: SLF001
+    dlg._initial_logger_xml_path = normalize_path_str(logger_xml_path)  # noqa: SLF001
+    dlg._initial_logger_xml_summary = str(logger_xml_summary or "").strip()  # noqa: SLF001
+    dlg._initial_logger_xml_error = str(logger_xml_error or "").strip()  # noqa: SLF001
+    dlg._logger_xml_start_dir = str(logger_xml_start_dir or "").strip()  # noqa: SLF001
+    dlg._logger_xml_touched = False  # noqa: SLF001
+    dlg._validated_logger_xml_def = None  # noqa: SLF001
+
+
+def _set_label_role(lbl: QLabel, role: str) -> None:
+    if lbl.property("role") == role:
+        return
+    lbl.setProperty("role", role)
+    style = lbl.style()
+    style.unpolish(lbl)
+    style.polish(lbl)
+
+
+def _mark_logger_xml_touched(dlg: SettingsDialog) -> None:
+    dlg._logger_xml_touched = True  # noqa: SLF001
+    dlg._validated_logger_xml_def = None  # noqa: SLF001
+
+
+def _resolve_logger_xml_status(dlg: SettingsDialog, raw: str) -> tuple[str, str]:
+    initial = dlg._initial_logger_xml_path  # noqa: SLF001
+    if not raw:
+        if initial and dlg._initial_logger_xml_summary:  # noqa: SLF001
+            return "warn", "Loaded logger.xml definitions will be cleared on Apply."
+        if initial:
+            return "muted", "Configured logger.xml path will be cleared on Apply."
+        return (
+            "muted",
+            "Not configured. Select a RomRaider logger.xml file to load logger parameters.",
+        )
+    if raw == initial and not dlg._logger_xml_touched:  # noqa: SLF001
+        if dlg._initial_logger_xml_error:  # noqa: SLF001
+            result = ("error", f"Load error: {dlg._initial_logger_xml_error}")  # noqa: SLF001
+        elif dlg._initial_logger_xml_summary:  # noqa: SLF001
+            result = ("ok", f"Loaded \u00b7 {dlg._initial_logger_xml_summary}")  # noqa: SLF001
+        else:
+            p = Path(raw).expanduser()
+            result = (
+                ("muted", f"Configured: {p.name}")
+                if p.is_file()
+                else ("error", f"File not found: {p}")
+            )
+        return result
+    p = Path(raw).expanduser()
+    return (
+        ("muted", f"Selected {p.name} \u00b7 click Apply to load.")
+        if p.is_file()
+        else ("error", f"File not found: {p}")
+    )
+
+
+def sync_logger_xml_ui(dlg: SettingsDialog) -> None:
+    """Refresh logger.xml Clear button enablement and loaded/error/pending status text."""
+    edit = getattr(dlg, "logger_xml_path_edit", None)
+    status_lbl = getattr(dlg, "logger_xml_status_label", None)
+    clear_btn = getattr(dlg, "clear_logger_xml_btn", None)
+    if not isinstance(edit, QLineEdit) or not isinstance(status_lbl, QLabel):
+        return
+    raw = edit.text().strip()
+    edit.setToolTip(raw)
+    if isinstance(clear_btn, QPushButton):
+        clear_btn.setEnabled(bool(raw))
+    role, text = _resolve_logger_xml_status(dlg, raw)
+    _set_label_role(status_lbl, role)
+    status_lbl.setText(text)
+
+
+def browse_logger_xml(dlg: SettingsDialog) -> None:
+    """Open a file picker for RomRaider ``logger.xml`` and stage the path for Apply."""
+    cur = dlg.logger_xml_path_edit.text().strip()
+    start = ""
+    if cur:
+        parent_dir = Path(cur).expanduser().parent
+        if parent_dir.is_dir():
+            start = str(parent_dir)
+    if not start:
+        start = dlg._logger_xml_start_dir  # noqa: SLF001
+    chosen, _flt = resolve_dialog_service(dlg, dlg._dialogs).open_file(  # noqa: SLF001
+        dlg,
+        "Select RomRaider logger.xml",
+        start,
+        "RomRaider Logger XML (*.xml);;All Files (*)",
+    )
+    if not chosen:
+        return
+    dlg._logger_xml_touched = True  # noqa: SLF001
+    dlg._validated_logger_xml_def = None  # noqa: SLF001
+    resolved_text = str(Path(chosen).expanduser())
+    dlg.logger_xml_path_edit.setText(resolved_text)
+    dlg.logger_xml_path_edit.setCursorPosition(len(resolved_text))
+    sync_logger_xml_ui(dlg)
+
+
+def clear_logger_xml_field(dlg: SettingsDialog) -> None:
+    """Clear the staged RomRaider ``logger.xml`` path (committed on Apply)."""
+    dlg._logger_xml_touched = True  # noqa: SLF001
+    dlg._validated_logger_xml_def = None  # noqa: SLF001
+    dlg.logger_xml_path_edit.setText("")
+    sync_logger_xml_ui(dlg)
+
+
+def validate_logger_xml_input(
+    dlg: SettingsDialog,
+) -> tuple[str | None, LoggerXmlDefinition | None, str]:
+    """Validate staged ``logger.xml`` path when changed/touched; unchanged paths never block."""
+    raw = normalize_path_str(dlg.logger_xml_path_edit.text())
+    changed = raw != dlg._initial_logger_xml_path  # noqa: SLF001
+    needs_reload = changed or (dlg._logger_xml_touched and bool(raw))  # noqa: SLF001
+    if not needs_reload:
+        return raw, None, ""
+    if not raw:
+        return "", None, ""
+    path = Path(raw).expanduser()
+    if not path.is_file():
+        return None, None, f"RomRaider logger.xml file not found: {path}"
+    try:
+        defn = RomRaiderLoggerXmlProvider().load_file(path)
+    except (OSError, ValueError) as exc:
+        return None, None, f"Invalid RomRaider logger.xml ({path.name}): {exc}"
+    return str(path), defn, ""
 
 
 def _make_page_header(title: str, parent: QWidget) -> QLabel:
@@ -263,6 +421,51 @@ def _build_demo_subform(
     return box
 
 
+def _build_logger_xml_section(dlg: SettingsDialog, parent: QWidget, outer: QVBoxLayout) -> None:
+    sep = QFrame(parent)
+    sep.setFrameShape(QFrame.Shape.HLine)
+    sep.setFrameShadow(QFrame.Shadow.Sunken)
+    outer.addWidget(sep)
+
+    hdr = QLabel("Logger Definitions", parent)
+    hdr.setStyleSheet("font-size: 13px; font-weight: 600; padding-top: 2px;")
+    outer.addWidget(hdr)
+
+    hint = QLabel(_LOGGER_XML_HINT, parent)
+    hint.setProperty("role", "muted")
+    hint.setWordWrap(True)
+    outer.addWidget(hint)
+
+    form = configure_form_layout(QFormLayout(), spacing=6)
+    row = QHBoxLayout()
+    row.setContentsMargins(0, 0, 0, 0)
+    row.setSpacing(6)
+    dlg.logger_xml_path_edit = QLineEdit(dlg._initial_logger_xml_path, parent)  # noqa: SLF001
+    dlg.logger_xml_path_edit.setPlaceholderText("No logger.xml selected (optional)")
+    dlg.logger_xml_path_edit.setCursorPosition(len(dlg._initial_logger_xml_path))  # noqa: SLF001
+    dlg.logger_xml_path_edit.textEdited.connect(lambda _t="": _mark_logger_xml_touched(dlg))
+    dlg.logger_xml_path_edit.textChanged.connect(lambda _t="": sync_logger_xml_ui(dlg))
+    row.addWidget(dlg.logger_xml_path_edit, 1)
+
+    dlg.browse_logger_xml_btn = QPushButton("Browse...", parent)
+    dlg.browse_logger_xml_btn.setToolTip("Select a RomRaider logger.xml definition file")
+    dlg.browse_logger_xml_btn.clicked.connect(lambda _c=False: browse_logger_xml(dlg))
+    row.addWidget(dlg.browse_logger_xml_btn)
+
+    dlg.clear_logger_xml_btn = QPushButton("Clear", parent)
+    dlg.clear_logger_xml_btn.setToolTip("Clear the configured RomRaider logger.xml definition")
+    dlg.clear_logger_xml_btn.clicked.connect(lambda _c=False: clear_logger_xml_field(dlg))
+    row.addWidget(dlg.clear_logger_xml_btn)
+    form.addRow("RomRaider logger.xml:", row)
+
+    dlg.logger_xml_status_label = QLabel("", parent)
+    dlg.logger_xml_status_label.setProperty("role", "muted")
+    dlg.logger_xml_status_label.setWordWrap(True)
+    form.addRow("", dlg.logger_xml_status_label)
+    outer.addLayout(form)
+    sync_logger_xml_ui(dlg)
+
+
 def build_telemetry_page(
     dlg: SettingsDialog,
     *,
@@ -275,7 +478,7 @@ def build_telemetry_page(
     page = QWidget(dlg.pages_stack)
     outer = QVBoxLayout(page)
     outer.setContentsMargins(6, 4, 6, 4)
-    outer.setSpacing(10)
+    outer.setSpacing(8)
     outer.addWidget(_make_page_header("Telemetry Source", page))
     intro = QLabel(
         "Choose where live dashboard data comes from when you press Connect. "
@@ -339,5 +542,6 @@ def build_telemetry_page(
         lambda checked=False: _on_telemetry_radio_toggled(dlg, "demo", checked)
     )
 
+    _build_logger_xml_section(dlg, page, outer)
     outer.addStretch(1)
     return page

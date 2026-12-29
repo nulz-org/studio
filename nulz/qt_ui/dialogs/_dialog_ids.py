@@ -55,6 +55,10 @@ def attach_settings_ui_ids(dlg: SettingsDialog) -> None:
             (dlg.protocol_target_combo, "dialog.settings.protocol_target"),
             (dlg.demo_check, "dialog.settings.demo_check"),
             (dlg.demo_source_combo, "dialog.settings.demo_source"),
+            (dlg.logger_xml_path_edit, "dialog.settings.logger_xml_path"),
+            (dlg.browse_logger_xml_btn, "dialog.settings.browse_logger_xml_btn"),
+            (dlg.clear_logger_xml_btn, "dialog.settings.clear_logger_xml_btn"),
+            (dlg.logger_xml_status_label, "dialog.settings.logger_xml_status"),
             # Recording
             (dlg.logs_dir_edit, "dialog.settings.logs_dir"),
             (dlg.browse_logs_btn, "dialog.settings.browse_logs_btn"),
