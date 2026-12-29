@@ -746,3 +746,75 @@ for line in sys.stdin:
     finally:
         if not window.closed:
             window.shutdown()
+
+
+def test_can_tx_confirm_card_separates_deny_and_approvals_across_widths_and_themes(
+    qt_app,
+) -> None:
+    from nulz.qt_ui.theme import DARK_THEME, DAY_THEME, apply_theme
+
+    probe_frames = (
+        CanTxFrameSpec(0x7E0, bytes.fromhex("03 22 F1 90 00 00 00 00")),
+        CanTxFrameSpec(0x7E0, bytes.fromhex("03 22 F1 87 00 00 00 00")),
+    )
+    req = CanTxConfirmationRequest(
+        kind="send_frames",
+        action="send_can_frames",
+        rationale="Read ECU VIN and part number (UDS 0x22)",
+        interface="PCAN_USBBUS1",
+        bitrate=500_000,
+        ack_mode=True,
+        frames=probe_frames,
+        tx_ids=(0x7E0,),
+        dangerous_sids=(),
+        allow_session_grant=True,
+    )
+    card = CanTxConfirmCard(req, theme=DARK_THEME)
+    try:
+        card.show()
+        assert card.objectName() == "AgentCanTxCard"
+        assert card.property("ui_id") == "agent.card.can_confirm"
+        assert card.deny_btn.property("ui_id") == "agent.card.can_confirm.deny_btn"
+        assert card.approve_once_btn.property("ui_id") == "agent.card.can_confirm.approve_once_btn"
+        assert (
+            card.approve_session_btn.property("ui_id")
+            == "agent.card.can_confirm.approve_session_btn"
+        )
+        assert card.approve_session_btn.isEnabled()
+
+        # Global semantic QSS flags from _theme_qss.py (no per-button custom stylesheets).
+        assert card.deny_btn.property("danger") == "true"
+        assert card.approve_once_btn.property("accent") == "true"
+        assert card.deny_btn.styleSheet() == ""
+        assert card.approve_once_btn.styleSheet() == ""
+        assert card.approve_session_btn.styleSheet() == ""
+
+        for theme in (DARK_THEME, DAY_THEME):
+            apply_theme(qt_app, theme.name, ui_scale=1.0)
+            card.set_theme(theme)
+            for width, min_gap in ((380, 12), (520, 120)):
+                card.resize(width, card.sizeHint().height())
+                qt_app.processEvents()
+                deny_geo = card.deny_btn.geometry()
+                once_geo = card.approve_once_btn.geometry()
+                sess_geo = card.approve_session_btn.geometry()
+
+                # Single-row layout: Deny on the left, stretch gap, both approvals on the right.
+                assert once_geo.left() - deny_geo.right() >= min_gap
+                assert sess_geo.left() > once_geo.right()
+                assert abs(deny_geo.center().y() - once_geo.center().y()) <= 1
+                assert abs(once_geo.center().y() - sess_geo.center().y()) <= 1
+
+        apply_theme(qt_app, "dark", ui_scale=1.0)
+        card.set_theme(DARK_THEME)
+        decisions: list[str] = []
+        card.decided.connect(lambda d: decisions.append(d.decision))
+        card.deny_btn.click()
+        assert decisions == ["deny"]
+        assert not card.deny_btn.isEnabled()
+        assert not card.approve_once_btn.isEnabled()
+        assert not card.approve_session_btn.isEnabled()
+    finally:
+        apply_theme(qt_app, "dark", ui_scale=1.0)
+        card.close()
+        qt_app.processEvents()

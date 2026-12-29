@@ -3,25 +3,33 @@
 from __future__ import annotations
 
 import contextlib
-import inspect
 import math
 import time
-from collections.abc import Iterable
 from typing import TYPE_CHECKING, cast
 
-from PySide6.QtCore import QPoint, QSize
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtCore import QSize, QTimer
+from PySide6.QtWidgets import QMessageBox
 
 from nulz import analytics as dashboard_analytics
 from nulz.qt_ui.icons import render_icon
 from nulz.qt_ui.rom.plugin_core import _RomPluginCore, _win_sync_menu_states
 from nulz.qt_ui.rom.plugin_live_popover import (
+    _FLASH_ONLY_TOAST_KEY,
+    _call_manager_disarm,
+    _flash_only_notice_for_transaction,
+    _format_flash_only_notice,
     _format_resource_summary,
-    _is_flash_only_notice,
+    _is_benign_flash_only_status,
+    _iter_non_text,
+    _live_status_pill_presentation,
     _LiveTuningPopover,
-    _pill_resource_badge,
+    _modified_flash_only_targets,
+    _reposition_popover_to_anchor,
 )
-from nulz.qt_ui.rom.ui_helpers import safe_live_status
+from nulz.qt_ui.rom.ui_helpers import (
+    safe_live_error_text,
+    safe_live_status,
+)
 from nulz.qt_ui.rom.widgets import (
     Rom2DWidgetCard,
     Rom3DWidgetCard,
@@ -40,12 +48,6 @@ if TYPE_CHECKING:
 
     from nulz.rom.engine import RomSession
     from nulz.rom.live_tuning import LiveAllocationItem
-
-
-def _iter_non_text(raw: object) -> Iterable[object]:
-    if isinstance(raw, Iterable) and not isinstance(raw, (str, bytes)):
-        return raw
-    return ()
 
 
 class _RomPluginLiveBase(_RomPluginCore):
@@ -213,10 +215,29 @@ class _RomPluginLiveBase(_RomPluginCore):
             return
         self._sync_telemetry_context(mgr, snapshot_values=values, force=False)
 
-    def _on_live_session_transaction(self, _tx: object, _kind: str) -> None:
+    def _on_live_session_transaction(self, tx: object, _kind: str) -> None:
         self._last_live_error_toasted = ""
-        if not getattr(self.window, "closed", False) and self._live_tuning is not None:
-            self._refresh_live_tuning_ui()
+        self._last_flash_only_status_error = ""
+        if getattr(self.window, "closed", False) or self._live_tuning is None:
+            return
+        mgr = self._live_tuning
+        session = self.session
+        if session is not None and mgr.session is session:
+            self._last_tx_revision_seen = session.revision
+        if mgr.armed and session is not None and mgr.session is session:
+            notice = _flash_only_notice_for_transaction(session, tx)
+            if notice is not None:
+                notice_key, message = notice
+                if self._pending_flash_only_status_error:
+                    self._last_flash_only_status_error = self._pending_flash_only_status_error
+                    self._pending_flash_only_status_error = ""
+                self._push_flash_only_notice(message, notice_key=notice_key)
+            elif self._last_flash_only_notice_key:
+                active_targets = _modified_flash_only_targets(session)
+                if self._last_flash_only_notice_key not in active_targets:
+                    self._last_flash_only_notice_key = ""
+                    self.window.toasts.dismiss(_FLASH_ONLY_TOAST_KEY)
+        self._refresh_live_tuning_ui()
 
     def _attach_live_tuning_listener(self, mgr: LiveTuningManagerProtocol) -> None:
         def _on_status(status: LiveTuningStatus, _mgr: LiveTuningManagerProtocol = mgr) -> None:
@@ -230,6 +251,7 @@ class _RomPluginLiveBase(_RomPluginCore):
         elif callable(add_state_listener):
             add_state_listener(_on_status)
         self._live_tuning_tx_session = mgr.session
+        self._last_tx_revision_seen = int(getattr(mgr.session, "revision", -1))
         if hasattr(mgr.session, "add_transaction_listener"):
             mgr.session.add_transaction_listener(self._on_live_session_transaction)
 
@@ -242,25 +264,15 @@ class _RomPluginLiveBase(_RomPluginCore):
 
     @classmethod
     def _live_error_text(cls, mgr: LiveTuningManagerProtocol | None) -> str:
-        if mgr is None:
-            return ""
-        direct = getattr(mgr, "last_error", "")
-        if direct:
-            return str(direct)
-        try:
-            return str(cls._live_status(mgr).last_error or "")
-        except Exception:  # noqa: BLE001
-            return ""
+        return safe_live_error_text(mgr)
 
-    @staticmethod
-    def _call_manager_disarm(mgr: LiveTuningManagerProtocol, *, revert: bool) -> LiveTuningStatus:
-        use_lock_keep_ram = False
-        with contextlib.suppress(TypeError, ValueError):
-            sig = inspect.signature(mgr.disarm)
-            use_lock_keep_ram = "lock_keep_ram" in sig.parameters
-        if use_lock_keep_ram:
-            return mgr.disarm(revert=revert, lock_keep_ram=not revert)
-        return mgr.disarm(revert=revert)
+    def _reset_live_toast_state(self, *, dismiss_flash_only: bool = False) -> None:
+        self._last_live_error_toasted = ""
+        self._last_flash_only_notice_key = ""
+        self._last_flash_only_status_error = ""
+        self._pending_flash_only_status_error = ""
+        if dismiss_flash_only:
+            self.window.toasts.dismiss(_FLASH_ONLY_TOAST_KEY)
 
     def _push_live_error_toast(self, error_text: str, *, prefix: str = "Live Edit") -> None:
         text = str(error_text).strip()
@@ -268,6 +280,32 @@ class _RomPluginLiveBase(_RomPluginCore):
             return
         self._last_live_error_toasted = text
         self.window.toasts.push(f"{prefix}: {text}")
+
+    def _push_flash_only_notice(self, message: str, *, notice_key: str) -> None:
+        if (
+            notice_key
+            and notice_key == self._last_flash_only_notice_key
+            and self.window.toasts.has_toast(_FLASH_ONLY_TOAST_KEY)
+        ):
+            return
+        self._last_flash_only_notice_key = notice_key
+        self.window.toasts.push(
+            message,
+            duration_ms=5000,
+            toast_key=_FLASH_ONLY_TOAST_KEY,
+        )
+
+    def _flush_pending_flash_only_status(self) -> None:
+        pending = self._pending_flash_only_status_error
+        self._pending_flash_only_status_error = ""
+        if not pending or getattr(self.window, "closed", False):
+            return
+        mgr = self._live_tuning
+        if mgr is None or not mgr.armed or pending == self._last_flash_only_status_error:
+            return
+        self._last_flash_only_status_error = pending
+        if not self.window.toasts.has_toast(_FLASH_ONLY_TOAST_KEY):
+            self._push_flash_only_notice(_format_flash_only_notice(), notice_key="__status__")
 
     def _find_live_tuning_provider(self, session: RomSession | None) -> object | None:
         return find_live_tuning_provider(self.window.plugin_host, session)
@@ -294,7 +332,8 @@ class _RomPluginLiveBase(_RomPluginCore):
         self._live_tuning = None
         self._live_tuning_listener = None
         self._live_tuning_tx_session = None
-        self._last_live_error_toasted = ""
+        self._reset_live_toast_state(dismiss_flash_only=True)
+        self._last_tx_revision_seen = -1
         self._last_telemetry_ctx = None
         self._sync_live_snapshot_subscription()
         if tx_session is not None and hasattr(tx_session, "remove_transaction_listener"):
@@ -309,7 +348,7 @@ class _RomPluginLiveBase(_RomPluginCore):
                     rm_state_listener(listener)
             if mgr.armed:
                 with contextlib.suppress(Exception):
-                    self._call_manager_disarm(mgr, revert=False)
+                    _call_manager_disarm(mgr, revert=False)
             close_fn = getattr(mgr, "close", None)
             if callable(close_fn):
                 with contextlib.suppress(Exception):
@@ -382,17 +421,42 @@ class _RomPluginLiveBase(_RomPluginCore):
         with contextlib.suppress(RuntimeError):
             self._lt_bridge.status_changed.emit(mgr, status)
 
+    def _handle_live_status_error(
+        self, mgr: LiveTuningManagerProtocol, status: LiveTuningStatus
+    ) -> None:
+        if not status.last_error:
+            self._last_live_error_toasted = ""
+            self._last_flash_only_status_error = ""
+            self._pending_flash_only_status_error = ""
+            return
+        if not _is_benign_flash_only_status(status):
+            self._last_flash_only_status_error = ""
+            self._pending_flash_only_status_error = ""
+            self._push_live_error_toast(status.last_error)
+            return
+        self._last_live_error_toasted = ""
+        text = str(status.last_error).strip()
+        if not status.armed or text == self._last_flash_only_status_error:
+            return
+        cur_rev = (
+            self.session.revision
+            if (self.session is not None and mgr.session is self.session)
+            else -1
+        )
+        if cur_rev != self._last_tx_revision_seen:
+            self._pending_flash_only_status_error = text
+            QTimer.singleShot(0, self.window, self._flush_pending_flash_only_status)
+            return
+        self._last_flash_only_status_error = text
+        if not self.window.toasts.has_toast(_FLASH_ONLY_TOAST_KEY):
+            self._push_flash_only_notice(_format_flash_only_notice(), notice_key="__status__")
+
     def _apply_live_tuning_status(
         self, mgr: LiveTuningManagerProtocol | None, status: LiveTuningStatus
     ) -> None:
-        if getattr(self.window, "closed", False):
+        if getattr(self.window, "closed", False) or mgr is None or mgr is not self._live_tuning:
             return
-        if mgr is None or mgr is not self._live_tuning:
-            return
-        if status.last_error and not _is_flash_only_notice(status.last_error):
-            self._push_live_error_toast(status.last_error)
-        else:
-            self._last_live_error_toasted = ""
+        self._handle_live_status_error(mgr, status)
         self._sync_live_snapshot_subscription()
         self._refresh_live_tuning_ui()
         if self._live_popover is not None:
@@ -431,7 +495,7 @@ class _RomPluginLiveBase(_RomPluginCore):
                 return None
             raise LiveTuningError(msg)
         self._sync_telemetry_context(mgr)
-        self._last_live_error_toasted = ""
+        self._reset_live_toast_state()
         arm_kwargs: dict[str, int] = {}
         if session_key is not None:
             arm_kwargs["session_key"] = session_key
@@ -460,9 +524,9 @@ class _RomPluginLiveBase(_RomPluginCore):
         if mgr is None:
             _win_sync_menu_states(self.window, force=True)
             return None
-        self._last_live_error_toasted = ""
+        self._reset_live_toast_state(dismiss_flash_only=True)
         try:
-            status = self._call_manager_disarm(mgr, revert=revert)
+            status = _call_manager_disarm(mgr, revert=revert)
         except Exception as exc:
             _win_sync_menu_states(self.window, force=True)
             if interactive:
@@ -473,7 +537,7 @@ class _RomPluginLiveBase(_RomPluginCore):
         self._refresh_live_tuning_ui()
         if (
             status.last_error
-            and not _is_flash_only_notice(status.last_error)
+            and not _is_benign_flash_only_status(status)
             and not status.locked_keep_ram
         ):
             self._push_live_error_toast(status.last_error)
@@ -566,7 +630,7 @@ class _RomPluginLiveBase(_RomPluginCore):
                 return self._live_status(mgr)
             raise
         self._refresh_live_tuning_ui()
-        if status.last_error and not _is_flash_only_notice(status.last_error):
+        if status.last_error and not _is_benign_flash_only_status(status):
             if interactive:
                 self._push_live_error_toast(status.last_error, prefix="Unmap RAM allocation failed")
             return status
@@ -670,7 +734,7 @@ class _RomPluginLiveBase(_RomPluginCore):
             if (
                 status is not None
                 and status.last_error
-                and not _is_flash_only_notice(status.last_error)
+                and not _is_benign_flash_only_status(status)
                 and not status.locked_keep_ram
             ):
                 self.window.toasts.push(
@@ -680,24 +744,7 @@ class _RomPluginLiveBase(_RomPluginCore):
         self.window.open_flash_dialog()
 
     def _reposition_live_popover(self, popover: _LiveTuningPopover) -> None:
-        anchor = self.live_status_pill.mapToGlobal(self.live_status_pill.rect().bottomLeft())
-        pos = QPoint(anchor.x(), anchor.y() + 4)
-        screens = QApplication.screens()
-        screen = QApplication.screenAt(anchor) or (screens[0] if screens else None)
-        if screen is not None:
-            avail = screen.availableGeometry()
-            w = popover.sizeHint().width()
-            h = popover.sizeHint().height()
-            if pos.x() + w > avail.right() - 6:
-                pos.setX(max(avail.left() + 6, avail.right() - w - 6))
-            if pos.y() + h > avail.bottom() - 6:
-                pos.setY(
-                    max(
-                        avail.top() + 6,
-                        self.live_status_pill.mapToGlobal(QPoint(0, 0)).y() - h - 4,
-                    )
-                )
-        popover.move(pos)
+        _reposition_popover_to_anchor(self.live_status_pill, popover)
 
     def reposition_live_popover(self, popover: _LiveTuningPopover) -> None:
         self._reposition_live_popover(popover)
@@ -728,42 +775,15 @@ class _RomPluginLiveBase(_RomPluginCore):
             self.window.set_topbar_widget_visible(self.live_status_pill, visible=False)
             return
 
-        t = self.window.theme
-        st = ui.status
-        if st.ram_diverged:
-            text = "Live \u00b7 Diverged"
-            dot_col = "#ef4444" if t.is_dark else "#dc2626"
-            status_desc = "Diverged"
-        elif st.armed:
-            text = f"Live \u00b7 {_pill_resource_badge(st)}"
-            dot_col = "#22c55e" if t.is_dark else "#16a34a"
-            status_desc = f"Enabled ({_format_resource_summary(st, sep=', ')})"
-        elif st.locked_keep_ram:
-            text = "Live \u00b7 RAM active"
-            dot_col = "#f59e0b" if t.is_dark else "#d97706"
-            status_desc = "RAM active (until ignition off)"
-        else:
-            text = "Live"
-            dot_col = "#6b7280" if t.is_dark else "#9ca3af"
-            status_desc = "Off"
-
+        text, dot_col, tooltip = _live_status_pill_presentation(
+            ui.status,
+            is_dark=self.window.theme.is_dark,
+        )
         ico_s = scaled_px(14)
         self.live_status_pill.setIconSize(QSize(ico_s, ico_s))
         self.live_status_pill.setIcon(render_icon("rec", dot_col, ico_s))
         self.live_status_pill.setText(text)
         self.live_status_pill.setStyleSheet("")
         self.live_status_pill.updateGeometry()
-        tip_lines = [f"Live Edit: {status_desc}"]
-        if st.fingerprint_hex:
-            tip_lines.append(f"ECU Fingerprint: {st.fingerprint_hex}")
-        if st.allocations:
-            alloc_names = ", ".join(
-                f"{a.item_id} {a.table_name} ({a.length} B)" for a in st.allocations[:6]
-            )
-            if len(st.allocations) > 6:
-                alloc_names += f", +{len(st.allocations) - 6} more"
-            tip_lines.append(f"Active RAM allocations: {alloc_names}")
-        if st.last_error and not _is_flash_only_notice(st.last_error):
-            tip_lines.append(f"Last error: {st.last_error}")
-        self.live_status_pill.setToolTip("\n".join(tip_lines))
+        self.live_status_pill.setToolTip(tooltip)
         self.window.set_topbar_widget_visible(self.live_status_pill, visible=True)

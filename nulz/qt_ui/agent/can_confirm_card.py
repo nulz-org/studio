@@ -41,26 +41,28 @@ class CanTxConfirmCard(QFrame):
         root.setContentsMargins(10, 8, 10, 8)
         root.setSpacing(6)
 
-        hdr = QLabel(f"Confirm CAN Transmit: {request.action}", self)
-        hdr.setStyleSheet(f"font-weight: 700; font-size: 12px; color: {theme.amber};")
-        root.addWidget(hdr)
+        self._header_label = QLabel(f"Confirm CAN Transmit: {request.action}", self)
+        self._header_label.setWordWrap(True)
+        root.addWidget(self._header_label)
 
         mode_str = "active/ACK" if request.ack_mode else "listen-only"
-        meta = QLabel(f"{request.interface} | {request.bitrate} bit/s | {mode_str}", self)
-        meta.setStyleSheet(f"font-family: {MONO_CSS}; font-size: 10px; color: {theme.soft};")
-        root.addWidget(meta)
+        self._meta_label = QLabel(
+            f"{request.interface} | {request.bitrate} bit/s | {mode_str}", self
+        )
+        self._meta_label.setWordWrap(True)
+        root.addWidget(self._meta_label)
 
-        rat = QLabel(f"Rationale: {request.rationale}", self)
-        rat.setWordWrap(True)
-        root.addWidget(rat)
+        self._rationale_label = QLabel(f"Rationale: {request.rationale}", self)
+        self._rationale_label.setWordWrap(True)
+        root.addWidget(self._rationale_label)
 
         self.warning_label = self._build_warning_label(request)
         if self.warning_label is not None:
             root.addWidget(self.warning_label)
 
-        frames_lbl = self._build_frames_preview(request, theme)
-        if frames_lbl is not None:
-            root.addWidget(frames_lbl)
+        self._frames_label = self._build_frames_preview(request)
+        if self._frames_label is not None:
+            root.addWidget(self._frames_label)
 
         root.addLayout(self._build_buttons(request))
         set_ui_ids(
@@ -85,15 +87,9 @@ class CanTxConfirmCard(QFrame):
             self,
         )
         warn.setWordWrap(True)
-        warn.setStyleSheet(
-            "background: #4a1717; color: #ffd4d4; border: 1px solid #d9534f; "
-            "border-radius: 3px; padding: 5px; font-weight: 600;"
-        )
         return warn
 
-    def _build_frames_preview(
-        self, request: CanTxConfirmationRequest, theme: ThemeTokens
-    ) -> QLabel | None:
+    def _build_frames_preview(self, request: CanTxConfirmationRequest) -> QLabel | None:
         if not request.frames:
             return None
         preview_lines = []
@@ -108,24 +104,24 @@ class CanTxConfirmCard(QFrame):
             preview_lines.append(f"... (+{len(request.frames) - 8} more frames)")
         frames_lbl = QLabel("\n".join(preview_lines), self)
         frames_lbl.setWordWrap(True)
-        frames_lbl.setStyleSheet(
-            f"font-family: {MONO_CSS}; font-size: 10px; background: {theme.cell}; "
-            "padding: 5px; border-radius: 3px;"
-        )
         return frames_lbl
 
     def _build_buttons(self, request: CanTxConfirmationRequest) -> QHBoxLayout:
         btns = QHBoxLayout()
         btns.setSpacing(6)
-        btns.addStretch(1)
 
         self.deny_btn = QPushButton("Deny", self)
+        self.deny_btn.setProperty("danger", "true")
+        self.deny_btn.setAutoDefault(False)
         self.deny_btn.clicked.connect(
             lambda: self._resolve(CanTxApprovalDecision("deny", "Denied in chat card"))
         )
         btns.addWidget(self.deny_btn)
+        btns.addStretch(1)
 
         self.approve_once_btn = QPushButton("Approve Once", self)
+        self.approve_once_btn.setProperty("accent", "true")
+        self.approve_once_btn.setAutoDefault(False)
         self.approve_once_btn.clicked.connect(
             lambda: self._resolve(
                 CanTxApprovalDecision("approve_once", "Approved once in chat card")
@@ -134,6 +130,7 @@ class CanTxConfirmCard(QFrame):
         btns.addWidget(self.approve_once_btn)
 
         self.approve_session_btn = QPushButton("Allow TX IDs (Session)", self)
+        self.approve_session_btn.setAutoDefault(False)
         can_grant = (
             request.kind == "send_frames"
             and request.allow_session_grant
@@ -141,6 +138,10 @@ class CanTxConfirmCard(QFrame):
             and bool(request.tx_ids)
         )
         self.approve_session_btn.setEnabled(can_grant)
+        if not can_grant:
+            self.approve_session_btn.setToolTip(
+                "Disabled for sensitive services or connection-mode changes."
+            )
         self.approve_session_btn.clicked.connect(
             lambda: self._resolve(
                 CanTxApprovalDecision(
@@ -157,6 +158,29 @@ class CanTxConfirmCard(QFrame):
             f"#AgentCanTxCard {{ background: {theme.raised}; "
             f"border: 1px solid {theme.amber}; border-radius: 5px; }}"
         )
+        self._header_label.setStyleSheet(
+            f"font-weight: 700; font-size: 12px; color: {theme.amber}; "
+            "border: none; background: transparent;"
+        )
+        self._meta_label.setStyleSheet(
+            f"font-family: {MONO_CSS}; font-size: 10px; color: {theme.soft}; "
+            "border: none; background: transparent;"
+        )
+        self._rationale_label.setStyleSheet(
+            f"color: {theme.text}; border: none; background: transparent;"
+        )
+        if self.warning_label is not None:
+            warn_bg = "#4a1717" if theme.is_dark else "#fdecec"
+            warn_fg = "#ffd4d4" if theme.is_dark else "#8c1d18"
+            self.warning_label.setStyleSheet(
+                f"background: {warn_bg}; color: {warn_fg}; border: 1px solid #d9534f; "
+                "border-radius: 3px; padding: 5px; font-weight: 600;"
+            )
+        if self._frames_label is not None:
+            self._frames_label.setStyleSheet(
+                f"font-family: {MONO_CSS}; font-size: 10px; color: {theme.soft}; "
+                f"background: {theme.cell}; border: none; padding: 5px; border-radius: 3px;"
+            )
 
     def _resolve(self, decision: CanTxApprovalDecision) -> None:
         self.deny_btn.setEnabled(False)
