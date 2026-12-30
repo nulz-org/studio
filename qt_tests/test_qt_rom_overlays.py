@@ -20,11 +20,14 @@ from PySide6.QtWidgets import QMenu
 
 from nulz import cli
 from nulz.qt_ui.rom import install_rom_plugin
+from nulz.qt_ui.rom.card_params_compare import resolve_param_compare_info
 from nulz.qt_ui.rom.compare_ui import (
+    COMPARE_FALLBACK_SYMBOL,
     format_feature_compare_summary,
     format_feature_compare_tooltip,
 )
 from nulz.qt_ui.rom.dialogs import RomDiffSummaryDialog, RomInfoDialog
+from nulz.qt_ui.rom.dialogs_diff import DIFF_TAG_ROLE
 from nulz.qt_ui.rom.tree_dock import CMP_TAG_ROLE
 from nulz.qt_ui.rom.tree_widgets import _append_compare_copy_action
 from nulz.qt_ui.rom.widgets import Rom2DWidgetCard, Rom3DWidgetCard, RomParamsWidgetCard
@@ -617,6 +620,9 @@ def test_qt_rom_info_and_diff_dialogs_for_all_four_compare_combinations(
         assert "Fallback tables compared vs Stock base: 3" in banner_tip
         assert "Patch-only tables unavailable in Compare ROM: 2" in banner_tip
 
+        # Default sort orders changed tables above N/A rows (Changed column descending).
+        assert dlg_ps.table.horizontalHeader().sortIndicatorSection() == 3
+        assert dlg_ps.table.horizontalHeader().sortIndicatorOrder() == Qt.SortOrder.DescendingOrder
         rows_by_tid: dict[str, int] = {}
         for r in range(dlg_ps.table.rowCount()):
             item = dlg_ps.table.item(r, 0)
@@ -628,13 +634,20 @@ def test_qt_rom_info_and_diff_dialogs_for_all_four_compare_combinations(
         assert "slot2_rev_limit" in rows_by_tid
         assert "launch_rpm" in rows_by_tid
         assert "launch_curve" in rows_by_tid
+        assert max(
+            rows_by_tid["main_timing"],
+            rows_by_tid["slot2_main_timing"],
+            rows_by_tid["slot2_curve"],
+            rows_by_tid["slot2_rev_limit"],
+        ) < min(rows_by_tid["launch_rpm"], rows_by_tid["launch_curve"])
 
-        # Fallback row displays [vs Stock] and enables Copy From Compare.
+        # Fallback row keeps COMPARE_FALLBACK_SYMBOL out of elided item.name via DIFF_TAG_ROLE.
         r_fb = rows_by_tid["slot2_main_timing"]
         fb_name = dlg_ps.table.item(r_fb, 0)
         fb_delta = dlg_ps.table.item(r_fb, 4)
         assert fb_name is not None and fb_delta is not None
-        assert "[vs Stock]" in fb_name.text()
+        assert fb_name.text() == "Map 2 - Main Timing"
+        assert fb_name.data(DIFF_TAG_ROLE) == COMPARE_FALLBACK_SYMBOL
         assert "Stock base" in fb_name.toolTip()
         assert fb_delta.text() == "+4"
         dlg_ps.table.setCurrentCell(r_fb, 0)
@@ -675,7 +688,8 @@ def test_qt_rom_info_and_diff_dialogs_for_all_four_compare_combinations(
         pp_slot2_item = dlg_pp.table.item(pp_tids["slot2_main_timing"], 0)
         pp_launch_changed = dlg_pp.table.item(pp_tids["launch_rpm"], 3)
         assert pp_slot2_item is not None and pp_launch_changed is not None
-        assert "[vs Stock]" not in pp_slot2_item.text()
+        assert COMPARE_FALLBACK_SYMBOL not in pp_slot2_item.text()
+        assert pp_slot2_item.data(DIFF_TAG_ROLE) is None
         assert pp_launch_changed.text() != "N/A"
         dlg_pp.close()
     finally:
@@ -709,7 +723,7 @@ def test_qt_cards_tree_and_context_menu_fallback_and_unavailable_states(
         tree_s2 = plugin.tree_dock._table_items["slot2_main_timing"]
         tree_na = plugin.tree_dock._table_items["launch_rpm"]
         assert tree_s2.text(0) == "Map 2 - Main Timing"
-        assert tree_s2.data(0, CMP_TAG_ROLE) == ("\u03941 \u00b7 vs Stock", "fallback")
+        assert tree_s2.data(0, CMP_TAG_ROLE) == (f"\u03941 {COMPARE_FALLBACK_SYMBOL}", "fallback")
         assert tree_na.text(0) == "Launch Control RPM"
         assert tree_na.data(0, CMP_TAG_ROLE) == ("N/A", "na")
         plugin.tree_dock.tree.expandAll()
@@ -742,7 +756,7 @@ def test_qt_cards_tree_and_context_menu_fallback_and_unavailable_states(
         assert card3d.cmp_pill.text() == "DELTA"
         assert "Stock base" in card3d.cmp_pill.toolTip()
         assert "Main Timing" in card3d.cmp_pill.toolTip()
-        assert "vs Stock" in card3d._cap_left.text()
+        assert COMPARE_FALLBACK_SYMBOL in card3d._cap_left.text()
         assert card2d_fb.cmp_pill.text() == "DELTA"
         assert "Stock base" in card2d_fb.cmp_pill.toolTip()
         assert card2d_na.cmp_pill.text() == "DELTA \u00b7 N/A"
@@ -790,18 +804,257 @@ def test_qt_cards_tree_and_context_menu_fallback_and_unavailable_states(
         assert "Feature 5" not in compact_txt
         assert "Feature 5" in full_tip
 
-        # Params card displays vs Stock on slot2_rev_limit and N/A on launch_rpm.
+        # Params card displays compact fallback symbol on slot2_rev_limit and N/A on launch_rpm.
         slot2_badge = params_card._row_refs["slot2_rev_limit"]["cmp_badge"]
         launch_badge = params_card._row_refs["launch_rpm"]["cmp_badge"]
-        assert "vs Stock" in slot2_badge.text()
-        assert "vs Stock base" not in slot2_badge.text()
+        assert COMPARE_FALLBACK_SYMBOL in slot2_badge.text()
+        assert "vs Stock" not in slot2_badge.text()
         assert "N/A" in launch_badge.text()
 
         plugin.set_compare_view("current")
         slot2_badge_cur = params_card._row_refs["slot2_rev_limit"]["cmp_badge"]
         launch_badge_cur = params_card._row_refs["launch_rpm"]["cmp_badge"]
-        assert "vs Stock" in slot2_badge_cur.text()
+        assert COMPARE_FALLBACK_SYMBOL in slot2_badge_cur.text()
+        assert "vs Stock" not in slot2_badge_cur.text()
         assert launch_badge_cur.text() == "N/A"
         assert not render_to_image(params_card).isNull()
+    finally:
+        window.shutdown()
+
+
+def test_qt_session_switch_compare_view_params_identity_and_layout_polish(
+    qt_app, tmp_path: Path
+) -> None:
+    from dataclasses import replace as dc_replace
+
+    from PySide6.QtWidgets import QLabel
+
+    fx = _write_qt_overlay_fixture(tmp_path)
+    window, plugin = _make_window_with_overlays(tmp_path)
+    try:
+        window.resize(1280, 800)
+        window.show()
+        plugin.load_definition_pack(fx["pack"], persist=False, replace_sources=True)
+
+        # Open Patched ROM + Compare Stock + open patch-only Params card & Map 1/Map 2 cards.
+        patched_sess = plugin.open_rom(fx["patched_a"], persist=False, interactive=False)
+        patched_sid = plugin.session_manager.active_session_id
+        assert patched_sid is not None
+        plugin.load_compare(fx["stock_a"])
+
+        s3_main = plugin.open_table_widget("main_timing", force_new=True)
+        s3_custom = plugin.open_table_widget("main_timing", force_new=True)
+        s3_slot2 = plugin.open_table_widget("slot2_main_timing", force_new=True)
+        s2_main = plugin.open_table_widget("target_curve", force_new=True)
+        sp_all = plugin.open_params_widget(force_new=True)
+        sp_patch = plugin.open_params_widget(category="Custom Features", force_new=True)
+        assert s3_main and s3_custom and s3_slot2 and s2_main and sp_all and sp_patch
+        qt_app.processEvents()
+
+        # Customize one card's title to verify custom titles are preserved across switches.
+        ws = window.workspace
+        new_tabs = tuple(
+            dc_replace(
+                tab,
+                widgets=tuple(
+                    dc_replace(w, title="Custom Ignition Title") if w.id == s3_custom.id else w
+                    for w in tab.widgets
+                ),
+            )
+            for tab in ws.tabs
+        )
+        window.commit_workspace(dc_replace(ws, tabs=new_tabs), preserve_clean_state=True)
+        qt_app.processEvents()
+
+        card3d_main = window.workspace_area.canvas._cards[s3_main.id]
+        card3d_custom = window.workspace_area.canvas._cards[s3_custom.id]
+        card3d_slot2 = window.workspace_area.canvas._cards[s3_slot2.id]
+        card2d_main = window.workspace_area.canvas._cards[s2_main.id]
+        params_all = window.workspace_area.canvas._cards[sp_all.id]
+        params_patch = window.workspace_area.canvas._cards[sp_patch.id]
+        assert isinstance(card3d_main, Rom3DWidgetCard)
+        assert isinstance(card3d_custom, Rom3DWidgetCard)
+        assert isinstance(card3d_slot2, Rom3DWidgetCard)
+        assert isinstance(card2d_main, Rom2DWidgetCard)
+        assert isinstance(params_all, RomParamsWidgetCard)
+        assert isinstance(params_patch, RomParamsWidgetCard)
+
+        assert card3d_main._title_label.text() == "Map 1 - Main Timing"
+        assert card2d_main._title_label.text() == "Map 1 - Target Curve"
+        assert card3d_custom._title_label.text() == "Custom Ignition Title"
+
+        # Enter Delta compare view while patch-only params are active and focused.
+        params_all.focus_parameter("launch_rpm")
+        plugin.set_compare_view("delta")
+        qt_app.processEvents()
+        assert plugin._compare_view == "delta"
+
+        # P3 layout assertions before switching away from Patched + Compare:
+        # 1) Tree dock 3-line info_label matches QLabel.heightForWidth without vertical clipping.
+        dock = plugin.tree_dock
+        dock.info_label.setText(
+            "patched_long_rom_file_v2.bin\n"
+            "Compare: QT_SYNTH_A \u00b7 stock_baseline_rom_file_v1.bin (4 diff)"
+        )
+        dock.resize(260, 440)
+        for _ in range(4):
+            qt_app.processEvents()
+        expected_info_h = QLabel.heightForWidth(dock.info_label, dock.info_label.width())
+        assert dock.info_label.height() >= expected_info_h
+        assert dock.info_label.height() >= 3 * dock.info_label.fontMetrics().height()
+
+        # 2) 3D card _cap_left pins COMPARE_FALLBACK_SYMBOL, handles <=0 avail width, and keeps
+        #    visible width even when _cap_right has a very long X-axis name.
+        assert card3d_slot2._cap_left._elided_display_text(0) == ""
+        assert card3d_slot2._cap_left._elided_display_text(-12) == ""
+        card3d_slot2.resize(340, 270)
+        card3d_slot2._cap_left.set_pinned_suffix(f" {COMPARE_FALLBACK_SYMBOL}")
+        card3d_slot2._cap_left.setText(
+            "Map 2 - Very Long Overlay Ignition Timing Compensation (deg) "
+            f"{COMPARE_FALLBACK_SYMBOL}"
+        )
+        card3d_slot2._cap_right.setText("Engine Load / Mass Airflow Corrected (g/rev)")
+        for _ in range(4):
+            qt_app.processEvents()
+        assert card3d_slot2._cap_left.geometry().right() < card3d_slot2._cap_right.geometry().left()
+        assert card3d_slot2._cap_left.width() >= 120
+        drawn_cap = card3d_slot2._cap_left._elided_display_text(
+            card3d_slot2._cap_left.contentsRect().width()
+        )
+        assert drawn_cap.endswith(f" {COMPARE_FALLBACK_SYMBOL}")
+
+        # 3) RomParamsWidgetCard keeps · vs Stock pill untruncated and matches QLabel wrapping
+        #    across narrow and wide widths without sticky minimumHeight bloat.
+        params_all.focus_parameter("slot2_rev_limit")
+        for width in (380, 400, 560):
+            params_all.resize(width, 320)
+            for _ in range(4):
+                qt_app.processEvents()
+            s2_badge = params_all._row_refs["slot2_rev_limit"]["cmp_badge"]
+            assert s2_badge.width() >= s2_badge.sizeHint().width()
+            insp = params_all.inspector_label
+            expected_insp_h = QLabel.heightForWidth(insp, insp.width())
+            assert insp.height() >= expected_insp_h
+            assert insp.height() <= expected_insp_h + 6
+
+        # 4) RomDiffSummaryDialog delegate degrades cleanly when column 0 is narrower than pill.
+        dlg_narrow = RomDiffSummaryDialog(
+            patched_sess, on_changed=plugin._on_rom_edited, parent=window
+        )
+        dlg_narrow.resize(520, 340)
+        dlg_narrow.table.setColumnWidth(0, 48)
+        for _ in range(4):
+            qt_app.processEvents()
+        assert not render_to_image(dlg_narrow).isNull()
+        dlg_narrow.close()
+
+        # P1 entry point 1: open_rom() from Patched (Delta view + patch-only params) -> Stock ROM.
+        stock_sess = plugin.open_rom(fx["stock_a"], persist=False, interactive=False)
+        stock_sid = plugin.session_manager.active_session_id
+        assert stock_sid is not None
+        qt_app.processEvents()
+
+        assert plugin.session is stock_sess
+        assert plugin._compare_view == "current"
+        assert plugin.tracker.session is stock_sess
+        assert plugin._live_tuning is None
+        assert plugin.tree_dock._session is stock_sess
+        assert "CMP" not in plugin.status_pill.text()
+        assert params_all.view_mode == "current"
+        assert params_patch.view_mode == "current"
+        assert "launch_rpm" not in params_all._row_refs
+
+        # Patch-only category card shows "Table not in loaded ROM" placeholder on stock ROM.
+        patch_placeholders = [lbl.text() for lbl in params_patch._container.findChildren(QLabel)]
+        assert "Table not in loaded ROM" in patch_placeholders
+
+        # Auto-generated "Map 1 - " titles cleared on stock ROM while custom title preserved.
+        assert card3d_main._title_label.text() == "Main Timing"
+        assert card2d_main._title_label.text() == "Target Curve"
+        assert card3d_custom._title_label.text() == "Custom Ignition Title"
+
+        # Switching back to Patched ROM restores "Map 1 - " auto titles.
+        plugin.switch_active_rom(patched_sid)
+        qt_app.processEvents()
+        assert card3d_main._title_label.text() == "Map 1 - Main Timing"
+        assert card3d_custom._title_label.text() == "Custom Ignition Title"
+
+        # P1 entry point 2: switch_active_rom() from Patched (Compare view) -> edited Stock ROM
+        # (without Compare ROM attached) resets _compare_view to "current" in a single UI pass.
+        stock_sess.write_table_cells("main_timing", {(0, 0): 11.0})
+        assert stock_sess.total_modified_cells() > 0
+        assert not stock_sess.has_compare
+        plugin.set_compare_view("compare")
+        params_all.focus_parameter("launch_rpm")
+        qt_app.processEvents()
+
+        tree_rebuilds = 0
+        params_rebuilds: list[str] = []
+        orig_tree_rebuild = plugin.tree_dock.rebuild_tree
+        orig_params_rebuild = params_all.rebuild_list
+
+        def _counted_tree_rebuild() -> None:
+            nonlocal tree_rebuilds
+            tree_rebuilds += 1
+            orig_tree_rebuild()
+
+        def _counted_params_rebuild() -> None:
+            params_rebuilds.append(params_all.view_mode)
+            orig_params_rebuild()
+
+        plugin.tree_dock.rebuild_tree = _counted_tree_rebuild  # type: ignore[method-assign]
+        params_all.rebuild_list = _counted_params_rebuild  # type: ignore[method-assign]
+        try:
+            plugin.switch_active_rom(stock_sid)
+            qt_app.processEvents()
+        finally:
+            plugin.tree_dock.rebuild_tree = orig_tree_rebuild  # type: ignore[method-assign]
+            params_all.rebuild_list = orig_params_rebuild  # type: ignore[method-assign]
+            stock_sess.revert_all()
+
+        assert plugin.session is stock_sess
+        assert plugin._compare_view == "current"
+        assert params_all.view_mode == "current"
+        assert tree_rebuilds == 1
+        assert params_rebuilds == ["current"]
+
+        # P1 entry point 3: session.setter from Patched (Delta view) -> Stock ROM succeeds cleanly.
+        plugin.session = patched_sess
+        plugin.set_compare_view("delta")
+        params_all.focus_parameter("launch_rpm")
+        qt_app.processEvents()
+        plugin.session = stock_sess
+        qt_app.processEvents()
+        assert plugin.session is stock_sess
+        assert plugin._compare_view == "current"
+        assert params_all.view_mode == "current"
+
+        # P1 entry point 4: close_rom() on Patched (Delta view) falling back to Stock succeeds.
+        plugin.switch_active_rom(patched_sid)
+        plugin.set_compare_view("delta")
+        params_all.focus_parameter("launch_rpm")
+        qt_app.processEvents()
+        assert plugin.close_rom(patched_sid, interactive=False) is True
+        qt_app.processEvents()
+        assert plugin.session is stock_sess
+        assert plugin._compare_view == "current"
+        assert params_all.view_mode == "current"
+
+        # Direct RomParamsWidgetCard guard: definition replacement triggers rebuild, no KeyError;
+        # resolve_param_compare_info() handles unknown table_id cleanly when compare is attached.
+        plugin.load_compare(fx["patched_a"])
+        missing_info = resolve_param_compare_info(stock_sess, "launch_rpm", "delta")
+        assert missing_info is not None
+        assert missing_info.available is False
+        assert missing_info.differs is False
+
+        orig_def = stock_sess.definition
+        stock_sess.definition = dc_replace(orig_def, tables=orig_def.tables)
+        assert not params_all._matches_built_session(stock_sess)
+        params_all.set_view_mode("delta")
+        assert params_all._matches_built_session(stock_sess)
+        params_all.sync_values_in_place()
+        assert params_all._matches_built_session(stock_sess)
+        stock_sess.definition = orig_def
     finally:
         window.shutdown()

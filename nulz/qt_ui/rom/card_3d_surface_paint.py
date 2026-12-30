@@ -11,6 +11,7 @@ from PySide6.QtGui import QColor, QPainter, QPaintEvent, QPen, QPolygonF
 
 from nulz.qt_ui.rom.card_3d_surface import _Rom3DSurfaceCanvasBase
 from nulz.qt_ui.rom.compare_ui import (
+    COMPARE_FALLBACK_SYMBOL,
     format_axis_tick,
     read_baseline_axis_values,
 )
@@ -425,6 +426,9 @@ class _Rom3DSurfaceCanvas(_Rom3DSurfaceCanvasBase):
             if self._view_mode == "pct_diff" or not scene.unit
             else f"Value ({scene.unit}): {val_str}"
         )
+        val_col = QColor(t.cyan) if via_base else QColor(t.text)
+        if via_base:
+            val_label = f"{val_label} {COMPARE_FALLBACK_SYMBOL}"
         info_rows: list[tuple[QColor, str]] = [
             (
                 QColor(t.trace_orange),
@@ -434,10 +438,8 @@ class _Rom3DSurfaceCanvas(_Rom3DSurfaceCanvasBase):
                 QColor(t.cyan),
                 f"{scene.x_axis_name}: {format_axis_tick(scene.x_vals, fc, scene.x_scaling)}",
             ),
-            (QColor(t.text), val_label),
+            (val_col, val_label),
         ]
-        if via_base:
-            info_rows.append((QColor(t.cyan), "vs Stock"))
         if len(sel_cells) > 1:
             info_rows.append((QColor(t.amber), f"Selected: {len(sel_cells)} cells"))
         if live_line:

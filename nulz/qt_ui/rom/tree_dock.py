@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMenu,
     QPushButton,
+    QSizePolicy,
     QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
@@ -47,6 +48,7 @@ from nulz.qt_ui.rom.tree_widgets import (
     _TreeBuildContext,
 )
 from nulz.qt_ui.rom.ui_helpers import (
+    WrappingTextLabel,
     attach_rom_table_to_chat,
     has_agent_plugin,
     is_live_tuning_active,
@@ -173,6 +175,10 @@ class RomCalibrationTreeDock(QFrame):
 
     def _build_top_controls(self) -> QWidget:
         top_controls = QWidget(self)
+        top_sp = QSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
+        top_sp.setHeightForWidth(True)
+        top_controls.setSizePolicy(top_sp)
+        self._top_controls = top_controls
         top_v = QVBoxLayout(top_controls)
         top_v.setContentsMargins(6, 6, 6, 6)
         top_v.setSpacing(5)
@@ -181,9 +187,8 @@ class RomCalibrationTreeDock(QFrame):
         top_v.addWidget(self._build_rom_selector_bar(top_controls))
         top_v.addLayout(self._build_filter_row(top_controls))
 
-        self.info_label = QLabel(self._pack_summary, top_controls)
+        self.info_label = WrappingTextLabel(self._pack_summary, top_controls)
         self.info_label.setProperty("role", "muted")
-        self.info_label.setWordWrap(True)
         top_v.addWidget(self.info_label)
         return top_controls
 
@@ -495,11 +500,21 @@ class RomCalibrationTreeDock(QFrame):
             diff_n = len(cmp_counts) if cmp_counts is not None else 0
             info_lines.append(f"Compare: {cmp_lbl} ({diff_n} diff)")
         if info_lines:
-            self.info_label.setText("\n".join(info_lines))
-            self.info_label.setToolTip(src_tip)
+            info_text = "\n".join(info_lines)
+            self.info_label.setText(info_text)
+            tip = (
+                f"{src_tip}\n{info_lines[1]}"
+                if src_tip and len(info_lines) > 1
+                else (src_tip or info_text)
+            )
+            self.info_label.setToolTip(tip)
             self.info_label.show()
+            self.info_label.updateGeometry()
+            self._top_controls.updateGeometry()
         else:
+            self.info_label.setText("")
             self.info_label.hide()
+            self._top_controls.updateGeometry()
 
     def _sync_diff_button(self, mod_counts: dict[str, int], cmp_counts: dict[str, int]) -> None:
         has_cmp = bool(self._session is not None and self._session.has_compare)

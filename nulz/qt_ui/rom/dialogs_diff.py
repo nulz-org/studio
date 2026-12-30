@@ -5,9 +5,10 @@ from __future__ import annotations
 import math
 from typing import TYPE_CHECKING, Literal
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor
+from PySide6.QtCore import QModelIndex, QPersistentModelIndex, QRectF, QSize, Qt
+from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QIcon, QPainter, QPalette, QPen
 from PySide6.QtWidgets import (
+    QApplication,
     QComboBox,
     QDialog,
     QHBoxLayout,
@@ -17,6 +18,9 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QSizePolicy,
+    QStyle,
+    QStyledItemDelegate,
+    QStyleOptionViewItem,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -24,9 +28,12 @@ from PySide6.QtWidgets import (
 )
 
 from nulz.qt_ui.rom.compare_ui import (
+    COMPARE_FALLBACK_SYMBOL,
     format_feature_compare_summary,
     format_feature_compare_tooltip,
 )
+from nulz.qt_ui.rom.heatmap import rom_mono_font
+from nulz.qt_ui.theme import scaled_px, theme_tokens
 from nulz.qt_ui.ui_ids import set_ui_ids
 from nulz.rom.manager import copy_table_from_compare
 from nulz.rom.ops import (
@@ -43,6 +50,106 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from nulz.rom.engine import RomSession
+
+
+DIFF_TAG_ROLE = Qt.ItemDataRole.UserRole + 1
+
+
+class _DiffTableNameDelegate(QStyledItemDelegate):
+    """Paints a right-aligned compare-baseline pill without eliding it behind long table names."""
+
+    @staticmethod
+    def _tag_font() -> QFont:
+        return rom_mono_font(max(9, scaled_px(10)), bold=True)
+
+    @classmethod
+    def _extract_tag(cls, index: QModelIndex | QPersistentModelIndex) -> str | None:
+        raw = index.data(DIFF_TAG_ROLE)
+        if isinstance(raw, str) and raw:
+            return raw
+        return None
+
+    @classmethod
+    def _pill_width(cls, tag_text: str) -> int:
+        fm = QFontMetrics(cls._tag_font())
+        return max(18, fm.horizontalAdvance(tag_text) + scaled_px(8))
+
+    def sizeHint(
+        self,
+        option: QStyleOptionViewItem,
+        index: QModelIndex | QPersistentModelIndex,
+    ) -> QSize:
+        size = super().sizeHint(option, index)
+        tag = self._extract_tag(index)
+        if tag is None:
+            return size
+        return QSize(size.width() + self._pill_width(tag) + 10, size.height())
+
+    def paint(
+        self,
+        painter: QPainter,
+        option: QStyleOptionViewItem,
+        index: QModelIndex | QPersistentModelIndex,
+    ) -> None:
+        tag = self._extract_tag(index)
+        if tag is None:
+            super().paint(painter, option, index)
+            return
+
+        pill_w = self._pill_width(tag)
+        if option.rect.width() < pill_w + 16:
+            super().paint(painter, option, index)
+            return
+
+        pill_h = max(12.0, min(float(option.rect.height() - 4), float(scaled_px(16))))
+        pill_right = float(option.rect.right() - 5)
+        pill_left = pill_right - float(pill_w)
+        pill_rect = QRectF(
+            pill_left,
+            float(option.rect.top()) + (float(option.rect.height()) - pill_h) * 0.5,
+            float(pill_w),
+            pill_h,
+        )
+
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        style = opt.widget.style() if opt.widget is not None else QApplication.style()
+
+        bg_opt = QStyleOptionViewItem(opt)
+        bg_opt.text = ""
+        bg_opt.icon = QIcon()
+        bg_opt.features &= ~(
+            QStyleOptionViewItem.ViewItemFeature.HasDisplay
+            | QStyleOptionViewItem.ViewItemFeature.HasDecoration
+        )
+        style.drawControl(QStyle.ControlElement.CE_ItemViewItem, bg_opt, painter, opt.widget)
+
+        text_right = int(pill_left) - 4
+        if text_right > option.rect.left():
+            text_opt = QStyleOptionViewItem(opt)
+            text_opt.rect = option.rect.adjusted(0, 0, -(option.rect.right() - text_right), 0)
+            text_opt.textElideMode = Qt.TextElideMode.ElideRight
+            text_opt.state &= ~(QStyle.StateFlag.State_MouseOver | QStyle.StateFlag.State_HasFocus)
+            text_opt.backgroundBrush = QBrush(Qt.BrushStyle.NoBrush)
+            pal = QPalette(text_opt.palette)
+            pal.setColor(QPalette.ColorRole.Highlight, QColor(0, 0, 0, 0))
+            pal.setBrush(QPalette.ColorRole.Highlight, QBrush(Qt.BrushStyle.NoBrush))
+            text_opt.palette = pal
+            style.drawControl(QStyle.ControlElement.CE_ItemViewItem, text_opt, painter, opt.widget)
+
+        is_dark = option.palette.window().color().lightness() < 128
+        accent = QColor(theme_tokens("dark" if is_dark else "light").cyan)
+        border_col = QColor(accent)
+        border_col.setAlpha(155)
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(border_col, 1.0))
+        painter.drawRoundedRect(pill_rect, 2.5, 2.5)
+        painter.setFont(self._tag_font())
+        painter.setPen(accent)
+        painter.drawText(pill_rect, Qt.AlignmentFlag.AlignCenter, tag)
+        painter.restore()
 
 
 class _SortableDiffItem(QTableWidgetItem):
@@ -178,7 +285,12 @@ class RomDiffSummaryDialog(QDialog):
         table.verticalHeader().setVisible(False)
         table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        table.setWordWrap(False)
+        table.setTextElideMode(Qt.TextElideMode.ElideRight)
+        self._name_delegate = _DiffTableNameDelegate(table)
+        table.setItemDelegateForColumn(0, self._name_delegate)
         table.setSortingEnabled(True)
+        table.sortByColumn(3, Qt.SortOrder.DescendingOrder)
         table.cellDoubleClicked.connect(self._jump_selected)
         table.currentCellChanged.connect(lambda *_a: self._sync_action_buttons())
         return table
@@ -250,7 +362,7 @@ class RomDiffSummaryDialog(QDialog):
                 if query in item.name.lower()
                 or query in item.category.lower()
                 or query in item.type.lower()
-                or (item.via_base_fallback and query in "vs stock base")
+                or (item.via_base_fallback and query in "[vs stock] base")
             ]
             visible_unavail = [
                 row
@@ -273,10 +385,10 @@ class RomDiffSummaryDialog(QDialog):
         for i, item in enumerate(visible):
             total_cells += item.changed_cells
             scaling = self._session.active_scaling(item.table_id)
-            disp_name = f"{item.name}  [vs Stock]" if item.via_base_fallback else item.name
-            name_item = _SortableDiffItem(disp_name, item.name)
+            name_item = _SortableDiffItem(item.name, item.name)
             name_item.setData(Qt.ItemDataRole.UserRole, item.table_id)
             if item.via_base_fallback:
+                name_item.setData(DIFF_TAG_ROLE, COMPARE_FALLBACK_SYMBOL)
                 base_name = item.compare_table_name or item.compare_table_id or "Stock base"
                 name_item.setToolTip(
                     f"Comparing against Stock base table '{base_name}' — "
@@ -493,4 +605,4 @@ class RomDiffSummaryDialog(QDialog):
             self.refresh()
 
 
-__all__ = ["RomDiffSummaryDialog"]
+__all__ = ["DIFF_TAG_ROLE", "RomDiffSummaryDialog"]

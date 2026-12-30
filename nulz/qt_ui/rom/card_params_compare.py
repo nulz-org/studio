@@ -17,12 +17,14 @@ from nulz.qt_ui.rom.card_params_bitwise import (
 )
 from nulz.qt_ui.rom.card_params_bitwise import sync_bitwise_row as _sync_bitwise_row_impl
 from nulz.qt_ui.rom.compare_ui import (
+    COMPARE_FALLBACK_SYMBOL,
     COMPARE_VIEW_LABELS,
     session_allows_compare_view,
     session_has_stock_diff,
     sync_view_mode_button,
 )
-from nulz.qt_ui.theme import MONO_CSS, ThemeTokens, scaled_px
+from nulz.qt_ui.theme import MONO_CSS, ThemeTokens, format_axis_value, scaled_px
+from nulz.rom.defs import ScalingDef
 from nulz.rom.ops import apply_pclink_math
 from nulz.rom.ops_compare import (
     ParamCompareInfo,
@@ -36,7 +38,8 @@ if TYPE_CHECKING:
 
     from PySide6.QtWidgets import QComboBox, QLabel, QMenu, QPushButton
 
-    from nulz.rom.defs import ScalingDef, TableDef
+    from nulz.qt_ui.rom.card_params_rows import _ParamRowRef
+    from nulz.rom.defs import TableDef
     from nulz.rom.engine import RomSession
     from nulz.rom.ops import TableViewMode
 
@@ -140,15 +143,18 @@ def apply_cmp_badge(badge: QLabel, pres: BadgePresentation) -> None:
         badge.setText("")
         badge.setToolTip("")
         badge.hide()
+        badge.updateGeometry()
         return
     badge.setText(pres.text)
     badge.setToolTip(pres.tooltip)
+    badge.setFixedHeight(scaled_px(16))
     badge.setStyleSheet(
         f"color: {pres.accent}; border: 1px solid {pres.accent}; border-radius: 3px; "
         f"background: transparent; padding: 0px 4px; font-family: {MONO_CSS}; "
         f"font-size: {scaled_px(9)}px; font-weight: 700;"
     )
     badge.show()
+    badge.updateGeometry()
 
 
 def apply_switch_combo_state(
@@ -335,7 +341,10 @@ def resolve_param_compare_info(
 ) -> ParamCompareInfo | None:
     """Return Compare ROM info when attached, or Stock info for non-current views."""
     if session.has_compare:
-        return read_param_compare_info(session, table_id)
+        try:
+            return read_param_compare_info(session, table_id)
+        except KeyError as exc:
+            return ParamCompareInfo(available=False, differs=False, unavailable_reason=str(exc))
     if view_mode != "current":
         return read_param_stock_compare_info(session, table_id)
     return None
@@ -366,7 +375,7 @@ def _current_scalar_badge(
     if not info.available and ctx.is_patch_only:
         return BadgePresentation("N/A", info.unavailable_reason or "Unavailable", theme.muted)
     if info.available and info.differs:
-        fb_sfx = " \u00b7 vs Stock" if info.via_base_fallback else ""
+        fb_sfx = f" {COMPARE_FALLBACK_SYMBOL}" if info.via_base_fallback else ""
         base_lbl = info.compare_table_name or info.compare_table_id
         fb_tip = f" (vs Stock base: {base_lbl})" if info.via_base_fallback else ""
         return BadgePresentation(
@@ -380,9 +389,7 @@ def _current_scalar_badge(
     if info.available and info.via_base_fallback:
         base_lbl = info.compare_table_name or info.compare_table_id
         return BadgePresentation(
-            text="vs Stock",
-            tooltip=f"Matches Stock base ({base_lbl})",
-            accent=theme.muted,
+            COMPARE_FALLBACK_SYMBOL, f"Matches Stock base ({base_lbl})", theme.muted
         )
     return BadgePresentation("", "", theme.cyan)
 
@@ -441,18 +448,14 @@ def resolve_scalar_presentation(
         f"Delta: {info.delta_display} ({info.pct_diff_display})"
     )
     if info.differs:
-        fb_sfx = " \u00b7 vs Stock" if info.via_base_fallback else ""
+        fb_sfx = f" {COMPARE_FALLBACK_SYMBOL}" if info.via_base_fallback else ""
         badge = BadgePresentation(
             text=f"Cur {ctx.cur_txt}{fb_sfx}",
             tooltip=summary,
             accent=theme.cyan if ctx.has_compare else theme.amber,
         )
     elif info.via_base_fallback:
-        badge = BadgePresentation(
-            text="vs Stock",
-            tooltip=summary,
-            accent=theme.cyan,
-        )
+        badge = BadgePresentation(COMPARE_FALLBACK_SYMBOL, summary, theme.cyan)
     else:
         badge = BadgePresentation("", "", theme.cyan)
     return ScalarPresentation(
@@ -485,13 +488,9 @@ def resolve_non_scalar_badge(
         )
     if not cmp_info.differs:
         if cmp_info.via_base_fallback:
+            base_name = cmp_info.compare_table_name or cmp_info.compare_table_id
             return BadgePresentation(
-                text="vs Stock",
-                tooltip=(
-                    f"Matches Stock base "
-                    f"({cmp_info.compare_table_name or cmp_info.compare_table_id})"
-                ),
-                accent=theme.muted,
+                COMPARE_FALLBACK_SYMBOL, f"Matches Stock base ({base_name})", theme.muted
             )
         return empty
     if kind in ("switch_seg", "switch_combo"):
@@ -500,7 +499,7 @@ def resolve_non_scalar_badge(
         text = cmp_info.compare_display
     else:
         text = "Diff"
-    fb_sfx = " \u00b7 vs Stock" if cmp_info.via_base_fallback else ""
+    fb_sfx = f" {COMPARE_FALLBACK_SYMBOL}" if cmp_info.via_base_fallback else ""
     base_lbl = "Stock base" if cmp_info.via_base_fallback else "Compare"
     return BadgePresentation(
         text=f"{text}{fb_sfx}",
@@ -613,6 +612,95 @@ def resolve_raw_hex_display(
         return "--"
 
 
+def sync_scalar_row_widgets(  # noqa: PLR0913
+    session: RomSession,
+    tid: str,
+    ref: _ParamRowRef,
+    cmp_info: ParamCompareInfo | None,
+    *,
+    view_mode: TableViewMode,
+    theme: ThemeTokens,
+    help_text: str,
+    style_fn: Callable[..., str],
+) -> None:
+    """Synchronize one 1D scalar parameter row in place without rebuilding widgets."""
+    edit = ref["edit"]
+    tbl = ref["tbl"]
+    is_mod = ref["modified"]
+    scaling = session.active_scaling(tid)
+    ref["scaling"] = scaling
+    ref["name_lbl"].setToolTip(help_text)
+    ref["help_btn"].setToolTip(help_text)
+    cur_txt = scaling.format_value(session.read_cell(tid, 0, 0))
+    pres = resolve_scalar_presentation(
+        ScalarRowContext(
+            cur_txt=cur_txt,
+            scaling_writable=scaling.is_writable,
+            is_modified=is_mod,
+            has_compare=session.has_compare,
+            view_mode=view_mode,
+            is_patch_only=tbl.feature_id is not None,
+        ),
+        cmp_info,
+        theme,
+    )
+    edit.setReadOnly(pres.read_only)
+    edit.setToolTip(pres.tooltip)
+    unit_lbl = ref.get("unit_lbl")
+    if unit_lbl is not None:
+        if unit_lbl.text() != scaling.units:
+            unit_lbl.setText(scaling.units)
+        unit_lbl.setVisible(bool(scaling.units) and pres.show_units)
+    if edit.text() != pres.display_text:
+        with QSignalBlocker(edit):
+            edit.setText(pres.display_text)
+    edit.setStyleSheet(style_fn(is_modified=is_mod, color_override=pres.value_color))
+    apply_cmp_badge(ref["cmp_badge"], pres.badge)
+
+
+def build_param_inspector_parts(session: RomSession | None, tbl: TableDef) -> list[str]:
+    """Build inspector footer segments for a scalar, switch, or bitwise parameter."""
+    if tbl.is_1d and tbl.storage_type != "bloblist":
+        try:
+            scaling = (
+                session.active_scaling(tbl.id)
+                if session is not None
+                else (tbl.scaling or ScalingDef())
+            )
+        except KeyError:
+            scaling = tbl.scaling or ScalingDef()
+        step = scaling.fine_step()
+        unit_sfx = f" {scaling.units}" if scaling.units else ""
+        parts = [f"Step {format_axis_value(step, step)}{unit_sfx}"]
+        if session is not None:
+            try:
+                stock_val = session.read_cell(tbl.id, 0, 0, source="stock")
+            except (KeyError, ValueError, IndexError):
+                stock_val = None
+            if stock_val is not None:
+                parts.append(f"Stock {scaling.format_value(stock_val)}{unit_sfx}")
+            if session.has_compare:
+                parts.extend(format_inspector_compare_parts(session, tbl, unit_sfx=unit_sfx))
+        if tbl.mirrors:
+            parts.append(f"{tbl.copy_count}x synced")
+        parts.append("\u2191/\u2193 step \u00b7 math: = + - * / %")
+        return parts
+    parts = (
+        [tbl.name, f"{len(tbl.bits or ())} flags"]
+        if tbl.is_multi_address_bitwise
+        else [
+            tbl.name,
+            f"0x{tbl.address:06X}",
+            *([tbl.storage_type] if tbl.storage_type else []),
+        ]
+    )
+    if tbl.mirrors:
+        parts.append(f"{tbl.copy_count}x synced")
+    if session is not None and session.has_compare:
+        parts.extend(format_inspector_compare_parts(session, tbl))
+    return parts
+
+
 def format_inspector_compare_parts(
     session: RomSession,
     tbl: TableDef,
@@ -620,7 +708,10 @@ def format_inspector_compare_parts(
     unit_sfx: str = "",
 ) -> list[str]:
     """Format Compare ROM details appended to the bottom parameter inspector bar."""
-    cmp_info = read_param_compare_info(session, tbl.id)
+    try:
+        cmp_info = read_param_compare_info(session, tbl.id)
+    except KeyError as exc:
+        return [f"Compare: N/A ({exc})"]
     if not cmp_info.available:
         return [f"Compare: N/A ({cmp_info.unavailable_reason})"]
     base_lbl = "Stock base" if cmp_info.via_base_fallback else "Compare"
@@ -678,6 +769,7 @@ __all__ = [
     "apply_scalar_expression",
     "apply_switch_combo_state",
     "build_bitwise_bit_row",
+    "build_param_inspector_parts",
     "compare_session_signature",
     "filter_toggle_btn_style",
     "format_bitwise_checkbox_presentation",
@@ -693,5 +785,6 @@ __all__ = [
     "sync_bitwise_checkboxes",
     "sync_bitwise_row",
     "sync_compare_bar_controls",
+    "sync_scalar_row_widgets",
     "table_byte_ranges",
 ]

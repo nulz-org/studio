@@ -134,14 +134,19 @@ class _RomTableCardBase(WidgetCardBase):
         self._last_render_sig = None
         self._last_meta_sig = None
 
-    def refresh_from_session(self) -> None:
+    def refresh_from_session(self, *, view_mode: TableViewMode | None = None) -> None:
         """Invalidate caches, clamp selection, and repaint after session changes."""
+        if view_mode is not None:
+            self._apply_canvas_view_mode(view_mode)
         self.invalidate_render_cache()
         self.table_canvas.invalidate_static()
         self.table_canvas.clamp_selection()
         self._update_meta()
         self._sync_table_scroll_size()
         self._update_canvases()
+
+    def _apply_canvas_view_mode(self, mode: TableViewMode) -> None:
+        raise NotImplementedError
 
     def _update_meta(self) -> None:
         raise NotImplementedError
@@ -292,8 +297,14 @@ class _RomTableCardBase(WidgetCardBase):
         if options_changed:
             self._update_canvases()
 
+    def stage_view_mode(self, mode: TableViewMode) -> None:
+        """Update canvas view mode without repainting metadata before a full session refresh."""
+        self._apply_canvas_view_mode(mode)
+
     def set_view_mode(self, mode: TableViewMode) -> None:
-        raise NotImplementedError
+        self._apply_canvas_view_mode(mode)
+        self._last_meta_sig = None
+        self._update_meta()
 
     def _allow_compare_modes(self) -> bool:
         return session_allows_compare_view(self._get_session())

@@ -174,19 +174,6 @@ class ParamFilterState:
         return not self.built_query or self.built_query in query
 
 
-def populate_empty_params_state(
-    container: QWidget, layout: QVBoxLayout, scroll_area: QScrollArea
-) -> None:
-    """Populate the empty-session placeholder inside the parameters scroll container."""
-    lbl = QLabel("Open a ROM (.bin) to inspect parameters", container)
-    lbl.setProperty("role", "muted")
-    lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-    lbl.setStyleSheet("padding: 14px;")
-    layout.addWidget(lbl)
-    layout.addStretch(1)
-    scroll_area.setWidget(container)
-
-
 def confirm_and_revert_params(parent: QWidget, session: RomSession, param_ids: list[str]) -> bool:
     """Confirm with the user and revert the given parameter tables to stock."""
     if not param_ids:
@@ -789,7 +776,6 @@ __all__ = [
     "format_bitwise_checkbox_presentation",
     "param_help_text",
     "populate_bitwise_controls",
-    "populate_empty_params_state",
     "resolve_active_bit",
     "resolve_next_visible_control",
     "resolve_sync_targets",

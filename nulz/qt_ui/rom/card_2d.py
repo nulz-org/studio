@@ -200,11 +200,9 @@ class Rom2DWidgetCard(_RomTableCardBase):
         self.curve_canvas.update()
         self.table_canvas.update()
 
-    def set_view_mode(self, mode: TableViewMode) -> None:
+    def _apply_canvas_view_mode(self, mode: TableViewMode) -> None:
         self.table_canvas.set_view_mode(mode)
         self.curve_canvas.set_view_mode(mode)
-        self._last_meta_sig = None
-        self._update_meta()
 
     def _open_unit_menu(self) -> None:
         menu = QMenu(self)

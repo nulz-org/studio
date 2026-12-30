@@ -11,10 +11,10 @@ from PySide6.QtCore import QEvent, QObject, QSignalBlocker, Qt
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
-    QLabel,
     QMenu,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
@@ -23,10 +23,11 @@ from PySide6.QtWidgets import (
 from nulz.qt_ui.rom._rom_ids import tag_rom3d_card
 from nulz.qt_ui.rom.card_3d_surface_paint import _Rom3DSurfaceCanvas
 from nulz.qt_ui.rom.card_common import _RomTableCardBase
-from nulz.qt_ui.rom.compare_ui import populate_compare_view_menu
+from nulz.qt_ui.rom.compare_ui import COMPARE_FALLBACK_SYMBOL, populate_compare_view_menu
 from nulz.qt_ui.rom.heatmap import set_tb_active
 from nulz.qt_ui.rom.help_popover import show_help_popover
 from nulz.qt_ui.rom.table_canvas import _RomTableCanvas
+from nulz.qt_ui.rom.ui_helpers import ElidedTextLabel
 from nulz.qt_ui.theme import MONO_CSS, ThemeTokens, current_ui_scale, scaled_px
 from nulz.rom.card_options import (
     normalize_rom3d_cell_overlay,
@@ -156,20 +157,23 @@ class Rom3DWidgetCard(_RomTableCardBase):
         bar.addWidget(self.fit_btn)
 
         bar.addStretch(1)
-        self._build_toolbar_badges(bar)
-        return self._toolbar_wrap
-
-    def _build_toolbar_badges(self, bar: QHBoxLayout) -> None:
         self._build_common_toolbar_badges(bar, include_dirty=True)
+        return self._toolbar_wrap
 
     def _build_caption_bar(self) -> QWidget:
         self._caption_wrap = QWidget(self.body)
         self._caption_wrap.setObjectName("RomCaptionWrap")
         cap = QHBoxLayout(self._caption_wrap)
         cap.setContentsMargins(8, 2, 8, 2)
-        cap.setSpacing(5)
-        self._cap_left = QLabel("", self._caption_wrap)
-        self._cap_right = QLabel("", self._caption_wrap)
+        cap.setSpacing(8)
+        self._cap_left = ElidedTextLabel(
+            "", self._caption_wrap, h_policy=QSizePolicy.Policy.Expanding, min_width=130
+        )
+        self._cap_left.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self._cap_right = ElidedTextLabel(
+            "", self._caption_wrap, h_policy=QSizePolicy.Policy.Maximum, min_width=40
+        )
+        self._cap_right.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self._x_help_btn = QPushButton("?", self._caption_wrap)
         self._x_help_btn.setObjectName("HelpBadgeBtn")
         self._x_help_btn.setFixedSize(16, 16)
@@ -279,11 +283,9 @@ class Rom3DWidgetCard(_RomTableCardBase):
         self.table_canvas.update()
         self.surface_canvas.update()
 
-    def set_view_mode(self, mode: TableViewMode) -> None:
+    def _apply_canvas_view_mode(self, mode: TableViewMode) -> None:
         self.table_canvas.set_view_mode(mode)
         self.surface_canvas.set_view_mode(mode)
-        self._last_meta_sig = None
-        self._update_meta()
 
     def _open_unit_menu(self) -> None:
         menu = QMenu(self)
@@ -545,6 +547,7 @@ class Rom3DWidgetCard(_RomTableCardBase):
         self._mirror_help_text = ""
         self._title_help_btn.hide()
         self._x_help_btn.hide()
+        self._cap_left.set_pinned_suffix("")
         self._cap_left.setText("")
         self._cap_right.setText("")
         self._last_live_txt = ""
@@ -617,18 +620,22 @@ class Rom3DWidgetCard(_RomTableCardBase):
 
         cap_l = f"{tbl.name} ({unit})" if unit else tbl.name
         cap_tip = ""
+        pinned_sfx = ""
         if self.table_canvas.view_mode != "current" and session.has_compare:
             cmp_st = compare_table_status(session, tbl.id)
             if cmp_st.available and cmp_st.via_base_fallback:
-                cap_l = f"{cap_l} \u00b7 vs Stock"
+                pinned_sfx = f" {COMPARE_FALLBACK_SYMBOL}"
+                cap_l = f"{cap_l}{pinned_sfx}"
                 base_name = cmp_st.compare_table_name or cmp_st.compare_table_id or "Stock base"
-                cap_tip = f"Comparing against Stock base table ({base_name})"
+                cap_tip = f"{tbl.name} \u00b7 Comparing against Stock base table ({base_name})"
         x_name = tbl.x_axis.name if tbl.x_axis else ""
         if x_sc is not None and x_sc.units:
             x_name = f"{x_name} ({x_sc.units})"
+        self._cap_left.set_pinned_suffix(pinned_sfx)
         self._cap_left.setText(cap_l)
-        self._cap_left.setToolTip(cap_tip)
+        self._cap_left.setToolTip(cap_tip or cap_l)
         self._cap_right.setText(x_name)
+        self._cap_right.setToolTip(x_name)
 
         self._table_help_text = self._build_table_help_text(session, tbl, unit)
         self._title_help_btn.setToolTip("")
