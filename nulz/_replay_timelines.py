@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import contextlib
 import math
 from array import array
 from bisect import bisect_left, bisect_right
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from nulz import units as dashboard_units
 from nulz.acceleration import DEFAULT_RANGES
+from nulz.channels import UNIVERSAL_SEMANTIC_PRIORITY, ChannelCatalog, ChannelSpec
 from nulz.events import (
     EventRecord,
     merge_events,
@@ -22,9 +26,11 @@ from nulz.model import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Mapping, Sequence
 
+    from nulz._csv_log_parser import CsvColumnMapping
     from nulz._replay_series import ReplaySeries, _ProgressReporter
+    from nulz.model import TelemetryModel
 
 CHECKPOINT_SECONDS = 1.0
 FLAG_ERROR = 0x01
@@ -36,6 +42,332 @@ FLAG_RTR_DLC_SHIFT = 4
 
 def _is_finite_number(value: object) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+_CSV_TARGET_SEMANTICS: dict[str, tuple[str, ...]] = {
+    "engine_rpm": ("engine_speed",),
+    "vehicle_speed_kmh": ("vehicle_speed",),
+    "throttle_pct": ("throttle_pos",),
+    "coolant_temp_c": ("coolant_temp",),
+    "intake_air_temp_c": ("intake_air_temp",),
+    "engine_load_pct": ("engine_load",),
+    "ignition_timing_deg": ("ignition_timing",),
+    "afr": ("afr_b1",),
+    "stft_pct": ("stft_b1",),
+    "ltft_pct": ("ltft_b1",),
+    "stft_b2": ("stft_b2",),
+    "ltft_b2": ("ltft_b2",),
+    "battery_v": ("battery_voltage",),
+    "manifold_kpa": ("manifold_pressure",),
+    "maf": ("maf",),
+    "accel_pedal_pct": ("accel_pedal_pos",),
+    "boost_kpa": ("boost_pressure",),
+    "gear": ("gear",),
+}
+
+
+def resolve_speed_candidates(
+    channel_specs: Iterable[ChannelSpec],
+) -> tuple[tuple[str, float], ...]:
+    """Resolve priority-ordered ``(key, kmh_factor)`` speed candidates from ``channel_specs``."""
+    specs = tuple(channel_specs)
+    if not specs:
+        return ()
+    semantic_matches: list[tuple[int, int, ChannelSpec]] = []
+    for idx, spec in enumerate(specs):
+        if any(str(tag).strip().lower() == "vehicle_speed" for tag in spec.semantics):
+            semantic_matches.append((int(spec.semantic_priority), idx, spec))
+    ordered: list[ChannelSpec] = []
+    if semantic_matches:
+        semantic_matches.sort(key=lambda item: (item[0], item[1]))
+        ordered.extend(spec for _prio, _idx, spec in semantic_matches)
+    by_key = {spec.key: spec for spec in specs}
+    for fallback_key in ("vehicle_speed_kmh", "speed_kmh"):
+        fb = by_key.get(fallback_key)
+        if fb is not None:
+            ordered.append(fb)
+    candidates: list[tuple[str, float]] = []
+    seen: set[str] = set()
+    for spec in ordered:
+        if spec.key in seen:
+            continue
+        seen.add(spec.key)
+        base_u = dashboard_units.normalize_unit_key(spec.base_unit or spec.unit)
+        candidates.append((spec.key, 1.609344 if base_u == "mph" else 1.0))
+    return tuple(candidates)
+
+
+def resolve_speed_spec(channel_specs: Iterable[ChannelSpec]) -> tuple[str | None, float]:
+    """Resolve the primary vehicle-speed channel key and km/h conversion factor."""
+    candidates = resolve_speed_candidates(channel_specs)
+    return candidates[0] if candidates else (None, 1.0)
+
+
+def _resolve_timeline_speed(
+    columns: Mapping[str, array[float]],
+    channel_specs: tuple[ChannelSpec, ...],
+) -> tuple[array[float] | None, float]:
+    for speed_key, speed_factor in resolve_speed_candidates(channel_specs):
+        if speed_key in columns:
+            return columns[speed_key], speed_factor
+    if "vehicle_speed_kmh" in columns:
+        return columns["vehicle_speed_kmh"], 1.0
+    if "speed_kmh" in columns:
+        return columns["speed_kmh"], 1.0
+    return None, 1.0
+
+
+def build_mlg_channel_spec(
+    key: str,
+    raw_name: str,
+    fld: object,
+    eff_catalog: ChannelCatalog,
+) -> ChannelSpec:
+    """Build a self-contained ``ChannelSpec`` for one recorded MLG column."""
+    matched = eff_catalog.get(key)
+    fld_unit = str(getattr(fld, "units", "") or "")
+    fld_digits = max(0, int(getattr(fld, "digits", 2)))
+    if matched is not None:
+        pref_alias = eff_catalog.preferred_alias_for(matched.key)
+        if fld_unit:
+            norm_fld = dashboard_units.normalize_unit_key(fld_unit)
+            norm_matched = dashboard_units.normalize_unit_key(matched.base_unit or matched.unit)
+            if norm_fld and norm_matched and norm_fld != norm_matched:
+                return replace(
+                    matched,
+                    alias=pref_alias,
+                    unit=fld_unit,
+                    base_unit=fld_unit,
+                    unit_choices=dashboard_units.unit_choices_for(fld_unit),
+                )
+        unit = matched.unit or fld_unit
+        base_unit = matched.base_unit or unit
+        choices = (
+            dashboard_units.unit_choices_for(base_unit)
+            if base_unit != matched.base_unit
+            else matched.unit_choices
+        )
+        if unit != matched.unit or base_unit != matched.base_unit or pref_alias != matched.alias:
+            return replace(
+                matched,
+                alias=pref_alias,
+                unit=unit,
+                base_unit=base_unit,
+                unit_choices=choices,
+            )
+        return matched
+    category = str(getattr(fld, "category", "") or "").strip() or "MLG Channels"
+    label = raw_name or key
+    return ChannelSpec(
+        key=key,
+        label=label,
+        group=category,
+        unit=fld_unit,
+        base_unit=fld_unit,
+        digits=fld_digits,
+        numeric=True,
+        description=f"MLG recorded channel {label!r}",
+        source="replay",
+        raw_name=raw_name,
+    )
+
+
+def build_csv_channel_specs(
+    mappings: Sequence[CsvColumnMapping],
+    *,
+    catalog: ChannelCatalog | None = None,
+) -> tuple[ChannelSpec, ...]:
+    """Build a self-contained ``ChannelSpec`` tuple covering every mapped CSV column."""
+    specs: list[ChannelSpec] = []
+    for mapping in mappings:
+        matched = (
+            catalog.get(mapping.channel_key)
+            if (not mapping.is_synthetic_csv_channel and catalog is not None)
+            else None
+        )
+        if matched is not None:
+            pref_alias = (
+                catalog.preferred_alias_for(matched.key) if catalog is not None else matched.alias
+            )
+            new_lp = (
+                mapping.logparam
+                if (
+                    mapping.logparam is not None
+                    and mapping.logparam
+                    and (matched.logparam is None or not matched.logparam)
+                )
+                else matched.logparam
+            )
+            if pref_alias != matched.alias or new_lp != matched.logparam:
+                matched = replace(matched, alias=pref_alias, logparam=new_lp)
+            specs.append(matched)
+            continue
+        sem = _CSV_TARGET_SEMANTICS.get(mapping.channel_key, ())
+        specs.append(
+            ChannelSpec(
+                key=mapping.channel_key,
+                label=mapping.base_name,
+                group="CSV Import",
+                unit=mapping.target_unit,
+                base_unit=mapping.target_unit,
+                digits=mapping.digits,
+                numeric=True,
+                description=f"Imported CSV column {mapping.raw_header!r}",
+                source="replay",
+                raw_name=mapping.raw_header,
+                semantics=sem,
+                semantic_priority=UNIVERSAL_SEMANTIC_PRIORITY if sem else 100,
+                logparam=mapping.logparam,
+            )
+        )
+    return tuple(specs)
+
+
+def _slug_candidate(text: str) -> str:
+    return "".join(ch if ch.isalnum() else "_" for ch in text.strip().lower()).strip("_")
+
+
+def _mlg_field_probes(
+    fields: Sequence[object],
+    channel_map: Mapping[str, str] | None,
+) -> list[str]:
+    probes: list[str] = []
+    seen_elapsed = False
+    seen_date = False
+    for fld in fields:
+        raw_name = str(getattr(fld, "name", "") or "").strip()
+        low = raw_name.lower()
+        if low in ("elapsed", "time", "time_s", "timestamp") and not seen_elapsed:
+            seen_elapsed = True
+            continue
+        if low == "date" and not seen_date:
+            seen_date = True
+            continue
+        if raw_name:
+            mapped = channel_map.get(raw_name, "").strip() if channel_map is not None else ""
+            probes.append(mapped or raw_name)
+    return probes
+
+
+def _score_mlg_candidate(cand: ChannelCatalog, probes: Sequence[str]) -> tuple[int, int]:
+    exact = 0
+    total = 0
+    for probe in probes:
+        if probe in cand:
+            exact += 1
+            total += 1
+        elif (
+            cand.resolve_key(probe, prefer_exact=True) is not None or _slug_candidate(probe) in cand
+        ):
+            total += 1
+    return exact, total
+
+
+def select_mlg_candidate_catalog(
+    fields: Sequence[object],
+    candidates: Sequence[ChannelCatalog],
+    *,
+    channel_map: Mapping[str, str] | None = None,
+) -> ChannelCatalog:
+    """Deterministically choose the best-matching candidate catalog for an MLG header."""
+    if not candidates:
+        return ChannelCatalog.default()
+    probes = _mlg_field_probes(fields, channel_map)
+    best = candidates[0]
+    best_score = (-1, -1)
+    for cand in candidates:
+        score = _score_mlg_candidate(cand, probes)
+        if score > best_score:
+            best_score = score
+            best = cand
+    return best
+
+
+def _spec_from_decoder_channel(item: object) -> ChannelSpec | None:
+    if isinstance(item, ChannelSpec):
+        return item
+    key = str(getattr(item, "key", "") or "").strip()
+    if not key:
+        return None
+    raw_sem = getattr(item, "semantics", ()) or ()
+    base_u = str(getattr(item, "unit", "") or "")
+    return ChannelSpec(
+        key=key,
+        label=str(getattr(item, "label", key) or key),
+        group=str(getattr(item, "group", "Telemetry") or "Telemetry"),
+        unit=base_u,
+        base_unit=base_u,
+        semantics=tuple(str(s).strip() for s in raw_sem if str(s).strip()),
+        semantic_priority=int(getattr(item, "semantic_priority", 100)),
+    )
+
+
+def _specs_from_can_decoders(can_decoders: object) -> tuple[ChannelSpec, ...]:
+    if can_decoders is None:
+        return ()
+    providers_fn = getattr(can_decoders, "providers", None)
+    providers = tuple(providers_fn()) if callable(providers_fn) else (can_decoders,)
+    specs: list[ChannelSpec] = []
+    for dec in providers:
+        tdef = getattr(dec, "telemetry_def", None)
+        if tdef is not None and hasattr(tdef, "all_channel_defs"):
+            from nulz.telemetry import telemetry_def_channel_specs  # noqa: PLC0415
+
+            with contextlib.suppress(Exception):
+                specs.extend(telemetry_def_channel_specs(tdef, source="telemetry"))
+                continue
+        for attr in ("channel_defs", "supported_parameters"):
+            hook = getattr(dec, attr, None)
+            if callable(hook):
+                with contextlib.suppress(Exception):
+                    specs.extend(
+                        spec
+                        for item in hook() or ()
+                        if (spec := _spec_from_decoder_channel(item)) is not None
+                    )
+                break
+    return tuple(specs)
+
+
+def configure_replay_model_speed(
+    replay_model: TelemetryModel,
+    timeline: Timeline,
+    can_decoders: object = None,
+) -> None:
+    """Configure semantic vehicle speed candidates on ``replay_model`` for analysis."""
+    specs = (
+        _specs_from_can_decoders(can_decoders)
+        if isinstance(timeline, FrameTimeline)
+        else timeline.channel_specs
+    )
+    candidates = resolve_speed_candidates(specs)
+    if candidates:
+        replay_model.set_speed_candidates(candidates)
+
+
+def build_csv_export_catalog(
+    source_tl: object,
+    fallback_catalog: ChannelCatalog | None = None,
+) -> ChannelCatalog:
+    """Build a self-contained catalog for CSV excerpt export from ``source_tl``."""
+    from nulz.channels import ChannelCatalog as _Catalog  # noqa: PLC0415
+
+    tl_specs = tuple(getattr(source_tl, "channel_specs", ()) or ())
+    if tl_specs:
+        base_catalog = _Catalog(tl_specs)
+        if fallback_catalog is not None:
+            base_catalog = base_catalog.with_channels(
+                spec for spec in fallback_catalog if not spec.is_virtual
+            )
+    else:
+        base_catalog = fallback_catalog if fallback_catalog is not None else _Catalog.default()
+    extra_defs = getattr(source_tl, "channel_defs", ())
+    if extra_defs:
+        base_catalog = base_catalog.with_protocol_channels(extra_defs)
+    lp_aliases = getattr(source_tl, "logparam_to_key", None)
+    if lp_aliases:
+        base_catalog = base_catalog.with_logparam_aliases(lp_aliases)
+    return base_catalog
 
 
 class Timeline:
@@ -58,6 +390,7 @@ class Timeline:
         self.events_revision: int = 0
         self.series: ReplaySeries | None = None
         self.channel_defs: tuple[object, ...] = ()
+        self.channel_specs: tuple[ChannelSpec, ...] = ()
         self.logparam_to_key: dict[str, str] = {}
 
     def __len__(self) -> int:
@@ -302,6 +635,7 @@ class FrameTimeline(Timeline):
         self.ids = ids
         self.flags = flags
         self.payloads = payloads
+        self.matched_decoder_ids: tuple[str, ...] | None = None
 
     def item(self, index: int, received: float | None = None) -> FrameRecord:
         flag = self.flags[index]
@@ -350,11 +684,13 @@ class RecordTimeline(Timeline):
         columns: dict[str, array[float]],
         *,
         channel_defs: Iterable[object] = (),
+        channel_specs: Iterable[ChannelSpec] = (),
     ) -> None:
         super().__init__(path, times)
         self.columns = columns
         self.channel_defs = tuple(channel_defs)
-        self._speed_col = columns.get("vehicle_speed_kmh") or columns.get("speed_kmh")
+        self.channel_specs = tuple(channel_specs)
+        self._speed_col, self._speed_to_kmh = _resolve_timeline_speed(columns, self.channel_specs)
 
     def item(self, index: int, received: float | None = None) -> SnapshotRecord:
         return SnapshotRecord(
@@ -368,7 +704,7 @@ class RecordTimeline(Timeline):
         if self._speed_col is not None:
             speed = self._speed_col[index]
             if _is_finite_number(speed):
-                drive.update_speed(self.times[index], float(speed))
+                drive.update_speed(self.times[index], float(speed) * self._speed_to_kmh)
 
 
 class CsvTimeline(Timeline):
@@ -383,6 +719,7 @@ class CsvTimeline(Timeline):
         columns: dict[str, array[float]],
         *,
         channel_defs: Iterable[object] = (),
+        channel_specs: Iterable[ChannelSpec] = (),
         logparam_to_key: dict[str, str] | None = None,
         mappings: Iterable[object] = (),
         delimiter: str = ",",
@@ -390,10 +727,11 @@ class CsvTimeline(Timeline):
         super().__init__(path, times)
         self.columns = columns
         self.channel_defs = tuple(channel_defs)
+        self.channel_specs = tuple(channel_specs)
         self.logparam_to_key = dict(logparam_to_key or {})
         self.mappings = tuple(mappings)
         self.delimiter = delimiter
-        self._speed_col = columns.get("vehicle_speed_kmh") or columns.get("speed_kmh")
+        self._speed_col, self._speed_to_kmh = _resolve_timeline_speed(columns, self.channel_specs)
 
     def item(self, index: int, received: float | None = None) -> SnapshotRecord:
         row = {name: column[index] for name, column in self.columns.items()}
@@ -416,4 +754,4 @@ class CsvTimeline(Timeline):
         if self._speed_col is not None:
             speed = self._speed_col[index]
             if _is_finite_number(speed):
-                drive.update_speed(self.times[index], float(speed))
+                drive.update_speed(self.times[index], float(speed) * self._speed_to_kmh)

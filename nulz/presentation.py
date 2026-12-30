@@ -33,8 +33,6 @@ HERO: tuple[Metric, ...] = (
     Metric("intake_air_temp_c", "INTAKE AIR", "degC", 0),
     Metric("battery_v", "BATTERY", "V", 2),
     Metric("oil_temp_c", "OIL TEMP", "degC", 0),
-    Metric("zero_to_100_s", "0-100 KM/H", "s", 2),
-    Metric("hundred_to_200_s", "100-200 KM/H", "s", 2),
 )
 
 OPTIONAL_HERO_KEYS = frozenset(
@@ -43,8 +41,6 @@ OPTIONAL_HERO_KEYS = frozenset(
         "intake_air_temp_c",
         "battery_v",
         "oil_temp_c",
-        "zero_to_100_s",
-        "hundred_to_200_s",
     }
 )
 
@@ -55,7 +51,6 @@ TABS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "Engine & Load",
             "Fuel & Air",
             "Temperatures & Supply",
-            "Performance",
         ),
     ),
 )
@@ -79,10 +74,6 @@ PANEL_METRICS: dict[str, tuple[Metric, ...]] = {
         Metric("intake_air_temp_c", "Intake air temperature", "degC", 1),
         Metric("oil_temp_c", "Oil temperature", "degC", 1),
         Metric("battery_v", "Battery voltage", "V", 2),
-    ),
-    "Performance": (
-        Metric("zero_to_100_s", "0-100 km/h", "s", 2),
-        Metric("hundred_to_200_s", "100-200 km/h", "s", 2),
     ),
 }
 

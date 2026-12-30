@@ -17,9 +17,9 @@ class PresentationTest(unittest.TestCase):
                 "Engine & Load",
                 "Fuel & Air",
                 "Temperatures & Supply",
-                "Performance",
             ],
         )
+        self.assertNotIn("Performance", rows)
         engine_keys = [m.key for m in rows["Engine & Load"]]
         self.assertEqual(
             engine_keys,
@@ -31,8 +31,11 @@ class PresentationTest(unittest.TestCase):
                 "ignition_timing_deg",
             ],
         )
-        perf_keys = [m.key for m in rows["Performance"]]
-        self.assertEqual(perf_keys, ["zero_to_100_s", "hundred_to_200_s"])
+        hero_keys = {m.key for m in layout.hero}
+        self.assertNotIn("zero_to_100_s", hero_keys)
+        self.assertNotIn("hundred_to_200_s", hero_keys)
+        self.assertNotIn("zero_to_100_s", presentation.OPTIONAL_HERO_KEYS)
+        self.assertNotIn("hundred_to_200_s", presentation.OPTIONAL_HERO_KEYS)
 
     def test_metrics_expose_expected_units_and_digits(self):
         rows = panel_rows(presentation.build())

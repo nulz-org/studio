@@ -11,6 +11,7 @@ from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import QApplication, QMainWindow, QMenu, QWidget
 
 from nulz import PLUGIN_DIR_NAME
+from nulz import presets as dashboard_presets
 from nulz import settings as dashboard_settings
 from nulz._github_releases import ReleaseETagCache
 from nulz.audio import AudioCuePlayer
@@ -475,17 +476,21 @@ class DashboardMainWindow(
 
     def _init_runtime_state(self, plan: LaunchDashboard) -> None:
         self._workspace: Workspace = dashboard_settings.effective_workspace(
-            self.controller.settings,
-            preset_registry=self.plugin_host.presets,
+            self.controller.settings
         )
         self._active_preset_id: str = self.controller.settings.active_preset_id
         self._active_preset_name: str = self.controller.settings.active_preset_name
-        matched_preset = self._find_preset_by_id(self._active_preset_id)
-        if matched_preset is not None:
-            self._active_preset_name = matched_preset.name
-            self._saved_workspace: Workspace = matched_preset.workspace
+        if self.controller.settings.workspace is None and not self._active_preset_id:
+            self._active_preset_id = dashboard_presets.BUILTIN_PRESET_ID
+            self._active_preset_name = dashboard_presets.BUILTIN_PRESET_NAME
+            self._saved_workspace: Workspace = self._workspace
         else:
-            self._saved_workspace = self._workspace
+            matched_preset = self._find_preset_by_id(self._active_preset_id)
+            if matched_preset is not None:
+                self._active_preset_name = matched_preset.name
+                self._saved_workspace = matched_preset.workspace
+            else:
+                self._saved_workspace = self._workspace
         self._saved_workspace_snapshot: dict[str, object] = workspace_content_snapshot(
             self._saved_workspace
         )
@@ -514,7 +519,6 @@ class DashboardMainWindow(
         self._shutdown_listeners: list[Callable[[], None]] = []
         self._close_guards: list[Callable[[], bool]] = []
         self._menu_state_listeners: list[Callable[[dict[str, QAction]], None]] = []
-        self._default_workspace_hooks: list[Callable[[Workspace], Workspace]] = []
         self._last_recording_path: Path | None = plan.replay
         self._cached_colors: dict[str, str] = {}
         self._cached_colors_key: tuple[object, ...] | None = None

@@ -322,12 +322,11 @@ def run_demo(  # noqa: PLR0913
         )
         return
 
+    del catalog, catalog_getter
     generator = DemoGenerator()
     step = max(0.005, float(0.02 if interval_seconds is None else interval_seconds))
     started = time.monotonic()
-    has_catalog = catalog is not None or catalog_getter is not None
-    detail = "universal semantic demo" if has_catalog else "deterministic demo source"
-    emit(SourceStatus("connected", detail, at=started))
+    emit(SourceStatus("connected", "deterministic demo source", at=started))
     deadline = started
     while not stop_event.is_set():
         now = time.monotonic()
@@ -335,10 +334,9 @@ def run_demo(  # noqa: PLR0913
             stop_event.wait(deadline - now)
             continue
         elapsed = max(0.0, now - started)
-        active_catalog = catalog_getter() if catalog_getter is not None else catalog
         snapshot = SnapshotRecord(
             timestamp=elapsed,
-            values=generator.sample(elapsed, catalog=active_catalog),
+            values=generator.sample(elapsed),
             received_monotonic=now,
             decoded=True,
         )

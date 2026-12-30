@@ -26,7 +26,7 @@ if TYPE_CHECKING:
     from nulz.controller import DashboardController
     from nulz.raw_bus import RawBusMonitor
     from nulz.rom.live_tuning import LiveTuningManagerProtocol
-    from nulz.workspace import Workspace
+    from nulz.workspace import SessionPreset, Workspace
 
 T = TypeVar("T")
 
@@ -312,6 +312,8 @@ class WorkbenchBridge(Protocol):
 
     def commit_workspace(self, workspace: Workspace, *, notice: str | None = None) -> None: ...
 
+    def apply_preset(self, preset: SessionPreset) -> None: ...
+
     def store_settings(self, **changes: object) -> None: ...
 
     def load_definition_pack(self, path: Path) -> RomDefinitionPack: ...
@@ -505,10 +507,7 @@ class HeadlessWorkbenchBridge:
     def workspace(self) -> Workspace:
         if self._workspace is not None:
             return self._workspace
-        return dashboard_settings.effective_workspace(
-            self._controller.settings,
-            preset_registry=self._controller.plugin_host.presets,
-        )
+        return dashboard_settings.effective_workspace(self._controller.settings)
 
     def rom_session(self) -> RomSession | None:
         return self._rom_session
@@ -565,6 +564,17 @@ class HeadlessWorkbenchBridge:
         self._controller.store_settings(workspace=workspace)
         if notice is not None and notice:
             self.notices.append(notice)
+
+    def apply_preset(self, preset: SessionPreset) -> None:
+        self._controller.apply_catalog_source_for_preset(preset)
+        self._workspace = preset.workspace
+        self._controller.store_settings(
+            workspace=preset.workspace,
+            active_preset_id=preset.id,
+            active_preset_name=preset.name,
+        )
+        self._controller.apply_preset_demo_source(preset.id)
+        self.notices.append(f"Loaded session \u00b7 {preset.name}")
 
     def store_settings(self, **changes: object) -> None:
         self._controller.store_settings(**changes)

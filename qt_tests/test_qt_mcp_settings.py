@@ -608,7 +608,7 @@ def test_settings_persistence_provider_model_isolation_rom_autoload_and_smart_sc
 
         # 6. Workspace session unsaved-change tracking: Save / Save as New / Discard / Cancel.
         assert window.is_workspace_dirty() is True
-        assert window.windowTitle().endswith(" *")
+        assert "Demo Preset*" in window.windowTitle()
         assert window.confirm_unsaved_workspace_changes("close", choice_override="cancel") is False
         assert window.is_workspace_dirty() is True
         assert (

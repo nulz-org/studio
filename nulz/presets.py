@@ -1,23 +1,26 @@
-"""Built-in universal starter workspace preset for nulz."""
+"""Built-in 8-tab Demo Preset workspace and derived virtual parameters for nulz."""
 
 from __future__ import annotations
 
-from nulz.virtuals import VirtualParam
-from nulz.workspace import (
-    WORKSPACE_VERSION,
-    SessionPreset,
-    TabSpec,
-    WidgetSpec,
-    Workspace,
-)
+from typing import TYPE_CHECKING
 
-BUILTIN_PRESET_ID = "starter-telemetry"
-BUILTIN_PRESET_NAME = "Starter Telemetry"
-BUILTIN_PRESET_DESCRIPTION = "Universal two-tab engine telemetry layout: Overview and Performance."
+from nulz._presets_demo_tabs import build_demo_tabs
+from nulz.virtuals import VirtualParam
+from nulz.workspace import WORKSPACE_VERSION, SessionPreset, Workspace
+
+if TYPE_CHECKING:
+    from collections.abc import Collection
+
+BUILTIN_PRESET_ID = "demo-preset"
+BUILTIN_PRESET_NAME = "Demo Preset"
+BUILTIN_PRESET_DESCRIPTION = (
+    "Built-in 8-tab telemetry showcase covering Overview, Fuel, Ignition & Knock, "
+    "Boost & VVT, Transient & Idle, Safety & Pressures, Pull & Dyno, and Dynamics."
+)
 
 
 def default_virtuals() -> tuple[VirtualParam, ...]:
-    """Return universal sample derived virtual (fx) parameters."""
+    """Return stateless built-in derived virtual (fx) parameters for the Demo Preset."""
     return (
         VirtualParam(
             id="vp-total-trim",
@@ -38,185 +41,70 @@ def default_virtuals() -> tuple[VirtualParam, ...]:
             description="Equivalence ratio (lambda) derived from gasoline AFR.",
         ),
         VirtualParam(
+            id="vp-lambda-error",
+            name="Lambda Error",
+            alias="lambda_error_pct",
+            formula="((afr - target_afr) / target_afr) * 100",
+            unit="%",
+            digits=2,
+            description="Percentage fueling error relative to commanded target AFR.",
+        ),
+        VirtualParam(
+            id="vp-afr-error",
+            name="AFR Error",
+            alias="afr_error",
+            formula="afr - target_afr",
+            unit="AFR",
+            digits=2,
+            description="Measured AFR minus commanded target AFR.",
+        ),
+        VirtualParam(
             id="vp-boost-kpa",
             name="Manifold Gauge",
             alias="manifold_gauge_kpa",
-            formula="manifold_kpa - 101.325",
+            formula="manifold_kpa - baro_kpa",
             unit="kPa",
             digits=1,
-            description="Manifold pressure relative to standard sea-level atmosphere (kPa).",
+            description="Manifold pressure relative to ambient barometric pressure (kPa).",
         ),
-    )
-
-
-def _w(
-    identity: tuple[str, str, str],
-    ids: tuple[str, ...] | list[str],
-    rect: tuple[int, int, int, int],
-    options: dict[str, object] | None = None,
-) -> WidgetSpec:
-    widget_id, widget_type, title = identity
-    x, y, w, h = rect
-    return WidgetSpec(
-        id=widget_id,
-        type=widget_type,
-        title=title,
-        ids=tuple(ids),
-        x=x,
-        y=y,
-        w=w,
-        h=h,
-        options=dict(options) if options is not None else {},
-    )
-
-
-def _starter_hero(prefix: str) -> tuple[WidgetSpec, ...]:
-    """Top 7-instrument strip spanning 28 columns x 3 rows."""
-    return (
-        _w(
-            (f"{prefix}-rpm", "scale", "ENGINE SPEED"),
-            ("engine_rpm",),
-            (0, 0, 4, 3),
-            {"face": "scale"},
+        VirtualParam(
+            id="vp-boost-error",
+            name="Boost Error",
+            alias="boost_error_kpa",
+            formula="(manifold_kpa - baro_kpa) - target_boost_kpa",
+            unit="kPa",
+            digits=1,
+            description="Measured manifold gauge pressure minus commanded target boost (kPa).",
         ),
-        _w(
-            (f"{prefix}-vss", "instrument", "VEHICLE SPEED"),
-            ("vehicle_speed_kmh",),
-            (4, 0, 4, 3),
-            {"face": "history"},
+        VirtualParam(
+            id="vp-diff-fuel-press",
+            name="Diff Fuel Pressure",
+            alias="diff_fuel_pressure_kpa",
+            formula="fuel_pressure_kpa - manifold_kpa",
+            unit="kPa",
+            digits=1,
+            description="Differential fuel pressure across injectors (fuel rail minus MAP, kPa).",
         ),
-        _w(
-            (f"{prefix}-tps", "instrument", "THROTTLE"),
-            ("throttle_pct",),
-            (8, 0, 4, 3),
-            {"face": "history"},
-        ),
-        _w(
-            (f"{prefix}-load", "instrument", "ENGINE LOAD"),
-            ("engine_load_pct",),
-            (12, 0, 4, 3),
-            {"face": "history"},
-        ),
-        _w(
-            (f"{prefix}-ign", "instrument", "IGNITION TIMING"),
-            ("ignition_timing_deg",),
-            (16, 0, 4, 3),
-            {"face": "history"},
-        ),
-        _w(
-            (f"{prefix}-afr", "instrument", "AFR"),
-            ("afr",),
-            (20, 0, 4, 3),
-            {"face": "history"},
-        ),
-        _w(
-            (f"{prefix}-ect", "instrument", "COOLANT"),
-            ("coolant_temp_c",),
-            (24, 0, 4, 3),
-            {
-                "face": "history",
-                "alerts": [{"channel": "coolant_temp_c", "op": ">", "value": "100"}],
-            },
-        ),
-    )
-
-
-def _overview_tab() -> TabSpec:
-    widgets = (
-        *_starter_hero("ovr"),
-        _w(
-            ("ovr-main-plot", "plot", "Engine telemetry"),
-            ("engine_rpm", "throttle_pct", "engine_load_pct", "afr"),
-            (0, 3, 19, 9),
-            {
-                "panes": [
-                    ["engine_rpm", "throttle_pct"],
-                    ["engine_load_pct", "afr"],
-                ]
-            },
-        ),
-        _w(
-            ("ovr-fuel-table", "table", "Air & Fuel"),
-            (
-                "afr",
-                "fx:lambda_eq",
-                "stft_pct",
-                "ltft_pct",
-                "fx:total_trim_pct",
-                "manifold_kpa",
-                "fx:manifold_gauge_kpa",
+        VirtualParam(
+            id="vp-rear-slip",
+            name="Rear Wheel Slip",
+            alias="rear_slip_pct",
+            formula=(
+                "if((wheel_speed_fl_kmh + wheel_speed_fr_kmh) > 10, "
+                "(((wheel_speed_rl_kmh + wheel_speed_rr_kmh) - "
+                "(wheel_speed_fl_kmh + wheel_speed_fr_kmh)) / "
+                "(wheel_speed_fl_kmh + wheel_speed_fr_kmh)) * 100, 0)"
             ),
-            (19, 3, 9, 9),
-            {},
-        ),
-        _w(
-            ("ovr-engine-table", "table", "Engine & Ignition"),
-            (
-                "engine_rpm",
-                "vehicle_speed_kmh",
-                "throttle_pct",
-                "engine_load_pct",
-                "ignition_timing_deg",
-            ),
-            (0, 12, 14, 9),
-            {},
-        ),
-        _w(
-            ("ovr-temps-table", "table", "Temperatures & Supply"),
-            (
-                "coolant_temp_c",
-                "intake_air_temp_c",
-                "oil_temp_c",
-                "battery_v",
-            ),
-            (14, 12, 14, 9),
-            {
-                "alerts": [
-                    {"channel": "coolant_temp_c", "op": ">", "value": "100"},
-                    {"channel": "battery_v", "op": "<", "value": "12.2"},
-                ],
-            },
+            unit="%",
+            digits=2,
+            description="Rear axle longitudinal wheel speed slip relative to front axle (%).",
         ),
     )
-    return TabSpec(id="tab-overview", name="Overview", widgets=widgets)
-
-
-def _performance_tab() -> TabSpec:
-    widgets = (
-        *_starter_hero("perf"),
-        _w(
-            ("perf-pull-plot", "plot", "Pull trace"),
-            ("engine_rpm", "vehicle_speed_kmh", "ignition_timing_deg", "manifold_kpa"),
-            (0, 3, 18, 9),
-            {
-                "panes": [
-                    ["engine_rpm", "vehicle_speed_kmh"],
-                    ["ignition_timing_deg", "manifold_kpa"],
-                ]
-            },
-        ),
-        _w(
-            ("perf-timers", "timers", "Accel timers"),
-            ("vehicle_speed_kmh",),
-            (18, 3, 10, 5),
-            {"ranges": [{"from": 0.0, "to": 100.0}, {"from": 100.0, "to": 200.0}]},
-        ),
-        _w(
-            ("perf-trims-bars", "bars", "Fuel trims"),
-            ("stft_pct", "ltft_pct", "fx:total_trim_pct"),
-            (18, 8, 10, 4),
-            {"orientation": "horizontal", "scaleMode": "auto"},
-        ),
-    )
-    return TabSpec(id="tab-performance", name="Performance", widgets=widgets)
 
 
 def default_workspace() -> Workspace:
-    """Return the built-in universal Starter Telemetry workspace."""
-    tabs = (
-        _overview_tab(),
-        _performance_tab(),
-    )
+    """Return the built-in 8-tab Demo Preset workspace."""
+    tabs = build_demo_tabs()
     return Workspace(
         version=WORKSPACE_VERSION,
         active_tab_id=tabs[0].id,
@@ -240,6 +128,25 @@ def builtin_presets() -> tuple[SessionPreset, ...]:
     )
 
 
+def user_preset_id_for_name(name: str) -> str:
+    """Return the canonical ``user-<slug>`` identifier for a user-saved session name."""
+    slug = "".join(ch if ch.isalnum() else "-" for ch in name.strip().lower()).strip("-")
+    return f"user-{slug or 'session'}"
+
+
+def validate_user_preset_id(
+    name: str,
+    protected_ids: Collection[str],
+    *,
+    preset_id: str | None = None,
+) -> tuple[str | None, str]:
+    """Return ``(preset_id, '')`` when valid, or ``(None, error_message)`` on reserved collision."""
+    pid = preset_id or user_preset_id_for_name(name)
+    if pid in protected_ids:
+        return None, f'Session ID "{pid}" is reserved by a built-in or plugin preset.'
+    return pid, ""
+
+
 __all__ = [
     "BUILTIN_PRESET_DESCRIPTION",
     "BUILTIN_PRESET_ID",
@@ -247,4 +154,6 @@ __all__ = [
     "builtin_presets",
     "default_virtuals",
     "default_workspace",
+    "user_preset_id_for_name",
+    "validate_user_preset_id",
 ]

@@ -549,11 +549,11 @@ def test_collect_live_channel_values_on_real_telemetry_model_and_isotp_config() 
     model.set_value("gear_label", "N")
     snap = collect_live_channel_values(model)
     assert snap["rpm"] == pytest.approx(2400.0)
-    assert snap["engine_rpm"] == pytest.approx(2400.0)
     assert snap["coolant"] == pytest.approx(88.5)
-    assert snap["coolant_temp_c"] == pytest.approx(88.5)
     assert snap["vehicle_speed_kmh"] == pytest.approx(0.0)
     assert snap["gear_label"] == "N"
+    assert "engine_rpm" not in snap
+    assert "coolant_temp_c" not in snap
 
     tgt = DiagnosticTargetSpec(
         target_id="acme.tcm",

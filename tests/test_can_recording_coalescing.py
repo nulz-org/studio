@@ -26,6 +26,7 @@ from nulz_telemetry.dynamic import (
 from nulz import controller as dashboard_controller
 from nulz import replay as dashboard_replay
 from nulz import settings as dashboard_settings
+from nulz.channels import ChannelSpec
 from nulz.formats import mlvlg
 from nulz.inbox import Inbox, Origin, WriterFailed
 from nulz.model import (
@@ -79,6 +80,16 @@ class _MultiFrameCanDecoder:
 
     decoder_id = "test.multi_frame_can"
     display_name = "Test Multi-Frame CAN"
+
+    def channel_defs(self) -> tuple[ChannelSpec, ...]:
+        return (
+            ChannelSpec("engine_rpm", "Engine speed", "Engine", "RPM", 0),
+            ChannelSpec("engine_load_pct", "Engine load", "Engine", "%", 1),
+            ChannelSpec("afr", "Air-fuel ratio", "Fuel", "AFR", 2),
+            ChannelSpec("manifold_kpa", "Manifold pressure", "Fuel", "kPa", 1),
+            ChannelSpec("ignition_timing_deg", "Ignition timing", "Ignition", "deg", 1),
+            ChannelSpec("vehicle_speed_kmh", "Vehicle speed", "Vehicle", "km/h", 1),
+        )
 
     def decode_frame(
         self,

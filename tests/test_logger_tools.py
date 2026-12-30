@@ -35,7 +35,7 @@ from nulz.diagnostics import (
     EcuToolsProvider,
     SsmLtvProfile,
 )
-from nulz.model import SnapshotRecord, TelemetryModel
+from nulz.model import SnapshotRecord, TelemetryModel, demo_channels
 from nulz.protocols import (
     DtcEntry,
     Obd2Protocol,
@@ -553,7 +553,7 @@ class RoadDynoPhysicsTests(unittest.TestCase):
 
 class LoggerToolsHardeningTests(unittest.TestCase):
     def test_native_csv_roundtrip_playback_markers_and_edge_cases(self) -> None:
-        catalog = channels.ChannelCatalog.default()
+        catalog = channels.ChannelCatalog(demo_channels())
         with tempfile.TemporaryDirectory() as td:
             csv_path = Path(td) / "native.csv"
             rec = CsvLogRecorder(
@@ -796,7 +796,7 @@ class LoggerToolsHardeningTests(unittest.TestCase):
             unit="g/s",
             logparam="P12",
         )
-        cat = channels.ChannelCatalog.default().with_protocol_channels((obd_maf_param,))
+        cat = channels.ChannelCatalog(demo_channels()).with_protocol_channels((obd_maf_param,))
         with tempfile.TemporaryDirectory() as tmp:
             tdir = Path(tmp)
             p_lp = tdir / "lp_conflict.csv"
@@ -815,7 +815,7 @@ class LoggerToolsHardeningTests(unittest.TestCase):
             self.assertEqual(cat2.resolve_logparam("P12"), "obd:maf")
             self.assertEqual(cat2.resolve_logparam("P2"), "coolant_temp_c")
 
-            # 2) gps_lat/lon and custom protocol channel in CSV replay.
+            # 2) Custom protocol channel and unmatched gps_lat/lon columns in CSV replay.
             custom_param = ProtocolParameter(
                 key="proto:my_ram",
                 param_id="my_ram",
@@ -838,14 +838,16 @@ class LoggerToolsHardeningTests(unittest.TestCase):
                 ctrl.open_replay(tl)
                 ctrl.replay_seek(0.0, keep_recording=True)
                 ram_val = ctrl.metric_value("proto:my_ram")
-                lat_val = ctrl.metric_value("gps_lat")
-                lon_val = ctrl.metric_value("gps_lon")
+                lat_val = ctrl.metric_value("csv:gps_lat")
+                lon_val = ctrl.metric_value("csv:gps_lon")
                 assert isinstance(ram_val, (int, float))
                 assert isinstance(lat_val, (int, float))
                 assert isinstance(lon_val, (int, float))
                 self.assertAlmostEqual(ram_val, 123.5, places=3)
                 self.assertAlmostEqual(lat_val, 35.6895, places=4)
                 self.assertAlmostEqual(lon_val, 139.6917, places=4)
+                self.assertIsNone(ctrl.metric_value("gps_lat"))
+                self.assertIsNone(ctrl.metric_value("gps_lon"))
 
                 # 3) base_catalog(include_replay=False) isolates synthetic csv:* between replays.
                 p_c1 = tdir / "c1.csv"
@@ -895,7 +897,7 @@ class LoggerToolsHardeningTests(unittest.TestCase):
                     mlg_path,
                     1700000000.0,
                     force=True,
-                    channels=tuple(channels.ChannelCatalog.default()),
+                    channels=tuple(channels.ChannelCatalog(demo_channels())),
                 )
                 rec.append(rec_model, 0.0)
                 rec.append_marker("Launch Start", 0.25)
@@ -1092,7 +1094,7 @@ class LoggerToolsHardeningTests(unittest.TestCase):
 
         # 4) unit_conflict resets when a later ROMRAIDER_CSV_ALIASES candidate matches;
         # Throttle Position (V) does not claim throttle_pct or P13.
-        base_cat = channels.ChannelCatalog.default()
+        base_cat = channels.ChannelCatalog(demo_channels())
         cat_loads = base_cat.with_protocol_channels(
             (
                 ProtocolParameter(
@@ -1136,7 +1138,7 @@ class LoggerToolsHardeningTests(unittest.TestCase):
             now=1.1,
         )
         self.assertEqual(dm.value("engine_rpm"), 3500.0)
-        self.assertEqual(dm.value("rpm"), 3500.0)
+        self.assertIsNone(dm.value("rpm"))
         self.assertEqual(dm.value("vehicle_speed_kmh"), 10.0)
         self.assertAlmostEqual(dm.value("afr"), dm.numeric_values()["afr"], places=4)
 

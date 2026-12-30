@@ -34,7 +34,6 @@ from nulz.workspace import (
     Workspace,
     find_free_rect,
     grid_cols_for,
-    neutral_default_workspace,
     new_id,
 )
 
@@ -307,20 +306,36 @@ def _handle_manage_widgets(bridge: WorkbenchBridge, args: dict[str, Any]) -> dic
 
 
 def _save_preset(
-    bridge: WorkbenchBridge, presets: list[SessionPreset], args: dict[str, Any]
+    bridge: WorkbenchBridge,
+    presets: list[SessionPreset],
+    args: dict[str, Any],
+    *,
+    protected_ids: frozenset[str],
 ) -> dict[str, Any]:
     name = str(args.get("name", "")).strip()
     if not name:
         raise ValidationError("name is required for action='save'.")
     desc = str(args.get("description", "")).strip()
     ws = bridge.workspace()
-    preset_id = str(args.get("preset_id", "")).strip() or new_id("preset")
+    raw_preset_id = str(args.get("preset_id", "")).strip()
+    if raw_preset_id and raw_preset_id in protected_ids:
+        raise ValidationError(
+            f"Cannot overwrite built-in or plugin session preset {raw_preset_id!r}."
+        )
+    preset_id = raw_preset_id or new_id("preset")
     existing_idx = next(
-        (i for i, p in enumerate(presets) if p.id == preset_id or p.name == name),
+        (
+            i
+            for i, p in enumerate(presets)
+            if p.id not in protected_ids and (p.id == preset_id or p.name == name)
+        ),
         -1,
     )
+    target_id = presets[existing_idx].id if existing_idx >= 0 else preset_id
+    if target_id in protected_ids:
+        raise ValidationError(f"Cannot overwrite built-in or plugin session preset {target_id!r}.")
     entry = SessionPreset(
-        id=presets[existing_idx].id if existing_idx >= 0 else preset_id,
+        id=target_id,
         name=name,
         workspace=ws,
         description=desc,
@@ -339,17 +354,48 @@ def _save_preset(
     return {"action": "save", "preset_id": entry.id, "name": entry.name}
 
 
+def _delete_preset(
+    bridge: WorkbenchBridge,
+    user_presets: list[SessionPreset],
+    protected_presets: tuple[SessionPreset, ...],
+    preset_id: str,
+    name_q: str,
+) -> dict[str, Any]:
+    protected_ids = {p.id for p in protected_presets}
+    if preset_id and preset_id in protected_ids:
+        raise ValidationError("Cannot delete a built-in or plugin session preset.")
+    deletable = [p for p in user_presets if p.id not in protected_ids]
+    target = (
+        next((p for p in deletable if p.id == preset_id), None)
+        if preset_id
+        else (next((p for p in deletable if p.name == name_q), None) if name_q else None)
+    )
+    if target is None:
+        if not preset_id and name_q and any(p.name == name_q for p in protected_presets):
+            raise ValidationError("Cannot delete a built-in or plugin session preset.")
+        raise McpToolError("Matching session preset not found.")
+    remaining = tuple(p for p in user_presets if p.id != target.id)
+    changes: dict[str, object] = {"presets": remaining}
+    if bridge.controller().settings.active_preset_id == target.id:
+        changes["active_preset_id"] = ""
+        changes["active_preset_name"] = ""
+    bridge.store_settings(**changes)
+    return {"action": "delete", "deleted_preset_id": target.id}
+
+
 def _handle_manage_presets(bridge: WorkbenchBridge, args: dict[str, Any]) -> dict[str, Any]:
     action = str(args.get("action", "list")).strip()
-    valid = {"list", "save", "apply", "delete", "restore_default"}
+    valid = {"list", "save", "apply", "delete"}
     if action not in valid:
         raise ValidationError(f"action must be one of {sorted(valid)}")
 
     def _run() -> dict[str, Any]:
         ctrl = bridge.controller()
-        presets = list(ctrl.settings.presets)
+        protected_presets = ctrl.builtin_and_plugin_presets()
+        protected_ids = frozenset(p.id for p in protected_presets)
+        user_presets = list(ctrl.settings.presets)
+        user_ids = {p.id for p in user_presets} - protected_ids
         if action == "list":
-            default_preset = ctrl.plugin_host.presets.default_preset()
             return {
                 "presets": [
                     {
@@ -357,45 +403,28 @@ def _handle_manage_presets(bridge: WorkbenchBridge, args: dict[str, Any]) -> dic
                         "name": p.name,
                         "description": p.description,
                         "tabs": len(p.workspace.tabs),
+                        "builtin": p.id not in user_ids,
                     }
-                    for p in presets
+                    for p in ctrl.all_presets()
                 ],
-                "builtin": (
-                    {"id": default_preset.id, "name": default_preset.name}
-                    if default_preset is not None
-                    else None
-                ),
             }
-        if action == "restore_default":
-            default_preset = ctrl.plugin_host.presets.default_preset()
-            if default_preset is not None:
-                default_ws = default_preset.workspace
-                notice = f"Restored {default_preset.name} preset"
-            else:
-                default_ws = neutral_default_workspace()
-                notice = "Restored default workspace"
-            bridge.commit_workspace(default_ws, notice=notice)
-            return {"action": "restore_default", "tabs": len(default_ws.tabs)}
         if action == "save":
-            return _save_preset(bridge, presets, args)
+            return _save_preset(bridge, user_presets, args, protected_ids=protected_ids)
 
         preset_id = str(args.get("preset_id", "")).strip()
         name_q = str(args.get("name", "")).strip()
-        target = next(
-            (
-                p
-                for p in presets
-                if (preset_id and p.id == preset_id) or (name_q and p.name == name_q)
-            ),
-            None,
-        )
-        if target is None:
-            raise McpToolError("Matching session preset not found.")
         if action == "apply":
-            bridge.commit_workspace(target.workspace, notice=f"Applied preset · {target.name}")
+            all_items = ctrl.all_presets()
+            target = (
+                next((p for p in all_items if p.id == preset_id), None)
+                if preset_id
+                else (next((p for p in all_items if p.name == name_q), None) if name_q else None)
+            )
+            if target is None:
+                raise McpToolError("Matching session preset not found.")
+            bridge.apply_preset(target)
             return {"action": "apply", "preset_id": target.id, "name": target.name}
-        bridge.store_settings(presets=tuple(p for p in presets if p.id != target.id))
-        return {"action": "delete", "deleted_preset_id": target.id}
+        return _delete_preset(bridge, user_presets, protected_presets, preset_id, name_q)
 
     return bridge.invoke(_run)
 
@@ -514,14 +543,14 @@ def register_write_workspace_tools(registry: ToolRegistry, bridge: WorkbenchBrid
     registry.register(
         ToolSpec(
             name="manage_presets",
-            description="List, save, apply, delete, or restore default session presets.",
+            description="List, save, apply, or delete session presets.",
             input_schema={
                 "type": "object",
                 "required": ["action"],
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["list", "save", "apply", "delete", "restore_default"],
+                        "enum": ["list", "save", "apply", "delete"],
                     },
                     "preset_id": {"type": "string"},
                     "name": {"type": "string"},

@@ -9,6 +9,7 @@ from collections import deque
 from collections.abc import Iterable, Mapping
 from typing import TYPE_CHECKING, Any
 
+from nulz import units as dashboard_units
 from nulz._model_core import (
     BASE_TICK_SECONDS,
     DEFAULT_BITRATE,
@@ -32,19 +33,12 @@ from nulz._model_core import (
     format_bitrate_label,
     is_valid_live_can_bitrate,
 )
-from nulz._model_demo import DEMO_CHANNEL_KEYS, DemoGenerator, project_demo_sample
+from nulz._model_demo import DEMO_CHANNEL_KEYS, DemoGenerator, demo_channels
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from nulz.acceleration import AccelerationTimer
-
-_VALUE_ALIASES: dict[str, str] = {
-    "rpm": "engine_rpm",
-    "engine_rpm": "rpm",
-    "coolant": "coolant_temp_c",
-    "coolant_temp_c": "coolant",
-}
 
 
 class TelemetryModel:
@@ -71,6 +65,7 @@ class TelemetryModel:
         self.logparam_values: dict[str, Any] = {}
         self.clock: FrameClock | None = None
         self.drive = DriveObserver(acceleration_ranges)
+        self._speed_candidates: tuple[tuple[str, float], ...] = ()
 
         self._snapshot_times: deque[float] = deque()
         self._frame_times: deque[float] = deque()
@@ -197,6 +192,31 @@ class TelemetryModel:
         copy_vars["_decoder_identity_snapshots"] = dict(self._decoder_identity_snapshots)
         return copy_obj
 
+    def set_speed_candidates(self, candidates: Sequence[tuple[str, float]]) -> None:
+        """Configure priority-ordered ``(key, kmh_factor)`` vehicle-speed candidates."""
+        normalized: list[tuple[str, float]] = []
+        seen: set[str] = set()
+        for raw_key, raw_factor in candidates:
+            cleaned = str(raw_key).strip()
+            if not cleaned or cleaned in seen:
+                continue
+            seen.add(cleaned)
+            normalized.append((cleaned, float(raw_factor)))
+        self._speed_candidates = tuple(normalized)
+
+    def set_speed_channel(self, key: str | None, *, base_unit: str = "km/h") -> None:
+        """Configure a single semantic vehicle-speed channel key and km/h conversion factor."""
+        cleaned = str(key).strip() if key is not None else ""
+        if not cleaned:
+            self._speed_candidates = ()
+            return
+        norm_unit = dashboard_units.normalize_unit_key(base_unit)
+        self._speed_candidates = ((cleaned, 1.609344 if norm_unit == "mph" else 1.0),)
+
+    def active_decoder_ids(self) -> tuple[str, ...]:
+        """Return sorted lowercase decoder IDs that have decoded at least one frame."""
+        return tuple(sorted(did for did, count in self._decoder_frame_counts.items() if count > 0))
+
     def decoder_frame_count(self, decoder_id: str) -> int:
         """Return the number of CAN frames decoded by ``decoder_id`` in this model."""
         key = str(decoder_id or "").strip().lower()
@@ -311,14 +331,18 @@ class TelemetryModel:
         mapping: Mapping[str, Any],
         timestamp: float,
     ) -> None:
-        speed = mapping.get("vehicle_speed_kmh")
-        if speed is None:
-            speed = mapping.get("speed_kmh")
-        if speed is not None and _finite(speed):
-            self.drive.update_speed(timestamp, float(speed))
-            derived = self.drive.derived_values()
-            if derived:
-                self.values.update(derived)
+        for key, factor in self._speed_candidates:
+            if key in mapping:
+                candidate = mapping[key]
+                if candidate is not None and _finite(candidate):
+                    self.drive.update_speed(timestamp, float(candidate) * factor)
+                    return
+        for fallback_key in ("vehicle_speed_kmh", "speed_kmh"):
+            if fallback_key in mapping:
+                candidate = mapping[fallback_key]
+                if candidate is not None and _finite(candidate):
+                    self.drive.update_speed(timestamp, float(candidate))
+                    return
 
     def _touch_snapshot_timestamps(
         self,
@@ -629,13 +653,6 @@ class TelemetryModel:
         ):
             if key in layer:
                 return layer[key]
-        alias = _VALUE_ALIASES.get(key)
-        if alias is not None and alias in self.values:
-            return self.values[alias]
-        if key in ("zero_to_100_s", "hundred_to_200_s"):
-            derived = self.drive.derived_values()
-            if key in derived:
-                return derived[key]
         return default
 
     def numeric_values(self) -> dict[str, float]:
@@ -651,9 +668,6 @@ class TelemetryModel:
             for key, val in mapping.items():
                 if _finite(val):
                     out[key] = float(val)
-        for key, val in self.drive.derived_values().items():
-            if _finite(val):
-                out[key] = float(val)
         return out
 
     def stats(self, now: float | None = None) -> LiveStats:
@@ -708,7 +722,7 @@ __all__ = [
     "_finite",
     "_trim_window",
     "_window_rate",
+    "demo_channels",
     "format_bitrate_label",
     "is_valid_live_can_bitrate",
-    "project_demo_sample",
 ]

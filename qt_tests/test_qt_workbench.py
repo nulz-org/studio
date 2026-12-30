@@ -73,6 +73,17 @@ from nulz.qt_ui.theme import DARK_THEME, DAY_THEME, apply_theme, theme_tokens
 from nulz.workspace import TabSpec, WidgetSpec, Workspace
 from qt_tests._qt_workbench_helpers import ensure_qt_app, make_plan
 
+_DEMO_PRESET_TAB_NAMES = [
+    "Overview",
+    "Fuel",
+    "Ignition & Knock",
+    "Boost & VVT",
+    "Transient & Idle",
+    "Safety & Pressures",
+    "Pull & Dyno",
+    "Dynamics",
+]
+
 
 class QtThemeAndIconsTest(unittest.TestCase):
     @classmethod
@@ -108,7 +119,7 @@ class QtWorkbenchShellTest(unittest.TestCase):
             settings_path = Path(directory) / "settings.json"
             win = DashboardMainWindow(make_plan(settings_path))
             try:
-                # Neutral branding + built-in Starter Telemetry workspace load on first start.
+                # Neutral branding + built-in 8-tab Demo Preset workspace load on first start.
                 self.assertEqual(PRODUCT_NAME, "nulz studio")
                 self.assertRegex(
                     __version__,
@@ -116,7 +127,7 @@ class QtWorkbenchShellTest(unittest.TestCase):
                     r"(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$",
                 )
                 self.assertIn(PRODUCT_NAME, win.windowTitle())
-                self.assertEqual([t.name for t in win.workspace.tabs], ["Overview", "Performance"])
+                self.assertEqual([t.name for t in win.workspace.tabs], _DEMO_PRESET_TAB_NAMES)
 
                 # Theme switch updates palette live and persists without CAN flags.
                 win.toggle_theme()
@@ -227,7 +238,7 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 win.reorder_tab(first_id, 1)
                 self.assertEqual(win.workspace.tabs[1].id, first_id)
                 win.duplicate_tab(first_id)
-                self.assertEqual(len(win.workspace.tabs), 3)
+                self.assertEqual(len(win.workspace.tabs), len(_DEMO_PRESET_TAB_NAMES) + 1)
 
                 # Deleting every tab yields a valid persisted empty workspace + empty overlay.
                 for tab in list(win.workspace.tabs):
@@ -1122,7 +1133,7 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 win.deleteLater()
                 self.app.processEvents()
 
-            # 7. Default neutral workbench boot: Starter Telemetry workspace, ProtocolInfoDialog,
+            # 7. Default neutral workbench boot: 8-tab Demo Preset workspace, ProtocolInfoDialog,
             #    built-in universal demo source, and clean theme/paint cycles with opt-in off.
             neutral_win = DashboardMainWindow(make_plan(root / "neutral_settings.json"))
             try:
@@ -1131,7 +1142,7 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 assert subaru_st is not None
                 self.assertEqual(subaru_st.state, "disabled")
                 self.assertEqual(
-                    [t.name for t in neutral_win.workspace.tabs], ["Overview", "Performance"]
+                    [t.name for t in neutral_win.workspace.tabs], _DEMO_PRESET_TAB_NAMES
                 )
                 self.assertEqual(
                     len(neutral_win.workspace.virtuals), len(presets.default_virtuals())

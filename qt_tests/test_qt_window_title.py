@@ -41,9 +41,30 @@ def test_window_title_shows_open_rom_compare_dirty_and_avoids_windows_suffix(tmp
         plugin.load_definition_pack(pack_path, persist=False)
         app_tag = f"{PRODUCT_NAME} v{__version__}"
 
-        # 1) No ROM, no named session.
-        assert window.windowTitle() == app_tag
+        # 1) Clean boot activates built-in Demo Preset; modifying marks "Demo Preset*".
+        assert window._active_preset_id == "demo-preset"
+        assert window._active_preset_name == "Demo Preset"
+        assert window.is_workspace_dirty() is False
+        assert window.windowTitle() == f"Demo Preset \u00b7 {app_tag}"
         assert not window.windowTitle().endswith(f"- {PRODUCT_NAME}")
+
+        orig_ws = window.workspace
+        tmp_tab = TabSpec(id="tab-dirty-demo", name="Dirty Demo", widgets=())
+        window.commit_workspace(
+            Workspace(
+                version=orig_ws.version,
+                tabs=(*orig_ws.tabs, tmp_tab),
+                active_tab_id=tmp_tab.id,
+                virtuals=orig_ws.virtuals,
+                colors=dict(orig_ws.colors),
+                color_mode=orig_ws.color_mode,
+            )
+        )
+        assert window.is_workspace_dirty() is True
+        assert window.windowTitle() == f"Demo Preset* \u00b7 {app_tag}"
+        window.commit_workspace(orig_ws)
+        assert window.is_workspace_dirty() is False
+        assert window.windowTitle() == f"Demo Preset \u00b7 {app_tag}"
 
         # 2) Named session without ROM.
         window._set_active_session_baseline("user-track", "Track Day", window.workspace)

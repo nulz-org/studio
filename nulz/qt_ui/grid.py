@@ -162,7 +162,7 @@ class WorkspaceArea(QWidget):
         title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         title.setStyleSheet("font-size: 16px; font-weight: 600;")
         desc = QLabel(
-            "Load the built-in Starter Telemetry session "
+            "Load the built-in Demo Preset session "
             "or create a blank tab to place telemetry widgets."
         )
         desc.setProperty("role", "muted")

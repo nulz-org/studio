@@ -1,10 +1,10 @@
 """Universal telemetry channel catalog, alert evaluation, and graph coloring.
 
-All canonical keys originate from standard universal telemetry channels,
-active diagnostic protocols (OBD-II, UDS, or OEM plugins), external sensors,
-plugin CAN/DBC decoders, imported logs, and registered virtual (``fx:``)
-parameters. Display labels, units, and short aliases are resolved
-deterministically without importing any GUI toolkit.
+All canonical keys originate from active sources: built-in demo channels,
+plugin CAN/DBC decoders, self-contained replay timelines, diagnostic protocols
+(OBD-II, UDS, or OEM plugins), external sensors, dynamic watch subscriptions,
+and registered virtual (``fx:``) parameters. Display labels, units, and short
+aliases are resolved deterministically without importing any GUI toolkit.
 """
 
 from __future__ import annotations
@@ -18,7 +18,6 @@ from nulz_telemetry.codecs import (
     sanitize_alias,
 )
 
-from nulz import descriptions
 from nulz import units as dashboard_units
 from nulz._channels_coloring import (
     ALERT_MODES,
@@ -95,138 +94,6 @@ class ChannelSpec:
     unit_choices: tuple[str, ...] = ()
 
 
-def universal_channels(
-    extra_descriptions: Mapping[str, str] | None = None,
-) -> tuple[ChannelSpec, ...]:
-    """Return the built-in universal engine/vehicle/performance telemetry channels."""
-    core: tuple[tuple[str, str, str, str, int, bool, str, tuple[str, ...]], ...] = (
-        ("engine_rpm", "Engine speed", "Engine", "RPM", 0, True, "telemetry", ("engine_speed",)),
-        (
-            "vehicle_speed_kmh",
-            "Vehicle speed",
-            "Vehicle",
-            "km/h",
-            1,
-            True,
-            "telemetry",
-            ("vehicle_speed",),
-        ),
-        (
-            "throttle_pct",
-            "Throttle position",
-            "Engine",
-            "%",
-            1,
-            True,
-            "telemetry",
-            ("throttle_pos",),
-        ),
-        (
-            "coolant_temp_c",
-            "Coolant temperature",
-            "Temperatures",
-            "degC",
-            1,
-            True,
-            "telemetry",
-            ("coolant_temp",),
-        ),
-        (
-            "intake_air_temp_c",
-            "Intake air temperature",
-            "Temperatures",
-            "degC",
-            1,
-            True,
-            "telemetry",
-            ("intake_air_temp",),
-        ),
-        ("engine_load_pct", "Engine load", "Engine", "%", 1, True, "telemetry", ("engine_load",)),
-        (
-            "ignition_timing_deg",
-            "Ignition timing",
-            "Ignition",
-            "deg",
-            1,
-            True,
-            "telemetry",
-            ("ignition_timing",),
-        ),
-        ("afr", "Air-fuel ratio", "Fuel & Air", "AFR", 2, True, "telemetry", ("afr_b1",)),
-        (
-            "stft_pct",
-            "Short-term fuel trim",
-            "Fuel & Air",
-            "%",
-            2,
-            True,
-            "telemetry",
-            ("stft_b1",),
-        ),
-        (
-            "ltft_pct",
-            "Long-term fuel trim",
-            "Fuel & Air",
-            "%",
-            2,
-            True,
-            "telemetry",
-            ("ltft_b1",),
-        ),
-        (
-            "battery_v",
-            "Battery voltage",
-            "Supply",
-            "V",
-            2,
-            True,
-            "telemetry",
-            ("battery_voltage",),
-        ),
-        (
-            "manifold_kpa",
-            "Manifold pressure",
-            "Fuel & Air",
-            "kPa",
-            1,
-            True,
-            "telemetry",
-            ("manifold_pressure",),
-        ),
-        (
-            "oil_temp_c",
-            "Oil temperature",
-            "Temperatures",
-            "degC",
-            1,
-            True,
-            "telemetry",
-            ("oil_temp",),
-        ),
-        ("zero_to_100_s", "0-100 km/h", "Performance", "s", 2, True, "observer", ()),
-        ("hundred_to_200_s", "100-200 km/h", "Performance", "s", 2, True, "observer", ()),
-        ("gps_lat", "GPS latitude", "Context", "deg", 6, True, "gps", ()),
-        ("gps_lon", "GPS longitude", "Context", "deg", 6, True, "gps", ()),
-        ("gps_status", "GPS source", "Context", "", 0, False, "gps", ()),
-    )
-    return tuple(
-        ChannelSpec(
-            key=key,
-            label=label,
-            group=group,
-            unit=unit,
-            digits=digits,
-            numeric=numeric,
-            description=descriptions.describe(key, extra_descriptions),
-            source=source,
-            raw_name=key,
-            semantics=semantics,
-            semantic_priority=UNIVERSAL_SEMANTIC_PRIORITY if semantics else 100,
-        )
-        for key, label, group, unit, digits, numeric, source, semantics in core
-    )
-
-
 def _claim_unique_alias(preferred: str, used_aliases: set[str]) -> str:
     alias = sanitize_alias(preferred)
     if alias in used_aliases:
@@ -299,11 +166,14 @@ class ChannelCatalog:
         extra_aliases: Mapping[str, str] | None = None,
     ) -> None:
         self._config_labels: dict[int, str] = dict(config_labels or {})
+        self._extra_aliases: dict[str, str] = {}
         alias_overrides: dict[str, str] = dict(EXPLICIT_ALIASES)
         if extra_aliases is not None:
             for k, v in extra_aliases.items():
                 if k and v:
-                    alias_overrides[str(k)] = str(v)
+                    sk, sv = str(k), str(v)
+                    self._extra_aliases[sk] = sv
+                    alias_overrides[sk] = sv
 
         raw_list = list(channels)
         used_aliases: set[str] = set(RESERVED_FORMULA_IDENTIFIERS)
@@ -312,6 +182,7 @@ class ChannelCatalog:
         by_alias: dict[str, str] = {}
         by_label: dict[str, str] = {}
         by_logparam: dict[str, str] = {}
+        preferred_aliases: dict[str, str] = {}
 
         ordered_inputs = [
             *[ch for ch in raw_list if not ch.is_virtual],
@@ -325,6 +196,7 @@ class ChannelCatalog:
                 if item.is_virtual
                 else (item.alias or alias_overrides.get(item.key) or item.key)
             )
+            preferred_aliases[item.key] = preferred
             alias = _claim_unique_alias(preferred, used_aliases)
             eff_base = item.base_unit or item.unit
             eff_choices = item.unit_choices or (
@@ -342,6 +214,7 @@ class ChannelCatalog:
         self._by_key: dict[str, ChannelSpec] = by_key
         self._by_alias: dict[str, str] = by_alias
         self._by_label: dict[str, str] = by_label
+        self._preferred_aliases: dict[str, str] = preferred_aliases
         self._extra_logparams: dict[str, str] = {}
         if extra_logparams is not None:
             for lp, target_key in extra_logparams.items():
@@ -361,12 +234,27 @@ class ChannelCatalog:
         extra_aliases: Mapping[str, str] | None = None,
         extra_logparams: Mapping[str, str] | None = None,
     ) -> ChannelCatalog:
-        """Build the default universal telemetry channel catalog."""
+        """Build an empty base channel catalog (channels are contributed by active sources)."""
+        del extra_descriptions
         return cls(
-            universal_channels(extra_descriptions),
+            (),
             extra_logparams=extra_logparams,
             extra_aliases=extra_aliases,
         )
+
+    def preferred_alias_for(self, key: str) -> str:
+        """Return the unmangled preferred alias recorded for ``key`` before deduplication."""
+        if key in self._preferred_aliases:
+            return self._preferred_aliases[key]
+        spec = self._by_key.get(key)
+        return spec.alias if spec is not None else ""
+
+    def _restore_preferred_aliases(self, specs: Iterable[ChannelSpec]) -> list[ChannelSpec]:
+        out: list[ChannelSpec] = []
+        for spec in specs:
+            pref = self._preferred_aliases.get(spec.key, spec.alias)
+            out.append(replace(spec, alias=pref) if pref != spec.alias else spec)
+        return out
 
     def with_channels(
         self,
@@ -375,12 +263,14 @@ class ChannelCatalog:
         replace_source: str | None = None,
     ) -> ChannelCatalog:
         """Return a new catalog adding (or replacing by source) extra ``ChannelSpec`` entries."""
-        base = [
+        base = self._restore_preferred_aliases(
             spec
             for spec in self._ordered
             if not spec.is_virtual and (replace_source is None or spec.source != replace_source)
-        ]
-        virtuals = [spec for spec in self._ordered if spec.is_virtual]
+        )
+        virtuals = self._restore_preferred_aliases(
+            spec for spec in self._ordered if spec.is_virtual
+        )
         base_idx_by_key = {spec.key: i for i, spec in enumerate(base)}
         virtual_keys = {spec.key for spec in virtuals}
         seen = set(base_idx_by_key) | virtual_keys
@@ -402,12 +292,17 @@ class ChannelCatalog:
             (*base, *added, *virtuals),
             config_labels=self._config_labels,
             extra_logparams=self._extra_logparams,
+            extra_aliases=self._extra_aliases,
         )
 
     def with_external_channels(self, external_channels: Iterable[Any]) -> ChannelCatalog:
         """Return a new catalog replacing any external sensor channels."""
-        base = [spec for spec in self._ordered if not spec.is_virtual and spec.source != "external"]
-        virtuals = [spec for spec in self._ordered if spec.is_virtual]
+        base = self._restore_preferred_aliases(
+            spec for spec in self._ordered if not spec.is_virtual and spec.source != "external"
+        )
+        virtuals = self._restore_preferred_aliases(
+            spec for spec in self._ordered if spec.is_virtual
+        )
         ext_specs: list[ChannelSpec] = []
         seen: set[str] = {spec.key for spec in base} | {spec.key for spec in virtuals}
         for ch in external_channels:
@@ -432,12 +327,17 @@ class ChannelCatalog:
             (*base, *ext_specs, *virtuals),
             config_labels=self._config_labels,
             extra_logparams=self._extra_logparams,
+            extra_aliases=self._extra_aliases,
         )
 
     def with_protocol_channels(self, protocol_channels: Iterable[Any]) -> ChannelCatalog:
         """Return a new catalog replacing any diagnostic protocol channels."""
-        base = [spec for spec in self._ordered if not spec.is_virtual and spec.source != "protocol"]
-        virtuals = [spec for spec in self._ordered if spec.is_virtual]
+        base = self._restore_preferred_aliases(
+            spec for spec in self._ordered if not spec.is_virtual and spec.source != "protocol"
+        )
+        virtuals = self._restore_preferred_aliases(
+            spec for spec in self._ordered if spec.is_virtual
+        )
         proto_specs: list[ChannelSpec] = []
         seen: set[str] = {spec.key for spec in base} | {spec.key for spec in virtuals}
         for ch in protocol_channels:
@@ -470,6 +370,7 @@ class ChannelCatalog:
             (*base, *proto_specs, *virtuals),
             config_labels=self._config_labels,
             extra_logparams=self._extra_logparams,
+            extra_aliases=self._extra_aliases,
         )
 
     @classmethod
@@ -506,9 +407,10 @@ class ChannelCatalog:
             if lp_low and tk in self._by_key:
                 merged[lp_low] = tk
         return ChannelCatalog(
-            self._ordered,
+            self._restore_preferred_aliases(self._ordered),
             config_labels=self._config_labels,
             extra_logparams=merged,
+            extra_aliases=self._extra_aliases,
         )
 
     def with_unit_preferences(
@@ -543,9 +445,10 @@ class ChannelCatalog:
             )
             updated.append(replace(spec, unit=disp_u, base_unit=base_u, digits=new_digits))
         return ChannelCatalog(
-            updated,
+            self._restore_preferred_aliases(updated),
             config_labels=self._config_labels,
             extra_logparams=self._extra_logparams,
+            extra_aliases=self._extra_aliases,
         )
 
     def with_virtuals(self, virtual_specs: Iterable[ChannelSpec]) -> ChannelCatalog:
@@ -556,6 +459,7 @@ class ChannelCatalog:
             (*base, *virtuals),
             config_labels=self._config_labels,
             extra_logparams=self._extra_logparams,
+            extra_aliases=self._extra_aliases,
         )
 
     @property
@@ -689,5 +593,4 @@ __all__ = [
     "sanitize_alert_mode",
     "sanitize_alerts",
     "sanitize_alias",
-    "universal_channels",
 ]

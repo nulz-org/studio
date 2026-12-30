@@ -25,7 +25,7 @@ if TYPE_CHECKING:
         ProtocolSessionMeta,
         _ProtocolSessionSync,
     )
-    from nulz.controller_types import Clock, PumpResult, SeekToken, _PendingSeek
+    from nulz.controller_types import Clock, PrimarySourceKind, PumpResult, SeekToken, _PendingSeek
     from nulz.diagnostics import DiagnosticTargetSpec
     from nulz.events import EventDetector, EventRecord, TimeSeriesBuffer
     from nulz.inbox import Envelope, Inbox, Notice, NoticeKind, NoticeSeverity, Origin, ProducerPort
@@ -342,7 +342,24 @@ class _ControllerHost:
         def _flush_pending_can_snapshot_for_stop(self) -> None: ...
 
         def sync_workspace_runtime(self, *, refresh_plugin_metadata: bool = False) -> None: ...
+        def set_primary_source(
+            self,
+            kind: PrimarySourceKind,
+            identity: str = "",
+            *,
+            persist: bool = True,
+        ) -> None: ...
+        def apply_preset_demo_source(self, preset_id: str) -> None: ...
+        def _rematch_replay_decoders_on_reload(self) -> None: ...
         def _on_plugin_unloading(self, plugin_id: str) -> None: ...
+        def start_demo(
+            self,
+            *,
+            source_id: str | None = None,
+            on_stop_recording: Callable[[], None] | None = None,
+            on_clear_player: Callable[[], None] | None = None,
+            on_new_model: Callable[[], None] | None = None,
+        ) -> bool: ...
         def ensure_timer_ranges(self, ranges: Iterable[tuple[float, float]]) -> bool: ...
         def store_settings(self, **changes: object) -> OSError | None: ...
         def set_source_status(self, state: str, detail: str) -> None: ...

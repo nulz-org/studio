@@ -17,7 +17,7 @@ if sys.platform != "win32":
 from nulz import PRODUCT_NAME
 from nulz import channels as dashboard_channels
 from nulz import replay as dashboard_replay
-from nulz.model import DemoGenerator, TelemetryModel
+from nulz.model import DemoGenerator, TelemetryModel, demo_channels
 from nulz.recording import TelemetryMlgRecorder
 
 
@@ -43,7 +43,7 @@ def _peak_rss_mb() -> float:
 
 def generate_synthetic_mlg(path: Path, n_snapshots: int = 15_000) -> Path:
     """Write a deterministic universal MLVLG v2 recording for repeatable benchmarks."""
-    catalog = dashboard_channels.ChannelCatalog.default()
+    catalog = dashboard_channels.ChannelCatalog(demo_channels())
     model = TelemetryModel()
     gen = DemoGenerator()
     rec = TelemetryMlgRecorder(

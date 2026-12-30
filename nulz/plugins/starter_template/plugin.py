@@ -37,7 +37,9 @@ class _HighRpmEventRule(EventRule):
         time_s: float,
         model: Any,  # noqa: ANN401
     ) -> tuple[EventRecord, ...]:
-        rpm = model.value("rpm")
+        rpm = model.value("engine_rpm")
+        if rpm is None:
+            rpm = model.value("rpm")
         if not isinstance(rpm, (int, float)) or isinstance(rpm, bool) or not math.isfinite(rpm):
             return ()
         above = float(rpm) >= self._threshold

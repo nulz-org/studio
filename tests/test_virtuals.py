@@ -1,7 +1,7 @@
 import unittest
 
 from nulz.channels import ChannelCatalog
-from nulz.model import DemoGenerator, TelemetryModel
+from nulz.model import DemoGenerator, TelemetryModel, demo_channels
 from nulz.virtuals import (
     FormulaError,
     VirtualEngine,
@@ -14,7 +14,7 @@ from nulz.virtuals import (
 class FormulaParserAndSecurityTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.catalog = ChannelCatalog.default()
+        cls.catalog = ChannelCatalog(demo_channels())
 
     def test_arithmetic_comparison_boolean_and_functions(self):
         values = {
@@ -100,7 +100,7 @@ class FormulaParserAndSecurityTest(unittest.TestCase):
 class VirtualEngineTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.catalog = ChannelCatalog.default()
+        cls.catalog = ChannelCatalog(demo_channels())
 
     def test_chained_virtuals_and_cycle_detection(self):
         params = (

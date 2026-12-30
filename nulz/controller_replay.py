@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Literal, cast
 from nulz import analytics as dashboard_analytics
 from nulz import settings as dashboard_settings
 from nulz._controller_host import _ControllerHost
+from nulz._replay_timelines import FrameTimeline
 from nulz.controller_types import (
     DEFAULT_REPLAY_BUDGET,
     SeekToken,
@@ -36,6 +37,7 @@ if TYPE_CHECKING:
 
     from nulz import channels as dashboard_channels
     from nulz import virtuals as dashboard_virtuals
+    from nulz._controller_catalog import _ControllerCatalogMixin
     from nulz.plugins.api import EventRuleRegistry
     from nulz.protocols import ProtocolParameter
 
@@ -51,7 +53,7 @@ def _run_replay_loader(  # noqa: PLR0913, PLR0917
     path: Path | str,
     emit: Callable[[object], object],
     stop_event: threading.Event | None,
-    catalog: dashboard_channels.ChannelCatalog | None = None,
+    candidate_catalogs: tuple[dashboard_channels.ChannelCatalog, ...] | None = None,
     can_decoders: object = None,
     rule_registry: EventRuleRegistry | None = None,
 ) -> None:
@@ -59,11 +61,27 @@ def _run_replay_loader(  # noqa: PLR0913, PLR0917
         path,
         emit,
         stop_event,
-        catalog=catalog,
+        candidate_catalogs=candidate_catalogs,
         can_decoders=can_decoders,
         rule_registry=rule_registry,
         emit_progress=True,
     )
+
+
+def _rematch_frame_timeline_decoders(
+    timeline: FrameTimeline,
+    can_decoders: object,
+) -> tuple[str, ...]:
+    total = len(timeline)
+    if total <= 0 or can_decoders is None:
+        return ()
+    probe_model = TelemetryModel(can_decoders=can_decoders)
+    stride = 1 if total <= 5000 else max(1, total // 5000)
+    times = timeline.times
+    for idx in range(0, total, stride):
+        t = times[idx]
+        probe_model.ingest_frame(timeline.item(idx, t), now=t)
+    return probe_model.active_decoder_ids()
 
 
 class _ControllerReplayMixin(_ControllerHost):
@@ -102,7 +120,7 @@ class _ControllerReplayMixin(_ControllerHost):
                 replay_path,
                 port,
                 self.stop_event,
-                self.base_catalog(include_live_sessions=False),
+                cast("_ControllerCatalogMixin", self)._replay_candidate_catalogs(),  # noqa: SLF001
                 self.plugin_host.can_decoders,
                 self.plugin_host.event_rules,
             ),
@@ -180,13 +198,15 @@ class _ControllerReplayMixin(_ControllerHost):
         self._pending_seek = None
         self._loop_start_cache = None
         extra_defs = tuple(getattr(timeline, "channel_defs", ()) or ())
+        replay_specs = tuple(getattr(timeline, "channel_specs", ()) or ())
         self._replay_channel_defs = {ch.key: cast("ProtocolParameter", ch) for ch in extra_defs}
         self._replay_logparam_aliases = dict(timeline.logparam_to_key)
-        self._rebuild_protocol_channel_defs()
-        self._rebuild_external_runtime()
+        cast("_ControllerCatalogMixin", self)._replay_channel_specs = replay_specs  # noqa: SLF001
         timeline.ensure_timer_ranges(self._timer_ranges)
         self.history.clear()
         self.player = ReplayPlayer(timeline, self.replay_speed, loop=self.replay_loop)
+        self._rebuild_protocol_channel_defs()
+        self._rebuild_external_runtime()
         self._set_replay_note("")
         self.replay_seek(0.0, keep_recording=True)
         host_now = self.clock.monotonic()
@@ -205,7 +225,7 @@ class _ControllerReplayMixin(_ControllerHost):
             "replay_opened",
             {
                 "format": str(timeline.kind),
-                "channel_count": len(extra_defs),
+                "channel_count": len(replay_specs) if replay_specs else len(extra_defs),
                 "duration_sec": round(timeline.duration),
             },
         )
@@ -263,6 +283,7 @@ class _ControllerReplayMixin(_ControllerHost):
             can_decoders=self.plugin_host.can_decoders,
             acceleration_ranges=timeline.timer_ranges,
         )
+        cast("_ControllerCatalogMixin", self)._sync_model_speed_channel(candidate)  # noqa: SLF001
         obs_index, candidate.drive = timeline.checkpoint_before(warmup_first)
         phase: Literal["observe", "warmup"] = "observe" if obs_index < warmup_first else "warmup"
         self._pending_seek = _PendingSeek(
@@ -489,6 +510,8 @@ class _ControllerReplayMixin(_ControllerHost):
             start_ns=start_ns,
             max_ns=max_ns,
         )
+        is_frame = isinstance(timeline, FrameTimeline)
+        prev_active = self.model.active_decoder_ids() if is_frame else ()
         new_snapshot, consumed, consumed_end = self._consume_replay_items(player, plan, now, budget)
 
         ended = player.commit_advance(plan, consumed_end, now)
@@ -509,7 +532,17 @@ class _ControllerReplayMixin(_ControllerHost):
             )
             consumed += stepped
             more_work = loop_more or self._deferred_mlg_row is not None
+        if is_frame and self.model.active_decoder_ids() != prev_active:
+            self.sync_workspace_runtime()
         return new_snapshot, consumed, more_work
+
+    def _rematch_replay_decoders_on_reload(self) -> None:
+        player = self.player
+        if player is not None and isinstance(player.timeline, FrameTimeline):
+            player.timeline.matched_decoder_ids = _rematch_frame_timeline_decoders(
+                player.timeline,
+                self.plugin_host.can_decoders,
+            )
 
     def advance_replay(self, now: float) -> bool:
         if self._pending_seek is not None:
@@ -615,10 +648,7 @@ class _ControllerReplayMixin(_ControllerHost):
         start, stop = player.region()
         target = Path(output)
         if virtuals is None:
-            workspace = dashboard_settings.effective_workspace(
-                self.settings,
-                preset_registry=self.plugin_host.presets,
-            )
+            workspace = dashboard_settings.effective_workspace(self.settings)
             active_virtuals: tuple[dashboard_virtuals.VirtualParam, ...] = tuple(workspace.virtuals)
         else:
             active_virtuals = tuple(virtuals)

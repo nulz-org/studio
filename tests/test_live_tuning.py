@@ -971,7 +971,7 @@ class ControllerLiveTuningHooksTest(unittest.TestCase):
         decoder = TelemetryFrameDecoder(tdef)
         ctrl, _clock, _statuses = self._make_controller()
         ctrl.plugin_host.can_decoders.register(decoder)
-        ctrl.sync_workspace_runtime()
+        ctrl.set_primary_source("can_decoder")
 
         assert ctrl.catalog is not None
         slot_spec = ctrl.catalog.find_by_semantic("active_map_slot")
@@ -979,7 +979,7 @@ class ControllerLiveTuningHooksTest(unittest.TestCase):
         assert slot_spec is not None
         self.assertEqual(slot_spec.key, "active_map_index")
 
-        # Existing universal key vehicle_speed_kmh must inherit semantics from TelemetryDef.
+        # CAN decoder TelemetryDef publishes vehicle_speed semantic onto ctrl.catalog.
         vss_spec = ctrl.catalog.find_by_semantic("vehicle_speed")
         self.assertIsNotNone(vss_spec)
         assert vss_spec is not None
@@ -1086,10 +1086,10 @@ class ControllerLiveTuningHooksTest(unittest.TestCase):
             def remove_snapshot_listener(self, listener) -> None:
                 self._listeners.remove(listener)
 
-        fake_ctrl = _FakeCtrl(ChannelCatalog.default())
+        fake_ctrl = _FakeCtrl(ChannelCatalog(model.demo_channels()))
         tracker = RomLiveTracker(sess)
         tracker.attach_controller(fake_ctrl)
-        # Initially falls back to the universal channel carrying engine_speed (priority 200).
+        # Initially falls back to the demo channel carrying engine_speed (priority 200).
         self.assertEqual(tracker.binding_for("fuel_map").x_channel, "engine_rpm")
 
         # Updating controller.catalog with a higher-priority plugin channel auto-refreshes bindings.
@@ -1123,9 +1123,19 @@ class ControllerLiveTuningHooksTest(unittest.TestCase):
         from nulz.channels import ChannelCatalog, ChannelSpec
         from nulz.controller import DashboardController
 
-        # Merging a semantic with priority > 100 onto a universal channel without
+        # Merging a semantic with priority > 100 onto an existing channel without
         # semantics must keep the incoming priority rather than clamping to 100.
-        cat = ChannelCatalog.default().with_channels(
+        cat = ChannelCatalog(
+            (
+                ChannelSpec(
+                    key="vehicle_speed_kmh",
+                    label="Vehicle speed",
+                    group="Vehicle",
+                    unit="km/h",
+                    digits=1,
+                ),
+            )
+        ).with_channels(
             (
                 ChannelSpec(
                     key="vehicle_speed_kmh",
@@ -1189,7 +1199,7 @@ class ControllerLiveTuningHooksTest(unittest.TestCase):
 
         ctrl.plugin_host.can_decoders.register(_EnumChannelDefDecoder())
         ctrl.plugin_host.logparam_aliases.register("P999", "ecu_mode_state")
-        ctrl.sync_workspace_runtime()
+        ctrl.set_primary_source("can_decoder")
 
         assert ctrl.catalog is not None
         enum_spec = ctrl.catalog.get("ecu_mode_state")

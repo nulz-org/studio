@@ -256,7 +256,7 @@ class RecordingReplayTest(unittest.TestCase):
     def test_mlg_records_restore_the_recorded_values(self):
         generator = model.DemoGenerator()
         source = model.TelemetryModel()
-        catalog = channels.ChannelCatalog.default()
+        catalog = channels.ChannelCatalog(model.demo_channels())
         recorded = []
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "drive.mlg"
@@ -322,7 +322,7 @@ def write_pair(directory):
     """An MLG and a TRC whose offset / 1000 equals Elapsed, as the dashboard writes them."""
     generator = model.DemoGenerator()
     source = model.TelemetryModel()
-    catalog = channels.ChannelCatalog.default()
+    catalog = channels.ChannelCatalog(model.demo_channels())
     mlg = Path(directory) / "drive.mlg"
     recorder = recording.TelemetryMlgRecorder(mlg, 1_776_000_000, channels=tuple(catalog))
     for elapsed in PAIR_ELAPSED:
@@ -600,7 +600,7 @@ class ReplayProgressAndCachingTest(unittest.TestCase):
             self.assertIn("cancelled", cancelled[0].detail)
 
     def test_replay_series_caches_virtual_columns_and_invalidates_on_engine_change(self):
-        base_cat = channels.ChannelCatalog.default()
+        base_cat = channels.ChannelCatalog(model.demo_channels())
         times = array("d", [i * 0.01 for i in range(600)])
         a_col = array("f", [10.0 + i * 0.1 for i in range(600)])
         b_col = array("f", [2.0] * 600)
@@ -649,7 +649,7 @@ class ReplayProgressAndCachingTest(unittest.TestCase):
     def test_single_pass_mlg_loader_rejects_corrupted_crc(self):
         generator = model.DemoGenerator()
         source = model.TelemetryModel()
-        catalog = channels.ChannelCatalog.default()
+        catalog = channels.ChannelCatalog(model.demo_channels())
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "corrupt.mlg"
             recorder = recording.TelemetryMlgRecorder(

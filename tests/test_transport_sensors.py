@@ -581,7 +581,8 @@ class ExternalSensorsAndTimelineMergeTests(unittest.TestCase):
                     ExternalSensorSample("wb", 10.0, {"rpm": 9999.0}),
                     now=10.0,
                 )
-                self.assertEqual(ctrl.model.value("rpm"), 2500.0)
+                self.assertEqual(ctrl.model.value("engine_rpm"), 2500.0)
+                self.assertIsNone(ctrl.model.value("rpm"))
                 self.assertEqual(ctrl.model.numeric_values().get("engine_rpm"), 2500.0)
                 self.assertEqual(ctrl.model.value("ext:rpm"), 9999.0)
                 self.assertIsNotNone(ctrl.model.field_age("ext:rpm", now=11.5))

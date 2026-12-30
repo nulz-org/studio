@@ -34,10 +34,10 @@ class TelemetryModelTest(unittest.TestCase):
         self.assertIs(DashboardModel, TelemetryModel)
 
     def test_demo_generator_produces_coherent_physical_cycles(self):
-        gen = DemoGenerator(period_seconds=20.0)
+        gen = DemoGenerator()
         dashboard = TelemetryModel()
         samples = []
-        for idx in range(1, 201):
+        for idx in range(1, 241):
             snap = gen.step(0.1, received_monotonic=idx * 0.1)
             self.assertTrue(dashboard.ingest_snapshot(snap))
             samples.append(snap.values)
@@ -50,17 +50,26 @@ class TelemetryModelTest(unittest.TestCase):
         speeds = [s["vehicle_speed_kmh"] for s in samples]
         throttles = [s["throttle_pct"] for s in samples]
         self.assertLess(min(rpms), 950.0)
-        self.assertGreater(max(rpms), 5000.0)
+        self.assertGreater(max(rpms), 7000.0)
         self.assertEqual(min(speeds), 0.0)
-        self.assertGreater(max(speeds), 120.0)
+        self.assertGreater(max(speeds), 200.0)
         self.assertGreater(max(throttles), 90.0)
 
-        # Acceleration timer observes the pull across 0-100 km/h.
+        # Acceleration timer observes both 0-100 and 100-200 km/h runs, while
+        # TelemetryModel does not inject zero_to_100_s / hundred_to_200_s into values.
         self.assertIsNotNone(dashboard.acceleration.run("0-100").last)
-        self.assertIsNotNone(dashboard.value("zero_to_100_s"))
+        self.assertIsNotNone(dashboard.acceleration.run("100-200").last)
+        self.assertIsNotNone(dashboard.drive.derived_values().get("zero_to_100_s"))
+        self.assertIsNotNone(dashboard.drive.derived_values().get("hundred_to_200_s"))
+        self.assertIsNone(dashboard.value("zero_to_100_s"))
+        self.assertIsNone(dashboard.value("hundred_to_200_s"))
+        self.assertNotIn("zero_to_100_s", dashboard.values)
+        self.assertNotIn("hundred_to_200_s", dashboard.values)
+        self.assertNotIn("zero_to_100_s", dashboard.numeric_values())
+        self.assertNotIn("hundred_to_200_s", dashboard.numeric_values())
 
-        stats = dashboard.stats(now=20.1)
-        self.assertEqual(stats.completed_groups, 200)
+        stats = dashboard.stats(now=24.1)
+        self.assertEqual(stats.completed_groups, 240)
         self.assertGreater(stats.snapshot_hz, 5.0)
         assert stats.last_snapshot_age is not None
         self.assertAlmostEqual(stats.last_snapshot_age, 0.1, places=5)
@@ -74,7 +83,7 @@ class TelemetryModelTest(unittest.TestCase):
         )
         self.assertTrue(ok)
         self.assertAlmostEqual(dashboard.value("engine_rpm"), 4000.0)
-        self.assertAlmostEqual(dashboard.value("rpm"), 4000.0)
+        self.assertIsNone(dashboard.value("rpm"))
         self.assertAlmostEqual(dashboard.value("vehicle_speed_kmh"), 85.5)
         self.assertAlmostEqual(dashboard.value("throttle_pct"), 42.5)
 
@@ -136,7 +145,7 @@ class TelemetryModelTest(unittest.TestCase):
             )
         )
         self.assertAlmostEqual(dashboard.value("coolant_temp_c"), 91.5)
-        self.assertAlmostEqual(dashboard.value("coolant"), 91.5)
+        self.assertIsNone(dashboard.value("coolant"))
         self.assertEqual(dashboard.logparam_values["P2"], 91.5)
         age = dashboard.field_age("coolant_temp_c", now=52.5)
         assert age is not None
@@ -183,6 +192,52 @@ class TelemetryModelTest(unittest.TestCase):
         self.assertEqual(dashboard.values, {})
         self.assertEqual(dashboard.stats(now=12.0).completed_groups, 0)
         self.assertIsNone(dashboard.last_snapshot_monotonic)
+
+    def test_set_speed_channel_supports_custom_key_mph_conversion_and_clone(self):
+        dashboard = TelemetryModel()
+        dashboard.set_speed_channel("ecu_vss_mph", base_unit="mph")
+
+        # Standstill at t=0.0 arms 0-100 km/h; ramp linearly from 0 to 70 mph over 7.0 s
+        # (10 mph/s = 16.09344 km/h/s => 100 km/h crossed at t ~= 6.2137 s).
+        for step in range(36):
+            t = step * 0.1
+            mph = 0.0 if step == 0 else t * 10.0
+            dashboard.ingest_snapshot(
+                SnapshotRecord(t, {"ecu_vss_mph": mph}, received_monotonic=t),
+                now=t,
+            )
+        self.assertIsNone(dashboard.acceleration.run("0-100").last)
+
+        # Clone mid-pull and finish the acceleration run on the clone only; the clone must
+        # preserve both _speed_channel_key and the mph -> km/h conversion factor.
+        cloned = dashboard.clone()
+        for step in range(36, 75):
+            t = step * 0.1
+            mph = t * 10.0
+            cloned.ingest_snapshot(
+                SnapshotRecord(t, {"ecu_vss_mph": mph}, received_monotonic=t),
+                now=t,
+            )
+        self.assertIsNone(dashboard.acceleration.run("0-100").last)
+        run = cloned.acceleration.run("0-100").last
+        self.assertIsNotNone(run)
+        assert run is not None
+        expected_s = (100.0 / 1.609344) / 10.0 - 0.1
+        self.assertAlmostEqual(run.seconds, expected_s, delta=0.15)
+        self.assertIsNone(cloned.value("zero_to_100_s"))
+        self.assertIsNotNone(cloned.drive.derived_values().get("zero_to_100_s"))
+
+        # Clearing speed channel reverts to standard vehicle_speed_kmh / speed_kmh lookup.
+        dashboard.set_speed_channel(None)
+        dashboard.reset()
+        for step in range(60):
+            t = step * 0.1
+            kmh = 0.0 if step == 0 else t * 25.0
+            dashboard.ingest_snapshot(
+                SnapshotRecord(t, {"speed_kmh": kmh}, received_monotonic=t),
+                now=t,
+            )
+        self.assertIsNotNone(dashboard.acceleration.run("0-100").last)
 
 
 class FrameClockTest(unittest.TestCase):
