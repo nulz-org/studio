@@ -244,6 +244,7 @@ class _RomPluginCore:
 
     @session.setter
     def session(self, value: RomSession | None) -> None:
+        prev_active = self.session
         if value is None:
             while self.session_manager.active_session_id is not None:
                 self.session_manager.close_session(self.session_manager.active_session_id)
@@ -256,19 +257,49 @@ class _RomPluginCore:
                     break
             if not found:
                 self.session_manager.open_session(value, activate=True)
+        self._sync_active_session_ui(
+            active_changed=True,
+            prev_session=prev_active,
+            tree_mode="rebuild",
+        )
+
+    def _stage_open_cards_view_mode(self) -> None:
+        mode = self._compare_view
+        for card in self.window.workspace_area.canvas.all_cards():
+            if isinstance(card, (Rom3DWidgetCard, Rom2DWidgetCard, RomParamsWidgetCard)):
+                card.stage_view_mode(mode)
+
+    def _sync_active_session_ui(
+        self,
+        *,
+        active_changed: bool,
+        prev_session: RomSession | None = None,
+        force_current_view: bool = False,
+        tree_mode: str | None = None,
+    ) -> None:
+        """Synchronize compare view, tracker, Live Tuning, dock, cards, and chrome in one pass."""
         active = self.session
-        if active is None or not active.has_compare:
-            self.set_compare_view("current")
-        self.tracker.set_session(active)
-        self._sync_live_tuning_for_active_session()
+        allow_view = (
+            (active.has_compare if active_changed else session_allows_compare_view(active))
+            if active is not None
+            else False
+        )
+        if force_current_view or not allow_view:
+            self._compare_view = "current"
+        if active_changed:
+            self.tracker.set_session(active)
+            self._sync_live_tuning_for_active_session()
         self.tree_dock.set_open_sessions(
             self.session_manager.sessions, self.session_manager.active_session_id
         )
-        self.tree_dock.set_session(active)
-        if active is not None:
-            self._autobind_rom_placeholders()
+        if active_changed:
+            self.tree_dock.set_session(active)
+            self._stage_open_cards_view_mode()
+            if active is not None:
+                self._autobind_rom_placeholders(prev_session=prev_session)
         self._refresh_open_cards()
-        self._refresh_chrome(tree_mode="rebuild")
+        eff_tree_mode = "none" if active_changed else (tree_mode or "badges")
+        self._refresh_chrome(tree_mode=eff_tree_mode)
         self.window.update_ecu_identity_label()
 
     @staticmethod
@@ -581,7 +612,7 @@ class _RomPluginCore:
     def _init_starter_workspace(self) -> None:
         raise NotImplementedError
 
-    def _autobind_rom_placeholders(self) -> None:
+    def _autobind_rom_placeholders(self, *, prev_session: RomSession | None = None) -> None:
         raise NotImplementedError
 
     def _revert_single_table(self, table_id: str) -> None:

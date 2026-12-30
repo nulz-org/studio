@@ -37,7 +37,7 @@ from nulz.qt_ui.rom.card_params_compare import (
     ScalarRowContext,
     apply_cmp_badge,
     apply_switch_combo_state,
-    format_inspector_compare_parts,
+    build_param_inspector_parts,
     resolve_bitwise_display_states,
     resolve_non_scalar_badge,
     resolve_param_compare_info,
@@ -46,13 +46,19 @@ from nulz.qt_ui.rom.card_params_compare import (
     resolve_switch_display_state,
 )
 from nulz.qt_ui.rom.table_canvas import live_badge_presentation
-from nulz.qt_ui.rom.ui_helpers import is_live_tuning_active, safe_table_live_state
-from nulz.qt_ui.theme import MONO_CSS, format_axis_value, scaled_px
-from nulz.rom.defs import BitDef, ScalingDef, TableDef
+from nulz.qt_ui.rom.ui_helpers import (
+    ElidedTextLabel,
+    WrappingTextLabel,
+    is_live_tuning_active,
+    safe_table_live_state,
+)
+from nulz.qt_ui.theme import MONO_CSS, scaled_px
 
 if TYPE_CHECKING:
+    import weakref
     from collections.abc import Callable
 
+    from nulz.rom.defs import BitDef, RomDefinition, ScalingDef, TableDef
     from nulz.rom.engine import RomSession
     from nulz.rom.live_tuning import LiveTuningManagerProtocol
     from nulz.rom.ops import TableViewMode
@@ -189,8 +195,9 @@ class _RomParamsCardBase(WidgetCardBase):
         self._view_mode: TableViewMode = "current"
         self._category_filter: str = str(spec.options.get("category", "")).strip()
         self._collapsed: set[str] = set()
-        self._defaults_collapsed_session: int | None = None
-        self._last_session_id: int | None = None
+        self._defaults_collapsed_session_ref: weakref.ReferenceType[RomSession] | None = None
+        self._last_session_ref: weakref.ReferenceType[RomSession] | None = None
+        self._last_definition: RomDefinition | None = None
         self._last_revision: int = -1
         self._last_compare_sig: tuple[object, ...] | None = None
         self._param_controls: list[tuple[str, QWidget]] = []
@@ -217,8 +224,7 @@ class _RomParamsCardBase(WidgetCardBase):
         self._scroll_area.setWidget(self._container)
         vbox.addWidget(self._scroll_area, 1)
 
-        self.inspector_label = QLabel("", self.body)
-        self.inspector_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.inspector_label = WrappingTextLabel("", self.body)
         self.inspector_label.setStyleSheet(
             f"padding: 4px 8px; font-family: {MONO_CSS}; font-size: 10px;"
         )
@@ -286,47 +292,16 @@ class _RomParamsCardBase(WidgetCardBase):
 
     def _param_help_text(self, tbl: TableDef) -> str:
         session = self._get_session()
-        active_sc = session.active_scaling(tbl.id) if session is not None else tbl.scaling
+        active_sc = tbl.scaling
+        if session is not None:
+            try:
+                active_sc = session.active_scaling(tbl.id)
+            except KeyError:
+                active_sc = tbl.scaling
         return param_help_text(tbl, active_sc)
 
     def _inspector_parts_for_table(self, tbl: TableDef) -> list[str]:
-        session = self._get_session()
-        if tbl.is_1d and tbl.storage_type != "bloblist":
-            scaling = (
-                session.active_scaling(tbl.id)
-                if session is not None
-                else (tbl.scaling or ScalingDef())
-            )
-            step = scaling.fine_step()
-            unit_sfx = f" {scaling.units}" if scaling.units else ""
-            parts = [f"Step {format_axis_value(step, step)}{unit_sfx}"]
-            if session is not None:
-                try:
-                    stock_val = session.read_cell(tbl.id, 0, 0, source="stock")
-                except (ValueError, IndexError):
-                    stock_val = None
-                if stock_val is not None:
-                    parts.append(f"Stock {scaling.format_value(stock_val)}{unit_sfx}")
-                if session.has_compare:
-                    parts.extend(format_inspector_compare_parts(session, tbl, unit_sfx=unit_sfx))
-            if tbl.mirrors:
-                parts.append(f"{tbl.copy_count}x synced")
-            parts.append("\u2191/\u2193 step \u00b7 math: = + - * / %")
-            return parts
-        parts = (
-            [tbl.name, f"{len(tbl.bits or ())} flags"]
-            if tbl.is_multi_address_bitwise
-            else [
-                tbl.name,
-                f"0x{tbl.address:06X}",
-                *([tbl.storage_type] if tbl.storage_type else []),
-            ]
-        )
-        if tbl.mirrors:
-            parts.append(f"{tbl.copy_count}x synced")
-        if session is not None and session.has_compare:
-            parts.extend(format_inspector_compare_parts(session, tbl))
-        return parts
+        return build_param_inspector_parts(self._get_session(), tbl)
 
     def _set_inspector(
         self, tbl: TableDef, *, active_bit: BitDef | None = None, preserve_bit: bool = False
@@ -473,9 +448,9 @@ class _RomParamsCardBase(WidgetCardBase):
         nrow = QHBoxLayout(name_wrap)
         nrow.setContentsMargins(0, 0, 0, 0)
         nrow.setSpacing(5)
-        name_lbl = QLabel(tbl.name, name_wrap)
-        name_lbl.setWordWrap(False)
-        name_lbl.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
+        name_lbl = ElidedTextLabel(
+            tbl.name, name_wrap, h_policy=QSizePolicy.Policy.Maximum, min_width=24
+        )
         name_lbl.setStyleSheet(
             self._name_lbl_style(is_modified=is_modified, is_cmp_diff=is_cmp_diff)
         )
@@ -494,13 +469,15 @@ class _RomParamsCardBase(WidgetCardBase):
 
         live_badge = QLabel("", name_wrap)
         live_badge.setObjectName("ParamLiveBadge")
-        live_badge.setFixedHeight(16)
+        live_badge.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        live_badge.setFixedHeight(scaled_px(16))
         self._apply_live_badge(live_badge, tbl, live_ctx, is_modified=is_modified)
         nrow.addWidget(live_badge, 0, Qt.AlignmentFlag.AlignVCenter)
 
         cmp_badge = QLabel("", name_wrap)
         cmp_badge.setObjectName("ParamCmpBadge")
-        cmp_badge.setFixedHeight(16)
+        cmp_badge.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        cmp_badge.setFixedHeight(scaled_px(16))
         cmp_badge.hide()
         nrow.addWidget(cmp_badge, 0, Qt.AlignmentFlag.AlignVCenter)
         nrow.addStretch(1)

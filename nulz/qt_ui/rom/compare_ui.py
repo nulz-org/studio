@@ -21,6 +21,8 @@ if TYPE_CHECKING:
     from nulz.rom.engine import RomSession
     from nulz.rom.ops import TableViewMode
 
+COMPARE_FALLBACK_SYMBOL = "\u21b3"
+
 COMPARE_VIEW_LABELS: dict[TableViewMode, str] = {
     "current": "Current",
     "compare": "Compare ROM",
@@ -257,6 +259,7 @@ def format_feature_compare_tooltip(summary: FeatureCompareSummary) -> str:
 
 
 __all__ = [
+    "COMPARE_FALLBACK_SYMBOL",
     "COMPARE_VIEW_LABELS",
     "COMPARE_VIEW_MENU_ITEMS",
     "COMPARE_VIEW_PILL",

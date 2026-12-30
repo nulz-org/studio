@@ -49,6 +49,7 @@ from PySide6.QtWidgets import (
 )
 
 from nulz.qt_ui.icons import render_icon
+from nulz.qt_ui.rom.compare_ui import COMPARE_FALLBACK_SYMBOL
 from nulz.qt_ui.rom.heatmap import rom_mono_font
 from nulz.qt_ui.theme import DARK_THEME, ThemeTokens, scaled_px
 from nulz.rom.live_tuning import LiveSyncState
@@ -177,7 +178,7 @@ def _tree_cmp_tag(
     if cmp_status is not None and not cmp_status.available and tbl.feature_id is not None:
         return ("N/A", "na")
     if cmp_n and cmp_status is not None and cmp_status.via_base_fallback:
-        return (f"\u0394{cmp_n} \u00b7 vs Stock", "fallback")
+        return (f"\u0394{cmp_n} {COMPARE_FALLBACK_SYMBOL}", "fallback")
     if cmp_n:
         return (f"\u0394{cmp_n}", "cmp")
     return None

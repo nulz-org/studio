@@ -217,7 +217,7 @@ class _RomPluginCompareBase(_RomPluginLiveBase):
             if entry is not None:
                 entry.compare_session_id = None
             self.session.clear_compare()
-            self.set_compare_view("current")
+            self._compare_view = "current"
             self._refresh_open_cards()
             self._refresh_chrome()
 

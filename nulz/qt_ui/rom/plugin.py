@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import re
 import uuid
 from dataclasses import replace
 from pathlib import Path
@@ -49,6 +50,9 @@ if TYPE_CHECKING:
     from nulz.qt_ui.shell import DashboardMainWindow
     from nulz.rom.defs import TableDef
     from nulz.rom.engine import RomSession
+
+
+_OVERLAY_MAP_PREFIX_RE = re.compile(r"^Map\s+\d+\s*[-\u2013]\s*(.+)$")
 
 
 class RomWorkbenchPlugin(_RomPluginSessionsBase):
@@ -297,58 +301,68 @@ class RomWorkbenchPlugin(_RomPluginSessionsBase):
         # rendered as PlaceholderWidgetCard during DashboardMainWindow.__init__ are upgraded.
         _win_sync_workspace_ui(self.window)
 
+    def _should_sync_auto_table_title(
+        self,
+        title: str,
+        cur_tbl: TableDef,
+        prev_session: RomSession | None,
+    ) -> bool:
+        clean = title.strip()
+        if not clean or clean == cur_tbl.name:
+            return False
+        if prev_session is not None:
+            prev_tbl = prev_session.definition.table_by_id(cur_tbl.id)
+            if prev_tbl is not None and clean == prev_tbl.name:
+                return True
+        if self.session is not None:
+            base_tbl = self.session.base_definition.table_by_id(cur_tbl.id)
+            if base_tbl is not None and clean == base_tbl.name:
+                return True
+        for entry in self.session_manager.sessions:
+            other_tbl = entry.session.definition.table_by_id(cur_tbl.id)
+            if other_tbl is not None and clean == other_tbl.name:
+                return True
+        m = _OVERLAY_MAP_PREFIX_RE.fullmatch(clean)
+        return bool(m is not None and m.group(1).strip() == cur_tbl.name)
+
     def _rebind_widget_placeholder(
         self,
         w: WidgetSpec,
         resolved: dict[str, TableDef | None],
         valid_ids: set[str],
+        *,
+        prev_session: RomSession | None = None,
     ) -> tuple[WidgetSpec, bool]:
+        if w.type == "romparams":
+            cat = str(w.options.get("category", "")).strip()
+            clean = (w.title or "").strip()
+            m = _OVERLAY_MAP_PREFIX_RE.fullmatch(clean) if cat else None
+            if m is not None and m.group(1).strip() == cat and clean != cat:
+                return replace(w, title=cat), True
+            return w, False
         if w.type not in ("rom3d", "rom2d"):
             return w, False
         cur_tid = str(w.options.get("table_id", ""))
         role = str(w.options.get("role", ""))
+        updated: WidgetSpec | None = None
         if (not cur_tid or cur_tid not in valid_ids) and role in resolved:
             target_tbl = resolved[role]
             if target_tbl is not None:
-                new_opts = dict(w.options)
-                new_opts["table_id"] = target_tbl.id
                 self.tracker.watch_table(target_tbl.id)
-                return (
-                    WidgetSpec(
-                        id=w.id,
-                        type=w.type,
-                        title=target_tbl.name,
-                        ids=w.ids,
-                        x=w.x,
-                        y=w.y,
-                        w=w.w,
-                        h=w.h,
-                        options=new_opts,
-                    ),
-                    True,
+                updated = replace(
+                    w, title=target_tbl.name, options={**w.options, "table_id": target_tbl.id}
                 )
-            if cur_tid:
-                new_opts = dict(w.options)
-                new_opts["table_id"] = ""
-                return (
-                    WidgetSpec(
-                        id=w.id,
-                        type=w.type,
-                        title="ROM Table",
-                        ids=w.ids,
-                        x=w.x,
-                        y=w.y,
-                        w=w.w,
-                        h=w.h,
-                        options=new_opts,
-                    ),
-                    True,
-                )
+            elif cur_tid:
+                updated = replace(w, title="ROM Table", options={**w.options, "table_id": ""})
         elif cur_tid in valid_ids:
             self.tracker.watch_table(cur_tid)
-        return w, False
+            if self.session is not None:
+                cur_tbl = self.session.table(cur_tid)
+                if self._should_sync_auto_table_title(w.title, cur_tbl, prev_session):
+                    updated = replace(w, title=cur_tbl.name)
+        return (updated, True) if updated is not None else (w, False)
 
-    def _autobind_rom_placeholders(self) -> None:
+    def _autobind_rom_placeholders(self, *, prev_session: RomSession | None = None) -> None:
         if self.session is None:
             return
         resolved = self._resolve_default_tables(self.session)
@@ -359,7 +373,9 @@ class RomWorkbenchPlugin(_RomPluginSessionsBase):
         for tab in ws.tabs:
             new_widgets: list[WidgetSpec] = []
             for w in tab.widgets:
-                updated_w, w_changed = self._rebind_widget_placeholder(w, resolved, valid_ids)
+                updated_w, w_changed = self._rebind_widget_placeholder(
+                    w, resolved, valid_ids, prev_session=prev_session
+                )
                 if w_changed:
                     changed = True
                 new_widgets.append(updated_w)
@@ -373,7 +389,7 @@ class RomWorkbenchPlugin(_RomPluginSessionsBase):
                 colors=dict(ws.colors),
                 color_mode=ws.color_mode,
             )
-            self.window.commit_workspace(next_ws, preserve_clean_state=True)
+            self.window.commit_workspace(next_ws, preserve_clean_state=True, paint=False)
 
     def _revert_single_table(self, table_id: str) -> None:
         if self.session is None:
@@ -581,11 +597,10 @@ class RomWorkbenchPlugin(_RomPluginSessionsBase):
         dlg.exec()
 
     def _refresh_open_cards(self) -> None:
+        mode = self._compare_view
         for card in self.window.workspace_area.canvas.all_cards():
-            if isinstance(card, (Rom3DWidgetCard, Rom2DWidgetCard)):
-                card.refresh_from_session()
-            elif isinstance(card, RomParamsWidgetCard):
-                card.rebuild_list()
+            if isinstance(card, (Rom3DWidgetCard, Rom2DWidgetCard, RomParamsWidgetCard)):
+                card.refresh_from_session(view_mode=mode)
 
     def _on_pill_clicked(self) -> None:
         if self.session is None:

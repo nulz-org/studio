@@ -11,7 +11,6 @@ from typing import TYPE_CHECKING
 from PySide6.QtWidgets import QMessageBox
 
 from nulz import settings as dashboard_settings
-from nulz.qt_ui.rom.compare_ui import session_allows_compare_view
 from nulz.qt_ui.rom.dialogs import DefinitionManagerDialog
 from nulz.qt_ui.rom.plugin_compare import _RomPluginCompareBase
 from nulz.qt_ui.rom.plugin_core import ROM_DOCK_ID
@@ -267,28 +266,19 @@ class _RomPluginSessionsBase(_RomPluginCompareBase):
             )
         resolved = Path(path).expanduser().resolve()
         prev_active_id = self.session_manager.active_session_id
+        prev_active = self.session
         sid, sess = self.session_manager.open_image(
             resolved, self.pack, activate=True, reuse_existing=reuse_existing
         )
         reused_same_active = reuse_existing and sid == prev_active_id
-        can_keep_view = reused_same_active and session_allows_compare_view(sess)
-        if not can_keep_view:
-            self.set_compare_view("current")
         if persist:
             self.window.controller.store_settings(last_rom_path=str(resolved))
             self.window.controller.flush_settings()
-        if not reused_same_active:
-            self.tracker.set_session(sess)
-            self._sync_live_tuning_for_active_session()
-        self.tree_dock.set_open_sessions(
-            self.session_manager.sessions, self.session_manager.active_session_id
+        self._sync_active_session_ui(
+            active_changed=not reused_same_active,
+            prev_session=None if reused_same_active else prev_active,
+            tree_mode="badges" if reused_same_active else "rebuild",
         )
-        if not reused_same_active:
-            self.tree_dock.set_session(sess)
-            self._autobind_rom_placeholders()
-        self._refresh_open_cards()
-        self._refresh_chrome(tree_mode="badges" if reused_same_active else "rebuild")
-        self.window.update_ecu_identity_label()
         if reveal_dock:
             self.window.dock_host.set_dock_visible(ROM_DOCK_ID, visible=True)
         cs_note = (
@@ -309,19 +299,13 @@ class _RomPluginSessionsBase(_RomPluginCompareBase):
         return sess
 
     def switch_active_rom(self, session_id: str) -> RomSession:
+        prev_active = self.session
         sess = self.session_manager.set_active(session_id)
-        if not sess.has_compare:
-            self.set_compare_view("current")
-        self.tracker.set_session(sess)
-        self._sync_live_tuning_for_active_session()
-        self.tree_dock.set_open_sessions(
-            self.session_manager.sessions, self.session_manager.active_session_id
+        self._sync_active_session_ui(
+            active_changed=True,
+            prev_session=prev_active,
+            tree_mode="rebuild",
         )
-        self.tree_dock.set_session(sess)
-        self._autobind_rom_placeholders()
-        self._refresh_open_cards()
-        self._refresh_chrome(tree_mode="rebuild")
-        self.window.update_ecu_identity_label()
         return sess
 
     def _on_close_rom_requested(self, session_id: str) -> None:
@@ -362,23 +346,12 @@ class _RomPluginSessionsBase(_RomPluginCompareBase):
             and prev_had_compare
             and not (active is not None and active.has_compare)
         )
-        if (active is None or active_changed or lost_compare) and (
-            active is None or not active.has_compare
-        ):
-            self.set_compare_view("current")
-        if active_changed:
-            self.tracker.set_session(active)
-            self._sync_live_tuning_for_active_session()
-        self.tree_dock.set_open_sessions(
-            self.session_manager.sessions, self.session_manager.active_session_id
+        self._sync_active_session_ui(
+            active_changed=active_changed,
+            prev_session=prev_active if active_changed else None,
+            force_current_view=lost_compare,
+            tree_mode="rebuild" if active_changed else "badges",
         )
-        if active_changed:
-            self.tree_dock.set_session(active)
-            if active is not None:
-                self._autobind_rom_placeholders()
-        self._refresh_open_cards()
-        self._refresh_chrome(tree_mode="rebuild" if active_changed else "badges")
-        self.window.update_ecu_identity_label()
         return True
 
     def confirm_close_dirty_roms(self, *, interactive: bool = True) -> bool:
@@ -537,22 +510,15 @@ class _RomPluginSessionsBase(_RomPluginCompareBase):
             and prev_had_compare
             and not (active is not None and active.has_compare)
         )
-        if (active is None or active_changed or lost_compare) and (
-            active is None or not active.has_compare
-        ):
-            self.set_compare_view("current")
-        if active_changed:
-            self.tracker.set_session(active)
-            self._sync_live_tuning_for_active_session()
-            self.tree_dock.set_session(active)
-            if active is not None:
-                self._autobind_rom_placeholders()
         if sid == self.session_manager.active_session_id:
             self.window.controller.store_settings(last_rom_path=str(out.resolve()))
             self.window.controller.flush_settings()
-        self._refresh_open_cards()
-        self._refresh_chrome(tree_mode="rebuild" if (active_changed or lost_compare) else "badges")
-        self.window.update_ecu_identity_label()
+        self._sync_active_session_ui(
+            active_changed=active_changed,
+            prev_session=prev_active if active_changed else None,
+            force_current_view=lost_compare,
+            tree_mode="rebuild" if (active_changed or lost_compare) else "badges",
+        )
         if target.has_checksum_provider:
             self.window.toasts.push(f"Saved verified ROM \u00b7 {out.name}")
         else:

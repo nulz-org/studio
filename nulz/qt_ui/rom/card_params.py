@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import math
+import weakref
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QSignalBlocker, QTimer
@@ -19,7 +20,7 @@ from nulz.qt_ui.rom.card_params_rows import (
 )
 from nulz.qt_ui.rom.compare_ui import open_view_mode_popup, populate_compare_view_menu
 from nulz.qt_ui.rom.dialogs import RomDiffSummaryDialog, TablePropertiesDialog
-from nulz.qt_ui.rom.ui_helpers import push_window_toast
+from nulz.qt_ui.rom.ui_helpers import populate_params_placeholder, push_window_toast
 from nulz.qt_ui.theme import MONO_CSS, ThemeTokens, scaled_px
 from nulz.qt_ui.ui_ids import set_ui_ids
 from nulz.rom.ops_compare import compute_compare_counts
@@ -88,10 +89,33 @@ class RomParamsWidgetCard(_RomParamsCardBase):
             self.cmp_diff_only_btn, self.view_mode_btn, session, self._view_mode, self._theme
         )
 
+    def _matches_built_session(self, session: RomSession | None) -> bool:
+        if session is None:
+            return self._last_session_ref is None and self._last_definition is None
+        return (
+            self._last_session_ref is not None
+            and self._last_session_ref() is session
+            and self._last_definition is session.definition
+        )
+
+    def stage_view_mode(self, mode: TableViewMode) -> None:
+        """Stage view mode without walking stale rows before a full session rebuild."""
+        self._view_mode = mode
+
+    def refresh_from_session(self, *, view_mode: TableViewMode | None = None) -> None:
+        """Apply optional view mode and rebuild parameter rows for the active ROM session."""
+        if view_mode is not None:
+            self._view_mode = view_mode
+        self.rebuild_list()
+
     def set_view_mode(self, mode: TableViewMode) -> None:
         changed = mode != self._view_mode
         self._view_mode = mode
-        self._sync_compare_bar(self._get_session())
+        session = self._get_session()
+        self._sync_compare_bar(session)
+        if not self._matches_built_session(session):
+            self.rebuild_list()
+            return
         if not changed:
             return
         if self._filter_state.built_row_refs:
@@ -309,7 +333,7 @@ class RomParamsWidgetCard(_RomParamsCardBase):
         )
         if (
             session is not None
-            and self._last_session_id == id(session)
+            and self._matches_built_session(session)
             and self._filter_state.can_filter_in_place(query, mod_only=mod_only, cmp_only=cmp_only)
         ):
             self._filter_rows_in_place(session, query)
@@ -411,10 +435,14 @@ class RomParamsWidgetCard(_RomParamsCardBase):
             mod_counts=mod_counts,
             cmp_counts=cmp_counts,
         )
-        if self._defaults_collapsed_session != id(session) and not (
+        same_defaults_session = (
+            self._defaults_collapsed_session_ref is not None
+            and self._defaults_collapsed_session_ref() is session
+        )
+        if not same_defaults_session and not (
             query or mod_only or cmp_counts is not None or self._category_filter
         ):
-            self._defaults_collapsed_session = id(session)
+            self._defaults_collapsed_session_ref = weakref.ref(session)
             for cat in grouped:
                 if "dtc" in cat.lower() or "diagnostic" in cat.lower():
                     self._collapsed.add(cat)
@@ -432,18 +460,18 @@ class RomParamsWidgetCard(_RomParamsCardBase):
         session = self._get_session()
         if session is None:
             self._sync_compare_bar(None)
-            _bw.populate_empty_params_state(
-                self._container, self._container_layout, self._scroll_area
-            )
+            populate_params_placeholder(self._container, self._container_layout, self._scroll_area)
             self._clear_inspector()
-            self._last_session_id = None
+            self._last_session_ref = None
+            self._last_definition = None
             self._last_revision = -1
             self._last_compare_sig = _cmp.compare_session_signature(None, self._view_mode)
             self._filter_state.applied_query = self.search_input.text().strip().lower()
             return
 
-        same_session = self._last_session_id == id(session)
-        self._last_session_id = id(session)
+        same_session = self._matches_built_session(session)
+        self._last_session_ref = weakref.ref(session)
+        self._last_definition = session.definition
         self._last_revision = session.revision
         self._last_compare_sig = _cmp.compare_session_signature(session, self._view_mode)
         mod_counts = session.modified_table_counts()
@@ -453,6 +481,21 @@ class RomParamsWidgetCard(_RomParamsCardBase):
         cmp_only = self.cmp_diff_only_btn.isChecked() and session.has_compare
         cmp_counts = compute_compare_counts(session) if cmp_only else None
         grouped = self._collect_grouped_params(session, mod_counts, cmp_counts)
+        if not grouped and not any(
+            tbl.is_param and self._matches_category(tbl.category)
+            for tbl in session.definition.tables
+        ):
+            populate_params_placeholder(
+                self._container,
+                self._container_layout,
+                self._scroll_area,
+                message="Table not in loaded ROM",
+            )
+            self._clear_inspector()
+            self._filter_state.mark_built(
+                query=query, mod_only=mod_only, cmp_only=cmp_only, has_unbuilt_collapsed=False
+            )
+            return
 
         live_ctx = self._live_badge_context(session)
         first_tbl: TableDef | None = None
@@ -494,6 +537,9 @@ class RomParamsWidgetCard(_RomParamsCardBase):
         built = self._filter_state.built_row_refs
         if session is None or not built:
             return
+        if not self._matches_built_session(session):
+            self.rebuild_list()
+            return
         live_ctx = self._live_badge_context(session)
         for ref in built.values():
             badge = ref.get("live_badge")
@@ -506,70 +552,6 @@ class RomParamsWidgetCard(_RomParamsCardBase):
             self._filter_state.built_row_refs, only_table_id, _cmp.table_byte_ranges
         )
 
-    def _sync_scalar_row(
-        self,
-        session: RomSession,
-        tid: str,
-        ref: _ParamRowRef,
-        cmp_info: ParamCompareInfo | None,
-    ) -> None:
-        edit = ref["edit"]
-        tbl = ref["tbl"]
-        is_mod = ref["modified"]
-        scaling = session.active_scaling(tid)
-        ref["scaling"] = scaling
-        help_txt = self._param_help_text(tbl)
-        ref["name_lbl"].setToolTip(help_txt)
-        ref["help_btn"].setToolTip(help_txt)
-        cur_txt = scaling.format_value(session.read_cell(tid, 0, 0))
-        pres = _cmp.resolve_scalar_presentation(
-            _cmp.ScalarRowContext(
-                cur_txt=cur_txt,
-                scaling_writable=scaling.is_writable,
-                is_modified=is_mod,
-                has_compare=session.has_compare,
-                view_mode=self._view_mode,
-                is_patch_only=tbl.feature_id is not None,
-            ),
-            cmp_info,
-            self._theme,
-        )
-        edit.setReadOnly(pres.read_only)
-        edit.setToolTip(pres.tooltip)
-        unit_lbl = ref.get("unit_lbl")
-        if unit_lbl is not None:
-            if unit_lbl.text() != scaling.units:
-                unit_lbl.setText(scaling.units)
-            unit_lbl.setVisible(bool(scaling.units) and pres.show_units)
-        if edit.text() != pres.display_text:
-            with QSignalBlocker(edit):
-                edit.setText(pres.display_text)
-        edit.setStyleSheet(
-            self._scalar_edit_style(is_modified=is_mod, color_override=pres.value_color)
-        )
-        _cmp.apply_cmp_badge(ref["cmp_badge"], pres.badge)
-
-    def _sync_switch_row(
-        self,
-        session: RomSession,
-        tid: str,
-        ref: _ParamRowRef,
-        cmp_info: ParamCompareInfo | None,
-    ) -> None:
-        editable = self._view_mode == "current"
-        disp_name, unk_lbl = _cmp.resolve_switch_display_state(
-            session, tid, self._view_mode, cmp_info
-        )
-        if ref.get("kind") == "switch_seg":
-            for sname, is_on, btn in ref.get("buttons", ()):
-                active = disp_name is not None and sname.casefold() == disp_name.casefold()
-                btn.setStyleSheet(self._switch_btn_style(active=active, is_on=is_on))
-                btn.setEnabled(editable)
-        else:
-            _cmp.apply_switch_combo_state(
-                ref["combo"], state_name=disp_name, unknown_label=unk_lbl, enabled=editable
-            )
-
     def _sync_row_value(
         self,
         session: RomSession,
@@ -579,7 +561,16 @@ class RomParamsWidgetCard(_RomParamsCardBase):
     ) -> None:
         kind = ref.get("kind")
         if kind == "scalar":
-            self._sync_scalar_row(session, tid, ref, cmp_info)
+            _cmp.sync_scalar_row_widgets(
+                session,
+                tid,
+                ref,
+                cmp_info,
+                view_mode=self._view_mode,
+                theme=self._theme,
+                help_text=self._param_help_text(ref["tbl"]),
+                style_fn=self._scalar_edit_style,
+            )
             return
         cmp_only = cmp_info if session.has_compare else None
         if kind is not None:
@@ -604,7 +595,19 @@ class RomParamsWidgetCard(_RomParamsCardBase):
                 query=self._filter_state.applied_query,
             )
         elif kind in ("switch_seg", "switch_combo"):
-            self._sync_switch_row(session, tid, ref, cmp_info)
+            editable = self._view_mode == "current"
+            disp_name, unk_lbl = _cmp.resolve_switch_display_state(
+                session, tid, self._view_mode, cmp_info
+            )
+            if kind == "switch_seg":
+                for sname, is_on, btn in ref.get("buttons", ()):
+                    active = disp_name is not None and sname.casefold() == disp_name.casefold()
+                    btn.setStyleSheet(self._switch_btn_style(active=active, is_on=is_on))
+                    btn.setEnabled(editable)
+            else:
+                _cmp.apply_switch_combo_state(
+                    ref["combo"], state_name=disp_name, unknown_label=unk_lbl, enabled=editable
+                )
         elif kind == "raw_hex":
             ref["raw_lbl"].setText(
                 _cmp.resolve_raw_hex_display(session, tid, self._view_mode, cmp_info)
@@ -615,13 +618,13 @@ class RomParamsWidgetCard(_RomParamsCardBase):
         session = self._get_session()
         if (
             session is None
+            or not self._matches_built_session(session)
             or self.mod_only_btn.isChecked()
             or self.cmp_diff_only_btn.isChecked()
             or not self._filter_state.built_row_refs
         ):
             self.rebuild_list()
             return
-        self._last_session_id = id(session)
         self._last_revision = session.revision
         self._last_compare_sig = _cmp.compare_session_signature(session, self._view_mode)
         mod_counts = session.modified_table_counts()
@@ -785,10 +788,9 @@ class RomParamsWidgetCard(_RomParamsCardBase):
     def render_tick(self, ctx: WidgetRenderContext) -> None:
         del ctx
         session = self._get_session()
-        cur_id = id(session) if session is not None else None
         cur_rev = session.revision if session is not None else -1
         cur_cmp_sig = _cmp.compare_session_signature(session, self._view_mode)
-        if cur_id != self._last_session_id:
+        if not self._matches_built_session(session):
             self.rebuild_list()
         elif cur_rev != self._last_revision or cur_cmp_sig != self._last_compare_sig:
             self.sync_values_in_place()

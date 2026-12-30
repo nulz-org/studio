@@ -12,6 +12,7 @@ from PySide6.QtGui import QColor, QKeyEvent, QMouseEvent, QPainter, QPainterPath
 from PySide6.QtWidgets import QWidget
 
 from nulz.qt_ui.rom.compare_ui import (
+    COMPARE_FALLBACK_SYMBOL,
     format_axis_tick,
     read_baseline_axis_values,
 )
@@ -652,7 +653,9 @@ class _Rom2DCurveCanvas(QWidget):
                 d_t = format_delta_value(cur_v - cmp_v, data.tbl_scaling, mode="delta")
                 cmp_sfx = f" | Cmp {data.tbl_scaling.format_value(cmp_v)} ({d_t})"
             sfx = f" [{len(sel_set)} pts]" if len(sel_set) > 1 else ""
-            fb_sfx = " \u00b7 vs Stock" if (via_base and self._view_mode != "current") else ""
+            fb_sfx = (
+                f" {COMPARE_FALLBACK_SYMBOL}" if (via_base and self._view_mode != "current") else ""
+            )
             badge_txt = f"{xv_txt}{xu_sfx} -> {zv_txt}{zu_sfx}{cmp_sfx}{fb_sfx}{sfx}"
             bcol = QColor(t.cyan)
         painter.setFont(rom_mono_font(9, bold=True))
@@ -765,7 +768,6 @@ class _Rom2DCurveCanvas(QWidget):
         t = self._theme
         painter.fillRect(self.rect(), QColor(t.bg))
         self._point_coords = []
-
         session = self._get_session()
         if session is None or not self._table_id:
             self._paint_centered_msg(painter, "Open a ROM (.bin) for 2D curve", t.muted)
@@ -787,13 +789,11 @@ class _Rom2DCurveCanvas(QWidget):
         except (ValueError, IndexError) as exc:
             self._paint_centered_msg(painter, f"Cannot render table: {exc}", t.muted)
             return
-
         painter.setPen(QPen(QColor(t.plot_rule), 0.8))
         painter.drawRect(data.rect)
         for frac in (0.25, 0.5, 0.75):
             gy = data.rect.top() + frac * data.rect.height()
             painter.drawLine(QPointF(data.rect.left(), gy), QPointF(data.rect.right(), gy))
-
         self._paint_compare_trace(painter, data)
         self._paint_curve_points_and_badge(painter, data, via_base=via_base)
         self._paint_live_marker(painter, session, data)
