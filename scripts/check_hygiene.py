@@ -9,6 +9,8 @@ Verifies:
    (exempting only ``nulz/plugins/plugin-catalog.json`` and ``scripts/check_hygiene.py``).
 5. Strict toolkit-free boundary: no Python module in ``nulz/`` outside ``nulz/qt_ui/``
    may import ``PySide6``, ``PySide6QtAds``, or ``shiboken6`` at module top level.
+6. Bundled plugin catalog schema, ``release_api_versions`` ordering, and SDK
+   capability/API-version consistency.
 """
 
 from __future__ import annotations
@@ -32,6 +34,7 @@ import nulz_studio_sdk  # noqa: E402
 import nulz  # noqa: E402
 from nulz import brand, package_locks  # noqa: E402
 from nulz import version as nulz_version  # noqa: E402
+from scripts import _plugin_catalog_check as plugin_catalog_checker  # noqa: E402
 from scripts import check_file_limits as file_limits_checker  # noqa: E402
 
 if TYPE_CHECKING:
@@ -417,6 +420,14 @@ def check_sdk_boundaries() -> list[str]:
     return problems
 
 
+def check_plugin_catalog(root: Path = ROOT) -> list[str]:
+    catalog_path = root / "nulz/plugins/plugin-catalog.json"
+    return [
+        f"plugin catalog: {problem}"
+        for problem in plugin_catalog_checker.check_plugin_catalog_file(catalog_path)
+    ]
+
+
 def check_file_limits(root: Path = ROOT) -> list[str]:
     try:
         config = file_limits_checker.load_config(root / "pyproject.toml")
@@ -434,6 +445,7 @@ def run_all_checks() -> list[str]:
     problems.extend(check_legacy_tails())
     problems.extend(check_toolkit_free_boundary())
     problems.extend(check_sdk_boundaries())
+    problems.extend(check_plugin_catalog())
     problems.extend(check_file_limits())
     return problems
 
@@ -448,7 +460,7 @@ def main() -> int:
     print(
         f"hygiene: PASS (version={nulz.__version__}, sdk={nulz_studio_sdk.__version__}, "
         f"product={brand.PRODUCT_NAME}, locks=ok, legacy=clean, "
-        "toolkit-free=ok, sdk-boundaries=ok, file-limits=ok)"
+        "toolkit-free=ok, sdk-boundaries=ok, plugin-catalog=ok, file-limits=ok)"
     )
     return 0
 

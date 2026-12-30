@@ -42,6 +42,7 @@ from nulz.plugins import (
     write_install_meta,
 )
 from nulz.plugins.sdk import _CAPABILITY_OWNED_KEYS
+from scripts import check_hygiene
 
 
 class _FakeHttpResponse:
@@ -184,6 +185,7 @@ def _make_router_urlopen(url_map: Mapping[str, bytes | Exception]):
 
 
 def test_load_bundled_catalog_schema_and_entries() -> None:
+    assert check_hygiene.check_plugin_catalog() == []
     entries = load_bundled_catalog()
     assert len(entries) >= 1
     assert "api.github.com" in ALLOWED_API_HOSTS
