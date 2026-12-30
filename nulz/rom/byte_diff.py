@@ -64,6 +64,18 @@ class ByteDiffSnapshot:
     checksum_offsets: frozenset[int]
     cross_rom: bool
     compare_rom_id: str | None
+    address_space_aligned: bool = True
+    compare_definition: RomDefinition | None = None
+
+
+@dataclass(frozen=True)
+class _ResolvedBaseline:
+    baseline: bytes
+    cross_rom: bool
+    address_space_aligned: bool
+    compare_rom_id: str | None
+    compare_definition: RomDefinition | None
+    checksum_offsets: frozenset[int]
 
 
 @dataclass(frozen=True)
@@ -85,6 +97,7 @@ class RomByteDiffResult:
     total_runs: int
     truncated_runs: bool
     runs: tuple[ByteDiffRun, ...]
+    address_space_aligned: bool = True
 
     @property
     def size_mismatch(self) -> bool:
@@ -93,10 +106,6 @@ class RomByteDiffResult:
     @property
     def uncompared_tail_bytes(self) -> int:
         return abs(self.working_size - self.baseline_size)
-
-    @property
-    def address_space_aligned(self) -> bool:
-        return not self.cross_rom
 
 
 @dataclass(frozen=True)
@@ -209,11 +218,25 @@ def _is_in_full_intervals(starts: tuple[int, ...], ends: tuple[int, ...], pos: i
     return idx >= 0 and pos < ends[idx]
 
 
-def _build_coverage_index(definition: RomDefinition, rom_len: int) -> _CoverageIndex:
+def _build_coverage_index(
+    definition: RomDefinition,
+    rom_len: int,
+    *,
+    extra_definition: RomDefinition | None = None,
+) -> _CoverageIndex:
     builder = _CoverageBuilder()
+    seen_ids: set[str] = set()
     for tbl in definition.tables:
+        seen_ids.add(tbl.id)
         _collect_table_body_coverage(tbl, builder)
         _collect_axis_coverage(tbl, builder)
+    if extra_definition is not None and extra_definition is not definition:
+        for tbl in extra_definition.tables:
+            if tbl.id in seen_ids:
+                continue
+            seen_ids.add(tbl.id)
+            _collect_table_body_coverage(tbl, builder)
+            _collect_axis_coverage(tbl, builder)
 
     for pos, mask in list(builder.partial_masks.items()):
         if mask >= 0xFF:
@@ -250,23 +273,48 @@ def _is_mapped_change(cov: _CoverageIndex, pos: int, xor_byte: int) -> bool:
 
 def _resolve_baseline(
     session: RomSession, against: Literal["stock", "compare"]
-) -> tuple[bytes, bool, str | None, frozenset[int]]:
+) -> _ResolvedBaseline:
     if against == "stock":
-        return bytes(session.stock_bytes), False, None, session.checksum_offsets()
+        baseline = bytes(session.stock_bytes)
+        return _ResolvedBaseline(
+            baseline=baseline,
+            cross_rom=False,
+            address_space_aligned=len(session.working) == len(baseline),
+            compare_rom_id=None,
+            compare_definition=None,
+            checksum_offsets=session.checksum_offsets(),
+        )
     if session.compare_session is not None:
         cmp_sess = session.compare_session
-        cross_rom = (
-            cmp_sess.definition is not session.definition
-            and cmp_sess.definition != session.definition
+        baseline = bytes(cmp_sess.working)
+        same_base_rom = (
+            session.base_definition.rom_id.xmlid.strip().upper()
+            == cmp_sess.base_definition.rom_id.xmlid.strip().upper()
         )
-        return (
-            bytes(cmp_sess.working),
-            cross_rom,
-            cmp_sess.definition.rom_id.xmlid,
-            session.checksum_offsets() | cmp_sess.checksum_offsets(),
+        same_code_layout = (
+            session.definition.code_layout_id.strip() == cmp_sess.definition.code_layout_id.strip()
+        )
+        same_size = len(session.working) == len(baseline)
+        cross_rom = not same_base_rom
+        aligned = same_base_rom and same_code_layout and same_size
+        return _ResolvedBaseline(
+            baseline=baseline,
+            cross_rom=cross_rom,
+            address_space_aligned=aligned,
+            compare_rom_id=cmp_sess.definition.rom_id.xmlid,
+            compare_definition=cmp_sess.definition if aligned else None,
+            checksum_offsets=session.checksum_offsets() | cmp_sess.checksum_offsets(),
         )
     if session.compare_bytes is not None:
-        return bytes(session.compare_bytes), False, None, session.checksum_offsets()
+        baseline = bytes(session.compare_bytes)
+        return _ResolvedBaseline(
+            baseline=baseline,
+            cross_rom=False,
+            address_space_aligned=len(session.working) == len(baseline),
+            compare_rom_id=None,
+            compare_definition=None,
+            checksum_offsets=session.checksum_offsets(),
+        )
     raise ValueError("No compare ROM is loaded.")
 
 
@@ -276,17 +324,19 @@ def snapshot_rom_byte_diff(
     against: Literal["stock", "compare"] = "stock",
 ) -> ByteDiffSnapshot:
     """Capture an immutable byte snapshot suitable for scanning off the UI thread."""
-    baseline, cross_rom, compare_rom_id, checksum_offsets = _resolve_baseline(session, against)
+    resolved = _resolve_baseline(session, against)
     return ByteDiffSnapshot(
         rom_id=session.definition.rom_id.xmlid,
         revision=session.revision,
         against=against,
         working=bytes(session.working),
-        baseline=baseline,
+        baseline=resolved.baseline,
         definition=session.definition,
-        checksum_offsets=checksum_offsets,
-        cross_rom=cross_rom,
-        compare_rom_id=compare_rom_id,
+        checksum_offsets=resolved.checksum_offsets,
+        cross_rom=resolved.cross_rom,
+        compare_rom_id=resolved.compare_rom_id,
+        address_space_aligned=resolved.address_space_aligned,
+        compare_definition=resolved.compare_definition,
     )
 
 
@@ -431,7 +481,9 @@ def compute_rom_byte_diff_from_snapshot(
     common_len = min(len(working), len(baseline))
     scan_start, scan_end = _resolve_scan_bounds(common_len, opts.start_address, opts.end_address)
 
-    cov = _build_coverage_index(snapshot.definition, common_len)
+    aligned = snapshot.address_space_aligned and len(working) == len(baseline)
+    extra_def = snapshot.compare_definition if aligned else None
+    cov = _build_coverage_index(snapshot.definition, common_len, extra_definition=extra_def)
     checksum_offsets = snapshot.checksum_offsets
     acc = _RunAccumulator(working=working, baseline=baseline, cov=cov, options=opts)
 
@@ -472,6 +524,7 @@ def compute_rom_byte_diff_from_snapshot(
         total_runs=acc.total_runs,
         truncated_runs=acc.truncated_runs,
         runs=tuple(acc.runs),
+        address_space_aligned=aligned,
     )
 
 

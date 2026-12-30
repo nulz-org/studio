@@ -885,13 +885,14 @@ def test_session_manager_and_mcp_tools_expose_overlay_and_compare_semantics(
         assert diff_summary_only["unavailable_table_count"] == 2
         assert "unavailable_tables" not in diff_summary_only
 
-        # Raw byte diff counts materialized overlay tables as mapped and sets cross_rom=True.
+        # Raw byte diff: same base ROM (cross_rom=False) but distinct code_layout_id
+        # (code_layout_a vs code_layout_stock) keeps address_space_aligned=False.
         cur_sess = bridge.rom_session()
         assert cur_sess is not None
         bdiff = compute_rom_byte_diff(
             cur_sess, options=ByteDiffOptions(against="compare", unmapped_only=False)
         )
-        assert bdiff.cross_rom is True
+        assert bdiff.cross_rom is False
         assert bdiff.address_space_aligned is False
         mapped_tids = {tid for run in bdiff.runs for tid in run.table_ids}
         assert "slot2_main_timing" in mapped_tids
