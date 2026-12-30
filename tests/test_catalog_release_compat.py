@@ -19,10 +19,12 @@ from nulz.plugins.catalog_models import (
     resolve_plugin_releases,
 )
 from nulz.plugins.catalog_remote import (
+    _merge_catalog_entries,
     load_cached_catalog,
     refresh_catalog_from_github_releases,
     save_catalog_cache,
 )
+from scripts import check_hygiene
 
 
 class _FakeHttpResponse(io.BytesIO):
@@ -339,15 +341,27 @@ class CatalogReleaseCompatibilityTest(unittest.TestCase):
             assert updates[0].release is not None
             self.assertEqual(updates[0].release.api_version, "1.2")
 
-    def test_bundled_catalog_declares_api_1_3_and_release_rules(self) -> None:
+    def test_bundled_catalog_declares_api_1_5_capabilities_and_release_rules(self) -> None:
+        self.assertEqual(check_hygiene.check_plugin_catalog(), [])
         bundled = load_bundled_catalog()
         self.assertGreaterEqual(len(bundled), 1)
         primary = bundled[0]
-        self.assertEqual(primary.api_version, "1.3")
+        self.assertEqual(primary.api_version, "1.5")
         self.assertTrue(is_api_compatible(primary.api_version, PLUGIN_API_VERSION))
-        self.assertIn("dynamic_watch", primary.capabilities)
-        self.assertIn("service_action", primary.capabilities)
+        for expected_cap in (
+            "dynamic_watch",
+            "service_action",
+            "rom_definition_source",
+            "rom_overlay_provider",
+            "toolbar",
+            "status_pill",
+            "menu",
+            "protocol_info_contributor",
+        ):
+            self.assertIn(expected_cap, primary.capabilities)
         self.assertTrue(primary.release_api_versions)
+        self.assertTrue(primary.has_compatible_api_version("1.4"))
+        self.assertTrue(primary.has_compatible_api_version("1.5"))
         self.assertEqual(primary.api_version_for_release("1.5.0"), "1.0")
         self.assertEqual(primary.api_version_for_release("1.7.1"), "1.0")
         self.assertEqual(primary.api_version_for_release("1.8.0"), "1.1")
@@ -355,7 +369,132 @@ class CatalogReleaseCompatibilityTest(unittest.TestCase):
         self.assertEqual(primary.api_version_for_release("1.9.0-rc.1"), "1.1")
         self.assertEqual(primary.api_version_for_release("1.10.0"), "1.3")
         self.assertEqual(primary.api_version_for_release("1.10.0-rc.1"), "1.3")
+        self.assertEqual(primary.api_version_for_release("1.13.2"), "1.3")
+        self.assertEqual(primary.api_version_for_release("1.14.0-rc.1"), "1.5")
+        self.assertEqual(primary.api_version_for_release("1.14.0"), "1.5")
+        self.assertEqual(primary.api_version_for_release("1.14.1"), "1.5")
+        self.assertEqual(primary.api_version_for_release("1.15.0"), "1.5")
         self.assertEqual(primary.api_version_for_release("1.0.0-rc.1"), "1.0")
+
+    def test_bundled_catalog_gates_1_14_plus_for_api_1_4_and_exposes_to_api_1_5(self) -> None:
+        import tempfile
+        from pathlib import Path
+
+        primary = load_bundled_catalog()[0]
+        rel_1_15 = _release_payload(
+            "v1.15.0",
+            f"{primary.asset_prefix}v1.15.0{primary.asset_suffix}",
+            published_at="2026-12-30T07:00:00Z",
+        )
+        rel_1_14 = _release_payload(
+            "v1.14.0",
+            f"{primary.asset_prefix}v1.14.0{primary.asset_suffix}",
+            published_at="2026-12-30T04:00:00Z",
+        )
+        rel_1_13 = _release_payload(
+            "v1.13.2",
+            f"{primary.asset_prefix}v1.13.2{primary.asset_suffix}",
+            published_at="2026-12-29T12:00:00Z",
+        )
+
+        def _urlopen_all(req: Any, timeout: float = 0.0) -> _FakeHttpResponse:
+            del req, timeout
+            return _FakeHttpResponse(json.dumps([rel_1_15, rel_1_14, rel_1_13]).encode("utf-8"))
+
+        def _urlopen_1_14(req: Any, timeout: float = 0.0) -> _FakeHttpResponse:
+            del req, timeout
+            return _FakeHttpResponse(json.dumps([rel_1_14, rel_1_13]).encode("utf-8"))
+
+        # API 1.4 hosts upgrading from an older bundled API 1.3 entry accept the refreshed
+        # API 1.5 entry because its release_api_versions preserve API 1.0/1.1/1.3 rules.
+        stale_bundled = CatalogEntry(
+            plugin_id=primary.plugin_id,
+            name=primary.name,
+            github_repo=primary.github_repo,
+            asset_prefix=primary.asset_prefix,
+            asset_suffix=primary.asset_suffix,
+            api_version="1.3",
+            release_api_versions=(
+                ReleaseApiVersionRule("1.0.0", "1.0"),
+                ReleaseApiVersionRule("1.8.0", "1.1"),
+                ReleaseApiVersionRule("1.10.0", "1.3"),
+            ),
+        )
+        merged_for_14 = _merge_catalog_entries(
+            (stale_bundled,),
+            (primary,),
+            host_api_version="1.4",
+        )
+        self.assertEqual(merged_for_14[0], primary)
+
+        with tempfile.TemporaryDirectory() as td:
+            pdir = Path(td) / primary.plugin_id
+            pdir.mkdir()
+            (pdir / "mod.py").write_text("def create(): pass\n", encoding="utf-8")
+
+            # Installed 1.13.2 on API 1.4 host: 1.14.0+ is NOT advertised as an update.
+            (pdir / "plugin.toml").write_text(
+                f'[plugin]\nid = "{primary.plugin_id}"\nname = "{primary.name}"\n'
+                'version = "1.13.2"\napi_version = "1.3"\nentrypoint = "mod:create"\n',
+                encoding="utf-8",
+            )
+            updates_14_current = check_plugin_updates(
+                td,
+                (primary,),
+                urlopen_fn=_urlopen_all,
+                host_api_version="1.4",
+            )
+            self.assertEqual(len(updates_14_current), 1)
+            self.assertEqual(updates_14_current[0].status, "up_to_date")
+            self.assertEqual(updates_14_current[0].latest_version, "1.13.2")
+
+            # Installed 1.12.0 on API 1.4 host: updates cap at 1.13.2 (API 1.3), never 1.14.0+.
+            (pdir / "plugin.toml").write_text(
+                f'[plugin]\nid = "{primary.plugin_id}"\nname = "{primary.name}"\n'
+                'version = "1.12.0"\napi_version = "1.3"\nentrypoint = "mod:create"\n',
+                encoding="utf-8",
+            )
+            updates_14_older = check_plugin_updates(
+                td,
+                (primary,),
+                urlopen_fn=_urlopen_all,
+                host_api_version="1.4",
+            )
+            self.assertEqual(len(updates_14_older), 1)
+            self.assertEqual(updates_14_older[0].status, "update_available")
+            self.assertEqual(updates_14_older[0].latest_version, "1.13.2")
+            assert updates_14_older[0].release is not None
+            self.assertEqual(updates_14_older[0].release.api_version, "1.3")
+
+            # Installed 1.13.2 on API 1.5 host: sees 1.14.x (and 1.15.0) as API 1.5 updates.
+            (pdir / "plugin.toml").write_text(
+                f'[plugin]\nid = "{primary.plugin_id}"\nname = "{primary.name}"\n'
+                'version = "1.13.2"\napi_version = "1.3"\nentrypoint = "mod:create"\n',
+                encoding="utf-8",
+            )
+            updates_15_114 = check_plugin_updates(
+                td,
+                (primary,),
+                urlopen_fn=_urlopen_1_14,
+                host_api_version="1.5",
+            )
+            self.assertEqual(len(updates_15_114), 1)
+            self.assertEqual(updates_15_114[0].status, "update_available")
+            self.assertEqual(updates_15_114[0].latest_version, "1.14.0")
+            assert updates_15_114[0].release is not None
+            self.assertEqual(updates_15_114[0].release.api_version, "1.5")
+
+            updates_15_latest = check_plugin_updates(
+                td,
+                (primary,),
+                urlopen_fn=_urlopen_all,
+                host_api_version="1.5",
+            )
+            self.assertEqual(len(updates_15_latest), 1)
+            self.assertEqual(updates_15_latest[0].status, "update_available")
+            self.assertEqual(updates_15_latest[0].latest_version, "1.15.0")
+            assert updates_15_latest[0].release is not None
+            self.assertEqual(updates_15_latest[0].release.api_version, "1.5")
 
     def test_prerelease_version_matching_against_stable_and_mixed_rules(self) -> None:
         mixed = CatalogEntry(

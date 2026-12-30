@@ -12,6 +12,7 @@ from pathlib import Path
 
 import nulz
 from nulz import brand
+from scripts import _plugin_catalog_check as plugin_catalog_check
 from scripts import check_file_limits, check_hygiene
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -142,6 +143,237 @@ class HygieneChecksTest(unittest.TestCase):
                 }
             ),
         )
+
+    def test_plugin_catalog_schema_ordering_and_capability_consistency(self) -> None:
+        from nulz_studio_sdk.verify import _CAPABILITY_OWNED_KEYS
+
+        self.assertEqual(check_hygiene.check_plugin_catalog(), [])
+        self.assertEqual(
+            frozenset(plugin_catalog_check.CAPABILITY_MIN_API_VERSIONS),
+            frozenset(_CAPABILITY_OWNED_KEYS),
+        )
+
+        def _base_entry(**overrides: object) -> dict[str, object]:
+            entry: dict[str, object] = {
+                "plugin_id": "acme.demo",
+                "name": "Acme Demo",
+                "github_repo": "acme-org/acme-demo",
+                "asset_prefix": "acme-demo-",
+                "asset_suffix": ".zip",
+                "api_version": "1.5",
+                "release_api_versions": [
+                    {"min_version": "1.0.0", "api_version": "1.0"},
+                    {"min_version": "1.8.0", "api_version": "1.1"},
+                    {"min_version": "1.14.0", "api_version": "1.5"},
+                ],
+                "capabilities": ["protocol", "service_action", "rom_overlay_provider"],
+            }
+            entry.update(overrides)
+            return entry
+
+        def _base_doc(**overrides: object) -> dict[str, object]:
+            return {"schema_version": "1.0", "plugins": [_base_entry(**overrides)]}
+
+        self.assertEqual(
+            plugin_catalog_check.validate_plugin_catalog_payload(
+                _base_doc(), host_api_version="1.5"
+            ),
+            [],
+        )
+
+        # Optional release_api_versions and prerelease->stable same-API transitions are allowed.
+        no_rules_entry = _base_entry()
+        no_rules_entry.pop("release_api_versions")
+        no_rules: dict[str, object] = {"schema_version": "1.0", "plugins": [no_rules_entry]}
+        self.assertEqual(
+            plugin_catalog_check.validate_plugin_catalog_payload(no_rules, host_api_version="1.5"),
+            [],
+        )
+        prerelease_rules = _base_doc(
+            api_version="1.2",
+            capabilities=["protocol", "service_action"],
+            release_api_versions=[
+                {"min_version": "1.0.0", "api_version": "1.0"},
+                {"min_version": "1.9.0-rc.2", "api_version": "1.2"},
+                {"min_version": "1.9.0", "api_version": "1.2"},
+            ],
+        )
+        self.assertEqual(
+            plugin_catalog_check.validate_plugin_catalog_payload(
+                prerelease_rules, host_api_version="1.5"
+            ),
+            [],
+        )
+
+        # Out-of-order release_api_versions.
+        unsorted = _base_doc(
+            release_api_versions=[
+                {"min_version": "1.0.0", "api_version": "1.0"},
+                {"min_version": "1.14.0", "api_version": "1.5"},
+                {"min_version": "1.8.0", "api_version": "1.1"},
+            ]
+        )
+        unsorted_errs = plugin_catalog_check.validate_plugin_catalog_payload(
+            unsorted, host_api_version="1.5"
+        )
+        self.assertTrue(any("not strictly ascending" in e for e in unsorted_errs))
+        self.assertTrue(any("decreases below previous rule" in e for e in unsorted_errs))
+
+        # Duplicate min_version in release_api_versions (adjacent and non-adjacent).
+        dup_rules = _base_doc(
+            release_api_versions=[
+                {"min_version": "1.0.0", "api_version": "1.0"},
+                {"min_version": "1.14.0", "api_version": "1.5"},
+                {"min_version": "1.0.0", "api_version": "1.5"},
+            ]
+        )
+        dup_errs = plugin_catalog_check.validate_plugin_catalog_payload(
+            dup_rules, host_api_version="1.5"
+        )
+        self.assertTrue(any("duplicates min_version '1.0.0'" in e for e in dup_errs))
+
+        # Non-canonical SemVer or unexpected keys in release_api_versions.
+        bad_rule = _base_doc(
+            release_api_versions=[
+                {"min_version": "v1.0.0", "api_version": "1.0", "extra": "x"},
+                {"min_version": "1.14.0", "api_version": "1.5"},
+            ]
+        )
+        bad_rule_errs = plugin_catalog_check.validate_plugin_catalog_payload(
+            bad_rule, host_api_version="1.5"
+        )
+        self.assertTrue(any("canonical SemVer" in e for e in bad_rule_errs))
+        self.assertTrue(any("unexpected key" in e for e in bad_rule_errs))
+
+        # Latest release rule lagging behind top-level api_version.
+        lagging = _base_doc(
+            api_version="1.5",
+            release_api_versions=[
+                {"min_version": "1.0.0", "api_version": "1.0"},
+                {"min_version": "1.10.0", "api_version": "1.3"},
+            ],
+        )
+        lagging_errs = plugin_catalog_check.validate_plugin_catalog_payload(
+            lagging, host_api_version="1.5"
+        )
+        self.assertTrue(any("lags behind entry api_version '1.5'" in e for e in lagging_errs))
+
+        # Release rule exceeding top-level api_version.
+        exceeding = _base_doc(
+            api_version="1.3",
+            capabilities=["protocol"],
+            release_api_versions=[
+                {"min_version": "1.0.0", "api_version": "1.0"},
+                {"min_version": "1.14.0", "api_version": "1.5"},
+            ],
+        )
+        exceeding_errs = plugin_catalog_check.validate_plugin_catalog_payload(
+            exceeding, host_api_version="1.5"
+        )
+        self.assertTrue(any("exceeds entry api_version '1.3'" in e for e in exceeding_errs))
+
+        # Capability requiring newer Plugin API than declared entry api_version.
+        cap_drift_15 = _base_doc(
+            api_version="1.3",
+            capabilities=["protocol", "rom_overlay_provider"],
+            release_api_versions=[
+                {"min_version": "1.0.0", "api_version": "1.0"},
+                {"min_version": "1.10.0", "api_version": "1.3"},
+            ],
+        )
+        cap_drift_errs = plugin_catalog_check.validate_plugin_catalog_payload(
+            cap_drift_15, host_api_version="1.5"
+        )
+        self.assertTrue(
+            any(
+                "capability 'rom_overlay_provider' requires Plugin API >= 1.5" in e
+                for e in cap_drift_errs
+            )
+        )
+
+        cap_drift_11 = _base_doc(
+            api_version="1.0",
+            capabilities=["protocol", "service_action"],
+            release_api_versions=[{"min_version": "1.0.0", "api_version": "1.0"}],
+        )
+        self.assertTrue(
+            any(
+                "capability 'service_action' requires Plugin API >= 1.1" in e
+                for e in plugin_catalog_check.validate_plugin_catalog_payload(
+                    cap_drift_11, host_api_version="1.5"
+                )
+            )
+        )
+
+        # Unknown SDK capability, duplicate capability, empty rules, incompatible host API.
+        unknown_cap_errs = plugin_catalog_check.validate_plugin_catalog_payload(
+            _base_doc(capabilities=["protocol", "protocol", "future_magic"]),
+            host_api_version="1.5",
+        )
+        self.assertTrue(any("duplicate capability 'protocol'" in e for e in unknown_cap_errs))
+        self.assertTrue(any("not a recognized SDK capability" in e for e in unknown_cap_errs))
+
+        empty_rules_errs = plugin_catalog_check.validate_plugin_catalog_payload(
+            _base_doc(release_api_versions=[]), host_api_version="1.5"
+        )
+        self.assertTrue(any("non-empty list" in e for e in empty_rules_errs))
+
+        incompat_host_errs = plugin_catalog_check.validate_plugin_catalog_payload(
+            _base_doc(), host_api_version="1.4"
+        )
+        self.assertTrue(any("incompatible with host API '1.4'" in e for e in incompat_host_errs))
+
+        # Unknown root/entry keys (e.g. typo 'release_api_version') and bad optional field types.
+        typo_doc = _base_doc(
+            release_api_version=[{"min_version": "1.0.0", "api_version": "1.0"}],
+            tags="demo",
+            description=42,
+            author=99,
+            homepage=True,
+        )
+        typo_doc["extra_root"] = True
+        typo_errs = plugin_catalog_check.validate_plugin_catalog_payload(
+            typo_doc, host_api_version="1.5"
+        )
+        self.assertTrue(any("unexpected root key" in e and "extra_root" in e for e in typo_errs))
+        self.assertTrue(
+            any("unexpected key" in e and "release_api_version" in e for e in typo_errs)
+        )
+        self.assertTrue(any("'tags' must be a list of strings" in e for e in typo_errs))
+        self.assertTrue(any("description must be a trimmed string" in e for e in typo_errs))
+        self.assertTrue(any("author must be a trimmed string" in e for e in typo_errs))
+        self.assertTrue(any("homepage must be a trimmed string" in e for e in typo_errs))
+
+        bad_tag_errs = plugin_catalog_check.validate_plugin_catalog_payload(
+            _base_doc(tags=["can", "can", 7]), host_api_version="1.5"
+        )
+        self.assertTrue(any("duplicate tag 'can'" in e for e in bad_tag_errs))
+        self.assertTrue(
+            any("tags[2] must be a non-empty trimmed string" in e for e in bad_tag_errs)
+        )
+
+        # Duplicate plugin_id and duplicate JSON key in file.
+        dup_id_doc = {
+            "schema_version": "1.0",
+            "plugins": [_base_entry(), _base_entry()],
+        }
+        self.assertTrue(
+            any(
+                "duplicate plugin_id 'acme.demo'" in e
+                for e in plugin_catalog_check.validate_plugin_catalog_payload(
+                    dup_id_doc, host_api_version="1.5"
+                )
+            )
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            dup_json = Path(td) / "plugin-catalog.json"
+            dup_json.write_text(
+                '{"schema_version": "1.0", "schema_version": "1.0", "plugins": []}\n',
+                encoding="utf-8",
+            )
+            file_errs = plugin_catalog_check.check_plugin_catalog_file(dup_json)
+            self.assertTrue(any("duplicate JSON key" in e for e in file_errs))
 
 
 class FileLimitsTests(unittest.TestCase):
