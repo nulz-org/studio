@@ -1040,6 +1040,8 @@ def test_mcp_diff_rom_bytes_unmapped_masked_checksums_bounds_and_compare(tmp_pat
     )
     assert cmp_diff["size_mismatch"] is True
     assert cmp_diff["uncompared_tail_bytes"] == 0x80
+    assert cmp_diff["cross_rom"] is False
+    assert cmp_diff["address_space_aligned"] is False
     assert cmp_diff["runs"][0]["start"] == "0x142"
     assert cmp_diff["runs"][0]["end"] == "0x146"
     assert cmp_diff["runs"][0]["after_hex"] == "CC DD EE FF"
