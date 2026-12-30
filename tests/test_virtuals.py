@@ -1,14 +1,18 @@
 import unittest
 
-from nulz.channels import ChannelCatalog
+from nulz import presets
+from nulz.channels import ChannelCatalog, ChannelSpec
 from nulz.model import DemoGenerator, TelemetryModel, demo_channels
 from nulz.virtuals import (
+    MAX_VIRTUAL_PARAMS,
     FormulaError,
+    VirtualEditValidator,
     VirtualEngine,
     VirtualParam,
     compile_formula,
     evaluate_compiled,
 )
+from nulz.workspace import Workspace, neutral_default_workspace
 
 
 class FormulaParserAndSecurityTest(unittest.TestCase):
@@ -214,6 +218,232 @@ class VirtualEngineTest(unittest.TestCase):
         self.assertTrue(math.isnan(sl_delta[1]))
         self.assertTrue(math.isnan(sl_delta[2]))
         self.assertAlmostEqual(sl_delta[3], 3.0, places=5)
+
+
+def _replay_subset_catalog() -> ChannelCatalog:
+    """Minimal replay-scoped catalog missing Demo-only channels like target_afr and baro_kpa."""
+    return ChannelCatalog(
+        (
+            ChannelSpec("engine_rpm", "Engine RPM", "Engine", "rpm", 0),
+            ChannelSpec("vehicle_speed_kmh", "Vehicle Speed", "Chassis", "km/h", 1),
+            ChannelSpec("afr", "AFR", "Fuel", "AFR", 2),
+            ChannelSpec("stft_pct", "Short-Term Fuel Trim", "Fuel", "%", 2),
+            ChannelSpec("ltft_pct", "Long-Term Fuel Trim", "Fuel", "%", 2),
+            ChannelSpec("manifold_kpa", "Manifold Pressure", "Engine", "kPa", 1),
+        )
+    )
+
+
+class VirtualEditValidatorTest(unittest.TestCase):
+    def test_inspect_candidate_separates_missing_channels_from_syntax_and_cycles(self):
+        catalog = _replay_subset_catalog()
+        params = (
+            VirtualParam("vp-a", "A", "b + baro_kpa", alias="a"),
+            VirtualParam("vp-b", "B", "a + 1", alias="b"),
+        )
+        engine = VirtualEngine(catalog, params)
+
+        # Missing base channels only, with deduplicated repeated identifier.
+        missing = engine.inspect_candidate(
+            "((afr - target_afr) / target_afr) * 100",
+            self_key="fx:lambda_error_pct",
+        )
+        self.assertFalse(missing.ok)
+        self.assertTrue(missing.missing_channels_only)
+        self.assertEqual(missing.missing_channels, ("target_afr",))
+        self.assertEqual(missing.dependencies, ("afr",))
+        self.assertIn("target_afr", missing.error)
+
+        # Syntax error is never classified as missing_channels_only.
+        bad_syntax = engine.inspect_candidate("target_afr + (", self_key="fx:bad")
+        self.assertFalse(bad_syntax.ok)
+        self.assertFalse(bad_syntax.missing_channels_only)
+        self.assertIn("Syntax error", bad_syntax.error)
+
+        # Cycle through a virtual that also references a missing base channel is caught.
+        cyc_b = engine.inspect_candidate("a + 1", self_key="fx:b")
+        self.assertFalse(cyc_b.ok)
+        self.assertFalse(cyc_b.missing_channels_only)
+        self.assertIn("Circular reference", cyc_b.error)
+
+        # Self-cycle with missing base channel is caught as a hard error.
+        self_cyc = engine.inspect_candidate("self_x + baro_kpa", self_key="fx:self_x")
+        self.assertFalse(self_cyc.ok)
+        self.assertFalse(self_cyc.missing_channels_only)
+        self.assertIn("Circular reference", self_cyc.error)
+
+    def test_untouched_demo_virtuals_with_missing_source_channels_do_not_block_save(self):
+        catalog = _replay_subset_catalog()
+        initial = presets.default_virtuals()
+        validator = VirtualEditValidator(catalog, initial)
+
+        # Active virtuals validate cleanly; Demo virtuals missing replay channels are unavailable.
+        self.assertEqual(validator.check_index(0, initial).status, "valid")
+        self.assertEqual(validator.check_index(1, initial).status, "valid")
+        lambda_err_check = validator.check_index(2, initial)
+        self.assertEqual(lambda_err_check.status, "unavailable")
+        self.assertTrue(lambda_err_check.allows_save)
+        self.assertEqual(lambda_err_check.check.missing_channels, ("target_afr",))
+
+        # Adding a new valid virtual saves without touching the 6 unavailable Demo virtuals.
+        added = VirtualParam("vp-new", "Power Index", "abs(rpm - vss * 10)", alias="pwr_idx")
+        with_added = [*initial, added]
+        self.assertIsNone(validator.first_blocking_index(with_added))
+
+        # Metadata-only edits on an untouched unavailable virtual remain non-blocking.
+        renamed = [
+            VirtualParam(
+                id=vp.id,
+                name="Lambda Err (Renamed)" if vp.id == "vp-lambda-error" else vp.name,
+                formula=vp.formula,
+                alias=vp.alias,
+                unit=vp.unit,
+                digits=3 if vp.id == "vp-lambda-error" else vp.digits,
+                description="Updated note" if vp.id == "vp-lambda-error" else vp.description,
+            )
+            for vp in initial
+        ]
+        self.assertIsNone(validator.first_blocking_index(renamed))
+
+        # Saving empty list succeeds.
+        self.assertIsNone(validator.first_blocking_index([]))
+
+    def test_new_duplicated_and_edited_formulas_require_full_channel_validation(self):
+        catalog = _replay_subset_catalog()
+        initial = presets.default_virtuals()
+        validator = VirtualEditValidator(catalog, initial)
+
+        # New virtual referencing a missing source channel blocks save.
+        bad_new = VirtualParam("vp-new", "Bad New", "target_afr + 1", alias="bad_new")
+        self.assertEqual(validator.first_blocking_index([*initial, bad_new]), len(initial))
+
+        # Duplicating an unavailable pre-existing virtual creates a new ID and blocks save.
+        src = initial[2]
+        dup = VirtualParam("vp-dup-new", f"{src.name} Copy", src.formula, alias="lambda_err_2")
+        self.assertEqual(validator.first_blocking_index([*initial, dup]), len(initial))
+
+        # Editing formula of a pre-existing unavailable virtual requires full validation.
+        edited = list(initial)
+        edited[2] = VirtualParam(
+            id=src.id,
+            name=src.name,
+            formula="afr - target_afr + 1",
+            alias=src.alias,
+            unit=src.unit,
+            digits=src.digits,
+            description=src.description,
+        )
+        self.assertEqual(validator.first_blocking_index(edited), 2)
+        self.assertEqual(validator.check_index(2, edited).status, "error")
+
+        # Reverting the formula restores non-blocking unavailable status.
+        edited[2] = src
+        self.assertIsNone(validator.first_blocking_index(edited))
+        self.assertEqual(validator.check_index(2, edited).status, "unavailable")
+
+    def test_untouched_syntax_errors_cycles_and_broken_dependents_still_block_save(self):
+        catalog = _replay_subset_catalog()
+
+        # Pre-existing syntax error blocks save even when untouched.
+        broken_syntax = (
+            VirtualParam("vp-ok", "OK", "rpm / 1000", alias="ok_rpm"),
+            VirtualParam("vp-bad", "Corrupt", "rpm + (", alias="bad_syn"),
+        )
+        syn_validator = VirtualEditValidator(catalog, broken_syntax)
+        self.assertEqual(syn_validator.first_blocking_index(broken_syntax), 1)
+        self.assertEqual(syn_validator.check_index(1, broken_syntax).status, "error")
+
+        # Pre-existing cycle with a missing base channel blocks save until cycle is resolved.
+        cyclic = (
+            VirtualParam("vp-a", "A", "b + baro_kpa", alias="a"),
+            VirtualParam("vp-b", "B", "a + 1", alias="b"),
+        )
+        cyc_validator = VirtualEditValidator(catalog, cyclic)
+        self.assertEqual(cyc_validator.first_blocking_index(cyclic), 0)
+        fixed_cycle = (
+            cyclic[0],
+            VirtualParam("vp-b", "B", "rpm * 2", alias="b"),
+        )
+        self.assertIsNone(cyc_validator.first_blocking_index(fixed_cycle))
+        self.assertEqual(cyc_validator.check_index(0, fixed_cycle).status, "unavailable")
+
+        # Deleting a virtual referenced by an untouched dependent blocks save on that dependent,
+        # even when the dependent already referenced an unrelated missing base channel.
+        chained = (
+            VirtualParam("vp-base", "Base", "baro_kpa + 1", alias="base_v"),
+            VirtualParam("vp-dep", "Dependent", "base_v + target_afr", alias="dep_v"),
+        )
+        chain_validator = VirtualEditValidator(catalog, chained)
+        self.assertIsNone(chain_validator.first_blocking_index(chained))
+        without_base = (chained[1],)
+        self.assertEqual(chain_validator.first_blocking_index(without_base), 0)
+        self.assertEqual(chain_validator.check_index(0, without_base).status, "error")
+
+    def test_schema_uniqueness_and_limits_block_save_even_on_unavailable_virtuals(self):
+        catalog = _replay_subset_catalog()
+        initial = (
+            VirtualParam("vp-1", "Alpha", "target_afr + 1", alias="alpha"),
+            VirtualParam("vp-2", "Beta", "rpm / 1000", alias="beta"),
+        )
+        validator = VirtualEditValidator(catalog, initial)
+        self.assertIsNone(validator.first_blocking_index(initial))
+
+        # Duplicate key blocks both colliding rows and respects prefer_index.
+        dup_key = (
+            initial[0],
+            VirtualParam("vp-2", "Beta", "rpm / 1000", alias="alpha"),
+        )
+        self.assertEqual(validator.check_index(0, dup_key).status, "error")
+        self.assertEqual(validator.check_index(1, dup_key).status, "error")
+        self.assertIn("Duplicate virtual key", validator.check_index(1, dup_key).check.error)
+        self.assertEqual(validator.first_blocking_index(dup_key), 0)
+        self.assertEqual(validator.first_blocking_index(dup_key, prefer_index=1), 1)
+
+        # Duplicate exact name (even with distinct aliases) blocks save.
+        dup_name = (
+            initial[0],
+            VirtualParam("vp-2", "Alpha", "rpm / 1000", alias="beta"),
+        )
+        self.assertEqual(validator.check_index(1, dup_name).status, "error")
+        self.assertIn(
+            "Duplicate virtual parameter name", validator.check_index(1, dup_name).check.error
+        )
+        self.assertEqual(validator.first_blocking_index(dup_name), 0)
+
+        # Field bounds (name > 64, unit > 16, desc > 256) block save even on unavailable items.
+        for bad_param in (
+            VirtualParam("vp-1", "N" * 65, "target_afr + 1", alias="alpha"),
+            VirtualParam("vp-1", "Alpha", "target_afr + 1", alias="alpha", unit="U" * 17),
+            VirtualParam("vp-1", "Alpha", "target_afr + 1", alias="alpha", description="D" * 257),
+        ):
+            with self.subTest(bad_param=bad_param):
+                candidate = (bad_param, initial[1])
+                self.assertEqual(validator.check_index(0, candidate).status, "error")
+                self.assertEqual(validator.first_blocking_index(candidate), 0)
+
+        # Exceeding MAX_VIRTUAL_PARAMS blocks save.
+        too_many = tuple(
+            VirtualParam(f"vp-{i}", f"Param {i}", "rpm", alias=f"p_{i}")
+            for i in range(MAX_VIRTUAL_PARAMS + 1)
+        )
+        limit_validator = VirtualEditValidator(catalog, ())
+        self.assertEqual(limit_validator.first_blocking_index(too_many), 0)
+        self.assertIn(str(MAX_VIRTUAL_PARAMS), limit_validator.check_index(0, too_many).check.error)
+
+        # Valid saved set round-trips cleanly through Workspace.from_dict(ws.to_dict()).
+        ws = neutral_default_workspace()
+        ws_with_virtuals = Workspace(
+            version=ws.version,
+            active_tab_id=ws.active_tab_id,
+            tabs=ws.tabs,
+            color_mode=ws.color_mode,
+            colors=ws.colors,
+            virtuals=initial,
+        )
+        self.assertEqual(
+            Workspace.from_dict(ws_with_virtuals.to_dict()).virtuals,
+            initial,
+        )
 
 
 if __name__ == "__main__":

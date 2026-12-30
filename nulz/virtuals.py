@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import math
 from array import array
-from typing import TYPE_CHECKING, Any
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Any, Literal
 
 from nulz_studio_sdk.records import MAX_VIRTUAL_PARAMS, VirtualParam
 from nulz_telemetry.formulas import (
@@ -36,6 +37,141 @@ from nulz.channels import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping, Sequence
+
+_MISSING_CHANNEL_PREFIX = "\x00missing:"
+
+
+class _PermissiveChannelResolver:
+    """Resolver wrapper that records channels absent from the active catalog."""
+
+    def __init__(self, catalog: ChannelCatalog) -> None:
+        self._catalog = catalog
+        self.missing: list[str] = []
+        self._seen_missing: set[str] = set()
+
+    def resolve_key(self, token: str, *, prefer_exact: bool = False) -> str | None:
+        resolved = self._catalog.resolve_key(token, prefer_exact=prefer_exact)
+        if resolved is not None:
+            return resolved
+        display = f"[{token}]" if prefer_exact else token
+        if display not in self._seen_missing:
+            self._seen_missing.add(display)
+            self.missing.append(display)
+        return f"{_MISSING_CHANNEL_PREFIX}{display}"
+
+
+@dataclass(frozen=True)
+class _PermissiveCompileRow:
+    compiled: CompiledFormula | None
+    resolved_deps: tuple[str, ...]
+    missing: tuple[str, ...]
+    error: str
+
+
+@dataclass(frozen=True)
+class VirtualCandidateCheck:
+    """Detailed validation outcome separating structural errors from missing source channels."""
+
+    ok: bool
+    dependencies: tuple[str, ...] = ()
+    missing_channels: tuple[str, ...] = ()
+    error: str = ""
+    compiled: CompiledFormula | None = None
+    missing_channels_only: bool = False
+
+
+@dataclass(frozen=True)
+class VirtualParamEditCheck:
+    """Save and UI validation status for one virtual parameter during editing."""
+
+    status: Literal["valid", "unavailable", "error"]
+    check: VirtualCandidateCheck
+
+    @property
+    def allows_save(self) -> bool:
+        return self.status != "error"
+
+
+def _virtual_channel_specs(params: Iterable[VirtualParam]) -> list[ChannelSpec]:
+    return [
+        ChannelSpec(
+            key=param.key,
+            label=param.name,
+            group="Virtual (fx)",
+            unit=param.unit,
+            digits=param.digits,
+            alias=param.effective_alias,
+            numeric=True,
+            description=param.description,
+            source="virtual",
+            is_virtual=True,
+            formula=param.formula,
+        )
+        for param in params
+    ]
+
+
+def _compile_permissive(formula: str, catalog: ChannelCatalog) -> _PermissiveCompileRow:
+    resolver = _PermissiveChannelResolver(catalog)
+    try:
+        compiled = compile_formula(formula, resolver)
+    except FormulaError as error:
+        return _PermissiveCompileRow(None, (), (), error.message)
+    resolved_deps = tuple(
+        dep for dep in compiled.dependencies if not dep.startswith(_MISSING_CHANNEL_PREFIX)
+    )
+    return _PermissiveCompileRow(compiled, resolved_deps, tuple(resolver.missing), "")
+
+
+def _finalize_candidate_check(
+    self_key: str | None,
+    row: _PermissiveCompileRow,
+    dep_graph: Mapping[str, tuple[str, ...]],
+) -> VirtualCandidateCheck:
+    if row.error or row.compiled is None:
+        return VirtualCandidateCheck(ok=False, error=row.error)
+    if self_key is not None:
+        cycle = detect_cycle(self_key, row.resolved_deps, dep_graph)
+        if cycle is not None:
+            return VirtualCandidateCheck(
+                ok=False,
+                dependencies=row.resolved_deps,
+                missing_channels=row.missing,
+                error="Circular reference: " + " -> ".join(cycle) + ".",
+            )
+    if row.missing:
+        formatted = ", ".join(f'"{item}"' for item in row.missing)
+        return VirtualCandidateCheck(
+            ok=False,
+            dependencies=row.resolved_deps,
+            missing_channels=row.missing,
+            error=f"Unknown channel {formatted}.",
+            missing_channels_only=True,
+        )
+    return VirtualCandidateCheck(
+        ok=True,
+        dependencies=row.compiled.dependencies,
+        compiled=row.compiled,
+    )
+
+
+def _inspect_param_sequence(
+    base_catalog: ChannelCatalog,
+    params: Sequence[VirtualParam],
+) -> tuple[VirtualCandidateCheck, ...]:
+    if not params:
+        return ()
+    preview_catalog = base_catalog.with_virtuals(_virtual_channel_specs(params))
+    compiled_rows: list[_PermissiveCompileRow] = []
+    dep_graph: dict[str, tuple[str, ...]] = {}
+    for param in params:
+        row = _compile_permissive(param.formula, preview_catalog)
+        compiled_rows.append(row)
+        dep_graph.setdefault(param.key, row.resolved_deps)
+    return tuple(
+        _finalize_candidate_check(param.key, row, dep_graph)
+        for param, row in zip(params, compiled_rows, strict=True)
+    )
 
 
 class VirtualEngine:
@@ -159,6 +295,47 @@ class VirtualEngine:
         _visit(key)
         return tuple(base)
 
+    def inspect_candidate(
+        self,
+        formula: str,
+        *,
+        self_key: str | None = None,
+        extra_params: Iterable[VirtualParam] = (),
+    ) -> VirtualCandidateCheck:
+        """Validate a formula draft, separating structural errors from missing base channels."""
+        by_key: dict[str, VirtualParam] = {}
+        self_template: VirtualParam | None = None
+        for param in (*extra_params, *self._params):
+            if self_key is not None and param.key == self_key:
+                if self_template is None:
+                    self_template = param
+                continue
+            by_key.setdefault(param.key, param)
+        if self_key is not None:
+            if self_template is not None:
+                by_key[self_key] = replace(self_template, formula=formula)
+            else:
+                alias = self_key.removeprefix("fx:")
+                by_key[self_key] = VirtualParam(
+                    id="vp-draft",
+                    name=alias,
+                    alias=alias,
+                    formula=formula,
+                )
+        all_params = list(by_key.values())
+        preview_catalog = self._base_catalog.with_virtuals(_virtual_channel_specs(all_params))
+        target_row = _compile_permissive(formula, preview_catalog)
+        dep_graph: dict[str, tuple[str, ...]] = {}
+        if self_key is not None and not target_row.error and target_row.compiled is not None:
+            for param in all_params:
+                if param.key == self_key:
+                    dep_graph[param.key] = target_row.resolved_deps
+                    continue
+                dep_graph[param.key] = _compile_permissive(
+                    param.formula, preview_catalog
+                ).resolved_deps
+        return _finalize_candidate_check(self_key, target_row, dep_graph)
+
     def validate_candidate(
         self,
         formula: str,
@@ -167,61 +344,12 @@ class VirtualEngine:
         extra_params: Iterable[VirtualParam] = (),
     ) -> FormulaValidation:
         """Validate a formula draft against current and candidate virtuals."""
-        all_params: list[VirtualParam] = [param for param in self._params if param.key != self_key]
-        all_params.extend(extra_params)
-        if self_key is not None and not any(p.key == self_key for p in all_params):
-            all_params.append(
-                VirtualParam(
-                    id="vp-draft",
-                    name=self_key.removeprefix("fx:"),
-                    alias=self_key.removeprefix("fx:"),
-                    formula=formula,
-                )
-            )
-        preview_specs = [
-            ChannelSpec(
-                key=param.key,
-                label=param.name,
-                group="Virtual (fx)",
-                unit=param.unit,
-                digits=param.digits,
-                alias=param.effective_alias,
-                numeric=True,
-                description=param.description,
-                source="virtual",
-                is_virtual=True,
-                formula=param.formula,
-            )
-            for param in all_params
-        ]
-        preview_catalog = self._base_catalog.with_virtuals(preview_specs)
-        try:
-            compiled = compile_formula(formula, preview_catalog)
-        except FormulaError as error:
-            return FormulaValidation(ok=False, error=error.message)
-
-        if self_key is not None:
-            dep_graph: dict[str, tuple[str, ...]] = {}
-            for param in all_params:
-                if param.key == self_key:
-                    dep_graph[param.key] = compiled.dependencies
-                    continue
-                try:
-                    other = compile_formula(param.formula, preview_catalog)
-                except FormulaError:
-                    dep_graph[param.key] = ()
-                else:
-                    dep_graph[param.key] = other.dependencies
-            cycle = detect_cycle(self_key, compiled.dependencies, dep_graph)
-            if cycle is not None:
-                return FormulaValidation(
-                    ok=False,
-                    error="Circular reference: " + " -> ".join(cycle) + ".",
-                )
+        check = self.inspect_candidate(formula, self_key=self_key, extra_params=extra_params)
         return FormulaValidation(
-            ok=True,
-            dependencies=compiled.dependencies,
-            compiled=compiled,
+            ok=check.ok,
+            dependencies=check.dependencies,
+            error=check.error,
+            compiled=check.compiled,
         )
 
     def evaluate(
@@ -463,6 +591,123 @@ class VirtualEngine:
         return memo
 
 
+def _schema_error_for_index(index: int, params: Sequence[VirtualParam]) -> str:
+    if len(params) > MAX_VIRTUAL_PARAMS:
+        return f"Maximum of {MAX_VIRTUAL_PARAMS} virtual parameters exceeded."
+    param = params[index]
+    try:
+        VirtualParam.from_dict(param.to_dict())
+    except ValueError as error:
+        return str(error)
+    target_name = param.name.strip()
+    target_key = param.key
+    for other_idx, other in enumerate(params):
+        if other_idx == index:
+            continue
+        if other.key == target_key:
+            return f'Duplicate virtual key "{target_key}".'
+        if other.name.strip() == target_name:
+            return f'Duplicate virtual parameter name "{target_name}".'
+    return ""
+
+
+def _sequence_cache_key(params: Sequence[VirtualParam]) -> tuple[tuple[str, str, str], ...]:
+    return tuple((param.key, param.name, param.formula) for param in params)
+
+
+class VirtualEditValidator:
+    """Validate interactive virtual-parameter edits against an active base catalog.
+
+    Enforces workspace schema invariants (unique key/name, field bounds, parameter
+    count limit) and full formula validation (syntax, AST safety, cycle checks, and
+    active-source channel resolution) on new and edited formulas while preserving
+    untouched pre-existing virtuals whose only issue is channels absent from the
+    active source.
+    """
+
+    def __init__(
+        self,
+        base_catalog: ChannelCatalog,
+        initial_params: Iterable[VirtualParam],
+    ) -> None:
+        self._base_catalog = base_catalog
+        initial_tuple = tuple(initial_params)
+        initial_checks = _inspect_param_sequence(base_catalog, initial_tuple)
+        self._initial_by_id: dict[str, VirtualParam] = {}
+        self._initial_missing: dict[str, frozenset[str]] = {}
+        for param, check in zip(initial_tuple, initial_checks, strict=True):
+            if param.id not in self._initial_by_id:
+                self._initial_by_id[param.id] = param
+                self._initial_missing[param.id] = frozenset(check.missing_channels)
+        self._cached_key: tuple[tuple[str, str, str], ...] | None = _sequence_cache_key(
+            initial_tuple
+        )
+        self._cached_checks: tuple[VirtualCandidateCheck, ...] = initial_checks
+
+    def _inspect_cached(
+        self,
+        current_params: Sequence[VirtualParam],
+    ) -> tuple[VirtualCandidateCheck, ...]:
+        key = _sequence_cache_key(current_params)
+        if self._cached_key != key:
+            self._cached_checks = _inspect_param_sequence(self._base_catalog, current_params)
+            self._cached_key = key
+        return self._cached_checks
+
+    def _classify(
+        self,
+        index: int,
+        current_params: Sequence[VirtualParam],
+        check: VirtualCandidateCheck,
+    ) -> VirtualParamEditCheck:
+        schema_error = _schema_error_for_index(index, current_params)
+        if schema_error:
+            return VirtualParamEditCheck(
+                status="error",
+                check=VirtualCandidateCheck(ok=False, error=schema_error),
+            )
+        if check.ok:
+            return VirtualParamEditCheck(status="valid", check=check)
+        param = current_params[index]
+        initial = self._initial_by_id.get(param.id)
+        if (
+            initial is not None
+            and check.missing_channels_only
+            and param.formula.strip() == initial.formula.strip()
+            and set(check.missing_channels) <= self._initial_missing.get(param.id, frozenset())
+        ):
+            return VirtualParamEditCheck(status="unavailable", check=check)
+        return VirtualParamEditCheck(status="error", check=check)
+
+    def check_index(
+        self,
+        index: int,
+        current_params: Sequence[VirtualParam],
+    ) -> VirtualParamEditCheck:
+        """Validate the parameter at ``index`` within ``current_params``."""
+        checks = self._inspect_cached(current_params)
+        return self._classify(index, current_params, checks[index])
+
+    def first_blocking_index(
+        self,
+        current_params: Sequence[VirtualParam],
+        *,
+        prefer_index: int | None = None,
+    ) -> int | None:
+        """Return the first index blocking save, or ``None`` when all items can be saved."""
+        checks = self._inspect_cached(current_params)
+        if (
+            prefer_index is not None
+            and 0 <= prefer_index < len(current_params)
+            and not self._classify(prefer_index, current_params, checks[prefer_index]).allows_save
+        ):
+            return prefer_index
+        for idx, check in enumerate(checks):
+            if not self._classify(idx, current_params, check).allows_save:
+                return idx
+        return None
+
+
 __all__ = [
     "MAX_AST_DEPTH",
     "MAX_AST_NODES",
@@ -475,8 +720,11 @@ __all__ = [
     "FormulaError",
     "FormulaValidation",
     "StatefulEvalContext",
+    "VirtualCandidateCheck",
+    "VirtualEditValidator",
     "VirtualEngine",
     "VirtualParam",
+    "VirtualParamEditCheck",
     "compile_formula",
     "detect_cycle",
     "eval_compiled_vector",
