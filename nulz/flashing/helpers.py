@@ -364,19 +364,23 @@ def _interpret_verifier_result(
 
 def _verify_definition_checksums(
     image: bytes,
-    eff_def: RomDefinition,
+    rom_definition: RomDefinition,
     checksum_registry: ChecksumRegistry | None,
     eff_prot: int,
 ) -> tuple[bool, ChecksumReport | None, str]:
     reg = checksum_registry or default_checksum_registry()
+    eff_def = _strip_protected_stock_prefix(rom_definition, eff_prot) or rom_definition
     try:
         report = verify_rom_definition_checksums(image, eff_def, registry=reg)
-        if report is None and eff_def.checksum_layout is not None:
-            report = verify_checksums(image, eff_def.checksum_layout)
+        if report is None and rom_definition.checksum_layout is not None:
+            report = verify_checksums(image, rom_definition.checksum_layout)
     except Exception as exc:  # noqa: BLE001
         return False, None, f"Checksum verification failed: {exc}"
     if report is None:
-        msg = f"No ChecksumProvider handles ROM definition {eff_def.rom_id.xmlid!r} (fail-closed)."
+        msg = (
+            f"No ChecksumProvider handles ROM definition "
+            f"{rom_definition.rom_id.xmlid!r} (fail-closed)."
+        )
         return False, None, msg
     return _eval_checksum_report(report, eff_prot)
 
@@ -392,7 +396,6 @@ def _verify_writable_image_checksums(  # noqa: PLR0913
 ) -> tuple[bool, ChecksumReport | None, str]:
     """Verify checksums on writable domains (``field >= prot_end``)."""
     eff_prot = max(0, int(prot_end))
-    eff_def = _strip_protected_stock_prefix(rom_definition, eff_prot)
 
     if checksum_verifier is not None:
         try:
@@ -401,8 +404,8 @@ def _verify_writable_image_checksums(  # noqa: PLR0913
             return False, None, f"Checksum verification error: {exc}"
         return _interpret_verifier_result(vres, eff_prot)
 
-    if eff_def is not None:
-        return _verify_definition_checksums(image, eff_def, checksum_registry, eff_prot)
+    if rom_definition is not None:
+        return _verify_definition_checksums(image, rom_definition, checksum_registry, eff_prot)
 
     prov_cs_fn = getattr(provider, "verify_image_checksums", None)
     if callable(prov_cs_fn):
