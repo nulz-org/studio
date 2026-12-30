@@ -28,6 +28,8 @@ from nulz.channels import ChannelCatalog, sanitize_alias
 from nulz.qt_ui.theme import MONO_CSS, configure_form_layout
 from nulz.qt_ui.ui_ids import set_ui_ids
 from nulz.virtuals import (
+    MAX_VIRTUAL_PARAMS,
+    VirtualEditValidator,
     VirtualEngine,
     VirtualParam,
     evaluate_compiled,
@@ -66,6 +68,9 @@ class VirtualsDialog(QDialog):
         self._controller = controller
         self._base_catalog = base_catalog
         self._params: list[VirtualParam] = list(virtuals)
+        self._edit_validator = VirtualEditValidator(base_catalog, virtuals)
+        self._preview_engine: VirtualEngine | None = None
+        self._preview_engine_key: tuple[tuple[str, str, str], ...] | None = None
         self._current_index: int = -1
         self._loading_form = False
         self.result_virtuals: tuple[VirtualParam, ...] | None = None
@@ -154,12 +159,16 @@ class VirtualsDialog(QDialog):
 
         form = configure_form_layout(QFormLayout(), spacing=8)
         self.name_edit = QLineEdit()
+        self.name_edit.setMaxLength(64)
         self.alias_edit = QLineEdit()
+        self.alias_edit.setMaxLength(32)
         self.unit_edit = QLineEdit()
+        self.unit_edit.setMaxLength(16)
         self.digits_spin = QSpinBox()
         self.digits_spin.setRange(0, 6)
         self.digits_spin.setMaximumWidth(96)
         self.desc_edit = QLineEdit()
+        self.desc_edit.setMaxLength(256)
         form.addRow("Name:", self.name_edit)
         form.addRow("Alias (fx:<alias>):", self.alias_edit)
         form.addRow("Unit:", self.unit_edit)
@@ -222,17 +231,30 @@ class VirtualsDialog(QDialog):
             chips_grid.addWidget(chip, idx // per_row, idx % per_row)
         return chips_grid
 
+    def _sync_limit_buttons(self) -> None:
+        can_add = len(self._params) < MAX_VIRTUAL_PARAMS
+        self.add_btn.setEnabled(can_add)
+        self.dup_btn.setEnabled(can_add)
+
     def _rebuild_list(self, select_row: int) -> None:
         with QSignalBlocker(self.list_widget):
             self.list_widget.clear()
             for param in self._params:
                 self.list_widget.addItem(QListWidgetItem(f"{param.name}  ({param.key})"))
+            if 0 <= select_row < len(self._params):
+                self.list_widget.setCurrentRow(select_row)
+        self._sync_limit_buttons()
         if 0 <= select_row < len(self._params):
-            self.list_widget.setCurrentRow(select_row)
             self._load_param(select_row)
         else:
             self._current_index = -1
             self._clear_form()
+
+    def _set_validation_status(self, role: str, text: str) -> None:
+        self.validation_label.setProperty("role", role)
+        self.validation_label.style().unpolish(self.validation_label)
+        self.validation_label.style().polish(self.validation_label)
+        self.validation_label.setText(text)
 
     def _clear_form(self) -> None:
         self._loading_form = True
@@ -242,7 +264,7 @@ class VirtualsDialog(QDialog):
         self.digits_spin.setValue(2)
         self.desc_edit.setText("")
         self.formula_edit.setPlainText("")
-        self.validation_label.setText("Click Add to create a virtual parameter.")
+        self._set_validation_status("muted", "Click Add to create a virtual parameter.")
         self.preview_label.setText("")
         self._loading_form = False
 
@@ -298,30 +320,38 @@ class VirtualsDialog(QDialog):
         cursor.insertText(snippet)
         self.formula_edit.setFocus()
 
+    def _get_preview_engine(self) -> VirtualEngine:
+        key = tuple((param.key, param.name, param.formula) for param in self._params)
+        if self._preview_engine is None or self._preview_engine_key != key:
+            self._preview_engine = VirtualEngine(self._base_catalog, self._params)
+            self._preview_engine_key = key
+        return self._preview_engine
+
     def _validate_and_preview(self) -> bool:
         if not (0 <= self._current_index < len(self._params)):
             return True
         current = self._params[self._current_index]
-        engine = VirtualEngine(self._base_catalog, self._params)
-        validation = engine.validate_candidate(
-            current.formula,
-            self_key=current.key,
-            extra_params=self._params,
-        )
-        if not validation.ok or validation.compiled is None:
-            self.validation_label.setProperty("role", "error")
-            self.validation_label.style().unpolish(self.validation_label)
-            self.validation_label.style().polish(self.validation_label)
-            self.validation_label.setText(f"Error: {validation.error}")
+        evaluation = self._edit_validator.check_index(self._current_index, self._params)
+        validation = evaluation.check
+        if evaluation.status == "unavailable":
+            missing_text = ", ".join(validation.missing_channels)
+            self._set_validation_status(
+                "warn",
+                f"Unavailable in current source · Missing: {missing_text}",
+            )
+            self.preview_label.setText(
+                "Preserved on save; evaluates when all referenced channels are available."
+            )
+            return True
+        if evaluation.status != "valid" or validation.compiled is None:
+            self._set_validation_status("error", f"Error: {validation.error}")
             self.preview_label.setText("")
             return False
 
-        self.validation_label.setProperty("role", "ok")
-        self.validation_label.style().unpolish(self.validation_label)
-        self.validation_label.style().polish(self.validation_label)
         deps_text = ", ".join(validation.dependencies) if validation.dependencies else "none"
-        self.validation_label.setText(f"Valid formula · Dependencies: {deps_text}")
+        self._set_validation_status("ok", f"Valid formula · Dependencies: {deps_text}")
 
+        engine = self._get_preview_engine()
         numeric = self._controller.model.numeric_values()
         # Include other evaluated virtuals for previewing chained formulas.
         for k, v in engine.evaluate_all(numeric.get).items():
@@ -343,13 +373,50 @@ class VirtualsDialog(QDialog):
         )
         return True
 
+    def _next_unique_duplicate_name(self, base_name: str) -> str:
+        used_names = {param.name.strip() for param in self._params}
+        cleaned = base_name.strip() or "Virtual"
+        first_suffix = " Copy"
+        candidate = f"{cleaned[: 64 - len(first_suffix)].rstrip()}{first_suffix}"
+        if candidate not in used_names:
+            return candidate
+        counter = 2
+        while True:
+            suffix = f" Copy {counter}"
+            candidate = f"{cleaned[: 64 - len(suffix)].rstrip()}{suffix}"
+            if candidate not in used_names:
+                return candidate
+            counter += 1
+
+    def _next_unique_alias(self, base_alias: str) -> str:
+        used_keys = {param.key for param in self._params}
+        base = sanitize_alias(base_alias)
+        counter = 2
+        while True:
+            suffix = f"_{counter}"
+            prefix = base[: 28 - len(suffix)].rstrip("_") or "ch"
+            candidate = sanitize_alias(f"{prefix}{suffix}")
+            if f"fx:{candidate}" not in used_keys:
+                return candidate
+            counter += 1
+
     def _add_param(self) -> None:
+        if len(self._params) >= MAX_VIRTUAL_PARAMS:
+            return
+        used_names = {param.name.strip() for param in self._params}
+        used_keys = {param.key for param in self._params}
         idx = len(self._params) + 1
+        while True:
+            name = f"Virtual {idx}"
+            alias = sanitize_alias(f"virtual_{idx}")
+            if name not in used_names and f"fx:{alias}" not in used_keys:
+                break
+            idx += 1
         param = VirtualParam(
             id=f"vp-{uuid.uuid4().hex[:8]}",
-            name=f"Virtual {idx}",
+            name=name,
             formula="rpm",
-            alias=f"virtual_{idx}",
+            alias=alias,
             unit="",
             digits=2,
             description="",
@@ -358,14 +425,16 @@ class VirtualsDialog(QDialog):
         self._rebuild_list(select_row=len(self._params) - 1)
 
     def _duplicate_param(self) -> None:
-        if not (0 <= self._current_index < len(self._params)):
+        if len(self._params) >= MAX_VIRTUAL_PARAMS or not (
+            0 <= self._current_index < len(self._params)
+        ):
             return
         src = self._params[self._current_index]
         copy_param = VirtualParam(
             id=f"vp-{uuid.uuid4().hex[:8]}",
-            name=f"{src.name} Copy",
+            name=self._next_unique_duplicate_name(src.name),
             formula=src.formula,
-            alias=f"{src.effective_alias}_2",
+            alias=self._next_unique_alias(src.effective_alias),
             unit=src.unit,
             digits=src.digits,
             description=src.description,
@@ -381,13 +450,17 @@ class VirtualsDialog(QDialog):
         self._rebuild_list(select_row=next_row)
 
     def _on_save(self) -> None:
-        engine = VirtualEngine(self._base_catalog, self._params)
-        for idx, param in enumerate(self._params):
-            val = engine.validate_candidate(
-                param.formula, self_key=param.key, extra_params=self._params
-            )
-            if not val.ok:
-                self._rebuild_list(select_row=idx)
-                return
+        blocking_idx = self._edit_validator.first_blocking_index(
+            self._params,
+            prefer_index=self._current_index
+            if 0 <= self._current_index < len(self._params)
+            else None,
+        )
+        if blocking_idx is not None:
+            if self.list_widget.currentRow() != blocking_idx:
+                self.list_widget.setCurrentRow(blocking_idx)
+            else:
+                self._validate_and_preview()
+            return
         self.result_virtuals = tuple(self._params)
         self.accept()
