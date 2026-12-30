@@ -19,8 +19,10 @@ from nulz_studio_sdk.rom import (
 )
 
 from nulz.rom.checksum_core import (
+    DEFAULT_LOW_ROM_PROTECTED_END,
     _calc_runtime32,
     _calc_sum16,
+    _is_unrewritable_vector_sum16,
     _normalize_xml_end,
     _order_and_validate_domains,
     _parse_opt_hex_int,
@@ -44,6 +46,7 @@ from nulz.rom.checksum_subaru import (
 )
 
 __all__ = [
+    "DEFAULT_LOW_ROM_PROTECTED_END",
     "SUBARU_16BIT_MAGIC",
     "SUBARU_32BIT_ENTRY_BYTES",
     "SUBARU_32BIT_FILE_SIZES",
@@ -58,6 +61,7 @@ __all__ = [
     "Subaru32BitDensoChecksumProvider",
     "_calc_runtime32",
     "_calc_sum16",
+    "_is_unrewritable_vector_sum16",
     "_normalize_xml_end",
     "_order_and_validate_domains",
     "_parse_opt_hex_int",

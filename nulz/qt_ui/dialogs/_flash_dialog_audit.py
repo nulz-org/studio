@@ -243,10 +243,13 @@ def can_recalculate_checksums(dlg: FlashDialog) -> bool:
 
 def _recalc_bytes(
     dlg: FlashDialog,
-    eff_def: RomDefinition | None,
+    rom_def: RomDefinition | None,
     prov: FlashProvider | None,
+    *,
+    prot_end: int,
 ) -> bytes | None:
     prov_recalc = getattr(prov, "recalculate_image_checksums", None) if prov is not None else None
+    eff_def = _strip_protected_stock_prefix(rom_def, prot_end)
     cs_provider = (
         resolve_checksum_provider(eff_def, registry=dlg._checksum_registry)  # noqa: SLF001
         if eff_def is not None
@@ -269,13 +272,13 @@ def _recalc_bytes(
                         registry=dlg._checksum_registry,  # noqa: SLF001
                     )
         return bytes(updated)
-    if eff_def is not None and eff_def.checksum_layout is not None:
-        updated = recalc_rom_checksums(img, eff_def.checksum_layout)
+    if rom_def is not None and rom_def.checksum_layout is not None:
+        updated = recalc_rom_checksums(img, rom_def.checksum_layout)
         if callable(prov_recalc):
             with contextlib.suppress(Exception):
                 raw_up = prov_recalc(updated)
                 if isinstance(raw_up, (bytes, bytearray)):
-                    updated = recalc_rom_checksums(bytes(raw_up), eff_def.checksum_layout)
+                    updated = recalc_rom_checksums(bytes(raw_up), rom_def.checksum_layout)
         return bytes(updated)
     if callable(prov_recalc):
         raw_up = prov_recalc(img)
@@ -293,9 +296,8 @@ def recalculate_target_checksums(dlg: FlashDialog) -> tuple[bool, str, str]:
     raw_prot = max(0, int(caps.protected_prefix_bytes)) if caps is not None else 0
     prot_end = raw_prot if 0 < raw_prot <= len(dlg._target_image) else 0  # noqa: SLF001
     orig_prefix = dlg._target_image[:prot_end] if prot_end > 0 else b""  # noqa: SLF001
-    eff_def = _strip_protected_stock_prefix(dlg._rom_definition, prot_end)  # noqa: SLF001
     try:
-        updated = _recalc_bytes(dlg, eff_def, prov)
+        updated = _recalc_bytes(dlg, dlg._rom_definition, prov, prot_end=prot_end)  # noqa: SLF001
     except Exception as exc:  # noqa: BLE001
         dlg._append_log(f"Checksum recalculation failed: {exc}")  # noqa: SLF001
         return False, f"Error: {exc}", ""
@@ -445,8 +447,10 @@ def _verify_provider_fallback(
 def _evaluate_checksums(
     dlg: FlashDialog,
     img: bytes,
-    cs_def: RomDefinition | None,
+    rom_def: RomDefinition | None,
     prov: FlashProvider | None,
+    *,
+    prot_end: int,
 ) -> tuple[ChecksumReport | None, bool, bool | None, str]:
     try:
         verifier = dlg._checksum_verifier  # noqa: SLF001
@@ -455,14 +459,19 @@ def _evaluate_checksums(
             if isinstance(vres, ChecksumReport):
                 return vres, False, None, ""
             return None, False, bool(vres), ""
-        if cs_def is not None:
-            cs_report = verify_rom_definition_checksums(
-                img,
-                cs_def,
-                registry=dlg._checksum_registry,  # noqa: SLF001
+        if rom_def is not None:
+            eff_def = _strip_protected_stock_prefix(rom_def, prot_end)
+            cs_report = (
+                verify_rom_definition_checksums(
+                    img,
+                    eff_def,
+                    registry=dlg._checksum_registry,  # noqa: SLF001
+                )
+                if eff_def is not None
+                else None
             )
-            if cs_report is None and cs_def.checksum_layout is not None:
-                cs_report = verify_rom_checksums(img, cs_def.checksum_layout)
+            if cs_report is None and rom_def.checksum_layout is not None:
+                cs_report = verify_rom_checksums(img, rom_def.checksum_layout)
             if cs_report is not None:
                 return cs_report, False, None, ""
         fb_report, from_fb = _verify_provider_fallback(prov, img)
@@ -548,8 +557,13 @@ def run_local_image_audit(dlg: FlashDialog) -> None:
     _audit_rom_id(dlg, img, caps)
 
     prot_end = max(0, int(caps.protected_prefix_bytes) if caps is not None else 0)
-    cs_def = _strip_protected_stock_prefix(dlg._rom_definition, prot_end)  # noqa: SLF001
-    cs_report, cs_from_fallback, cs_bool, cs_err = _evaluate_checksums(dlg, img, cs_def, prov)
+    cs_report, cs_from_fallback, cs_bool, cs_err = _evaluate_checksums(
+        dlg,
+        img,
+        dlg._rom_definition,  # noqa: SLF001
+        prov,
+        prot_end=prot_end,
+    )
 
     if cs_err:
         dlg._last_checksum_valid = False  # noqa: SLF001

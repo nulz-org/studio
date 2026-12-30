@@ -24,6 +24,9 @@ if TYPE_CHECKING:
 
 DomainSpec = tuple[str, tuple[tuple[int, int], ...], int, int, frozenset[int], int]
 
+DEFAULT_LOW_ROM_PROTECTED_END = 0x008200
+_LOW_ROM_PROTECTED_SUM16_KEYS = frozenset({"boot_sum16", "vector_sum16"})
+
 
 def _read_u(data: bytes | bytearray, offset: int, width: int) -> int:
     if offset < 0 or offset + width > len(data):
@@ -188,6 +191,8 @@ def _validate_stock_prefix(
     layout: ChecksumLayoutDef,
     field_ranges: Sequence[tuple[int, int, str]],
     sum16_by_key: dict[str, Sum16DomainDef],
+    *,
+    strict_stock_prefix: bool = False,
 ) -> None:
     prefix = layout.build_stock_prefix
     if prefix is None:
@@ -211,12 +216,18 @@ def _validate_stock_prefix(
                 f"{layout.key}: retained_sum16 {prefix.retained_sum16!r} field "
                 f"{retained.field:#x} lies outside stock prefix [0, {prefix.end:#x})"
             )
-    digest = sha256(bytes(data[: prefix.end])).hexdigest()
-    if digest != prefix.sha256:
-        raise ChecksumError(f"{layout.key}: stock prefix below {prefix.end:#x} differs")
+    if strict_stock_prefix:
+        digest = sha256(bytes(data[: prefix.end])).hexdigest()
+        if digest != prefix.sha256:
+            raise ChecksumError(f"{layout.key}: stock prefix below {prefix.end:#x} differs")
 
 
-def _validate_image(data: bytes | bytearray, layout: ChecksumLayoutDef) -> None:
+def _validate_image(
+    data: bytes | bytearray,
+    layout: ChecksumLayoutDef,
+    *,
+    strict_stock_prefix: bool = False,
+) -> None:
     if layout.rom_size <= 0:
         raise ChecksumError(f"layout {layout.key} has non-positive rom_size {layout.rom_size}")
     if len(data) != layout.rom_size:
@@ -234,14 +245,105 @@ def _validate_image(data: bytes | bytearray, layout: ChecksumLayoutDef) -> None:
             f"{layout.key}: recalculation_order {list(order)!r} must list every "
             f"checksum domain key exactly once ({sorted(seen_keys)!r})"
         )
-    _validate_stock_prefix(data, layout, field_ranges, sum16_by_key)
+    _validate_stock_prefix(
+        data,
+        layout,
+        field_ranges,
+        sum16_by_key,
+        strict_stock_prefix=strict_stock_prefix,
+    )
 
 
-def verify_checksums(image: bytes | bytearray, layout: ChecksumLayoutDef) -> ChecksumReport:
-    """Verify every checksum domain of ``image`` without mutating it."""
-    _validate_image(image, layout)
-    retained_key = (
-        layout.build_stock_prefix.retained_sum16 if layout.build_stock_prefix is not None else None
+def _protected_prefix_end(layout: ChecksumLayoutDef) -> int:
+    """Return the protected low-ROM boundary for ``layout``.
+
+    Uses ``layout.build_stock_prefix.end`` when declared; otherwise falls back to
+    ``DEFAULT_LOW_ROM_PROTECTED_END`` (``0x8200``) for layouts that declare
+    low-ROM ``boot_sum16`` / ``vector_sum16`` domains inside ``[0, 0x8200)``,
+    clamped so non-protected domains placed below ``0x8200`` remain writable
+    while protected ``boot_sum16`` / ``vector_sum16`` fields stay untouched.
+    """
+    if layout.build_stock_prefix is not None:
+        return layout.build_stock_prefix.end
+    if layout.rom_size < DEFAULT_LOW_ROM_PROTECTED_END:
+        return 0
+    protected_ends = [
+        domain.field + 2
+        for domain in layout.sum16_domains
+        if domain.key in _LOW_ROM_PROTECTED_SUM16_KEYS
+        and domain.field + 2 <= DEFAULT_LOW_ROM_PROTECTED_END
+    ]
+    if not protected_ends:
+        return 0
+    other_fields = [
+        domain.field
+        for domain in layout.sum16_domains
+        if domain.key not in _LOW_ROM_PROTECTED_SUM16_KEYS
+        and domain.field < DEFAULT_LOW_ROM_PROTECTED_END
+    ]
+    for rdomain in layout.runtime32_domains:
+        if rdomain.sum_field < DEFAULT_LOW_ROM_PROTECTED_END:
+            other_fields.append(rdomain.sum_field)
+        if rdomain.xor_field < DEFAULT_LOW_ROM_PROTECTED_END:
+            other_fields.append(rdomain.xor_field)
+    if not other_fields:
+        return DEFAULT_LOW_ROM_PROTECTED_END
+    return max(*protected_ends, min(other_fields))
+
+
+def _is_unrewritable_vector_sum16(
+    domain: Sum16DomainDef,
+    layout: ChecksumLayoutDef,
+) -> bool:
+    """Return True for a ``vector_sum16`` domain stored inside the protected low-ROM prefix."""
+    prefix_end = _protected_prefix_end(layout)
+    return domain.key == "vector_sum16" and domain.field + 2 <= prefix_end
+
+
+def _declared_retained_sum16(
+    image: bytes | bytearray,
+    layout: ChecksumLayoutDef,
+    *,
+    strict_stock_prefix: bool,
+    retain_unrewritable_vector: bool,
+) -> str | None:
+    """Return a non-boot ``build_stock_prefix.retained_sum16`` key when its prefix is verified."""
+    prefix = layout.build_stock_prefix
+    if prefix is None or not prefix.retained_sum16 or prefix.retained_sum16 == "boot_sum16":
+        return None
+    if strict_stock_prefix:
+        return prefix.retained_sum16
+    if not retain_unrewritable_vector or prefix.retained_sum16 == "vector_sum16":
+        return None
+    if sha256(bytes(image[: prefix.end])).hexdigest() == prefix.sha256:
+        return prefix.retained_sum16
+    return None
+
+
+def verify_checksums(
+    image: bytes | bytearray,
+    layout: ChecksumLayoutDef,
+    *,
+    strict_stock_prefix: bool = False,
+    retain_unrewritable_vector: bool = True,
+) -> ChecksumReport:
+    """Verify every checksum domain of ``image`` without mutating it.
+
+    Verification is prefix-free by default: ``boot_sum16`` and all writable
+    domains are strictly verified while unrewritable low-ROM ``vector_sum16``
+    domains are retained without requiring a per-ROM ``build_stock_prefix``
+    SHA-256 match. Generic non-boot ``build_stock_prefix.retained_sum16``
+    domains remain retained when the image matches ``prefix.sha256``. Pass
+    ``strict_stock_prefix=True`` to require the pinned ``[:prefix.end]``
+    SHA-256 digest, or ``retain_unrewritable_vector=False`` for raw
+    mathematical domain auditing.
+    """
+    _validate_image(image, layout, strict_stock_prefix=strict_stock_prefix)
+    declared_retained_key = _declared_retained_sum16(
+        image,
+        layout,
+        strict_stock_prefix=strict_stock_prefix,
+        retain_unrewritable_vector=retain_unrewritable_vector,
     )
     statuses: list[ChecksumDomainStatus] = [
         ChecksumDomainStatus(
@@ -250,7 +352,10 @@ def verify_checksums(image: bytes | bytearray, layout: ChecksumLayoutDef) -> Che
             field=domain.field,
             stored=_read_u(image, domain.field, 2),
             calculated=_calc_sum16(image, domain.start, domain.end, domain.exclusions),
-            retained=(domain.key == retained_key),
+            retained=(
+                (retain_unrewritable_vector and _is_unrewritable_vector_sum16(domain, layout))
+                or (declared_retained_key is not None and domain.key == declared_retained_key)
+            ),
         )
         for domain in layout.sum16_domains
     ]
@@ -279,11 +384,26 @@ def verify_checksums(image: bytes | bytearray, layout: ChecksumLayoutDef) -> Che
     return ChecksumReport(layout_key=layout.key, domains=tuple(statuses))
 
 
-def recalculate_checksums(image: bytes | bytearray, layout: ChecksumLayoutDef) -> bytes:
-    """Recalculate all checksum domains in dependency order and verify the result."""
+def recalculate_checksums(
+    image: bytes | bytearray,
+    layout: ChecksumLayoutDef,
+    *,
+    strict_stock_prefix: bool = False,
+    rewrite_low_rom: bool = False,
+) -> bytes:
+    """Recalculate writable checksum domains in dependency order and verify the result.
+
+    Recalculation is prefix-free by default: bytes below the protected prefix
+    boundary (``layout.build_stock_prefix.end`` or ``0x8200`` for low-ROM
+    ``boot_sum16`` / ``vector_sum16`` layouts) remain untouched while
+    ``boot_sum16`` stays strictly verified and unrewritable ``vector_sum16`` is
+    retained. Pass ``strict_stock_prefix=True`` to enforce the pinned stock
+    prefix digest, or ``rewrite_low_rom=True`` for full-image closure across
+    low-ROM fields.
+    """
     data = bytearray(image)
-    _validate_image(data, layout)
-    prefix_end = layout.build_stock_prefix.end if layout.build_stock_prefix is not None else 0
+    _validate_image(data, layout, strict_stock_prefix=strict_stock_prefix)
+    prefix_end = 0 if rewrite_low_rom else _protected_prefix_end(layout)
     sum16_by_key = {domain.key: domain for domain in layout.sum16_domains}
     runtime32_by_key = {domain.key: domain for domain in layout.runtime32_domains}
 
@@ -296,16 +416,25 @@ def recalculate_checksums(image: bytes | bytearray, layout: ChecksumLayoutDef) -
             _write_u(data, domain.field, 2, value)
         elif key in runtime32_by_key:
             domain = runtime32_by_key[key]
+            write_sum = domain.sum_field >= prefix_end
+            write_xor = domain.xor_field >= prefix_end
+            if not write_sum and not write_xor:
+                continue
             xor_val, sum_val = _calc_runtime32(data, domain.start, domain.end, domain.exclusions)
-            if domain.sum_field >= prefix_end:
+            if write_sum:
                 _write_u(data, domain.sum_field, 4, sum_val)
-            if domain.xor_field >= prefix_end:
+            if write_xor:
                 _write_u(data, domain.xor_field, 4, xor_val)
         else:
             raise ChecksumError(f"unknown domain {key!r} in recalculation_order")
 
     result = bytes(data)
-    report = verify_checksums(result, layout)
+    report = verify_checksums(
+        result,
+        layout,
+        strict_stock_prefix=strict_stock_prefix,
+        retain_unrewritable_vector=not rewrite_low_rom,
+    )
     if not report.valid:
         bad = ", ".join(f"{d.key}={d.stored:#x}/{d.calculated:#x}" for d in report.mismatches)
         raise ChecksumError(f"recalculated {layout.key} failed verification: {bad}")
