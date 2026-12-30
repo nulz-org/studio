@@ -10,7 +10,7 @@ from typing import Any
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QImage
 
-from nulz import channels, model, recording
+from nulz import model, recording
 from nulz.qt_ui.agent.qt_bridge import QtWorkbenchBridge
 from nulz.qt_ui.dialogs._settings_dialog_apply import GeneralSettingsValues
 from nulz.qt_ui.shell import DashboardMainWindow
@@ -44,7 +44,7 @@ class _FakeClock:
 
 
 def _write_sample_mlg(mlg_path: Path) -> None:
-    base_channels = channels.universal_channels()
+    base_channels = model.demo_channels()
     src_model = model.TelemetryModel()
     rec = recording.TelemetryMlgRecorder(
         mlg_path,

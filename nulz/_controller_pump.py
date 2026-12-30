@@ -497,6 +497,8 @@ class _ControllerPumpMixin(_ControllerHost):
         if event.state == "connected":
             if self._disconnect_emitted_gen == self.generation:
                 self._disconnect_emitted_gen = -1
+            if not self.demo_source:
+                self.set_primary_source("can_decoder", "", persist=True)
             open_at = event.at if event.at is not None else current
             self.model.clock = FrameClock(open_at)
             dashboard_analytics.track(

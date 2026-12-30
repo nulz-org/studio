@@ -105,10 +105,11 @@ __all__ = [
 ]
 
 
-def load_timeline(
+def load_timeline(  # noqa: PLR0913
     path: Path | str,
     *,
     catalog: dashboard_channels.ChannelCatalog | None = None,
+    candidate_catalogs: tuple[dashboard_channels.ChannelCatalog, ...] | None = None,
     can_decoders: object = None,
     rule_registry: EventRuleRegistry | None = None,
     progress: _ProgressReporter | None = None,
@@ -129,11 +130,19 @@ def load_timeline(
             timeline: Timeline = load_trc(replay_path, progress=progress, progress_range=read_range)
         elif suffix == ".mlg":
             timeline = load_mlg(
-                replay_path, catalog=catalog, progress=progress, progress_range=read_range
+                replay_path,
+                catalog=catalog,
+                candidate_catalogs=candidate_catalogs,
+                progress=progress,
+                progress_range=read_range,
             )
         elif suffix in (".csv", ".tsv"):
             timeline = load_csv(
-                replay_path, catalog=catalog, progress=progress, progress_range=read_range
+                replay_path,
+                catalog=catalog,
+                candidate_catalogs=candidate_catalogs,
+                progress=progress,
+                progress_range=read_range,
             )
         else:
             timeline = load_candump(replay_path, progress=progress, progress_range=read_range)
@@ -171,6 +180,7 @@ def load_replay(  # noqa: PLR0913
     stop_event: threading.Event | None = None,
     *,
     catalog: dashboard_channels.ChannelCatalog | None = None,
+    candidate_catalogs: tuple[dashboard_channels.ChannelCatalog, ...] | None = None,
     can_decoders: object = None,
     rule_registry: EventRuleRegistry | None = None,
     emit_progress: bool = False,
@@ -190,6 +200,7 @@ def load_replay(  # noqa: PLR0913
         timeline = load_timeline(
             path,
             catalog=catalog,
+            candidate_catalogs=candidate_catalogs,
             can_decoders=can_decoders,
             rule_registry=rule_registry,
             progress=reporter,

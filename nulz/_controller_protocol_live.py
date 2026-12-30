@@ -662,6 +662,7 @@ class _ControllerProtocolLiveMixin(_ControllerHost):
                 envelope.origin,
             )
         self._primary_protocol_session_id = sid
+        self.set_primary_source("none", "", persist=True)
         self._register_protocol_channel_defs(ch_defs, session_id=sid)
         self.model.clock = FrameClock(envelope.accepted_at)
         self.history.set_gap_threshold(self.protocol_gap_threshold_s())

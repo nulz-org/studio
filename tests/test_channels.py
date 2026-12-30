@@ -17,15 +17,33 @@ from nulz.channels import (
     sanitize_alerts,
     sanitize_alias,
 )
+from nulz.model import demo_channels
 from nulz.workspace import TabSpec, WidgetSpec
 
 
 class ChannelCatalogTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.catalog = ChannelCatalog.default()
+        cls.catalog = ChannelCatalog(demo_channels())
 
-    def test_catalog_exposes_universal_observer_and_gps_channels(self):
+    def test_default_catalog_is_empty(self):
+        empty = ChannelCatalog.default()
+        self.assertEqual(len(empty), 0)
+        self.assertEqual(empty.keys(), ())
+        for removed in (
+            "engine_rpm",
+            "vehicle_speed_kmh",
+            "coolant_temp_c",
+            "zero_to_100_s",
+            "hundred_to_200_s",
+            "gps_lat",
+            "gps_lon",
+            "gps_status",
+        ):
+            self.assertNotIn(removed, empty)
+
+    def test_demo_catalog_exposes_demo_channels_without_observer_or_gps(self):
+        self.assertEqual(len(self.catalog), 47)
         for expected in (
             "engine_rpm",
             "vehicle_speed_kmh",
@@ -35,18 +53,21 @@ class ChannelCatalogTest(unittest.TestCase):
             "engine_load_pct",
             "ignition_timing_deg",
             "afr",
+            "target_afr",
             "stft_pct",
             "ltft_pct",
+            "maf_gps",
             "battery_v",
             "manifold_kpa",
             "oil_temp_c",
-            "zero_to_100_s",
-            "hundred_to_200_s",
-            "gps_lat",
-            "gps_lon",
-            "gps_status",
+            "oil_pressure_kpa",
+            "fuel_pressure_kpa",
+            "lateral_g",
+            "wheel_speed_fl_kmh",
         ):
             self.assertIn(expected, self.catalog, f"missing channel {expected}")
+        for absent in ("zero_to_100_s", "hundred_to_200_s", "gps_lat", "gps_lon", "gps_status"):
+            self.assertNotIn(absent, self.catalog)
 
     def test_aliases_are_unique_and_avoid_reserved_identifiers(self):
         aliases = [spec.alias for spec in self.catalog]
@@ -359,10 +380,18 @@ class AlertRuleTest(unittest.TestCase):
 class ColorAssignmentTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.catalog = ChannelCatalog.default().with_channels(
+        cls.catalog = ChannelCatalog(demo_channels()).with_channels(
             (
                 ChannelSpec(key="o2_b1", label="O2 bank 1", group="Fuel & Air", unit="V", digits=3),
                 ChannelSpec(key="o2_b2", label="O2 bank 2", group="Fuel & Air", unit="V", digits=3),
+                ChannelSpec(
+                    key="status_mode",
+                    label="Status mode",
+                    group="Context",
+                    unit="",
+                    digits=0,
+                    numeric=False,
+                ),
             )
         )
 
@@ -395,10 +424,10 @@ class ColorAssignmentTest(unittest.TestCase):
         significant = assign_workspace_colors([tab], self.catalog, color_mode="significant")
         self.assertNotEqual(significant.color_for("o2_b1"), "neutral")
         self.assertNotEqual(significant.color_for("o2_b1"), significant.color_for("o2_b2"))
-        self.assertEqual(significant.color_for("gps_status"), "neutral")
+        self.assertEqual(significant.color_for("status_mode"), "neutral")
 
         all_mode = assign_workspace_colors([tab], self.catalog, color_mode="all")
-        self.assertNotEqual(all_mode.color_for("gps_status"), "neutral")
+        self.assertNotEqual(all_mode.color_for("status_mode"), "neutral")
 
         overridden = assign_workspace_colors(
             [tab],

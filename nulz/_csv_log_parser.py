@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Protocol
 
 from nulz import recording
 from nulz import units as dashboard_units
+from nulz._replay_timelines import build_csv_channel_specs
 from nulz.protocols.base import ProtocolParameter
 
 if TYPE_CHECKING:
@@ -203,6 +204,7 @@ class ParsedCsvLog:
     columns: dict[str, array[float]]
     mappings: tuple[CsvColumnMapping, ...]
     channel_defs: tuple[ProtocolParameter, ...]
+    channel_specs: tuple[dashboard_channels.ChannelSpec, ...] = ()
     logparam_to_key: dict[str, str] = field(default_factory=dict)
     skipped_rows: int = 0
 
@@ -788,6 +790,7 @@ def parse_csv_log(
         columns=columns,
         mappings=mappings,
         channel_defs=synth_defs,
+        channel_specs=build_csv_channel_specs(mappings, catalog=catalog),
         logparam_to_key=logparam_to_key,
         skipped_rows=skipped_rows,
     )

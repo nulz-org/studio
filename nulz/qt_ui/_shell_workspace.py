@@ -15,12 +15,9 @@ from nulz.workspace import (
     Workspace,
     compute_resize_layout,
     find_free_rect,
-    neutral_default_workspace,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-
     from PySide6.QtCore import QPoint
 
     from nulz.qt_ui.shell import DashboardMainWindow
@@ -497,41 +494,6 @@ class _ShellWorkspaceMixin:
             if ans != QMessageBox.StandardButton.Yes:
                 return
         self._replace_active_tab_widgets(tuple(w for w in active.widgets if w.id != widget_id))
-
-    def register_default_workspace_hook(
-        self: DashboardMainWindow, hook: Callable[[Workspace], Workspace]
-    ) -> None:
-        self._default_workspace_hooks.append(hook)
-
-    def build_default_workspace(self: DashboardMainWindow) -> Workspace:
-        default_preset = self.plugin_host.presets.default_preset()
-        ws = default_preset.workspace if default_preset is not None else neutral_default_workspace()
-        for hook in self._default_workspace_hooks:
-            ws = hook(ws)
-        return ws
-
-    def restore_default_workspace(self: DashboardMainWindow, *, confirm: bool = False) -> None:
-        default_preset = self.plugin_host.presets.default_preset()
-        default_id = default_preset.id if default_preset is not None else ""
-        default_name = default_preset.name if default_preset is not None else "Default"
-        if confirm:
-            if self.is_workspace_dirty():
-                if not self.confirm_unsaved_workspace_changes("restore the default session"):
-                    return
-            else:
-                ans = QMessageBox.question(
-                    self,
-                    "Restore Default Session",
-                    "Replace the current workspace tabs, widgets, colors, and virtual "
-                    f"parameters with the default {default_name} session?",
-                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                    QMessageBox.StandardButton.No,
-                )
-                if ans != QMessageBox.StandardButton.Yes:
-                    return
-        default_ws = self.build_default_workspace()
-        self.commit_workspace(default_ws, notice=f"Restored {default_name} session")
-        self._set_active_session_baseline(default_id, default_name, default_ws)
 
     def toggle_channel_catalog(self: DashboardMainWindow) -> None:
         self.dock_host.toggle_dock("channels")

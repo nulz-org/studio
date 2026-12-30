@@ -25,6 +25,9 @@ from nulz._replay_timelines import (
     RecordTimeline,
     Timeline,
     _FrameColumns,
+    build_mlg_channel_spec,
+    configure_replay_model_speed,
+    select_mlg_candidate_catalog,
 )
 from nulz.events import EventDetector, EventRecord, detect_gaps
 from nulz.formats import mlvlg
@@ -33,7 +36,7 @@ from nulz.model import TelemetryModel
 from nulz.recording import load_channels_sidecar
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable, Mapping, Sequence
     from typing import BinaryIO
 
     from nulz.plugins.api import EventRuleRegistry
@@ -157,16 +160,17 @@ def _parse_trc_fast_row(raw: bytes) -> tuple[float, int, int, bytes] | None:
         cid = int(id_tok, 16)
         t_s = float(parts[1]) / 1000.0
         if dlc == 8:
+            p5, p6, p7, p8, p9, p10, p11, p12 = parts[5:13]
             payload = bytes(
                 (
-                    hex_byte[parts[5]],
-                    hex_byte[parts[6]],
-                    hex_byte[parts[7]],
-                    hex_byte[parts[8]],
-                    hex_byte[parts[9]],
-                    hex_byte[parts[10]],
-                    hex_byte[parts[11]],
-                    hex_byte[parts[12]],
+                    hex_byte[p5],
+                    hex_byte[p6],
+                    hex_byte[p7],
+                    hex_byte[p8],
+                    hex_byte[p9],
+                    hex_byte[p10],
+                    hex_byte[p11],
+                    hex_byte[p12],
                 )
             )
         elif dlc == 0:
@@ -329,11 +333,14 @@ def _resolve_mlg_columns(
     dict[str, array[float]],
     list[tuple[int, Callable[[float], None], bool, float, float]],
     list[object],
+    list[dashboard_channels.ChannelSpec],
 ]:
     elapsed_position: int | None = None
-    date_position: int | None = None
-    column_keys: list[str | None] = []
+    seen_date = False
+    columns: dict[str, array[float]] = {}
+    kept_appends: list[tuple[int, Callable[[float], None], bool, float, float]] = []
     extra_channel_defs: list[object] = []
+    channel_specs: list[dashboard_channels.ChannelSpec] = []
     used_keys: set[str] = set()
 
     for idx, fld in enumerate(fields):
@@ -341,41 +348,28 @@ def _resolve_mlg_columns(
         low = raw_name.lower()
         if low in ("elapsed", "time", "time_s", "timestamp") and elapsed_position is None:
             elapsed_position = idx
-            column_keys.append(None)
             continue
-        if low == "date" and date_position is None:
-            date_position = idx
-            column_keys.append(None)
+        if low == "date" and not seen_date:
+            seen_date = True
             continue
         if not raw_name:
-            column_keys.append(None)
             continue
 
         key = _resolve_single_mlg_field(
-            raw_name,
-            fld,
-            eff_catalog,
-            used_keys,
-            extra_channel_defs,
-            channel_map=channel_map,
+            raw_name, fld, eff_catalog, used_keys, extra_channel_defs, channel_map=channel_map
         )
         used_keys.add(key)
-        column_keys.append(key)
-
-    columns: dict[str, array[float]] = {}
-    kept_appends: list[tuple[int, Callable[[float], None], bool, float, float]] = []
-    for position, key in enumerate(column_keys):
-        if key is None:
-            continue
-        column = columns.setdefault(key, array("f"))
-        fld = fields[position]
+        mapped_lbl = channel_map.get(raw_name, "").strip() if channel_map is not None else ""
+        channel_specs.append(build_mlg_channel_spec(key, mapped_lbl or raw_name, fld, eff_catalog))
+        col = columns.setdefault(key, array("f"))
         scale = float(getattr(fld, "scale", 1.0))
         transform = float(getattr(fld, "transform", 0.0))
         needs_scale = (math.isfinite(scale) and scale != 1.0) or (
             math.isfinite(transform) and transform != 0.0
         )
-        kept_appends.append((position, column.append, needs_scale, scale, transform))
-    return elapsed_position, columns, kept_appends, extra_channel_defs
+        kept_appends.append((idx, col.append, needs_scale, scale, transform))
+
+    return elapsed_position, columns, kept_appends, extra_channel_defs, channel_specs
 
 
 def _dedupe_mlg_key(base_cand: str, used_keys: set[str]) -> str:
@@ -487,22 +481,20 @@ class _MlgStreamState:
         self.cumulative_tick_s: float = 0.0
         self.data_records: int = 0
 
+    @staticmethod
+    def _make_marker(time_s: float, message: str) -> EventRecord:
+        label = message or "Marker"
+        return EventRecord(
+            time=time_s, kind="Manual", label=label, source="mlg", original_label=label
+        )
+
     def handle_marker(self, marker_ticks: int, message: str) -> None:
         if self.last_data_elapsed is None or self.last_data_ticks is None:
             self.pending_early_markers.append((marker_ticks, message))
             return
         delta_ticks = (marker_ticks - self.last_data_ticks) & 0xFFFF
         marker_time = self.last_data_elapsed + delta_ticks / mlvlg.TIMESTAMP_TICKS_PER_SECOND
-        label = message or "Marker"
-        self.mlg_markers.append(
-            EventRecord(
-                time=marker_time,
-                kind="Manual",
-                label=label,
-                source="mlg",
-                original_label=label,
-            )
-        )
+        self.mlg_markers.append(self._make_marker(marker_time, message))
 
     def record_data_time(self, data_ticks: int, values: tuple[object, ...]) -> float:
         self.data_records += 1
@@ -523,16 +515,7 @@ class _MlgStreamState:
         if self.pending_early_markers:
             for marker_ticks, message in self.pending_early_markers:
                 marker_time = min(t_val, marker_ticks / mlvlg.TIMESTAMP_TICKS_PER_SECOND)
-                label = message or "Marker"
-                self.mlg_markers.append(
-                    EventRecord(
-                        time=marker_time,
-                        kind="Manual",
-                        label=label,
-                        source="mlg",
-                        original_label=label,
-                    )
-                )
+                self.mlg_markers.append(self._make_marker(marker_time, message))
             self.pending_early_markers.clear()
 
         if self.mlg_markers and self.mlg_markers[-1].time > t_val:
@@ -652,18 +635,21 @@ def load_mlg(
     path: Path | str,
     *,
     catalog: dashboard_channels.ChannelCatalog | None = None,
+    candidate_catalogs: Sequence[dashboard_channels.ChannelCatalog] | None = None,
     progress: _ProgressReporter | None = None,
     progress_range: tuple[float, float] = (0.0, 1.0),
 ) -> RecordTimeline:
     """Load an MLVLG v2 file into a ``RecordTimeline`` without building checkpoints."""
     mlg_path = Path(path)
-    eff_catalog = catalog if catalog is not None else dashboard_channels.ChannelCatalog.default()
     if progress is not None:
         progress.report("reading", progress_range[0], f"Reading {mlg_path.name}...", force=True)
     data = mlg_path.read_bytes()
     data_begin, record_length, fields = mlvlg.parse_header_and_fields(mlg_path, data)
     channel_map = load_channels_sidecar(mlg_path)
-    elapsed_pos, columns, kept_appends, extra_defs = _resolve_mlg_columns(
+    if catalog is None and candidate_catalogs is not None and candidate_catalogs:
+        catalog = select_mlg_candidate_catalog(fields, candidate_catalogs, channel_map=channel_map)
+    eff_catalog = catalog if catalog is not None else dashboard_channels.ChannelCatalog.default()
+    elapsed_pos, columns, kept_appends, extra_defs, channel_specs = _resolve_mlg_columns(
         fields, eff_catalog, channel_map=channel_map
     )
     state = _MlgStreamState(elapsed_pos)
@@ -671,7 +657,13 @@ def load_mlg(
     decoder.decode_all(data, data_begin, progress=progress, progress_range=progress_range)
     if state.data_records == 0:
         raise mlvlg.MlvlgError(f"{mlg_path}: MLVLG contains no data records")
-    timeline = RecordTimeline(mlg_path, state.times, columns, channel_defs=extra_defs)
+    timeline = RecordTimeline(
+        mlg_path,
+        state.times,
+        columns,
+        channel_defs=extra_defs,
+        channel_specs=channel_specs,
+    )
     timeline.mlg_markers = tuple(state.mlg_markers)
     return timeline
 
@@ -680,10 +672,13 @@ def load_csv(
     path: Path | str,
     *,
     catalog: dashboard_channels.ChannelCatalog | None = None,
+    candidate_catalogs: Sequence[dashboard_channels.ChannelCatalog] | None = None,
     progress: _ProgressReporter | None = None,
     progress_range: tuple[float, float] = (0.0, 1.0),
 ) -> CsvTimeline:
     """Load a CSV or TSV telemetry log into a ``CsvTimeline`` without building checkpoints."""
+    if catalog is None and candidate_catalogs is not None and candidate_catalogs:
+        catalog = csv_log.select_csv_candidate_catalog(path, candidate_catalogs)
     eff_catalog = catalog if catalog is not None else dashboard_channels.ChannelCatalog.default()
     parsed = csv_log.parse_csv_log(
         path,
@@ -696,6 +691,7 @@ def load_csv(
         parsed.times,
         parsed.columns,
         channel_defs=parsed.channel_defs,
+        channel_specs=parsed.channel_specs,
         logparam_to_key=parsed.logparam_to_key,
         mappings=parsed.mappings,
         delimiter=parsed.delimiter,
@@ -745,6 +741,7 @@ def build_analysis(
         can_decoders=can_decoders,
         acceleration_ranges=timeline.timer_ranges,
     )
+    configure_replay_model_speed(replay_model, timeline, can_decoders)
     detector = EventDetector(rule_registry=rule_registry)
     auto_events: list[EventRecord] = []
     builder = _AnalysisSeriesBuilder()
@@ -778,6 +775,10 @@ def build_analysis(
             if ev:
                 auto_events.extend(ev)
             builder.record_row(t, replay_model.numeric_values())
+
+    if is_frame and can_decoders is not None:
+        assert isinstance(timeline, FrameTimeline)  # noqa: S101
+        timeline.matched_decoder_ids = replay_model.active_decoder_ids()
 
     gaps = detect_gaps(
         builder.series_times,

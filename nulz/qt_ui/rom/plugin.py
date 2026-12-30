@@ -263,19 +263,6 @@ class RomWorkbenchPlugin(_RomPluginSessionsBase):
         )
         return TabSpec(id="tab-rom-tuning", name="ROM Tuning", widgets=tuple(widgets))
 
-    def _append_rom_tuning_tab(self, ws: Workspace) -> Workspace:
-        if any(tab.name == "ROM Tuning" for tab in ws.tabs):
-            return ws
-        tab = self._build_rom_tuning_tab(self.session)
-        return Workspace(
-            version=ws.version,
-            tabs=(*ws.tabs, tab),
-            active_tab_id=ws.active_tab_id,
-            virtuals=ws.virtuals,
-            colors=dict(ws.colors),
-            color_mode=ws.color_mode,
-        )
-
     def _init_starter_workspace(self) -> None:
         settings_path = getattr(self.window.controller, "settings_path", None)
         if settings_path is not None and Path(settings_path).is_file():
@@ -306,13 +293,6 @@ class RomWorkbenchPlugin(_RomPluginSessionsBase):
                 self.window.refresh_session_baseline_from_settings()
                 if updated_ws is not None:
                     return
-        if self.window.controller.settings.workspace is None:
-            ws = self._append_rom_tuning_tab(self.window.workspace)
-            if ws != self.window.workspace:
-                _win_set_workspace(self.window, ws)
-                _win_sync_workspace_ui(self.window)
-                self.window.reset_clean_session_baseline(ws)
-                return
         # Always sync once after registering ROM widget factories so any saved ROM cards
         # rendered as PlaceholderWidgetCard during DashboardMainWindow.__init__ are upgraded.
         _win_sync_workspace_ui(self.window)

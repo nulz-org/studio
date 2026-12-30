@@ -202,13 +202,6 @@ def _build_file_menu(
         "Import Session...",
         window.import_session_json,
     )
-    _add_action(
-        window,
-        file_menu,
-        "file.restore_default",
-        "Restore Default Session",
-        lambda: window.restore_default_workspace(confirm=True),
-    )
     if sys.platform == "darwin":
         # On macOS, About, Settings (Cmd+,), Check for Updates, and Quit live in the app menu.
         _add_action(

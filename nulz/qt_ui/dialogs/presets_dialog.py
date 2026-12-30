@@ -150,8 +150,26 @@ class PresetsDialog(QDialog):
         actions.addWidget(self.export_btn)
         return actions
 
+    def _builtin_ids(self) -> set[str]:
+        return {p.id for p in self._builtin}
+
+    def _validate_user_preset_id(self, cleaned_name: str) -> str | None:
+        preset_id, err = dashboard_presets.validate_user_preset_id(
+            cleaned_name, self._builtin_ids()
+        )
+        if preset_id is None:
+            self.error_label.setText(err)
+            self.error_label.show()
+            return None
+        self.error_label.setText("")
+        self.error_label.hide()
+        return preset_id
+
     def _all_entries(self) -> list[tuple[bool, SessionPreset]]:
-        return [(True, p) for p in self._builtin] + [(False, p) for p in self._user_presets]
+        builtin_ids = self._builtin_ids()
+        return [(True, p) for p in self._builtin] + [
+            (False, p) for p in self._user_presets if p.id not in builtin_ids
+        ]
 
     def _rebuild(self) -> None:
         self.list_widget.clear()
@@ -216,18 +234,20 @@ class PresetsDialog(QDialog):
 
     def _save_current(self) -> None:
         default_name = ""
-        if self._active_preset_id and any(
-            p.id == self._active_preset_id for p in self._user_presets
+        builtin_ids = self._builtin_ids()
+        if (
+            self._active_preset_id
+            and self._active_preset_id not in builtin_ids
+            and any(p.id == self._active_preset_id for p in self._user_presets)
         ):
             default_name = self._active_preset_name
         name, ok = QInputDialog.getText(self, "Save Session", "Session name:", text=default_name)
         cleaned = name.strip()
         if not ok or not cleaned:
             return
-        slug = (
-            "".join(ch if ch.isalnum() else "-" for ch in cleaned.lower()).strip("-") or "session"
-        )
-        preset_id = f"user-{slug}"
+        preset_id = self._validate_user_preset_id(cleaned)
+        if preset_id is None:
+            return
         new_preset = SessionPreset(id=preset_id, name=cleaned, workspace=self._current)
         self._user_presets = [
             p for p in self._user_presets if p.id != preset_id and p.name != cleaned
@@ -248,6 +268,26 @@ class PresetsDialog(QDialog):
         )
         self._rebuild()
 
+    def _confirm_rename_overwrite(self, old_id: str, new_id: str, cleaned: str) -> bool:
+        conflict = next(
+            (
+                p
+                for p in self._user_presets
+                if p.id != old_id and (p.id == new_id or p.name == cleaned)
+            ),
+            None,
+        )
+        if conflict is None:
+            return True
+        ans = QMessageBox.question(
+            self,
+            "Overwrite Session",
+            f'A session named "{conflict.name}" already exists. Overwrite it?',
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return ans == QMessageBox.StandardButton.Yes
+
     def _rename_selected(self) -> None:
         entry = self._selected_entry()
         if entry is None or entry[0]:
@@ -259,29 +299,9 @@ class PresetsDialog(QDialog):
         cleaned = name.strip()
         if not ok or not cleaned or cleaned == preset.name:
             return
-        slug = (
-            "".join(ch if ch.isalnum() else "-" for ch in cleaned.lower()).strip("-") or "session"
-        )
-        new_id = f"user-{slug}"
-        # Avoid silent overwrite of a different saved session with the same name.
-        conflict = next(
-            (
-                p
-                for p in self._user_presets
-                if p.id != preset.id and (p.id == new_id or p.name == cleaned)
-            ),
-            None,
-        )
-        if conflict is not None:
-            ans = QMessageBox.question(
-                self,
-                "Overwrite Session",
-                f'A session named "{conflict.name}" already exists. Overwrite it?',
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No,
-            )
-            if ans != QMessageBox.StandardButton.Yes:
-                return
+        new_id = self._validate_user_preset_id(cleaned)
+        if new_id is None or not self._confirm_rename_overwrite(preset.id, new_id, cleaned):
+            return
         renamed = SessionPreset(id=new_id, name=cleaned, workspace=preset.workspace)
         old_id = preset.id
         updated: list[SessionPreset] = []

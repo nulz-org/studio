@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import Qt
@@ -18,6 +19,7 @@ from PySide6.QtWidgets import (
 )
 
 from nulz.acceleration import range_name
+from nulz.controller_types import resolve_catalog_speed_candidates
 from nulz.qt_ui.grid import WidgetCardBase, WidgetRenderContext
 from nulz.qt_ui.theme import DARK_THEME, MONO_CSS, ThemeTokens, scaled_px
 from nulz.qt_ui.widgets._common import as_controller
@@ -252,14 +254,31 @@ class AccelTimersWidgetCard(WidgetCardBase):
         ranges = sanitize_timer_ranges(self.spec.options.get("ranges"))
         ctrl.ensure_timer_ranges([(tr.from_kph, tr.to_kph) for tr in ranges])
 
-        spd = ctrl.metric_value("vehicle_speed_kmh")
-        spd_unit = (
-            ctx.catalog.unit_for("vehicle_speed_kmh") if ctx.catalog is not None else ""
-        ) or "km/h"
-        self._set_speed_html(
-            spd if isinstance(spd, (int, float)) else None,
-            unit=spd_unit,
-        )
+        candidates = resolve_catalog_speed_candidates(ctx.catalog)
+        spd_val: float | None = None
+        spd_unit = ""
+        for cand_key, _factor in candidates:
+            raw = ctrl.metric_value(cand_key)
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(raw):
+                spd_val = float(raw)
+                cand_spec = ctx.catalog.get(cand_key) if ctx.catalog is not None else None
+                spd_unit = cand_spec.unit if cand_spec is not None else ""
+                break
+        if spd_val is None and not candidates:
+            for fallback_key in ("vehicle_speed_kmh", "speed_kmh"):
+                raw = ctrl.metric_value(fallback_key)
+                if (
+                    isinstance(raw, (int, float))
+                    and not isinstance(raw, bool)
+                    and math.isfinite(raw)
+                ):
+                    spd_val = float(raw)
+                    break
+        if not spd_unit and candidates and ctx.catalog is not None:
+            first_spec = ctx.catalog.get(candidates[0][0])
+            if first_spec is not None:
+                spd_unit = first_spec.unit
+        self._set_speed_html(spd_val, unit=spd_unit or "km/h")
 
         accel = ctrl.model.drive.acceleration
         badge_fs = scaled_px(10)

@@ -11,7 +11,7 @@ from pathlib import Path
 from nulz import replay
 from nulz.channels import ChannelCatalog, ChannelSpec
 from nulz.formats import mlvlg
-from nulz.model import FrameRecord, SnapshotRecord, TelemetryModel
+from nulz.model import FrameRecord, SnapshotRecord, TelemetryModel, demo_channels
 from nulz.recording import TelemetryMlgRecorder
 
 
@@ -72,7 +72,7 @@ def _generic_can_decoder(can_id: int, data: bytes, **_kwargs):
 
 class GenericCanMlgRecordingTest(unittest.TestCase):
     def test_decoded_can_frames_record_values_units_and_replay_cleanly(self):
-        catalog = ChannelCatalog.default().with_channels(
+        catalog = ChannelCatalog(demo_channels()).with_channels(
             (
                 ChannelSpec(
                     key="gear_selected",
@@ -123,7 +123,7 @@ class GenericCanMlgRecordingTest(unittest.TestCase):
             self.assertAlmostEqual(restored.value("battery_v"), 14.25, places=2)
 
     def test_unavailable_and_unreceived_values_are_nan_not_zero(self):
-        catalog = ChannelCatalog.default()
+        catalog = ChannelCatalog(demo_channels())
         dashboard = TelemetryModel(can_decoders=_generic_can_decoder)
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "drive.mlg"

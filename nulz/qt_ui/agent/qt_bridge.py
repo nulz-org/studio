@@ -37,7 +37,7 @@ if TYPE_CHECKING:
     from nulz.qt_ui.shell import DashboardMainWindow
     from nulz.raw_bus import RawBusMonitor
     from nulz.rom.manager import ManagedRomSession
-    from nulz.workspace import Workspace
+    from nulz.workspace import SessionPreset, Workspace
 
 T = TypeVar("T")
 _LOG = logging.getLogger(__name__)
@@ -334,8 +334,16 @@ class QtWorkbenchBridge(QObject):
     def commit_workspace(self, workspace: Workspace, *, notice: str | None = None) -> None:
         self.window.commit_workspace(workspace, notice=notice)
 
+    def apply_preset(self, preset: SessionPreset) -> None:
+        self.window.apply_session_preset(preset)
+
     def store_settings(self, **changes: object) -> None:
         self.window.controller.store_settings(**changes)
+        if "active_preset_id" in changes or "active_preset_name" in changes:
+            st = self.window.controller.settings
+            self.window._active_preset_id = st.active_preset_id  # noqa: SLF001
+            self.window._active_preset_name = st.active_preset_name  # noqa: SLF001
+            self.window._refresh_window_title()  # noqa: SLF001
 
     def _require_rom_plugin(self) -> RomWorkbenchPlugin:
         plugin = getattr(self.window, "rom_plugin", None)

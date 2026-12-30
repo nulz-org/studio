@@ -16,22 +16,37 @@ from nulz import units as dashboard_units
 from nulz import virtuals as dashboard_virtuals
 from nulz import workspace as dashboard_workspace
 from nulz._controller_host import _ControllerHost
+from nulz._replay_timelines import FrameTimeline
 from nulz.acceleration import DEFAULT_RANGES
-from nulz.controller_types import HERO_HISTORY_LIMIT, RUN_METRICS
+from nulz.controller_types import (
+    HERO_HISTORY_LIMIT,
+    PrimarySource,
+    PrimarySourceKind,
+    ReplayCatalogInputs,
+    build_replay_candidate_catalogs,
+    can_decoder_scope_for_demo_provider,
+    demo_source_id_for_preset_id,
+    infer_primary_source_for_plugin_preset_id,
+    replay_frame_decoders,
+    resolve_catalog_speed_candidates,
+    resolve_initial_primary_source,
+    same_identities,
+    scoped_can_decoders,
+    serialize_primary_source,
+    spec_from_decoder_item,
+)
 from nulz.events import EVENT_KINDS, EventDetector
 from nulz.inbox import Origin
-from nulz.model import _finite
+from nulz.model import _finite, demo_channels
 from nulz.recording import FieldBinding, build_bindings
 from nulz.runtime import AsyncSettingsWriter
-from nulz.telemetry import (
-    ChannelDef,
-    channel_def_to_spec,
-    telemetry_def_channel_specs,
-)
+from nulz.telemetry import telemetry_def_channel_specs
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
 
+    from nulz.model import TelemetryModel
+    from nulz.plugins.api_runtime import DemoSourceProvider
     from nulz.protocols import ProtocolParameter
     from nulz.transport import ExternalChannelDef
 
@@ -45,52 +60,6 @@ class _PluginChannelMeta:
     decoder_channels: tuple[dashboard_channels.ChannelSpec, ...]
     descriptions_sig: tuple[tuple[str, str], ...]
     aliases_sig: tuple[tuple[str, str], ...]
-
-
-def _same_identities(left: tuple[object, ...], right: tuple[object, ...]) -> bool:
-    return len(left) == len(right) and all(a is b for a, b in zip(left, right, strict=True))
-
-
-def _spec_from_decoder_item(
-    item: object,
-    extra_desc: Mapping[str, str],
-    extra_aliases: Mapping[str, str],
-) -> dashboard_channels.ChannelSpec | None:
-    if isinstance(item, dashboard_channels.ChannelSpec):
-        return item
-    if isinstance(item, ChannelDef):
-        spec = channel_def_to_spec(item, source="telemetry")
-        extra_text = extra_desc.get(spec.key)
-        if not spec.description and extra_text is not None and extra_text:
-            return replace(spec, description=extra_text)
-        return spec
-    key = str(getattr(item, "key", "") or "").strip()
-    if not key:
-        return None
-    base_u = str(getattr(item, "unit", "") or "")
-    extra_units_fn = getattr(item, "extra_units", None)
-    extra_u = extra_units_fn() if callable(extra_units_fn) else ()
-    lp = getattr(item, "logparam", None)
-    raw_sem = getattr(item, "semantics", ()) or ()
-    semantics = tuple(str(s).strip() for s in raw_sem if str(s).strip())
-    return dashboard_channels.ChannelSpec(
-        key=key,
-        label=str(getattr(item, "label", key) or key),
-        group=str(getattr(item, "group", "Telemetry") or "Telemetry"),
-        unit=base_u,
-        base_unit=base_u,
-        digits=int(getattr(item, "digits", 2)),
-        alias=str(getattr(item, "alias", "") or extra_aliases.get(key, "")),
-        numeric=bool(getattr(item, "numeric", True)),
-        hexadecimal=bool(getattr(item, "hexadecimal", False)),
-        description=str(getattr(item, "description", "") or extra_desc.get(key, "")),
-        source="telemetry",
-        raw_name=str(getattr(item, "param_id", key) or key),
-        semantics=semantics,
-        semantic_priority=int(getattr(item, "semantic_priority", 100)),
-        logparam=str(lp).strip() if lp else None,
-        unit_choices=dashboard_units.unit_choices_for(base_u, extra_u),
-    )
 
 
 class _ControllerCatalogMixin(_ControllerHost):
@@ -133,20 +102,117 @@ class _ControllerCatalogMixin(_ControllerHost):
         merged.update(self.plugin_host.dyno_presets.all())
         return merged
 
-    def all_presets(self) -> tuple[dashboard_workspace.SessionPreset, ...]:
-        """Return built-in, plugin-registered, and user-saved session presets."""
+    def builtin_and_plugin_presets(self) -> tuple[dashboard_workspace.SessionPreset, ...]:
+        """Return deduplicated built-in and plugin-registered session presets."""
         seen: set[str] = set()
         out: list[dashboard_workspace.SessionPreset] = []
         for preset in (
             *dashboard_presets.builtin_presets(),
             *self.plugin_host.presets.all_presets(),
-            *self.settings.presets,
         ):
             if preset.id in seen:
                 continue
             seen.add(preset.id)
             out.append(preset)
         return tuple(out)
+
+    def all_presets(self) -> tuple[dashboard_workspace.SessionPreset, ...]:
+        """Return built-in, plugin-registered, and user-saved session presets."""
+        base = self.builtin_and_plugin_presets()
+        seen = {preset.id for preset in base}
+        out = list(base)
+        for preset in self.settings.presets:
+            if preset.id in seen:
+                continue
+            seen.add(preset.id)
+            out.append(preset)
+        return tuple(out)
+
+    def _init_catalog_state(self) -> None:
+        self._replay_channel_specs: tuple[dashboard_channels.ChannelSpec, ...] = ()
+        self._primary_source: PrimarySource = resolve_initial_primary_source(
+            self.settings, self.plugin_host
+        )
+
+    def primary_source(self, *, include_replay: bool = True) -> PrimarySource:
+        """Return the active primary telemetry channel source."""
+        if include_replay and self.player is not None:
+            tl = self.player.timeline
+            return PrimarySource("replay", f"{tl.kind}:{id(tl)}")
+        return self._primary_source
+
+    def set_primary_source(
+        self,
+        kind: PrimarySourceKind,
+        identity: str = "",
+        *,
+        persist: bool = True,
+    ) -> None:
+        """Switch the non-replay primary telemetry channel source and resync runtime."""
+        if kind == "replay":
+            return
+        norm_ident = str(identity or "").strip().lower()
+        if kind == "builtin_demo":
+            norm_ident = "builtin_demo"
+        elif kind == "none":
+            norm_ident = ""
+        target = PrimarySource(kind, norm_ident)
+        self._primary_source = target
+        token = serialize_primary_source(target)
+        if token != self.settings.catalog_source:
+            if persist:
+                self.store_settings(catalog_source=token)
+                return
+            self.settings = replace(self.settings, catalog_source=token)
+        self.sync_workspace_runtime()
+
+    def apply_catalog_source_for_preset(self, preset: dashboard_workspace.SessionPreset) -> None:
+        """Align primary channel source with the newly activated preset."""
+        if self.connection_mode() in {"live", "protocol"}:
+            return
+        if preset.id == dashboard_presets.BUILTIN_PRESET_ID:
+            self.set_primary_source("builtin_demo", "builtin_demo", persist=False)
+            return
+        if self.plugin_host.presets.get_preset(preset.id) is not None:
+            inferred = infer_primary_source_for_plugin_preset_id(self.plugin_host, preset.id)
+            if inferred is not None:
+                self.set_primary_source(inferred.kind, inferred.identity, persist=False)
+            return
+        token = serialize_primary_source(self._primary_source)
+        if token and token != self.settings.catalog_source:
+            self.settings = replace(self.settings, catalog_source=token)
+
+    def apply_preset_demo_source(self, preset_id: str) -> None:
+        """Align demo source selection (and active demo stream) with ``preset_id``."""
+        target_demo = demo_source_id_for_preset_id(self.plugin_host, preset_id)
+        if target_demo is None:
+            return
+        self.set_demo_source_selection(target_demo)
+        if self.demo_source and self.player is None and self.active_demo_source_id != target_demo:
+            self.start_demo(source_id=target_demo)
+
+    def _apply_demo_primary_source(
+        self,
+        provider: DemoSourceProvider | None,
+        resolved_id: str,
+    ) -> None:
+        if provider is None:
+            self.set_primary_source("builtin_demo", "builtin_demo", persist=True)
+        else:
+            scope = can_decoder_scope_for_demo_provider(self.plugin_host, provider, resolved_id)
+            self.set_primary_source("can_decoder", scope, persist=True)
+
+    def _clear_replay_catalog_state(self, *, had_player: bool) -> None:
+        had_specs = bool(self._replay_channel_specs)
+        self._replay_channel_specs = ()
+        if self._replay_channel_defs or self._replay_logparam_aliases:
+            self._replay_channel_defs.clear()
+            self._replay_logparam_aliases.clear()
+            self._rebuild_protocol_channel_defs()
+            self._rebuild_external_runtime()
+        elif had_player or had_specs:
+            self.sync_workspace_runtime()
+            self.data_epoch += 1
 
     def event_kinds(self) -> tuple[str, ...]:
         """Return core event kinds plus any custom kinds registered by plugins."""
@@ -181,7 +247,14 @@ class _ControllerCatalogMixin(_ControllerHost):
         if units_changed:
             self.hero_history.clear()
             self.data_epoch += 1
-        if "workspace" in changes or "plugin_settings" in changes or units_changed:
+        if "catalog_source" in changes:
+            self._primary_source = resolve_initial_primary_source(self.settings, self.plugin_host)
+        if (
+            "workspace" in changes
+            or "plugin_settings" in changes
+            or "catalog_source" in changes
+            or units_changed
+        ):
             self.sync_workspace_runtime(refresh_plugin_metadata=("plugin_settings" in changes))
         if self.settings_path is None:
             return None
@@ -230,7 +303,7 @@ class _ControllerCatalogMixin(_ControllerHost):
                 break
         result: list[dashboard_channels.ChannelSpec] = []
         for item in raw_items:
-            spec = _spec_from_decoder_item(item, extra_desc, extra_aliases)
+            spec = spec_from_decoder_item(item, extra_desc, extra_aliases)
             if spec is not None and spec.key:
                 result.append(spec)
         return result
@@ -238,20 +311,45 @@ class _ControllerCatalogMixin(_ControllerHost):
     def _can_decoder_channels(
         self,
         *,
+        decoders: Sequence[object] | None = None,
         extra_desc: Mapping[str, str] | None = None,
         extra_aliases: Mapping[str, str] | None = None,
     ) -> tuple[dashboard_channels.ChannelSpec, ...]:
         """Collect ``ChannelSpec`` descriptors from registered CAN frame decoders."""
         desc = self._plugin_channel_descriptions() if extra_desc is None else extra_desc
         aliases = self._plugin_channel_aliases() if extra_aliases is None else extra_aliases
+        providers = (
+            self.plugin_host.can_decoders.providers() if decoders is None else tuple(decoders)
+        )
         specs: list[dashboard_channels.ChannelSpec] = []
         seen: set[str] = set()
-        for decoder in self.plugin_host.can_decoders.providers():
+        for decoder in providers:
             for spec in self._collect_decoder_specs(decoder, desc, aliases):
                 if spec.key not in seen:
                     seen.add(spec.key)
                     specs.append(spec)
         return tuple(specs)
+
+    def _specs_for_decoders(
+        self,
+        decoders: Sequence[object],
+        plugin_meta: _PluginChannelMeta,
+    ) -> tuple[dashboard_channels.ChannelSpec, ...]:
+        if not decoders:
+            return ()
+        all_providers = self.plugin_host.can_decoders.providers()
+        if same_identities(tuple(decoders), all_providers):
+            return plugin_meta.decoder_channels
+        return self._can_decoder_channels(
+            decoders=decoders,
+            extra_desc=plugin_meta.descriptions,
+            extra_aliases=plugin_meta.aliases,
+        )
+
+    def _active_replay_channel_specs(self) -> tuple[dashboard_channels.ChannelSpec, ...]:
+        if self.player is not None and self.player.timeline.channel_specs:
+            return self.player.timeline.channel_specs
+        return self._replay_channel_specs
 
     def _on_plugin_unloading(self, plugin_id: str) -> None:
         self.watch_manager.on_plugin_unloading(plugin_id)
@@ -267,9 +365,9 @@ class _ControllerCatalogMixin(_ControllerHost):
             and isinstance(cached, tuple)
             and len(cached) == 5
             and cached[0] is self.plugin_host
-            and _same_identities(cached[1], preset_providers)
-            and _same_identities(cached[2], decoders)
-            and _same_identities(cached[3], telemetry_defs)
+            and same_identities(cached[1], preset_providers)
+            and same_identities(cached[2], decoders)
+            and same_identities(cached[3], telemetry_defs)
             and isinstance(cached[4], _PluginChannelMeta)
         ):
             return cached[4]
@@ -300,9 +398,15 @@ class _ControllerCatalogMixin(_ControllerHost):
         *,
         include_replay: bool,
         include_live_sessions: bool,
+        exclude_keys: frozenset[str] = frozenset(),
     ) -> tuple[ProtocolParameter, ...]:
         if include_replay and include_live_sessions:
-            return tuple(self._protocol_channel_defs.values())
+            vals = self._protocol_channel_defs.values()
+            return (
+                tuple(ch for ch in vals if ch.key not in exclude_keys)
+                if exclude_keys
+                else tuple(vals)
+            )
         include_offline = not (
             include_live_sessions and self._has_active_initialized_protocol_session()
         )
@@ -322,7 +426,41 @@ class _ControllerCatalogMixin(_ControllerHost):
                 for k in self._protocol_keys.get(other_sid, ()):
                     if k not in merged and k in self._protocol_channel_defs:
                         merged[k] = self._protocol_channel_defs[k]
+        if exclude_keys:
+            return tuple(ch for ch in merged.values() if ch.key not in exclude_keys)
         return tuple(merged.values())
+
+    def _apply_primary_catalog(
+        self,
+        base_cat: dashboard_channels.ChannelCatalog,
+        primary: PrimarySource,
+        plugin_meta: _PluginChannelMeta,
+    ) -> tuple[dashboard_channels.ChannelCatalog, frozenset[str]]:
+        if primary.kind == "builtin_demo":
+            return (
+                base_cat.with_channels(demo_channels(extra_descriptions=plugin_meta.descriptions)),
+                frozenset(),
+            )
+        if primary.kind == "can_decoder":
+            dec_specs = self._specs_for_decoders(
+                scoped_can_decoders(self.plugin_host, primary.identity), plugin_meta
+            )
+            return (base_cat.with_channels(dec_specs) if dec_specs else base_cat), frozenset()
+        if primary.kind == "replay" and self.player is not None:
+            tl = self.player.timeline
+            if isinstance(tl, FrameTimeline):
+                decoders = replay_frame_decoders(
+                    self.plugin_host, tl.matched_decoder_ids, self.model.active_decoder_ids()
+                )
+                dec_specs = self._specs_for_decoders(decoders, plugin_meta)
+                return (base_cat.with_channels(dec_specs) if dec_specs else base_cat), frozenset()
+            replay_specs = self._active_replay_channel_specs()
+            if replay_specs:
+                return (
+                    base_cat.with_channels(replay_specs),
+                    frozenset(spec.key for spec in replay_specs),
+                )
+        return base_cat, frozenset()
 
     def base_catalog(
         self,
@@ -330,16 +468,16 @@ class _ControllerCatalogMixin(_ControllerHost):
         include_replay: bool = True,
         include_live_sessions: bool = True,
     ) -> dashboard_channels.ChannelCatalog:
-        """Build the non-virtual base catalog of core, plugin, external, and protocol channels."""
+        """Build the non-virtual base catalog composed strictly from active sources."""
         plugin_meta = self._plugin_channel_metadata()
         plugin_lps = self.plugin_host.logparam_aliases.all()
         base_cat = dashboard_channels.ChannelCatalog.default(
-            extra_descriptions=plugin_meta.descriptions,
             extra_aliases=plugin_meta.aliases,
             extra_logparams=plugin_lps,
         )
-        if plugin_meta.decoder_channels:
-            base_cat = base_cat.with_channels(plugin_meta.decoder_channels)
+        primary = self.primary_source(include_replay=include_replay)
+        base_cat, replay_spec_keys = self._apply_primary_catalog(base_cat, primary, plugin_meta)
+
         watch_channels = (
             self.watch_manager.active_channel_specs()
             if include_live_sessions and hasattr(self, "watch_manager")
@@ -351,6 +489,7 @@ class _ControllerCatalogMixin(_ControllerHost):
         proto_channels = self._filtered_protocol_channels(
             include_replay=include_replay,
             include_live_sessions=include_live_sessions,
+            exclude_keys=replay_spec_keys,
         )
         if ext_channels:
             base_cat = base_cat.with_external_channels(ext_channels)
@@ -361,6 +500,46 @@ class _ControllerCatalogMixin(_ControllerHost):
         if include_replay and self._replay_logparam_aliases:
             base_cat = base_cat.with_logparam_aliases(self._replay_logparam_aliases)
         return base_cat
+
+    def _replay_candidate_catalogs(self) -> tuple[dashboard_channels.ChannelCatalog, ...]:
+        """Build isolated per-source candidate catalogs for deterministic replay loading."""
+        plugin_meta = self._plugin_channel_metadata()
+        return build_replay_candidate_catalogs(
+            self.plugin_host,
+            ReplayCatalogInputs(
+                descriptions=plugin_meta.descriptions,
+                aliases=plugin_meta.aliases,
+                logparams=self.plugin_host.logparam_aliases.all(),
+                demo_specs=demo_channels(extra_descriptions=plugin_meta.descriptions),
+                collect_decoder_specs=lambda provs: self._can_decoder_channels(
+                    decoders=provs,
+                    extra_desc=plugin_meta.descriptions,
+                    extra_aliases=plugin_meta.aliases,
+                ),
+                external_channels=tuple(self._external_channel_defs.values()),
+            ),
+        )
+
+    def _sync_model_speed_channel(
+        self,
+        model: TelemetryModel | None = None,
+        *,
+        catalog: dashboard_channels.ChannelCatalog | None = None,
+    ) -> None:
+        target = self.model if model is None else model
+        cat = self.catalog if catalog is None else catalog
+        candidates = resolve_catalog_speed_candidates(cat)
+        set_candidates = getattr(target, "set_speed_candidates", None)
+        if callable(set_candidates):
+            set_candidates(candidates)
+            return
+        setter = getattr(target, "set_speed_channel", None)
+        if callable(setter):
+            if candidates:
+                key, factor = candidates[0]
+                setter(key, base_unit="mph" if factor > 1.0 else "km/h")
+            else:
+                setter(None)
 
     def _active_watch_keys(self) -> frozenset[str]:
         """Return currently subscribed or live-decoded ``watch:*`` channel keys."""
@@ -414,10 +593,7 @@ class _ControllerCatalogMixin(_ControllerHost):
         """Rebuild channel catalog, virtual engine, and custom timer ranges from settings."""
         if hasattr(self, "watch_manager"):
             self.watch_manager.drain_pending_model_purge()
-        workspace = dashboard_settings.effective_workspace(
-            self.settings,
-            preset_registry=self.plugin_host.presets,
-        )
+        workspace = dashboard_settings.effective_workspace(self.settings)
         virtuals = workspace.virtuals
         plugin_meta = self._plugin_channel_metadata(force_refresh=refresh_plugin_metadata)
         watch_rev = self.watch_manager.revision if hasattr(self, "watch_manager") else 0
@@ -431,7 +607,30 @@ class _ControllerCatalogMixin(_ControllerHost):
             getattr(self.settings, "unit_system", dashboard_units.DEFAULT_UNIT_SYSTEM)
         )
         channel_units = dict(getattr(self.settings, "channel_units", {}) or {})
+        primary = self.primary_source()
+        tl = self.player.timeline if self.player is not None else None
+        active_dec_ids: object = None
+        if primary.kind == "can_decoder" or (
+            primary.kind == "replay" and isinstance(tl, FrameTimeline)
+        ):
+            live_dec_ids = (
+                self.model.active_decoder_ids() if hasattr(self.model, "active_decoder_ids") else ()
+            )
+            active_dec_ids = (
+                tl.matched_decoder_ids if isinstance(tl, FrameTimeline) else None,
+                live_dec_ids,
+            )
+        replay_specs_sig = self._active_replay_channel_specs() if tl is not None else ()
+        primary_sig = (
+            primary.kind,
+            primary.identity,
+            self.active_demo_source_id if self.demo_source else None,
+            id(tl) if tl is not None else None,
+            active_dec_ids,
+            replay_specs_sig,
+        )
         catalog_sig = (
+            primary_sig,
             virtuals,
             plugin_meta.decoder_channels,
             watch_channels,
@@ -458,6 +657,7 @@ class _ControllerCatalogMixin(_ControllerHost):
                 protocol_channels=proto_channels,
                 active_watch_keys=self._active_watch_keys(),
             )
+        self._sync_model_speed_channel()
         rules_sig = tuple(self.plugin_host.event_rules.providers())
         if rules_sig != getattr(self, "_event_rules_sig", None):
             self._event_rules_sig = rules_sig
@@ -560,9 +760,6 @@ class _ControllerCatalogMixin(_ControllerHost):
                 if self.virtual_engine.compiled_for(key) is not None
                 else None
             )
-        elif key in RUN_METRICS:
-            run = self.model.drive.acceleration.run(RUN_METRICS[key])
-            val = None if run.last is None else run.last.seconds
         else:
             val = self.model.value(key)
         if (

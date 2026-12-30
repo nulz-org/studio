@@ -13,6 +13,7 @@ from nulz_studio_sdk.api_providers import EventRule, EventRuleProvider
 
 from nulz import controller as dashboard_controller
 from nulz import settings as dashboard_settings
+from nulz.channels import ChannelSpec
 from nulz.controller_types import (
     PUMP_HIGH_BACKLOG_YIELD_MS,
     PUMP_STARVATION_STREAK,
@@ -63,6 +64,14 @@ class _HighRateCanDecoder:
 
     def __init__(self) -> None:
         self.decoded_frames = 0
+
+    def channel_defs(self) -> tuple[ChannelSpec, ...]:
+        return (
+            ChannelSpec("engine_rpm", "Engine speed", "Engine", "RPM", 0),
+            ChannelSpec("engine_load_pct", "Engine load", "Engine", "%", 1),
+            ChannelSpec("vehicle_speed_kmh", "Vehicle speed", "Vehicle", "km/h", 1),
+            ChannelSpec("throttle_pct", "Throttle position", "Engine", "%", 1),
+        )
 
     def decode_frame(
         self,

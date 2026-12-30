@@ -65,7 +65,7 @@ def read_f32_records(path: Path | str):
 
 class TelemetryMlgRecorderTest(unittest.TestCase):
     def _one_record(self, output: Path):
-        catalog = ChannelCatalog.default()
+        catalog = ChannelCatalog(model.demo_channels())
         gen = model.DemoGenerator()
         dashboard = model.TelemetryModel()
         dashboard.ingest_snapshot(gen.step(0.1, received_monotonic=0.1))
@@ -77,7 +77,7 @@ class TelemetryMlgRecorderTest(unittest.TestCase):
     def test_roundtrip_records_values_markers_and_gap_bridging(self):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "session.mlg"
-            catalog = ChannelCatalog.default()
+            catalog = ChannelCatalog(model.demo_channels())
             gen = model.DemoGenerator()
             dashboard = model.TelemetryModel()
             recorder = recording.TelemetryMlgRecorder(

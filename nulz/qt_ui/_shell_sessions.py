@@ -14,8 +14,10 @@ from PySide6.QtWidgets import QInputDialog, QMenu, QMessageBox
 
 from nulz import PRODUCT_NAME, __version__
 from nulz import analytics as dashboard_analytics
+from nulz import presets as dashboard_presets
 from nulz import settings as dashboard_settings
 from nulz.controller import default_recording_name, format_replay_time
+from nulz.controller_types import demo_source_id_for_preset_id
 from nulz.qt_ui._shell_protocol_menu import (
     find_live_polling_target,
     open_load_logger_xml_dialog,
@@ -61,10 +63,7 @@ class _ShellSessionsMixin:
     def _find_preset_by_id(self: DashboardMainWindow, preset_id: str) -> SessionPreset | None:
         if not preset_id:
             return None
-        for preset in self.controller.settings.presets:
-            if preset.id == preset_id:
-                return preset
-        for preset in self.plugin_host.presets.all_presets():
+        for preset in self.controller.all_presets():
             if preset.id == preset_id:
                 return preset
         return None
@@ -89,6 +88,9 @@ class _ShellSessionsMixin:
     def active_user_preset(self: DashboardMainWindow) -> SessionPreset | None:
         """Return the active user-saved SessionPreset if one is currently loaded."""
         if not self._active_preset_id:
+            return None
+        protected_ids = {p.id for p in self.controller.builtin_and_plugin_presets()}
+        if self._active_preset_id in protected_ids:
             return None
         for preset in self.controller.settings.presets:
             if preset.id == self._active_preset_id:
@@ -165,10 +167,15 @@ class _ShellSessionsMixin:
         workspace: Workspace,
         *,
         preset_id: str | None = None,
-    ) -> SessionPreset:
+    ) -> SessionPreset | None:
         cleaned = name.strip()
-        slug = "".join(ch if ch.isalnum() else "-" for ch in cleaned.lower()).strip("-") or "preset"
-        pid = preset_id or f"user-{slug}"
+        protected_ids = {p.id for p in self.controller.builtin_and_plugin_presets()}
+        pid, err = dashboard_presets.validate_user_preset_id(
+            cleaned, protected_ids, preset_id=preset_id
+        )
+        if pid is None:
+            self.toasts.push(err)
+            return None
         new_preset = SessionPreset(id=pid, name=cleaned, workspace=workspace)
         updated = [p for p in self.controller.settings.presets if p.id != pid and p.name != cleaned]
         updated.append(new_preset)
@@ -185,8 +192,10 @@ class _ShellSessionsMixin:
         """Save current workspace into the active user session, or prompt for a new name."""
         cur = self.active_user_preset()
         if cur is not None:
-            self._persist_user_preset(cur.name, self._workspace, preset_id=cur.id)
-            self.toasts.push(f"Saved session \u00b7 {cur.name}")
+            saved = self._persist_user_preset(cur.name, self._workspace, preset_id=cur.id)
+            if saved is None:
+                return False
+            self.toasts.push(f"Saved session \u00b7 {saved.name}")
             return True
         return self.save_session_as()
 
@@ -205,6 +214,8 @@ class _ShellSessionsMixin:
         if not ok or not cleaned:
             return False
         preset = self._persist_user_preset(cleaned, self._workspace)
+        if preset is None:
+            return False
         self.toasts.push(f"Saved session \u00b7 {preset.name}")
         return True
 
@@ -252,6 +263,8 @@ class _ShellSessionsMixin:
         if not cleaned:
             return False
         preset = self._persist_user_preset(cleaned, self._workspace)
+        if preset is None:
+            return False
         self.toasts.push(f"Saved session \u00b7 {preset.name}")
         return True
 
@@ -287,8 +300,25 @@ class _ShellSessionsMixin:
         return False
 
     def _apply_loaded_session_preset(self: DashboardMainWindow, preset: SessionPreset) -> None:
+        self.controller.apply_catalog_source_for_preset(preset)
         self.commit_workspace(preset.workspace, notice=f"Loaded session \u00b7 {preset.name}")
         self._set_active_session_baseline(preset.id, preset.name, preset.workspace)
+        target_demo = demo_source_id_for_preset_id(self.plugin_host, preset.id)
+        if target_demo is not None:
+            self._demo_source = target_demo
+            self.controller.set_demo_source_selection(target_demo)
+            if (
+                self._demo
+                and self.controller.demo_source
+                and self.controller.player is None
+                and self.controller.active_demo_source_id != target_demo
+            ):
+                self._start_demo_checked()
+            self._sync_menu_states(force=True)
+
+    def apply_session_preset(self: DashboardMainWindow, preset: SessionPreset) -> None:
+        """Load ``preset`` onto the workbench and align the active catalog source."""
+        self._apply_loaded_session_preset(preset)
 
     def commit_workspace(
         self: DashboardMainWindow,

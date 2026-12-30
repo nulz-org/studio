@@ -178,7 +178,7 @@ class LiveMarkerReplayAndCsvExportTest(unittest.TestCase):
     def _write_demo_mlg_with_markers_and_events(self, path: Path) -> None:
         generator = model.DemoGenerator(period_seconds=12.0)
         source = model.TelemetryModel()
-        catalog = channels.ChannelCatalog.default()
+        catalog = channels.ChannelCatalog(model.demo_channels())
         rec = recording.TelemetryMlgRecorder(path, 1_776_000_000, channels=tuple(catalog))
         # Span 10 seconds so the pull phase crosses >= 4000 RPM.
         for step in range(1, 101):

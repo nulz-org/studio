@@ -229,6 +229,7 @@ class Settings:
     presets: tuple[SessionPreset, ...] = ()
     active_preset_id: str = ""
     active_preset_name: str = ""
+    catalog_source: str = ""
     logs_dir: str = ""
     last_defs_path: str = ""
     logger_xml_path: str = ""

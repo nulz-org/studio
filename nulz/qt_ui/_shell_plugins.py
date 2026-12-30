@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import contextlib
 from collections.abc import Callable, Mapping
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from PySide6.QtCore import QSize, Qt
-from PySide6.QtWidgets import QToolBar, QToolButton, QWidget
+from PySide6.QtWidgets import QMessageBox, QToolBar, QToolButton, QWidget
 
 from nulz import analytics as dashboard_analytics
 from nulz import logfile as dashboard_log
@@ -32,8 +32,34 @@ if TYPE_CHECKING:
     from nulz.plugins.catalog import CatalogEntry, PluginApplyTransaction
     from nulz.qt_ui.shell import DashboardMainWindow
     from nulz.qt_ui.theme import ThemeTokens
+    from nulz.workspace import SessionPreset
+
+    _ThemeCb = Callable[[ThemeTokens], None]
+    _ChromeCb = Callable[[ViewSnapshot, ThemeTokens], None]
+    _StatusCb = Callable[[ViewSnapshot, ThemeTokens], list[tuple[str, str]]]
+    _ProtoInfoCb = Callable[[], tuple[list[tuple[str, str]], str]]
 
 LOG = dashboard_log.logger()
+
+_Cb = TypeVar("_Cb")
+_TogglePlan = tuple[bool, bool, tuple[str, ...], tuple[str, ...], tuple[str, ...], tuple[str, ...]]
+
+
+def _add_listener(listeners: list[_Cb], callback: _Cb) -> None:
+    if callback not in listeners:
+        listeners.append(callback)
+
+
+def _remove_listener(listeners: list[_Cb], callback: _Cb) -> None:
+    if callback in listeners:
+        listeners.remove(callback)
+
+
+def _norm_plugin_ids(items: Sequence[object], exclude: Sequence[str] = ()) -> tuple[str, ...]:
+    blocked = {str(x).strip().lower() for x in exclude}
+    return tuple(
+        dict.fromkeys(s for x in items if (s := str(x).strip().lower()) and s not in blocked)
+    )
 
 
 class _ShellPluginsMixin:
@@ -187,15 +213,12 @@ class _ShellPluginsMixin:
         self._sync_menu_states(force=True)
 
     def _sync_plugin_pills(self: DashboardMainWindow) -> None:
-        active_pills = {pill.pill_id: pill for pill in self.status_pill_registry.all()}
-        for stale_id in list(self._mounted_plugin_pills):
-            active_pill = active_pills.get(stale_id)
-            if (
-                active_pill is None
-                or active_pill.factory is not self._mounted_plugin_pill_factories.get(stale_id)
-            ):
-                widget = self._mounted_plugin_pills.pop(stale_id)
-                self._mounted_plugin_pill_factories.pop(stale_id, None)
+        active = {pill.pill_id: pill for pill in self.status_pill_registry.all()}
+        for sid in list(self._mounted_plugin_pills):
+            cur = active.get(sid)
+            if cur is None or cur.factory is not self._mounted_plugin_pill_factories.get(sid):
+                widget = self._mounted_plugin_pills.pop(sid)
+                self._mounted_plugin_pill_factories.pop(sid, None)
                 self._unmount_topbar_widget(widget)
         for pill in self.status_pill_registry.all():
             if pill.pill_id in self._mounted_plugin_pills or not callable(pill.factory):
@@ -213,17 +236,13 @@ class _ShellPluginsMixin:
                 self._mounted_plugin_pill_factories[pill.pill_id] = pill.factory
 
     def _sync_plugin_toolbar_items(self: DashboardMainWindow) -> None:
-        active_tb = {item.item_id: item for item in self.toolbar_registry.all()}
-        for stale_id in list(self._mounted_plugin_toolbar_items):
-            active_item = active_tb.get(stale_id)
-            cur_key = (
-                (active_item.factory, active_item.location, active_item.prepend)
-                if active_item is not None
-                else None
-            )
-            if active_item is None or cur_key != self._mounted_plugin_toolbar_keys.get(stale_id):
-                widget = self._mounted_plugin_toolbar_items.pop(stale_id)
-                self._mounted_plugin_toolbar_keys.pop(stale_id, None)
+        active = {item.item_id: item for item in self.toolbar_registry.all()}
+        for sid in list(self._mounted_plugin_toolbar_items):
+            cur = active.get(sid)
+            cur_key = (cur.factory, cur.location, cur.prepend) if cur is not None else None
+            if cur is None or cur_key != self._mounted_plugin_toolbar_keys.get(sid):
+                widget = self._mounted_plugin_toolbar_items.pop(sid)
+                self._mounted_plugin_toolbar_keys.pop(sid, None)
                 if widget in self._topbar_widget_actions:
                     self._unmount_topbar_widget(widget)
                 else:
@@ -242,24 +261,17 @@ class _ShellPluginsMixin:
                 else:
                     self.add_tabbar_tool_button(widget, prepend=item.prepend)
                 self._mounted_plugin_toolbar_items[item.item_id] = widget
-                self._mounted_plugin_toolbar_keys[item.item_id] = (
-                    item.factory,
-                    item.location,
-                    item.prepend,
-                )
+                key = (item.factory, item.location, item.prepend)
+                self._mounted_plugin_toolbar_keys[item.item_id] = key
 
     def _sync_plugin_widget_factories(self: DashboardMainWindow) -> None:
-        active_widgets = {wspec.type_id: wspec for wspec in self.widget_registry.all()}
-        for stale_tid in list(self._mounted_plugin_widget_factories):
-            active_wspec = active_widgets.get(stale_tid)
-            if (
-                active_wspec is None
-                or active_wspec.factory
-                is not self._mounted_plugin_widget_factory_refs.get(stale_tid)
-            ):
-                self._mounted_plugin_widget_factories.discard(stale_tid)
-                self._mounted_plugin_widget_factory_refs.pop(stale_tid, None)
-                self.factory_registry.unregister(stale_tid)
+        active = {wspec.type_id: wspec for wspec in self.widget_registry.all()}
+        for tid in list(self._mounted_plugin_widget_factories):
+            cur = active.get(tid)
+            if cur is None or cur.factory is not self._mounted_plugin_widget_factory_refs.get(tid):
+                self._mounted_plugin_widget_factories.discard(tid)
+                self._mounted_plugin_widget_factory_refs.pop(tid, None)
+                self.factory_registry.unregister(tid)
         for wspec in self.widget_registry.all():
             if callable(wspec.factory) and not self.factory_registry.has(wspec.type_id):
                 self.factory_registry.register(wspec.type_id, wspec.factory)
@@ -267,16 +279,13 @@ class _ShellPluginsMixin:
                 self._mounted_plugin_widget_factory_refs[wspec.type_id] = wspec.factory
 
     def _sync_plugin_docks(self: DashboardMainWindow) -> None:
-        active_docks = {dspec.dock_id: dspec for dspec in self.dock_registry.all()}
-        for stale_did in list(self._mounted_plugin_docks):
-            active_dspec = active_docks.get(stale_did)
-            if (
-                active_dspec is None
-                or active_dspec.factory is not self._mounted_plugin_dock_factories.get(stale_did)
-            ):
-                self._mounted_plugin_docks.pop(stale_did, None)
-                self._mounted_plugin_dock_factories.pop(stale_did, None)
-                self.dock_host.unregister_dock_widget(stale_did)
+        active = {dspec.dock_id: dspec for dspec in self.dock_registry.all()}
+        for did in list(self._mounted_plugin_docks):
+            cur = active.get(did)
+            if cur is None or cur.factory is not self._mounted_plugin_dock_factories.get(did):
+                self._mounted_plugin_docks.pop(did, None)
+                self._mounted_plugin_dock_factories.pop(did, None)
+                self.dock_host.unregister_dock_widget(did)
         for dspec in self.dock_registry.all():
             if not callable(dspec.factory) or self.dock_host.dock_widget(dspec.dock_id) is not None:
                 continue
@@ -319,58 +328,34 @@ class _ShellPluginsMixin:
         self._sync_plugin_docks()
         self._sync_plugin_menus()
 
-    def register_theme_listener(
-        self: DashboardMainWindow, callback: Callable[[ThemeTokens], None]
-    ) -> None:
-        if callback not in self._theme_listeners:
-            self._theme_listeners.append(callback)
+    def register_theme_listener(self: DashboardMainWindow, callback: _ThemeCb) -> None:
+        _add_listener(self._theme_listeners, callback)
         callback(self._theme)
 
-    def unregister_theme_listener(
-        self: DashboardMainWindow, callback: Callable[[ThemeTokens], None]
-    ) -> None:
-        if callback in self._theme_listeners:
-            self._theme_listeners.remove(callback)
+    def unregister_theme_listener(self: DashboardMainWindow, callback: _ThemeCb) -> None:
+        _remove_listener(self._theme_listeners, callback)
 
-    def register_chrome_sync_listener(
-        self: DashboardMainWindow, callback: Callable[[ViewSnapshot, ThemeTokens], None]
-    ) -> None:
-        if callback not in self._chrome_sync_listeners:
-            self._chrome_sync_listeners.append(callback)
+    def register_chrome_sync_listener(self: DashboardMainWindow, callback: _ChromeCb) -> None:
+        _add_listener(self._chrome_sync_listeners, callback)
 
-    def unregister_chrome_sync_listener(
-        self: DashboardMainWindow, callback: Callable[[ViewSnapshot, ThemeTokens], None]
-    ) -> None:
-        if callback in self._chrome_sync_listeners:
-            self._chrome_sync_listeners.remove(callback)
+    def unregister_chrome_sync_listener(self: DashboardMainWindow, callback: _ChromeCb) -> None:
+        _remove_listener(self._chrome_sync_listeners, callback)
 
-    def register_status_bar_contributor(
-        self: DashboardMainWindow,
-        callback: Callable[[ViewSnapshot, ThemeTokens], list[tuple[str, str]]],
-    ) -> None:
-        if callback not in self._status_bar_contributors:
-            self._status_bar_contributors.append(callback)
+    def register_status_bar_contributor(self: DashboardMainWindow, callback: _StatusCb) -> None:
+        _add_listener(self._status_bar_contributors, callback)
 
-    def unregister_status_bar_contributor(
-        self: DashboardMainWindow,
-        callback: Callable[[ViewSnapshot, ThemeTokens], list[tuple[str, str]]],
-    ) -> None:
-        if callback in self._status_bar_contributors:
-            self._status_bar_contributors.remove(callback)
+    def unregister_status_bar_contributor(self: DashboardMainWindow, callback: _StatusCb) -> None:
+        _remove_listener(self._status_bar_contributors, callback)
 
     def register_protocol_info_contributor(
-        self: DashboardMainWindow,
-        callback: Callable[[], tuple[list[tuple[str, str]], str]],
+        self: DashboardMainWindow, callback: _ProtoInfoCb
     ) -> None:
-        if callback not in self._protocol_info_contributors:
-            self._protocol_info_contributors.append(callback)
+        _add_listener(self._protocol_info_contributors, callback)
 
     def unregister_protocol_info_contributor(
-        self: DashboardMainWindow,
-        callback: Callable[[], tuple[list[tuple[str, str]], str]],
+        self: DashboardMainWindow, callback: _ProtoInfoCb
     ) -> None:
-        if callback in self._protocol_info_contributors:
-            self._protocol_info_contributors.remove(callback)
+        _remove_listener(self._protocol_info_contributors, callback)
 
     def _get_plugin_settings(self: DashboardMainWindow, plugin_id: str) -> dict[str, Any]:
         store = getattr(self.controller.settings, "plugin_settings", None)
@@ -397,19 +382,16 @@ class _ShellPluginsMixin:
             self.controller.store_settings(plugin_settings=updated)
 
     def register_shutdown_listener(self: DashboardMainWindow, callback: Callable[[], None]) -> None:
-        if callback not in self._shutdown_listeners:
-            self._shutdown_listeners.append(callback)
+        _add_listener(self._shutdown_listeners, callback)
 
     def unregister_shutdown_listener(
         self: DashboardMainWindow, callback: Callable[[], None]
     ) -> None:
-        if callback in self._shutdown_listeners:
-            self._shutdown_listeners.remove(callback)
+        _remove_listener(self._shutdown_listeners, callback)
 
     def register_close_guard(self: DashboardMainWindow, guard: Callable[[], bool]) -> None:
         """Register a callback invoked on window close; return False to cancel close."""
-        if guard not in self._close_guards:
-            self._close_guards.append(guard)
+        _add_listener(self._close_guards, guard)
 
     def play_cue(self: DashboardMainWindow, cue: str) -> None:
         """Play a short non-blocking UI audio cue if sound effects are enabled."""
@@ -444,18 +426,10 @@ class _ShellPluginsMixin:
         disabled_ids: tuple[str, ...],
         enabled_ids: tuple[str, ...] | None = None,
     ) -> None:
-        norm_disabled = tuple(
-            dict.fromkeys(str(x).strip().lower() for x in disabled_ids if str(x).strip())
-        )
+        norm_disabled = _norm_plugin_ids(disabled_ids)
         changes: dict[str, object] = {"disabled_plugins": norm_disabled}
         if enabled_ids is not None:
-            norm_enabled = tuple(
-                dict.fromkeys(
-                    str(x).strip().lower()
-                    for x in enabled_ids
-                    if str(x).strip() and str(x).strip().lower() not in norm_disabled
-                )
-            )
+            norm_enabled = _norm_plugin_ids(enabled_ids, exclude=norm_disabled)
             self._enabled_plugins_cache = norm_enabled
             if hasattr(self.controller.settings, "enabled_plugins"):
                 changes["enabled_plugins"] = norm_enabled
@@ -470,42 +444,26 @@ class _ShellPluginsMixin:
         *,
         enable_on_fresh: bool,
         allow_existing_disabled: bool,
-    ) -> tuple[bool, bool, tuple[str, ...], tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    ) -> _TogglePlan:
         prev_rec = self.plugin_host.status(pid)
-        was_installed = prev_rec is not None
         was_loaded = self.plugin_host.get_plugin(pid) is not None
-        prev_disabled = tuple(self.controller.settings.disabled_plugins)
-        prev_enabled = tuple(str(x) for x in self.controller.settings.enabled_plugins)
-        cli_disabled = {
-            str(x).strip().lower()
-            for x in getattr(self.plan, "disabled_plugins", ())
-            if str(x).strip()
-        }
-        if pid in cli_disabled:
-            should_be_active = False
-        elif was_installed and not enable_on_fresh and allow_existing_disabled:
-            should_be_active = was_loaded or (
-                prev_rec is not None
-                and prev_rec.state != "disabled"
-                and pid not in {x.strip().lower() for x in prev_disabled}
+        prev_dis = tuple(self.controller.settings.disabled_plugins)
+        prev_en = tuple(str(x) for x in self.controller.settings.enabled_plugins)
+        cli_dis = set(_norm_plugin_ids(getattr(self.plan, "disabled_plugins", ())))
+        if pid in cli_dis:
+            active = False
+        elif prev_rec is not None and not enable_on_fresh and allow_existing_disabled:
+            active = was_loaded or (
+                prev_rec.state != "disabled" and pid not in {x.strip().lower() for x in prev_dis}
             )
         else:
-            should_be_active = True
-
-        if should_be_active and enable_on_fresh:
-            next_disabled = tuple(x for x in prev_disabled if x.strip().lower() != pid)
-            next_enabled = tuple(dict.fromkeys((*prev_enabled, pid)))
+            active = True
+        if active and enable_on_fresh:
+            next_dis = tuple(x for x in prev_dis if x.strip().lower() != pid)
+            next_en = tuple(dict.fromkeys((*prev_en, pid)))
         else:
-            next_disabled = prev_disabled
-            next_enabled = prev_enabled
-        return (
-            was_loaded,
-            should_be_active,
-            prev_disabled,
-            prev_enabled,
-            next_disabled,
-            next_enabled,
-        )
+            next_dis, next_en = prev_dis, prev_en
+        return was_loaded, active, prev_dis, prev_en, next_dis, next_en
 
     def _safe_reload_plugins_live(
         self: DashboardMainWindow,
@@ -523,19 +481,16 @@ class _ShellPluginsMixin:
         self: DashboardMainWindow,
         pid: str,
         tx: PluginApplyTransaction,
-        prev_disabled: tuple[str, ...],
-        prev_enabled: tuple[str, ...],
+        prev_dis: tuple[str, ...],
+        prev_en: tuple[str, ...],
     ) -> None:
         with contextlib.suppress(Exception):
             self.plugin_host.unload_plugin(pid)
         with contextlib.suppress(Exception):
             self.plugin_host.forget_plugin(pid)
         tx.rollback()
-        self._safe_reload_plugins_live(
-            prev_disabled,
-            prev_enabled,
-            context=f"failed to reload plugins after rollback of {pid}",
-        )
+        ctx = f"failed to reload plugins after rollback of {pid}"
+        self._safe_reload_plugins_live(prev_dis, prev_en, context=ctx)
 
     def _execute_live_plugin_swap(
         self: DashboardMainWindow,
@@ -543,11 +498,9 @@ class _ShellPluginsMixin:
         pid: str,
         *,
         overwrite: bool,
-        plan: tuple[bool, bool, tuple[str, ...], tuple[str, ...], tuple[str, ...], tuple[str, ...]],
+        plan: _TogglePlan,
     ) -> tuple[bool, PluginInstallResult | None, str]:
-        was_loaded, should_be_active, prev_disabled, prev_enabled, next_disabled, next_enabled = (
-            plan
-        )
+        was_loaded, active, prev_dis, prev_en, next_dis, next_en = plan
         try:
             validate_apply_preconditions(verified, self._plugins_dir, overwrite=overwrite)
         except Exception as exc:  # noqa: BLE001
@@ -559,45 +512,39 @@ class _ShellPluginsMixin:
             tx = apply_verified_plugin(verified, self._plugins_dir, overwrite=overwrite)
         except Exception as exc:  # noqa: BLE001
             if was_loaded:
-                self._safe_reload_plugins_live(
-                    prev_disabled,
-                    prev_enabled,
-                    context=f"failed to restore plugin {pid} after swap error",
-                )
+                ctx = f"failed to restore plugin {pid} after swap error"
+                self._safe_reload_plugins_live(prev_dis, prev_en, context=ctx)
             return False, None, str(exc)
 
-        if not should_be_active:
+        if not active:
             result = tx.commit()
-            self._safe_reload_plugins_live(
-                prev_disabled,
-                prev_enabled,
-                context=f"post-commit reload failed for inactive plugin {pid}",
-            )
+            ctx = f"post-commit reload failed for inactive plugin {pid}"
+            self._safe_reload_plugins_live(prev_dis, prev_en, context=ctx)
             self._mark_plugin_updated_in_cache(result)
             return True, result, ""
 
         try:
-            self._reload_plugins_live(next_disabled, next_enabled)
+            self._reload_plugins_live(next_dis, next_en)
         except Exception as exc:
             LOG.warning("live plugin reload failed for %s; rolling back", pid, exc_info=True)
-            self._rollback_live_plugin_swap(pid, tx, prev_disabled, prev_enabled)
+            self._rollback_live_plugin_swap(pid, tx, prev_dis, prev_en)
             return False, None, str(exc)
 
         rec = self.plugin_host.status(pid)
         if rec is not None and rec.state == "loaded" and not rec.ui_error:
             result = tx.commit()
-            if next_disabled != prev_disabled or next_enabled != prev_enabled:
-                self._store_plugin_toggle_state(next_disabled, next_enabled)
+            if next_dis != prev_dis or next_en != prev_en:
+                self._store_plugin_toggle_state(next_dis, next_en)
             self._mark_plugin_updated_in_cache(result)
             return True, result, ""
 
-        err_detail = (
+        err = (
             (rec.ui_error or rec.error or f"state={rec.state}")
             if rec is not None
             else "plugin failed to load after installation"
         )
-        self._rollback_live_plugin_swap(pid, tx, prev_disabled, prev_enabled)
-        return False, None, err_detail
+        self._rollback_live_plugin_swap(pid, tx, prev_dis, prev_en)
+        return False, None, err
 
     def apply_verified_plugin_live(
         self: DashboardMainWindow,
@@ -647,24 +594,14 @@ class _ShellPluginsMixin:
         disabled_ids: tuple[str, ...],
         enabled_ids: tuple[str, ...] | None = None,
     ) -> None:
-        cli_disabled = tuple(
-            str(x).strip().lower()
-            for x in getattr(self.plan, "disabled_plugins", ())
-            if str(x).strip()
-        )
-        effective_disabled = tuple(dict.fromkeys((*disabled_ids, *cli_disabled)))
+        cli_disabled = _norm_plugin_ids(getattr(self.plan, "disabled_plugins", ()))
+        effective_disabled = _norm_plugin_ids((*disabled_ids, *cli_disabled))
         base_enabled = (
             enabled_ids
             if enabled_ids is not None
             else getattr(self.controller.settings, "enabled_plugins", self._enabled_plugins_cache)
         )
-        effective_enabled = tuple(
-            dict.fromkeys(
-                str(x).strip().lower()
-                for x in base_enabled
-                if str(x).strip() and str(x).strip().lower() not in effective_disabled
-            )
-        )
+        effective_enabled = _norm_plugin_ids(base_enabled, exclude=effective_disabled)
         self._enabled_plugins_cache = effective_enabled
         if hasattr(self.controller, "watch_manager"):
             self.controller.watch_manager.on_plugins_reloaded()
@@ -686,10 +623,19 @@ class _ShellPluginsMixin:
             self.controller.on_plugins_reloaded()
         else:
             self.controller.sync_workspace_runtime()
+        keep_builtin_demo = (
+            self.controller.active_demo_provider is None
+            and self.controller.primary_source(include_replay=False).kind == "builtin_demo"
+            and (self._demo_source or "auto").strip().lower() == "auto"
+        )
+        if keep_builtin_demo and self.plugin_host.demo_sources.default_provider() is not None:
+            self._demo_source = "universal"
+            self.controller.set_demo_source_selection("universal")
         if (
             self._demo
             and self.controller.demo_source
             and self.controller.player is None
+            and not keep_builtin_demo
             and hasattr(self.controller, "resolve_demo_source")
         ):
             next_prov, next_id, _next_name = self.controller.resolve_demo_source(self._demo_source)
@@ -704,6 +650,59 @@ class _ShellPluginsMixin:
         self._sync_workspace_ui()
         self._sync_menu_states(force=True)
 
+    def _prompt_load_plugin_preset(
+        self: DashboardMainWindow, plugin_name: str, preset: SessionPreset
+    ) -> bool:
+        ans = QMessageBox.question(
+            self,
+            "Load Plugin Session Preset",
+            f'Plugin "{plugin_name}" provides the "{preset.name}" session preset.\n\n'
+            "Load it now? You can switch sessions later from File -> Manage Sessions.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        return ans == QMessageBox.StandardButton.Yes
+
+    def _plugin_default_presets(
+        self: DashboardMainWindow, preset_provider_ids: set[str]
+    ) -> list[SessionPreset]:
+        out: list[SessionPreset] = []
+        seen: set[str] = set()
+        for provider in self.plugin_host.presets.providers():
+            if provider.provider_id.strip().lower() not in preset_provider_ids:
+                continue
+            default_id = str(getattr(provider, "default_preset_id", "") or "").strip()
+            if not default_id:
+                continue
+            preset = next(
+                (p for p in provider.presets() if p.id == default_id), None
+            ) or self.plugin_host.presets.get_preset(default_id)
+            if preset is not None and preset.id not in seen:
+                seen.add(preset.id)
+                out.append(preset)
+        return out
+
+    def _offer_newly_activated_plugin_presets(
+        self: DashboardMainWindow, newly_loaded: Sequence[str]
+    ) -> None:
+        for pid in newly_loaded:
+            record = self.plugin_host.status(pid)
+            if record is None:
+                continue
+            preset_ids = set(_norm_plugin_ids(record.owned_capabilities.get("preset", ())))
+            if not preset_ids:
+                continue
+            plugin_name = record.manifest.name if record.manifest and record.manifest.name else pid
+            for preset in self._plugin_default_presets(preset_ids):
+                if preset.id == self._active_preset_id:
+                    continue
+                if not self._prompt_load_plugin_preset(plugin_name, preset):
+                    continue
+                if not self.confirm_unsaved_workspace_changes(f'load "{preset.name}"'):
+                    continue
+                self._apply_loaded_session_preset(preset)
+                return
+
     def open_plugins_dialog(
         self: DashboardMainWindow,
         *,
@@ -715,43 +714,40 @@ class _ShellPluginsMixin:
         self._invalidate_background_update_check()
         from nulz.qt_ui.dialogs.plugins_dialog import PluginManagerDialog  # noqa: PLC0415
 
-        pm_channel = str(getattr(self.controller.settings, "update_channel", "stable") or "stable")
+        settings = self.controller.settings
+        pm_channel = str(getattr(settings, "update_channel", "stable") or "stable")
         pm_include_pre = pm_channel == "prerelease"
-        if catalog_entries is None:
-            eff_catalog: Sequence[CatalogEntry] = self._load_catalog_entries_local_safe(
-                include_prereleases=pm_include_pre
-            )
-        else:
-            eff_catalog = catalog_entries
+        eff_catalog: Sequence[CatalogEntry] = (
+            self._load_catalog_entries_local_safe(include_prereleases=pm_include_pre)
+            if catalog_entries is None
+            else catalog_entries
+        )
         eff_urlopen = self.services.plugin_catalog.urlopen_fn if urlopen_fn is None else urlopen_fn
-        can_refresh_remote = catalog_entries is None and callable(
+        can_refresh = catalog_entries is None and callable(
             getattr(self.services.plugin_catalog, "refresh_remote_entries", None)
         )
         dlg = PluginManagerDialog(
             self.plugin_host,
             plugins_dir=self._plugins_dir,
             plugin_dirs=self._plugin_dirs,
-            disabled_plugins=self.controller.settings.disabled_plugins,
-            enabled_plugins=getattr(
-                self.controller.settings, "enabled_plugins", self._enabled_plugins_cache
-            ),
+            disabled_plugins=settings.disabled_plugins,
+            enabled_plugins=getattr(settings, "enabled_plugins", self._enabled_plugins_cache),
             cli_disabled_plugins=getattr(self.plan, "disabled_plugins", ()),
             on_disabled_changed=self._store_plugin_toggle_state,
             on_toggle_state_changed=self._store_plugin_toggle_state,
             on_reload_plugins=self._reload_plugins_live,
             on_apply_verified_plugin=self.apply_verified_plugin_live,
             on_open_software_updates=lambda: self.open_update_dialog(auto_check=None),
-            on_update_info_changed=lambda updates, ch=pm_channel: (
-                self._sync_plugin_updates_from_dialog(updates, ch)
+            on_update_info_changed=lambda u, ch=pm_channel: self._sync_plugin_updates_from_dialog(
+                u, ch
             ),
             on_refresh_catalog=(
                 (
                     lambda ev, pre=pm_include_pre: self._refresh_catalog_entries_worker(
-                        ev,
-                        include_prereleases=pre,
+                        ev, include_prereleases=pre
                     )
                 )
-                if can_refresh_remote
+                if can_refresh
                 else None
             ),
             initial_update_info=self._available_plugin_updates,
@@ -765,9 +761,15 @@ class _ShellPluginsMixin:
             dialogs=self.services.dialogs,
             parent=self,
         )
+        before_loaded = frozenset(self.plugin_host.loaded_plugin_ids())
         self._active_plugins_dialog = dlg
         try:
             dlg.exec()
         finally:
             self._active_plugins_dialog = None
             dlg.deleteLater()
+        newly_loaded = tuple(
+            pid for pid in self.plugin_host.loaded_plugin_ids() if pid not in before_loaded
+        )
+        if newly_loaded and not self.closed:
+            self._offer_newly_activated_plugin_presets(newly_loaded)

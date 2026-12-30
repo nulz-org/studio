@@ -32,9 +32,10 @@ from nulz.controller_types import (
     DEFAULT_PUMP_BUDGET_NS,
     DEFAULT_REPLAY_BUDGET,
     HERO_HISTORY_LIMIT,
-    RUN_METRICS,
     Clock,
     HealthCounters,
+    PrimarySource,
+    PrimarySourceKind,
     PumpBudget,
     PumpResult,
     RecordingPreflight,
@@ -112,7 +113,6 @@ __all__ = [
     "DEFAULT_REPLAY_BUDGET",
     "HERO_HISTORY_LIMIT",
     "LOG",
-    "RUN_METRICS",
     "ChannelStats",
     "Clock",
     "ConnectionMode",
@@ -121,6 +121,8 @@ __all__ = [
     "HealthCounters",
     "MlgMarker",
     "MlgRow",
+    "PrimarySource",
+    "PrimarySourceKind",
     "ProtocolSessionMeta",
     "PumpBudget",
     "PumpResult",
@@ -258,6 +260,7 @@ class DashboardController(
         )
         self._init_session_registries()
         self._init_recording_and_replay_state()
+        self._init_catalog_state()
         self._autoload_configured_logger_xml()
         self.sync_workspace_runtime()
 
@@ -376,6 +379,7 @@ class DashboardController(
     def on_plugins_reloaded(self) -> None:
         """Reset transient plugin-backed managers after a live plugin reload."""
         self.watch_manager.on_plugins_reloaded()
+        self._rematch_replay_decoders_on_reload()
         self.sync_workspace_runtime(refresh_plugin_metadata=True)
 
     def _init_recording_and_replay_state(self) -> None:
@@ -527,13 +531,10 @@ class DashboardController(
         )
 
     def _reset_replay_state_on_stop(self, on_clear_player: Callable[[], None] | None) -> None:
+        had_player = self.player is not None
         self.player = None
         self.replay_loading = None
-        if self._replay_channel_defs or self._replay_logparam_aliases:
-            self._replay_channel_defs.clear()
-            self._replay_logparam_aliases.clear()
-            self._rebuild_protocol_channel_defs()
-            self._rebuild_external_runtime()
+        self._clear_replay_catalog_state(had_player=had_player)
         self.raw_bus_monitor.clear()
         self._pending_seek = None
         self._loop_start_cache = None
@@ -576,6 +577,8 @@ class DashboardController(
         self.active_demo_source_id = None
         self.active_demo_source_name = ""
         self.active_demo_scenario = None
+        if was_demo:
+            self.sync_workspace_runtime()
         if self.stop_event is not None:
             self.stop_event.set()
         self.stop_event = None
@@ -699,35 +702,30 @@ class DashboardController(
         if source_id is not None:
             self.set_demo_source_selection(source_id)
         self.stop_source(on_stop_recording=on_stop_recording, on_clear_player=on_clear_player)
-        if on_new_model is not None:
-            on_new_model()
-        else:
-            self.new_model()
         provider, resolved_id, resolved_name = self.resolve_demo_source()
+        self._apply_demo_primary_source(provider, resolved_id)
+        (on_new_model or self.new_model)()
         self.demo_source = True
         self.active_demo_provider = provider
         self.active_demo_source_id = resolved_id
         self.active_demo_source_name = resolved_name
         self.active_demo_scenario = scenario
+        self.sync_workspace_runtime()
         self.stop_event = threading.Event()
         self.control_requests = ControlMailbox(capacity=CONTROL_QUEUE_SIZE)
         self.control_active = False
         self.pcan_listen_only = True
         self.source_gate = GateHolder(SourceGate(generation=self.generation))
         port = self.allocate_source_port()
-        prov_mode = (
-            str(getattr(provider, "mode", "snapshots") or "snapshots").strip().lower()
-            if provider is not None
-            else "snapshots"
+        prov_mode = str(getattr(provider, "mode", "snapshots") or "snapshots").strip().lower()
+        capture = (
+            self.source_capture() if (provider is not None and prov_mode == "frames") else None
         )
         demo_target = functools.partial(
             run_demo,
             control_requests=self.control_requests,
             provider=provider,
-            catalog_getter=(lambda: self.catalog) if provider is None else None,
-            capture=self.source_capture()
-            if (provider is not None and prov_mode == "frames")
-            else None,
+            capture=capture,
             scenario=scenario,
         )
         self.worker = self._spawn_source_worker(
@@ -779,8 +777,14 @@ class DashboardController(
         """Pump inbox events until all pending resources report completion."""
         deadline = time.monotonic() + timeout
         while True:
+            sw = self._settings_writer
+            idle_pre = (not self.closing) and sw is not None and sw.wait_idle(0)
             self.pump()
-            if not self._pending_resources:
+            pending = self._pending_resources
+            idle_cfg = (
+                idle_pre and sw is not None and self._settings_writer is sw and sw.wait_idle(0)
+            )
+            if not pending or (idle_cfg and all(o.resource == "settings" for o in pending)):
                 return True
             if time.monotonic() >= deadline:
                 if self.closing:

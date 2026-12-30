@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any, Protocol, TextIO
 
 from nulz_studio_sdk.log_formats import LogFormatProvider, LogFormatRegistry
 
+from nulz import channels as dashboard_channels
 from nulz import units as dashboard_units
 from nulz._csv_log_parser import (
     _CSV_UNIT_SYNONYMS,
@@ -34,8 +35,10 @@ from nulz._csv_log_parser import (
     LogFormatError,
     ParsedCsvLog,
     ProgressReporter,
+    _detect_encoding_and_sample,
     _detect_time_column,
     _parse_csv_float,
+    _read_csv_headers,
     _slugify,
     _split_trailing_parens,
     _units_compatible,
@@ -50,7 +53,6 @@ from nulz.protocols.base import ProtocolParameter
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
-    from nulz import channels as dashboard_channels
     from nulz.replay import Timeline
 
 
@@ -361,6 +363,44 @@ class CsvLogProvider(LogFormatProvider):
         )
 
 
+def select_csv_candidate_catalog(
+    path: Path | str,
+    candidates: Sequence[dashboard_channels.ChannelCatalog],
+) -> dashboard_channels.ChannelCatalog:
+    """Deterministically choose the best-matching candidate catalog for a CSV header."""
+    if not candidates:
+        return dashboard_channels.ChannelCatalog.default()
+    file_path = Path(path)
+    try:
+        enc, header_line, first_data = _detect_encoding_and_sample(file_path)
+        delim = detect_csv_delimiter(header_line, next_line=first_data)
+        with file_path.open("r", encoding=enc, newline="") as handle:
+            headers = _read_csv_headers(csv.reader(handle, delimiter=delim), file_path.name)
+    except (OSError, UnicodeError, ValueError, csv.Error):
+        return candidates[0]
+    time_info = _detect_time_column(headers)
+    if time_info is None:
+        return candidates[0]
+    time_col_idx = time_info[0]
+    best = candidates[0]
+    best_score = (-1, -1)
+    for cand in candidates:
+        mappings, _synth, _lp = map_csv_columns_to_catalog(
+            headers, time_col_index=time_col_idx, catalog=cand
+        )
+        matched = [m for m in mappings if not m.is_synthetic_csv_channel]
+        exact = sum(
+            1
+            for m in matched
+            if m.channel_key == m.base_name.strip() or m.channel_key == _slugify(m.base_name)
+        )
+        score = (exact, len(matched))
+        if score > best_score:
+            best_score = score
+            best = cand
+    return best
+
+
 def default_log_format_registry() -> LogFormatRegistry:
     from nulz.formats.providers import builtin_log_format_providers  # noqa: PLC0415
 
@@ -399,4 +439,5 @@ __all__ = [
     "normalize_csv_unit",
     "parse_csv_header_column",
     "parse_csv_log",
+    "select_csv_candidate_catalog",
 ]

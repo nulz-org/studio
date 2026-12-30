@@ -68,12 +68,6 @@ def collect_live_channel_values(model: Any) -> dict[str, Any]:  # noqa: ANN401
             out.update(nums)
     else:
         out.update(_collect_duck_typed_values(model))
-
-    from nulz.model import _VALUE_ALIASES  # noqa: PLC0415
-
-    for alias_key, target_key in _VALUE_ALIASES.items():
-        if alias_key not in out and target_key in out:
-            out[alias_key] = out[target_key]
     return out
 
 

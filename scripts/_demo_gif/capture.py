@@ -232,7 +232,7 @@ def _advance_live_ticks(  # noqa: PLR0913
     elapsed = elapsed_start
     for _ in range(tick_count):
         now = clock.advance(LIVE_TICK_DT_S)
-        values = generator.sample(elapsed, catalog=controller.catalog)
+        values = generator.sample(elapsed)
         port(
             SnapshotRecord(
                 timestamp=elapsed,

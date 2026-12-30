@@ -20,7 +20,6 @@ from nulz import cli as dashboard_cli  # noqa: E402
 from nulz import logfile as dashboard_log  # noqa: E402
 from nulz.controller import (  # noqa: E402
     CONTROL_QUEUE_SIZE,
-    RUN_METRICS,
     DashboardController,
     ViewSnapshot,
     default_recording_name,
@@ -43,7 +42,6 @@ __all__ = [
     "PRODUCT_SHORT_NAME",
     "PRODUCT_SLUG",
     "ROOT",
-    "RUN_METRICS",
     "DashboardController",
     "ViewSnapshot",
     "__version__",

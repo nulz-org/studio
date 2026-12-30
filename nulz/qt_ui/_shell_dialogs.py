@@ -600,7 +600,7 @@ class _ShellDialogsMixin:
             widget_registry=self.widget_registry,
             on_load_workspace=_load_imported,
             on_load_preset=self._apply_loaded_session_preset,
-            builtin_presets=self.plugin_host.presets.all_presets(),
+            builtin_presets=self.controller.builtin_and_plugin_presets(),
             on_presets_changed=_store_presets,
             active_preset_id=self._active_preset_id,
             active_preset_name=self._active_preset_name,

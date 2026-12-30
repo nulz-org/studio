@@ -1004,3 +1004,220 @@ def test_workspace_mcp_uses_plugin_host_widget_registry(tmp_path):
         assert not fallback_reg.has("rom3d")
     finally:
         ctrl.close()
+
+
+def test_manage_presets_parity_and_legacy_restore_default_removal(tmp_path):
+    from nulz_studio_sdk import PLUGIN_API_VERSION, PluginContext, PluginManifest
+
+    from nulz import presets as dashboard_presets
+    from nulz.channels import ChannelSpec
+    from nulz.controller import PrimarySource
+    from nulz.plugins import create_plugin_host
+    from nulz.plugins.api import CanFrameDecoderProvider, PresetProvider
+    from nulz.workspace import SessionPreset, TabSpec, WidgetSpec, Workspace
+
+    plugin_ws = Workspace(
+        active_tab_id="acme-tab",
+        tabs=(
+            TabSpec(
+                id="acme-tab",
+                name="Acme Track",
+                widgets=(
+                    WidgetSpec(
+                        id="w-acme-rpm",
+                        type="instrument",
+                        title="Acme RPM",
+                        ids=("acme_can_rpm",),
+                        x=0,
+                        y=0,
+                        w=4,
+                        h=3,
+                    ),
+                ),
+            ),
+        ),
+    )
+
+    class _AcmeCanDecoder(CanFrameDecoderProvider):
+        decoder_id = "acme.can"
+        display_name = "Acme CAN"
+
+        def channel_defs(self) -> tuple[ChannelSpec, ...]:
+            return (
+                ChannelSpec(
+                    key="acme_can_rpm",
+                    label="Acme CAN RPM",
+                    group="Engine",
+                    unit="RPM",
+                    digits=0,
+                    semantics=("engine_speed",),
+                    semantic_priority=10,
+                ),
+            )
+
+        def decode_frame(
+            self,
+            can_id: int,
+            data: bytes,
+            *,
+            is_extended_id: bool = False,
+            timestamp: float = 0.0,
+        ) -> dict[str, float] | None:
+            del can_id, data, is_extended_id, timestamp
+            return None
+
+    class _AcmePresetProvider(PresetProvider):
+        provider_id = "acme.presets"
+        display_name = "Acme Presets"
+
+        def presets(self) -> tuple[SessionPreset, ...]:
+            return (
+                SessionPreset(
+                    id="acme-track",
+                    name="Acme Track",
+                    workspace=plugin_ws,
+                    description="Plugin track preset",
+                    builtin=True,
+                ),
+            )
+
+    class _AcmePackPlugin:
+        manifest = PluginManifest(
+            plugin_id="acme.pack",
+            name="Acme Pack",
+            version="1.0.0",
+            api_version=PLUGIN_API_VERSION,
+            capabilities=("can_decoder", "preset"),
+        )
+
+        def register_core(self, ctx: PluginContext) -> None:
+            ctx.register_can_decoder(_AcmeCanDecoder())
+            ctx.register_preset(_AcmePresetProvider())
+
+    host = create_plugin_host(include_entry_points=False, plugin_dirs=())
+    host.register_builtin(_AcmePackPlugin())
+    host.load_core(include_entry_points=False)
+
+    ctrl = DashboardController(
+        plugin_host=host,
+        settings_path=tmp_path / "settings.json",
+    )
+    bridge = HeadlessWorkbenchBridge(ctrl, artifacts_dir=tmp_path / "artifacts")
+    server = DashboardMcpServer(
+        bridge,
+        auth=AuthStore(config_dir=tmp_path / "cfg"),
+        port=0,
+        write_runtime_file=False,
+        auto_register_repo_proxies=False,
+    )
+    try:
+        # 1. Schema omits legacy restore_default, and calling restore_default fails validation.
+        spec = next(s for s in server.registry.list_specs() if s.name == "manage_presets")
+        action_enum = spec.input_schema["properties"]["action"]["enum"]
+        assert "restore_default" not in action_enum
+        assert set(action_enum) == {"list", "save", "apply", "delete"}
+
+        legacy_err = _call_tool(server, "manage_presets", {"action": "restore_default"})
+        assert legacy_err["isError"] is True
+        assert "validation_error" in legacy_err["content"][0]["text"]
+
+        # 2. Save a user preset and verify list reports accurate builtin flags for all three tiers.
+        saved = _tool_json(
+            server,
+            "manage_presets",
+            {"action": "save", "name": "User Street", "description": "Custom layout"},
+        )
+        user_id = saved["preset_id"]
+        listed = _tool_json(server, "manage_presets", {"action": "list"})
+        by_id = {p["id"]: p for p in listed["presets"]}
+        assert by_id[dashboard_presets.BUILTIN_PRESET_ID]["name"] == "Demo Preset"
+        assert by_id[dashboard_presets.BUILTIN_PRESET_ID]["builtin"] is True
+        assert by_id[dashboard_presets.BUILTIN_PRESET_ID]["tabs"] == 8
+        assert by_id["acme-track"]["name"] == "Acme Track"
+        assert by_id["acme-track"]["builtin"] is True
+        assert by_id["acme-track"]["tabs"] == 1
+        assert by_id[user_id]["name"] == "User Street"
+        assert by_id[user_id]["builtin"] is False
+
+        # 3. Apply plugin preset updates workspace, active_preset_*, and primary catalog source.
+        applied_plugin = _tool_json(
+            server,
+            "manage_presets",
+            {"action": "apply", "preset_id": "acme-track"},
+        )
+        assert applied_plugin == {
+            "action": "apply",
+            "preset_id": "acme-track",
+            "name": "Acme Track",
+        }
+        assert bridge.workspace() == plugin_ws
+        assert ctrl.settings.active_preset_id == "acme-track"
+        assert ctrl.settings.active_preset_name == "Acme Track"
+        assert ctrl.primary_source() == PrimarySource("can_decoder", "plugin:acme.pack")
+        assert ctrl.catalog is not None
+        assert "acme_can_rpm" in ctrl.catalog
+        assert "engine_rpm" not in ctrl.catalog
+
+        # 4. Apply built-in Demo Preset by name restores builtin_demo primary catalog source.
+        applied_builtin = _tool_json(
+            server,
+            "manage_presets",
+            {"action": "apply", "name": "Demo Preset"},
+        )
+        assert applied_builtin == {
+            "action": "apply",
+            "preset_id": dashboard_presets.BUILTIN_PRESET_ID,
+            "name": "Demo Preset",
+        }
+        assert len(bridge.workspace().tabs) == 8
+        assert ctrl.settings.active_preset_id == dashboard_presets.BUILTIN_PRESET_ID
+        assert ctrl.settings.active_preset_name == "Demo Preset"
+        assert ctrl.primary_source() == PrimarySource("builtin_demo", "builtin_demo")
+        assert ctrl.catalog is not None
+        assert "engine_rpm" in ctrl.catalog
+        assert "acme_can_rpm" not in ctrl.catalog
+
+        # 5. Apply user preset updates active_preset_* and preserves current primary source.
+        applied_user = _tool_json(
+            server,
+            "manage_presets",
+            {"action": "apply", "preset_id": user_id},
+        )
+        assert applied_user == {"action": "apply", "preset_id": user_id, "name": "User Street"}
+        assert ctrl.settings.active_preset_id == user_id
+        assert ctrl.settings.active_preset_name == "User Street"
+        assert ctrl.primary_source() == PrimarySource("builtin_demo", "builtin_demo")
+
+        # 6. save rejects colliding built-in or plugin preset_id with ValidationError.
+        for protected_id in (dashboard_presets.BUILTIN_PRESET_ID, "acme-track"):
+            collide_err = _call_tool(
+                server,
+                "manage_presets",
+                {"action": "save", "preset_id": protected_id, "name": "Overwrite Attempt"},
+            )
+            assert collide_err["isError"] is True
+            assert "validation_error" in collide_err["content"][0]["text"]
+
+        # 7. delete rejects built-in and plugin presets by ID or name with ValidationError.
+        for delete_args in (
+            {"action": "delete", "preset_id": dashboard_presets.BUILTIN_PRESET_ID},
+            {"action": "delete", "name": "Demo Preset"},
+            {"action": "delete", "preset_id": "acme-track"},
+            {"action": "delete", "name": "Acme Track"},
+        ):
+            del_err = _call_tool(server, "manage_presets", delete_args)
+            assert del_err["isError"] is True
+            assert "validation_error" in del_err["content"][0]["text"]
+
+        # 8. delete removes active user preset cleanly and clears active_preset_*.
+        deleted = _tool_json(server, "manage_presets", {"action": "delete", "preset_id": user_id})
+        assert deleted == {"action": "delete", "deleted_preset_id": user_id}
+        assert ctrl.settings.active_preset_id == ""
+        assert ctrl.settings.active_preset_name == ""
+        listed_after = _tool_json(server, "manage_presets", {"action": "list"})
+        ids_after = {p["id"] for p in listed_after["presets"]}
+        assert user_id not in ids_after
+        assert dashboard_presets.BUILTIN_PRESET_ID in ids_after
+        assert "acme-track" in ids_after
+    finally:
+        ctrl.close()

@@ -53,6 +53,7 @@ from nulz import csv_log
 from nulz import events as dashboard_events
 from nulz import replay as dashboard_replay
 from nulz import virtuals as dashboard_virtuals
+from nulz._replay_timelines import build_csv_export_catalog
 from nulz.formats import mlvlg
 from nulz.formats import trc as peak_trc_audit
 from nulz.recording import sync_channels_sidecar
@@ -474,17 +475,7 @@ def _write_csv(
     if series is None or not len(series):
         return 0, 0.0, 0.0, source_tl
 
-    base_catalog = (
-        options.catalog
-        if options.catalog is not None
-        else dashboard_channels.ChannelCatalog.default()
-    )
-    extra_defs = getattr(source_tl, "channel_defs", ())
-    if extra_defs:
-        base_catalog = base_catalog.with_protocol_channels(extra_defs)
-    lp_aliases = getattr(source_tl, "logparam_to_key", None)
-    if lp_aliases:
-        base_catalog = base_catalog.with_logparam_aliases(lp_aliases)
+    base_catalog = build_csv_export_catalog(source_tl, options.catalog)
     engine = (
         dashboard_virtuals.VirtualEngine(base_catalog, options.virtuals)
         if options.virtuals

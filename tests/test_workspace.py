@@ -10,6 +10,7 @@ from nulz.extensions import (
     default_dock_registry,
     default_widget_registry,
 )
+from nulz.model import demo_channels
 from nulz.workspace import (
     GRID_COLS,
     GRID_MAX_COLS,
@@ -357,7 +358,7 @@ class GridSolverTest(unittest.TestCase):
         self.assertEqual(moved["b"], GridRect(4, 3, 10, 6))
 
     def test_plot_pane_resolution_groups_by_unit_and_preserves_custom_panes(self):
-        catalog = ChannelCatalog.default()
+        catalog = ChannelCatalog(demo_channels())
         grouped = group_ids_by_unit(("coolant_temp_c", "engine_rpm", "intake_air_temp_c"), catalog)
         self.assertEqual(
             grouped,

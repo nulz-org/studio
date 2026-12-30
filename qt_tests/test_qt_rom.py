@@ -70,12 +70,19 @@ def test_rom_plugin_registers_via_extensions_and_renders_all_widgets_in_both_the
         assert window.dock_registry.has(ROM_DOCK_ID)
         assert any(m.menu_id == ROM_MENU_ID for m in window.menu_registry.menus())
 
-        # Verify neutral starter tabs with ROM Tuning tab attached by plugin.
-        assert [t.name for t in window.workspace.tabs] == [
+        # Clean boot keeps the 8-tab Demo Preset without auto-injecting ROM Tuning.
+        expected_demo_tabs = [
             "Overview",
-            "Performance",
-            "ROM Tuning",
+            "Fuel",
+            "Ignition & Knock",
+            "Boost & VVT",
+            "Transient & Idle",
+            "Safety & Pressures",
+            "Pull & Dyno",
+            "Dynamics",
         ]
+        assert [t.name for t in window.workspace.tabs] == expected_demo_tabs
+        assert window.is_workspace_dirty() is False
 
         # Register synthetic checksum provider and load synthetic nulz-json pack + ROM.
         window.plugin_host.checksums.register(SyntheticLayoutChecksumProvider())
@@ -415,8 +422,15 @@ def test_rom_plugin_registers_via_extensions_and_renders_all_widgets_in_both_the
     restarted = DashboardMainWindow(plan)
     try:
         plugin2 = install_rom_plugin(restarted)
-        assert any(t.name == "ROM Tuning" for t in restarted.workspace.tabs)
+        rom_tab2 = next((t for t in restarted.workspace.tabs if t.name == "ROM Tuning"), None)
+        assert rom_tab2 is not None
         assert plugin2 is not None
+        restarted.select_tab(rom_tab2.id)
+        qt_app.processEvents()
+        restarted_cards = restarted.workspace_area.canvas._cards
+        assert isinstance(restarted_cards["rt-3d-main"], Rom3DWidgetCard)
+        assert isinstance(restarted_cards["rt-2d"], Rom2DWidgetCard)
+        assert isinstance(restarted_cards["rt-params"], RomParamsWidgetCard)
     finally:
         restarted.shutdown()
 
@@ -432,11 +446,8 @@ def test_rom_plugin_registers_via_extensions_and_renders_all_widgets_in_both_the
     win_legacy = DashboardMainWindow(plan_legacy)
     try:
         install_rom_plugin(win_legacy)
-        assert [t.name for t in win_legacy.workspace.tabs] == [
-            "Overview",
-            "Performance",
-            "ROM Tuning",
-        ]
+        assert [t.name for t in win_legacy.workspace.tabs] == expected_demo_tabs
+        assert win_legacy.is_workspace_dirty() is False
     finally:
         win_legacy.shutdown()
 

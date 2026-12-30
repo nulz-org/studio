@@ -14,7 +14,7 @@ import os
 import sys
 import tempfile
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any
 
 from nulz import PLUGIN_DIR_NAME, PRODUCT_NAME, PRODUCT_SLUG
 from nulz import presets as dashboard_presets
@@ -98,15 +98,6 @@ if sys.platform == "win32":
 else:
     winreg = None
     wintypes = None
-
-
-class _PresetWithWorkspace(Protocol):
-    @property
-    def workspace(self) -> Workspace: ...
-
-
-class _PresetRegistryLike(Protocol):
-    def default_preset(self) -> _PresetWithWorkspace | None: ...
 
 
 def _windows_known_documents_dir() -> Path | None:
@@ -227,16 +218,38 @@ def default_plugins_dir(
 def effective_workspace(
     settings: Settings,
     *,
-    preset_registry: _PresetRegistryLike | None = None,
+    preset_registry: object = None,
 ) -> Workspace:
-    """Return the saved workspace, plugin default preset, or Starter Telemetry workspace."""
+    """Return the saved workspace, or the built-in Demo Preset workspace when unset."""
+    del preset_registry
     if settings.workspace is not None:
         return settings.workspace
-    if preset_registry is not None:
-        default = preset_registry.default_preset()
-        if default is not None:
-            return default.workspace
     return dashboard_presets.default_workspace()
+
+
+def normalize_catalog_source(raw: object) -> str:
+    """Normalize persisted non-replay catalog source identifier.
+
+    Accepts ``""``, ``"builtin_demo"``, ``"none"``, ``"can_decoder"``, or
+    ``"can_decoder:<scope>"`` (ASCII lowercase, max 128 chars, no control chars).
+    """
+    if not isinstance(raw, str):
+        return ""
+    cleaned = raw.strip().lower()
+    if (
+        not cleaned
+        or len(cleaned) > 128
+        or not cleaned.isascii()
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned)
+    ):
+        return ""
+    if cleaned in {"builtin_demo", "none", "can_decoder"}:
+        return cleaned
+    if cleaned.startswith("can_decoder:"):
+        scope = cleaned.removeprefix("can_decoder:").strip()
+        if scope and not any(ch.isspace() for ch in scope):
+            return f"can_decoder:{scope}"
+    return ""
 
 
 def normalize_skipped_plugin_releases(raw: object) -> dict[str, str]:
@@ -337,6 +350,7 @@ def normalize(  # noqa: PLR0913
         presets=normalize_presets(doc.get("presets"), registry=reg),
         active_preset_id=normalize_path_str(doc.get("active_preset_id"))[:120],
         active_preset_name=normalize_path_str(doc.get("active_preset_name"))[:120],
+        catalog_source=normalize_catalog_source(doc.get("catalog_source")),
         logs_dir=normalize_path_str(doc.get("logs_dir")),
         last_defs_path=normalize_path_str(doc.get("last_defs_path")),
         logger_xml_path=normalize_path_str(doc.get("logger_xml_path")),
@@ -433,6 +447,7 @@ def to_document(settings: Settings) -> dict[str, Any]:
         "presets": [preset.to_dict() for preset in settings.presets],
         "active_preset_id": normalize_path_str(settings.active_preset_id)[:120],
         "active_preset_name": normalize_path_str(settings.active_preset_name)[:120],
+        "catalog_source": normalize_catalog_source(settings.catalog_source),
         "logs_dir": normalize_path_str(settings.logs_dir),
         "last_defs_path": normalize_path_str(settings.last_defs_path),
         "logger_xml_path": normalize_path_str(settings.logger_xml_path),
@@ -587,6 +602,7 @@ __all__ = [
     "load",
     "normalize",
     "normalize_agent",
+    "normalize_catalog_source",
     "normalize_connection",
     "normalize_definition_sources",
     "normalize_disabled_plugins",

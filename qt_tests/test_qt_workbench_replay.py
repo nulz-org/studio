@@ -12,7 +12,7 @@ from typing import Any
 from PySide6.QtCore import QPointF, Qt
 from PySide6.QtGui import QColor, QPainter, QPixmap
 
-from nulz import channels, model, recording
+from nulz import model, recording
 from nulz.events import SeriesWindow, SparklineData
 from nulz.qt_ui.dialogs import (
     EventsDialog,
@@ -77,7 +77,7 @@ class QtWorkbenchReplayAndWidgetsTest(unittest.TestCase):
             # Create a small MLG with a manual marker for Replay + Events + ExportLoop.
             gen = model.DemoGenerator()
             src_model = model.TelemetryModel()
-            base_channels = channels.universal_channels()
+            base_channels = model.demo_channels()
             rec = recording.TelemetryMlgRecorder(
                 mlg_path,
                 1_776_000_000,

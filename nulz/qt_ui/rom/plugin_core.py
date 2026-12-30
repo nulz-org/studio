@@ -167,7 +167,6 @@ class _RomPluginCore:
         window.rebuild_menubar()
 
         window.register_theme_listener(self._on_theme_changed)
-        window.register_default_workspace_hook(self._append_rom_tuning_tab)
         window.register_close_guard(self.confirm_close_dirty_roms)
         window.register_shutdown_listener(self._on_shutdown)
 
@@ -577,9 +576,6 @@ class _RomPluginCore:
         raise NotImplementedError
 
     def toggle_tree_dock(self) -> None:
-        raise NotImplementedError
-
-    def _append_rom_tuning_tab(self, ws: Workspace) -> Workspace:
         raise NotImplementedError
 
     def _init_starter_workspace(self) -> None:

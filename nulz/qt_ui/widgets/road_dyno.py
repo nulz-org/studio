@@ -89,8 +89,14 @@ def _resolve_channel_candidates(
     cat: ChannelCatalog | None,
     raw_cands: tuple[str, ...],
     logparams: tuple[str, ...],
+    *,
+    semantic: str = "",
 ) -> tuple[str, ...]:
     out: list[str] = []
+    if cat is not None and semantic:
+        for spec in cat.by_semantic(semantic):
+            if spec.numeric and spec.key not in out:
+                out.append(spec.key)
     for cand in raw_cands:
         if cand not in out and (cat is None or cat.get(cand) is not None):
             out.append(cand)
@@ -522,12 +528,14 @@ class RoadDynoWidgetCard(WidgetCardBase):
             cat,
             ("engine_rpm", "rpm", "obd:rpm", "uds:rpm", "ssm:P8"),
             ("P8",),
+            semantic="engine_speed",
         ) or ("engine_rpm", "rpm")
         spd_cands = _resolve_channel_candidates(
             cat,
-            ("vehicle_speed_kmh", "obd:vss", "uds:vss", "ssm:P9"),
+            ("vehicle_speed_kmh", "speed_kmh", "obd:vss", "uds:vss", "ssm:P9"),
             ("P9",),
-        ) or ("vehicle_speed_kmh",)
+            semantic="vehicle_speed",
+        ) or ("vehicle_speed_kmh", "speed_kmh")
         tps_cands = _resolve_channel_candidates(
             cat,
             (
@@ -539,6 +547,7 @@ class RoadDynoWidgetCard(WidgetCardBase):
                 "ssm:P13",
             ),
             ("P13",),
+            semantic="throttle_pos",
         ) or ("throttle_pct", "tps")
         if cat is not None:
             tps_pct_cands = tuple(

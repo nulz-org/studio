@@ -18,6 +18,7 @@ from nulz.rom.models import AxisDef, RomDefinition, RomIdDef, TableDef
 from nulz.rom.ops import compute_stock_diff_table_count
 from nulz.rom.scaling import ScalingDef
 from nulz.rom.session_history import _BYTE_DIFF_CHUNK, _count_differing_bytes
+from nulz.settings import Settings
 from nulz.virtuals import VirtualParam
 from nulz.workspace import TabSpec, WidgetSpec, Workspace
 
@@ -246,7 +247,10 @@ def test_sync_workspace_runtime_caches_plugin_metadata_and_tracks_dynamic_change
     host.presets.register(preset)
     host.can_decoders.register(decoder)
 
-    ctrl = DashboardController(plugin_host=host)
+    ctrl = DashboardController(
+        plugin_host=host,
+        settings=Settings(catalog_source="can_decoder"),
+    )
     try:
         # Initial __init__ populated metadata once (not 2-3x per sync).
         init_desc_calls = preset.desc_calls
@@ -311,9 +315,9 @@ def test_sync_workspace_runtime_caches_plugin_metadata_and_tracks_dynamic_change
         # Unit system and channel unit overrides still update catalog without re-querying plugins.
         ctrl.set_unit_system("imperial")
         assert ctrl.catalog is not None
-        assert ctrl.catalog.unit_for("coolant_temp_c") == "degF"
-        ctrl.set_channel_unit("coolant_temp_c", "degC")
-        assert ctrl.catalog.unit_for("coolant_temp_c") == "degC"
+        assert ctrl.catalog.unit_for("test_can_ch") == "psi"
+        ctrl.set_channel_unit("test_can_ch", "kPa")
+        assert ctrl.catalog.unit_for("test_can_ch") == "kPa"
         assert preset.desc_calls == init_desc_calls
         assert preset.alias_calls == init_alias_calls
         assert decoder.defs_calls == init_defs_calls

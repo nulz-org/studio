@@ -1,8 +1,9 @@
-"""Tests for semantic demo projection, DemoSourceProvider API, and controller/CLI integration."""
+"""Tests for built-in demo channels/generator, DemoSourceProvider API, and CLI integration."""
 
 from __future__ import annotations
 
 import json
+import math
 import struct
 import tempfile
 import threading
@@ -22,12 +23,12 @@ from nulz_studio_sdk import (
     verify_plugin_contract,
 )
 
-from nulz import cli, csv_log, settings
+from nulz import cli, csv_log, presets, road_dyno, settings
 from nulz.channels import (
     UNIVERSAL_SEMANTIC_PRIORITY,
     ChannelCatalog,
     ChannelSpec,
-    universal_channels,
+    evaluate_alert_rules,
 )
 from nulz.controller import DashboardController
 from nulz.events import EventRecord
@@ -36,7 +37,8 @@ from nulz.model import (
     DemoGenerator,
     FrameRecord,
     SnapshotRecord,
-    project_demo_sample,
+    TelemetryModel,
+    demo_channels,
 )
 from nulz.plugins import (
     AxisBindingRegistry,
@@ -230,18 +232,32 @@ class _DemoPlugin:
         ctx.register_demo_source(_FramesDemoProvider())
 
 
-class UniversalSemanticDemoTest(unittest.TestCase):
-    def test_universal_channels_carry_standard_semantics_with_fallback_priority(self) -> None:
-        specs = {spec.key: spec for spec in universal_channels()}
-        for key in DEMO_CHANNEL_KEYS:
-            spec = specs[key]
-            self.assertTrue(spec.semantics, f"universal channel {key!r} missing semantics")
-            self.assertEqual(spec.semantic_priority, UNIVERSAL_SEMANTIC_PRIORITY)
-            for tag in spec.semantics:
-                self.assertIn(tag, STANDARD_SEMANTICS)
+class BuiltinDemoChannelsAndGeneratorTest(unittest.TestCase):
+    def test_demo_channels_metadata_semantics_and_priority(self) -> None:
+        specs = demo_channels()
+        self.assertEqual(len(specs), 47)
+        self.assertEqual(len(DEMO_CHANNEL_KEYS), 47)
+        self.assertEqual(tuple(spec.key for spec in specs), DEMO_CHANNEL_KEYS)
+        self.assertEqual(len({spec.key for spec in specs}), 47)
 
-        # Higher-priority plugin channels override universal channels in find_by_semantic().
-        cat = ChannelCatalog.default().with_channels(
+        tagged_count = 0
+        untagged_count = 0
+        for spec in specs:
+            if spec.semantics:
+                tagged_count += 1
+                self.assertEqual(spec.semantic_priority, UNIVERSAL_SEMANTIC_PRIORITY)
+                self.assertEqual(UNIVERSAL_SEMANTIC_PRIORITY, 200)
+                for tag in spec.semantics:
+                    self.assertIn(tag, STANDARD_SEMANTICS)
+            else:
+                untagged_count += 1
+        # Demo channels carry valid standard semantics where appropriate, without requiring
+        # every channel to have a semantic tag.
+        self.assertGreater(tagged_count, 15)
+        self.assertGreater(untagged_count, 10)
+
+        # Higher-priority plugin channels override demo channels in find_by_semantic().
+        cat = ChannelCatalog(demo_channels()).with_channels(
             (
                 ChannelSpec(
                     key="ecu_rpm",
@@ -262,161 +278,94 @@ class UniversalSemanticDemoTest(unittest.TestCase):
             ["ecu_rpm", "engine_rpm"],
         )
 
-    def test_project_demo_sample_fans_out_banks_converts_units_and_skips_incompatible(
+    def test_demo_generator_pull_road_dyno_timers_knock_and_dfco_zero_false_afr_alert(
         self,
     ) -> None:
-        cat = (
-            ChannelCatalog.default()
-            .with_channels(
-                (
-                    ChannelSpec(
-                        key="rpm",
-                        label="RPM",
-                        group="Engine",
-                        unit="rpm",
-                        digits=0,
-                        semantics=("engine_speed",),
-                        semantic_priority=10,
-                    ),
-                    ChannelSpec(
-                        key="norm_load",
-                        label="Normalized Load",
-                        group="Engine",
-                        unit="%",
-                        digits=1,
-                        semantics=("engine_load",),
-                        semantic_priority=10,
-                    ),
-                    ChannelSpec(
-                        key="bfs_ms",
-                        label="Base Fuel Schedule",
-                        group="Fuel",
-                        unit="ms",
-                        digits=2,
-                        semantics=("engine_load",),
-                        semantic_priority=50,
-                    ),
-                    ChannelSpec(
-                        key="afr_b1",
-                        label="AFR B1",
-                        group="Fuel",
-                        unit="AFR",
-                        digits=2,
-                        semantics=("afr_b1",),
-                        semantic_priority=10,
-                    ),
-                    ChannelSpec(
-                        key="afr_b2",
-                        label="AFR B2",
-                        group="Fuel",
-                        unit="AFR",
-                        digits=2,
-                        semantics=("afr_b2",),
-                        semantic_priority=10,
-                    ),
-                    ChannelSpec(
-                        key="lambda_b1",
-                        label="Lambda B1",
-                        group="Fuel",
-                        unit="lambda",
-                        digits=3,
-                        semantics=("lambda_b1",),
-                        semantic_priority=10,
-                    ),
-                    ChannelSpec(
-                        key="stft_b1",
-                        label="STFT B1",
-                        group="Fuel",
-                        unit="%",
-                        digits=2,
-                        semantics=("stft_b1",),
-                        semantic_priority=10,
-                    ),
-                    ChannelSpec(
-                        key="stft_b2",
-                        label="STFT B2",
-                        group="Fuel",
-                        unit="%",
-                        digits=2,
-                        semantics=("stft_b2",),
-                        semantic_priority=10,
-                    ),
-                    ChannelSpec(
-                        key="total_trim_b1",
-                        label="Total Trim B1",
-                        group="Fuel",
-                        unit="%",
-                        digits=2,
-                        semantics=("total_fuel_trim_b1",),
-                        semantic_priority=10,
-                    ),
-                    ChannelSpec(
-                        key="ign_btdc",
-                        label="Ignition",
-                        group="Ignition",
-                        unit="deg BTDC",
-                        digits=1,
-                        semantics=("ignition_timing",),
-                        semantic_priority=10,
-                    ),
-                    ChannelSpec(
-                        key="ect_f",
-                        label="Coolant F",
-                        group="Temperatures",
-                        unit="degF",
-                        digits=1,
-                        semantics=("coolant_temp",),
-                        semantic_priority=10,
-                    ),
-                    ChannelSpec(
-                        key="enum_speed",
-                        label="Enum Speed",
-                        group="Vehicle",
-                        unit="km/h",
-                        numeric=False,
-                        semantics=("vehicle_speed",),
-                        semantic_priority=10,
-                    ),
-                )
-            )
-            .with_virtuals(
-                (
-                    ChannelSpec(
-                        key="fx:fake_rpm",
-                        label="Fake RPM",
-                        group="Virtual (fx)",
-                        unit="RPM",
-                        semantics=("engine_speed",),
-                        is_virtual=True,
-                    ),
-                )
-            )
-        )
-
         gen = DemoGenerator()
-        base = gen.sample(5.0)
-        self.assertEqual(set(base.keys()), set(DEMO_CHANNEL_KEYS))
+        model = TelemetryModel()
+        ws = presets.default_workspace()
+        afr_widget = next(w for w in ws.tabs[0].widgets if w.id == "ovr-afr")
 
-        projected = project_demo_sample(base, cat)
-        self.assertEqual(projected["rpm"], round(base["engine_rpm"], 0))
-        self.assertEqual(projected["norm_load"], round(base["engine_load_pct"], 1))
-        self.assertNotIn("bfs_ms", projected)
-        self.assertEqual(projected["afr_b1"], round(base["afr"], 2))
-        self.assertEqual(projected["afr_b2"], round(base["afr"], 2))
-        self.assertAlmostEqual(projected["lambda_b1"], base["afr"] / 14.7, places=2)
-        self.assertEqual(projected["stft_b1"], round(base["stft_pct"], 2))
-        self.assertEqual(projected["stft_b2"], round(base["stft_pct"], 2))
-        self.assertAlmostEqual(
-            projected["total_trim_b1"],
-            base["stft_pct"] + base["ltft_pct"],
-            places=2,
+        times: list[float] = []
+        rpms: list[float] = []
+        speeds: list[float] = []
+        throttles: list[float] = []
+        gears: set[int] = set()
+        min_kr = 0.0
+        min_kr_cyl2 = 0.0
+        min_kr_cyl3 = 0.0
+        max_knock_count = 0.0
+        max_dfco_afr = 0.0
+        afr_alert_hits = 0
+
+        for step_idx in range(1201):
+            t = step_idx * 0.02
+            snap = gen.next_snapshot(timestamp=t, received_monotonic=t)
+            self.assertEqual(set(snap.values.keys()), set(DEMO_CHANNEL_KEYS))
+            self.assertTrue(all(math.isfinite(v) for v in snap.values.values()))
+            model.ingest_snapshot(snap, now=t)
+
+            vals = snap.values
+            times.append(t)
+            rpms.append(vals["engine_rpm"])
+            speeds.append(vals["vehicle_speed_kmh"])
+            throttles.append(vals["throttle_pct"])
+            gears.add(int(vals["gear"]))
+            min_kr = min(min_kr, vals["knock_retard_deg"])
+            min_kr_cyl2 = min(min_kr_cyl2, vals["knock_cyl2_deg"])
+            min_kr_cyl3 = min(min_kr_cyl3, vals["knock_cyl3_deg"])
+            max_knock_count = max(max_knock_count, vals["knock_count"])
+            if vals["afr"] > 18.0:
+                max_dfco_afr = max(max_dfco_afr, vals["afr"])
+            if evaluate_alert_rules(
+                afr_widget.alerts,
+                vals,
+                widget_channels=afr_widget.ids,
+                mode=afr_widget.alert_mode,
+            ):
+                afr_alert_hits += 1
+
+        # Multi-gear pull matching generic_coupe spans gears 0..4 and exceeds 200 km/h.
+        self.assertEqual(gears, {0, 1, 2, 3, 4})
+        self.assertEqual(min(speeds), 0.0)
+        self.assertGreater(max(speeds), 200.0)
+
+        # Acceleration timers complete both 0-100 and 100-200 km/h.
+        run_0_100 = model.acceleration.run("0-100").last
+        run_100_200 = model.acceleration.run("100-200").last
+        self.assertIsNotNone(run_0_100)
+        self.assertIsNotNone(run_100_200)
+        assert run_0_100 is not None and run_100_200 is not None
+        self.assertGreater(run_0_100.seconds, 3.0)
+        self.assertLess(run_0_100.seconds, 8.0)
+        self.assertGreater(run_100_200.seconds, 6.0)
+        self.assertLess(run_100_200.seconds, 14.0)
+
+        # Road Dyno yields a coherent curve against VEHICLE_DYNO_PRESETS["generic_coupe"].
+        dyno = road_dyno.compute_road_dyno_pull(
+            times,
+            rpms,
+            speeds_kmh=speeds,
+            throttle_pct=throttles,
+            profile=road_dyno.VEHICLE_DYNO_PRESETS["generic_coupe"],
         )
-        self.assertEqual(projected["ign_btdc"], round(base["ignition_timing_deg"], 1))
-        self.assertAlmostEqual(
-            projected["ect_f"], base["coolant_temp_c"] * 9.0 / 5.0 + 32.0, places=1
-        )
-        self.assertNotIn("enum_speed", projected)
-        self.assertNotIn("fx:fake_rpm", projected)
+        self.assertIsNotNone(dyno)
+        assert dyno is not None
+        self.assertGreaterEqual(len(dyno.points), 20)
+        self.assertGreater(dyno.peak_hp, 240.0)
+        self.assertLess(dyno.peak_hp, 380.0)
+        self.assertGreater(dyno.peak_torque_nm, 300.0)
+        self.assertLess(dyno.peak_torque_nm, 450.0)
+
+        # Intentional knock event triggers global and per-cylinder retard and increments count.
+        self.assertLessEqual(min_kr, -2.0)
+        self.assertLessEqual(min_kr_cyl2, -2.0)
+        self.assertLessEqual(min_kr_cyl3, -1.0)
+        self.assertEqual(max_knock_count, 3.0)
+
+        # DFCO hits lean overrun AFR (>19) without tripping the compound load-gated AFR alert.
+        self.assertGreater(max_dfco_afr, 19.0)
+        self.assertEqual(afr_alert_hits, 0)
 
 
 class DemoSourcePluginContractTest(unittest.TestCase):
@@ -560,77 +509,10 @@ class RunDemoRunnerTest(unittest.TestCase):
         self.assertEqual(statuses[-1].state, "error")
         self.assertIn("boom", statuses[-1].detail)
 
-    def test_semantic_projection_accepts_degbtdc_and_rejects_degatdc(self) -> None:
-        cat = ChannelCatalog.default().with_channels(
-            (
-                ChannelSpec(
-                    key="final_timing",
-                    label="Timing command",
-                    group="Ignition",
-                    unit="degBTDC",
-                    digits=0,
-                    semantics=("ignition_timing",),
-                    semantic_priority=10,
-                ),
-                ChannelSpec(
-                    key="timing_crk",
-                    label="Crank timing",
-                    group="Ignition",
-                    unit="degCRK",
-                    digits=1,
-                    semantics=("ignition_timing",),
-                    semantic_priority=10,
-                ),
-                ChannelSpec(
-                    key="timing_ca",
-                    label="CA timing",
-                    group="Ignition",
-                    unit="degCA",
-                    digits=1,
-                    semantics=("ignition_timing",),
-                    semantic_priority=10,
-                ),
-                ChannelSpec(
-                    key="timing_ca_sp",
-                    label="CA spaced",
-                    group="Ignition",
-                    unit="deg CA",
-                    digits=1,
-                    semantics=("ignition_timing",),
-                    semantic_priority=10,
-                ),
-                ChannelSpec(
-                    key="timing_atdc",
-                    label="ATDC timing",
-                    group="Ignition",
-                    unit="degATDC",
-                    digits=1,
-                    semantics=("ignition_timing",),
-                    semantic_priority=10,
-                ),
-                ChannelSpec(
-                    key="timing_atdc_sp",
-                    label="ATDC spaced",
-                    group="Ignition",
-                    unit="deg ATDC",
-                    digits=1,
-                    semantics=("ignition_timing",),
-                    semantic_priority=10,
-                ),
-            )
-        )
-        projected = project_demo_sample({"ignition_timing_deg": 18.4}, cat)
-        self.assertEqual(projected["final_timing"], 18.0)
-        self.assertAlmostEqual(projected["timing_crk"], 18.4, places=2)
-        self.assertAlmostEqual(projected["timing_ca"], 18.4, places=2)
-        self.assertAlmostEqual(projected["timing_ca_sp"], 18.4, places=2)
-        self.assertNotIn("timing_atdc", projected)
-        self.assertNotIn("timing_atdc_sp", projected)
-
-    def test_rom_axis_binding_prefers_logparam_and_axis_rule_over_universal_fallback(
+    def test_rom_axis_binding_prefers_logparam_and_axis_rule_over_demo_fallback(
         self,
     ) -> None:
-        default_cat = ChannelCatalog.default()
+        default_cat = ChannelCatalog(demo_channels())
         empty_reg = AxisBindingRegistry()
         load_rule_reg = AxisBindingRegistry(
             (
@@ -1003,18 +885,23 @@ class ControllerDemoIntegrationTest(unittest.TestCase):
                 self.assertIsNotNone(st.x_val)
                 self.assertIsNotNone(st.y_val)
 
-                # Explicit switch to Universal Semantic Demo projects onto plugin semantic channels.
+                # Explicit switch to built-in Demo switches primary source to builtin_demo
+                # and emits built-in demo channels without projecting onto plugin CAN channels.
                 self.assertTrue(ctrl.start_demo(source_id="universal"))
                 self.assertEqual(ctrl.active_demo_source_id, "universal")
+                self.assertEqual(ctrl.primary_source().kind, "builtin_demo")
                 deadline = time.monotonic() + 2.0
                 while time.monotonic() < deadline:
                     ctrl.pump()
-                    if ctrl.model.value("ecu_rpm") is not None:
+                    if ctrl.model.value("engine_rpm") is not None:
                         break
                     time.sleep(0.01)
-                self.assertIsNotNone(ctrl.model.value("ecu_rpm"))
-                self.assertIsNotNone(ctrl.model.value("ecu_afr_b1"))
-                self.assertIsNotNone(ctrl.model.value("ecu_afr_b2"))
+                self.assertIsNotNone(ctrl.model.value("engine_rpm"))
+                self.assertIsNotNone(ctrl.model.value("afr"))
+                self.assertIsNone(ctrl.model.value("ecu_rpm"))
+                assert ctrl.catalog is not None
+                self.assertIsNotNone(ctrl.catalog.get("engine_rpm"))
+                self.assertIsNone(ctrl.catalog.get("ecu_rpm"))
 
                 # Demo source selection is session-only and never persisted to settings.json.
                 ctrl.store_settings(theme="dark")
@@ -1036,13 +923,14 @@ class ControllerDemoIntegrationTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             cli.parse_cli(["--mcp-stdio", "--demo-source", "universal"])
 
-    def test_universal_demo_tracks_live_catalog_updates(self) -> None:
+    def test_builtin_demo_stays_isolated_from_late_can_decoders(self) -> None:
         host = PluginHost()
         host.load_core(include_entry_points=False)
         ctrl = DashboardController(plugin_host=host)
         try:
             self.assertTrue(ctrl.start_demo(source_id="universal"))
             self.assertIsNone(ctrl.active_demo_provider)
+            self.assertEqual(ctrl.primary_source().kind, "builtin_demo")
             deadline = time.monotonic() + 2.0
             while time.monotonic() < deadline:
                 ctrl.pump()
@@ -1052,16 +940,18 @@ class ControllerDemoIntegrationTest(unittest.TestCase):
             self.assertIsNotNone(ctrl.model.value("engine_rpm"))
             self.assertIsNone(ctrl.model.value("ecu_rpm"))
 
-            # Register a decoder while Universal Demo is running and refresh workspace catalog.
+            # Registering a CAN decoder while built-in demo is running must not leak
+            # plugin decoder channels into the built-in demo catalog or model stream.
             host.can_decoders.register(_SyntheticCanDecoder())
             ctrl.sync_workspace_runtime()
-            deadline = time.monotonic() + 2.0
-            while time.monotonic() < deadline:
+            assert ctrl.catalog is not None
+            self.assertIsNotNone(ctrl.catalog.get("engine_rpm"))
+            self.assertIsNone(ctrl.catalog.get("ecu_rpm"))
+            for _ in range(5):
                 ctrl.pump()
-                if ctrl.model.value("ecu_rpm") is not None:
-                    break
                 time.sleep(0.01)
-            self.assertIsNotNone(ctrl.model.value("ecu_rpm"))
+            self.assertIsNotNone(ctrl.model.value("engine_rpm"))
+            self.assertIsNone(ctrl.model.value("ecu_rpm"))
         finally:
             ctrl.close()
 
