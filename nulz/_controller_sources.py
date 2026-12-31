@@ -7,6 +7,7 @@ import functools
 import queue
 import threading
 import time
+import weakref
 from typing import TYPE_CHECKING
 
 from nulz import analytics as dashboard_analytics
@@ -28,9 +29,23 @@ from nulz.sources import (
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
-    from nulz.inbox import ProducerPort
+    from nulz.inbox import NoticeKind, ProducerPort
     from nulz.model import PendingCanSnapshot, SnapshotRecord
     from nulz.transport import TransportConfig
+
+
+_EXTERNAL_BUS_HOOKS_LOCK = threading.Lock()
+_EXTERNAL_BUS_HOOKS_BY_CTRL: weakref.WeakKeyDictionary[
+    object,
+    dict[
+        object,
+        tuple[
+            Callable[[str, str], str | None],
+            Callable[[], Sequence[str]],
+            Callable[[float], bool],
+        ],
+    ],
+] = weakref.WeakKeyDictionary()
 
 
 class _SourceCapture:
@@ -169,6 +184,97 @@ class _ControllerSourcesMixin(_ControllerHost):
     def remove_source_stop_listener(self, callback: Callable[[], None]) -> None:
         with contextlib.suppress(ValueError):
             self._source_stop_callbacks.remove(callback)
+
+    def _external_bus_hooks_map(
+        self,
+    ) -> dict[
+        object,
+        tuple[
+            Callable[[str, str], str | None],
+            Callable[[], Sequence[str]],
+            Callable[[float], bool],
+        ],
+    ]:
+        hooks = _EXTERNAL_BUS_HOOKS_BY_CTRL.get(self)
+        if hooks is None:
+            hooks = {}
+            _EXTERNAL_BUS_HOOKS_BY_CTRL[self] = hooks
+        return hooks
+
+    def register_external_bus_hooks(
+        self,
+        owner_key: object,
+        *,
+        conflict_reason: Callable[[str, str], str | None],
+        active_labels: Callable[[], Sequence[str]],
+        close_and_wait: Callable[[float], bool],
+    ) -> None:
+        """Register lightweight non-CAN raw bus lifecycle hooks without importing ``nulz.mcp``."""
+        with _EXTERNAL_BUS_HOOKS_LOCK:
+            self._external_bus_hooks_map()[owner_key] = (
+                conflict_reason,
+                active_labels,
+                close_and_wait,
+            )
+
+    def unregister_external_bus_hooks(self, owner_key: object) -> None:
+        with _EXTERNAL_BUS_HOOKS_LOCK:
+            hooks = _EXTERNAL_BUS_HOOKS_BY_CTRL.get(self)
+            if hooks is not None:
+                hooks.pop(owner_key, None)
+
+    def external_bus_conflict_reason(self, provider_id: str, channel: str) -> str | None:
+        with _EXTERNAL_BUS_HOOKS_LOCK:
+            hooks = _EXTERNAL_BUS_HOOKS_BY_CTRL.get(self)
+            entries = tuple(hooks.values()) if hooks is not None else ()
+        for conflict_fn, _labels_fn, _close_fn in entries:
+            with contextlib.suppress(Exception):
+                reason = conflict_fn(provider_id, channel)
+                if reason is not None and reason:
+                    return reason
+        return None
+
+    def active_external_bus_labels(self) -> list[str]:
+        with _EXTERNAL_BUS_HOOKS_LOCK:
+            hooks = _EXTERNAL_BUS_HOOKS_BY_CTRL.get(self)
+            entries = tuple(hooks.values()) if hooks is not None else ()
+        labels: list[str] = []
+        for _conflict_fn, labels_fn, _close_fn in entries:
+            with contextlib.suppress(Exception):
+                labels.extend(str(lbl) for lbl in labels_fn() if lbl)
+        return labels
+
+    def close_external_bus_sessions(self, *, wait_timeout_s: float = 0.0) -> bool:
+        """Close non-CAN raw bus sessions; optionally wait up to ``wait_timeout_s`` for I/O."""
+        with _EXTERNAL_BUS_HOOKS_LOCK:
+            hooks = _EXTERNAL_BUS_HOOKS_BY_CTRL.get(self)
+            entries = tuple(hooks.values()) if hooks is not None else ()
+        all_drained = True
+        deadline = time.monotonic() + max(0.0, float(wait_timeout_s))
+        for _conflict_fn, _labels_fn, close_fn in entries:
+            rem = max(0.0, deadline - time.monotonic()) if wait_timeout_s > 0.0 else 0.0
+            try:
+                if not close_fn(rem):
+                    all_drained = False
+            except Exception:
+                self.log.debug("external bus close hook failed", exc_info=True)
+        return all_drained
+
+    def _check_external_bus_conflict_for_start(
+        self,
+        provider_id: str,
+        channel: str,
+        *,
+        notice_kind: NoticeKind,
+    ) -> bool:
+        conflict = self.external_bus_conflict_reason(provider_id, channel)
+        if conflict is None:
+            return True
+        if self.source_is_active():
+            self._emit_notice(kind=notice_kind, severity="error", detail=conflict)
+        else:
+            self.set_source_status("error", conflict)
+        return False
 
     def add_can_rx_listener(
         self,
@@ -483,8 +589,12 @@ class _ControllerSourcesMixin(_ControllerHost):
             else:
                 self.set_source_status("error", err_transport)
             return False
-        self.stop_source(on_stop_recording=on_stop_recording, on_clear_player=on_clear_player)
         stripped = channel.strip()
+        if stripped and not self._check_external_bus_conflict_for_start(
+            norm_provider, stripped, notice_kind="source"
+        ):
+            return False
+        self.stop_source(on_stop_recording=on_stop_recording, on_clear_player=on_clear_player)
         if not stripped:
             label = (
                 "PCAN"

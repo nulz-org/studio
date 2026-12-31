@@ -95,6 +95,9 @@ class _ShellFlashMixin:
         lt = getattr(self.rom_plugin, "live_tuning", None) if self.rom_plugin is not None else None
         if lt is not None and getattr(lt, "armed", False):
             reasons.append("active Live Edit session")
+        ext_labels_fn = getattr(self.controller, "active_external_bus_labels", None)
+        if callable(ext_labels_fn):
+            reasons.extend(ext_labels_fn())
         return ", ".join(reasons)
 
     def _join_workers_before_flash(
@@ -144,6 +147,9 @@ class _ShellFlashMixin:
             self.controller.stop_source()
         self.controller.stop_all_protocol_sessions()
         self.controller.stop_all_external_sensors()
+        close_ext = getattr(self.controller, "close_external_bus_sessions", None)
+        if callable(close_ext):
+            close_ext(wait_timeout_s=0.0)
         return worker, bus_rec
 
     def _disconnect_live_bus_for_flashing(self: DashboardMainWindow) -> None:
@@ -160,6 +166,13 @@ class _ShellFlashMixin:
         self._join_workers_before_flash(workers_to_join, deadline)
         if bus_rec is not None:
             self._wait_bus_writers_before_flash(bus_rec, deadline)
+        close_ext = getattr(self.controller, "close_external_bus_sessions", None)
+        if callable(close_ext) and not close_ext(
+            wait_timeout_s=max(0.1, deadline - time.monotonic())
+        ):
+            raise RuntimeError(
+                "active raw bus (K-Line) I/O did not stop within timeout; adapter may still be busy"
+            )
         try:
             self.controller.drain_until_idle(timeout=max(0.1, deadline - time.monotonic()))
         except Exception:

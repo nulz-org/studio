@@ -89,6 +89,26 @@ class J2534Connection(TransportConnection):
         self._can_rx_queue: deque[FrameRecord] = deque()
         self._rx_overflow_count: int = 0
         self._kline_rx_buf = bytearray()
+        self._last_rx_checksum_present: bool | None = None
+
+    @property
+    def last_rx_checksum_present(self) -> bool | None:
+        """Whether the most recent K-Line RX message explicitly included a trailing checksum."""
+        return self._last_rx_checksum_present
+
+    def _extract_kline_rx_bytes(self, msg: PASSTHRU_MSG) -> bytes:
+        size = min(int(msg.DataSize), 4128)
+        extra = int(msg.ExtraDataIndex)
+        if self._protocol_id in (J2534_PROTOCOL_ISO9141, J2534_PROTOCOL_ISO14230):
+            if 0 < extra < size:
+                if size - extra == 1:
+                    self._last_rx_checksum_present = True
+                    return bytes(msg.Data[:size])
+                self._last_rx_checksum_present = False
+                return bytes(msg.Data[:extra])
+            self._last_rx_checksum_present = None
+            return bytes(msg.Data[:size])
+        return _extract_msg_bytes(msg)
 
     @property
     def rx_overflow_count(self) -> int:
@@ -563,7 +583,7 @@ class J2534Connection(TransportConnection):
                 continue
             if msg.RxStatus & J2534_RX_IGNORE_MASK:
                 continue
-            chunk = _extract_msg_bytes(msg)
+            chunk = self._extract_kline_rx_bytes(msg)
             if chunk:
                 return chunk
 
@@ -618,6 +638,7 @@ class J2534Connection(TransportConnection):
         if self._protocol_id not in (J2534_PROTOCOL_ISO9141, J2534_PROTOCOL_ISO14230):
             raise TransportError("read_kline_message requires J2534 ISO9141 or ISO14230 protocol")
         if self._kline_rx_buf:
+            self._last_rx_checksum_present = None
             buffered = bytes(self._kline_rx_buf)
             self._kline_rx_buf.clear()
             return buffered
@@ -696,7 +717,10 @@ class J2534Connection(TransportConnection):
             "PassThruIoctl(FAST_INIT)",
             api.PassThruIoctl(ch_id, J2534_IOCTL_FAST_INIT, ctypes.byref(tx), ctypes.byref(rx)),
         )
-        return _extract_msg_bytes(rx) if rx.DataSize > 0 else b""
+        if rx.DataSize > 0:
+            return self._extract_kline_rx_bytes(rx)
+        self._last_rx_checksum_present = None
+        return b""
 
 
 __all__ = ["J2534Connection"]

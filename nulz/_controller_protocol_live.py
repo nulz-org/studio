@@ -90,7 +90,9 @@ class _ControllerProtocolLiveMixin(_ControllerHost):
         with self._bus_exclusive_lock:
             was_active = bool(self._bus_exclusive_owners)
             self._bus_exclusive_owners.add(key)
-            return not was_active
+            acquired_first = not was_active
+        self.close_external_bus_sessions(wait_timeout_s=0.0)
+        return acquired_first
 
     def release_bus_exclusive(self, owner: str) -> bool:
         """Release a previously acquired exclusive bus lease."""
@@ -502,6 +504,10 @@ class _ControllerProtocolLiveMixin(_ControllerHost):
         stripped_ch = channel.strip()
         if not stripped_ch:
             self.set_source_status("error", f"{norm_prov}/{norm_iface} channel is empty")
+            return False, "", "", ""
+        if not self._check_external_bus_conflict_for_start(
+            norm_prov, stripped_ch, notice_kind="protocol"
+        ):
             return False, "", "", ""
         return True, norm_prov, norm_iface, stripped_ch
 

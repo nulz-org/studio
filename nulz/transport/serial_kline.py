@@ -27,7 +27,24 @@ DEFAULT_KLINE_BAUDRATE = 4800  # Subaru SSM default; ISO 9141-2 / KWP2000 uses 1
 ISO9141_BAUDRATE = 10_400
 
 
-def _default_serial_factory(port: str, baudrate: int, timeout: float) -> Any:  # noqa: ANN401
+_SERIAL_PARITY_MAP: dict[str, str] = {
+    "none": "N",
+    "n": "N",
+    "odd": "O",
+    "o": "O",
+    "even": "E",
+    "e": "E",
+}
+
+
+def _parse_serial_parity(raw: object) -> str:
+    key = str(raw or "none").strip().lower()
+    if key in _SERIAL_PARITY_MAP:
+        return _SERIAL_PARITY_MAP[key]
+    raise TransportError(f"unsupported serial K-Line parity: {raw!r} (expected none, odd, even)")
+
+
+def _open_pyserial(port: str, baudrate: int, timeout: float, *, parity: str = "N") -> Any:  # noqa: ANN401
     try:
         import serial  # noqa: PLC0415  # ty: ignore[import-not-found]
     except ImportError as exc:
@@ -38,11 +55,25 @@ def _default_serial_factory(port: str, baudrate: int, timeout: float) -> Any:  #
         port=port,
         baudrate=int(baudrate),
         bytesize=8,
-        parity="N",
+        parity=parity,
         stopbits=1,
         timeout=float(timeout),
         write_timeout=max(0.5, float(timeout)),
     )
+
+
+def _default_serial_factory(port: str, baudrate: int, timeout: float) -> Any:  # noqa: ANN401
+    return _open_pyserial(port, baudrate, timeout, parity="N")
+
+
+def _apply_custom_serial_parity(ser: Any, parity_code: str) -> None:  # noqa: ANN401
+    if parity_code == "N":
+        return
+    if not hasattr(ser, "parity"):
+        with contextlib.suppress(Exception):
+            ser.close()
+        raise TransportError(f"serial backend does not support configuring parity={parity_code!r}")
+    ser.parity = parity_code
 
 
 class SerialKlineConnection(TransportConnection):
@@ -74,8 +105,14 @@ class SerialKlineConnection(TransportConnection):
                 raise TransportError("serial K-Line port is empty")
             baud = int(self.config.bitrate or DEFAULT_KLINE_BAUDRATE)
             timeout = float(self.config.option("timeout_s", 0.2))
+            parity_code = _parse_serial_parity(self.config.option("parity", "none"))
             try:
-                self._ser = self._serial_factory(port, baud, timeout)
+                if self._serial_factory is _default_serial_factory:
+                    ser = _open_pyserial(port, baud, timeout, parity=parity_code)
+                else:
+                    ser = self._serial_factory(port, baud, timeout)
+                    _apply_custom_serial_parity(ser, parity_code)
+                self._ser = ser
                 self._open = True
             except TransportError:
                 raise

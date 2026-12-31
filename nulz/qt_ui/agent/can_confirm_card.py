@@ -1,4 +1,4 @@
-"""Inline CAN TX confirmation card rendered inside AgentChatDock during agent turns."""
+"""Inline bus TX confirmation card rendered inside AgentChatDock during agent turns."""
 
 from __future__ import annotations
 
@@ -36,7 +36,7 @@ MAX_CAN_TX_BODY_HEIGHT = 220
 
 
 class CanTxConfirmCard(QFrame):
-    """Inline operator approval card for CAN TX / active ACK actions in AgentChatDock."""
+    """Inline operator approval card for raw bus TX / active ACK actions in AgentChatDock."""
 
     decided = Signal(object)
 
@@ -59,18 +59,16 @@ class CanTxConfirmCard(QFrame):
         root.setSpacing(6)
 
         self._header_label = configure_wrapped_label(
-            QLabel(soft_break_long_tokens(f"Confirm CAN Transmit: {request.action}"), self)
+            QLabel(soft_break_long_tokens(request.header_title()), self)
         )
         root.add_widget(self._header_label)
 
-        mode_str = "active/ACK" if request.ack_mode else "listen-only"
+        meta_lines = [request.meta_summary()]
+        details_line = request.details_summary()
+        if details_line:
+            meta_lines.append(details_line)
         self._meta_label = configure_wrapped_label(
-            QLabel(
-                soft_break_long_tokens(
-                    f"{request.interface} | {request.bitrate} bit/s | {mode_str}"
-                ),
-                self,
-            )
+            QLabel(soft_break_long_tokens("\n".join(meta_lines)), self)
         )
         root.add_widget(self._meta_label)
 
@@ -121,7 +119,10 @@ class CanTxConfirmCard(QFrame):
         if not request.dangerous_sids:
             return None
         details = ", ".join(
-            f"0x{cid:X} SID 0x{sid:02X} ({name})" for cid, sid, name in request.dangerous_sids
+            f"0x{cid:02X} SID 0x{sid:02X} ({name})"
+            if (not request.is_can and cid <= 0xFF)
+            else f"0x{cid:X} SID 0x{sid:02X} ({name})"
+            for cid, sid, name in request.dangerous_sids
         )
         return configure_wrapped_label(
             QLabel(
@@ -138,12 +139,16 @@ class CanTxConfirmCard(QFrame):
             return None
         preview_lines = []
         for idx, frame in enumerate(request.frames[:8], start=1):
-            ext = "EXT" if frame.is_extended_id else "STD"
-            rtr = " RTR" if frame.is_remote_frame else ""
             data_str = frame.data_hex() or "(empty)"
-            preview_lines.append(
-                f"{idx}. {frame.id_hex()} [{ext}{rtr} DLC={len(frame.data)}] {data_str}"
-            )
+            if request.is_can:
+                ext = "EXT" if frame.is_extended_id else "STD"
+                rtr = " RTR" if frame.is_remote_frame else ""
+                tag = f"{ext}{rtr} DLC={len(frame.data)}"
+            else:
+                proto_tag = frame.meta_label or request.protocol.upper() or request.bus_label()
+                delay_tag = f" +{frame.delay_ms:g}ms" if frame.delay_ms > 0 else ""
+                tag = f"{proto_tag}{delay_tag} · {len(frame.data)}B"
+            preview_lines.append(f"{idx}. {frame.id_hex()} [{tag}] {data_str}")
         if len(request.frames) > 8:
             preview_lines.append(f"... (+{len(request.frames) - 8} more frames)")
         return configure_wrapped_label(
@@ -172,7 +177,8 @@ class CanTxConfirmCard(QFrame):
         )
         btns.addWidget(self.approve_once_btn)
 
-        self.approve_session_btn = ElidedPushButton("Allow TX IDs (Session)", self)
+        grant_btn_text = "Allow TX IDs (Session)" if request.is_can else "Allow Targets (Session)"
+        self.approve_session_btn = ElidedPushButton(grant_btn_text, self)
         self.approve_session_btn.setAutoDefault(False)
         can_grant = (
             request.kind == "send_frames"
@@ -185,12 +191,13 @@ class CanTxConfirmCard(QFrame):
             self.approve_session_btn.setToolTip(
                 "Disabled for sensitive services or connection-mode changes."
             )
+        grant_note = (
+            "Approved TX IDs for session in chat card"
+            if request.is_can
+            else "Approved bus targets for session in chat card"
+        )
         self.approve_session_btn.clicked.connect(
-            lambda: self._resolve(
-                CanTxApprovalDecision(
-                    "approve_session_ids", "Approved TX IDs for session in chat card"
-                )
-            )
+            lambda: self._resolve(CanTxApprovalDecision("approve_session_ids", grant_note))
         )
         btns.addWidget(self.approve_session_btn)
         return btns

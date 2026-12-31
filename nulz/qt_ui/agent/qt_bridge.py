@@ -22,6 +22,7 @@ from nulz.mcp.bridge import (
     RomEditConfirmationRequest,
     UiFocusSnapshot,
 )
+from nulz.mcp.bus_sessions import close_bus_sessions
 from nulz.mcp.errors import BridgeClosedError, McpToolError
 from nulz.qt_ui.agent.can_confirm_dialog import CanTxConfirmDialog
 from nulz.rom.defs import RomDefinitionPack, default_definition_pack_path
@@ -130,7 +131,10 @@ class QtWorkbenchBridge(QObject):
         )
 
     def _on_source_stopped(self) -> None:
-        self._can_tx_gate.revoke_session_grants()
+        self._can_tx_gate.revoke_session_grants(bus_type="can")
+        if self._is_closed() or self.is_flashing_active() or self.is_service_action_active():
+            self._can_tx_gate.revoke_session_grants()
+            close_bus_sessions(self)
 
     def set_can_tx_confirmer(
         self,
@@ -165,6 +169,7 @@ class QtWorkbenchBridge(QObject):
 
     def close(self) -> None:
         self._closed = True
+        close_bus_sessions(self)
         if hasattr(self.window.controller, "remove_source_stop_listener"):
             self.window.controller.remove_source_stop_listener(self._on_source_stopped)
         if self._temp_artifacts is not None:

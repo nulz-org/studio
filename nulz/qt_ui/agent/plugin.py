@@ -295,12 +295,17 @@ class AgentWorkbenchPlugin:
         return new_token
 
     def revoke_can_tx_grants(self) -> None:
-        revoked = self.bridge.can_tx_gate().revoke_session_grants()
-        if revoked:
-            ids = ", ".join(f"0x{cid:X}" for cid in revoked)
-            self.window.toasts.push(f"Revoked CAN TX session grants ({ids})")
+        gate = self.bridge.can_tx_gate()
+        before = gate.granted_bus_targets()
+        gate.revoke_session_grants()
+        if before:
+            parts = [
+                f"{bt.upper()}: {', '.join(f'0x{cid:X}' for cid in ids)}"
+                for bt, ids in before.items()
+            ]
+            self.window.toasts.push(f"Revoked bus TX session grants ({'; '.join(parts)})")
         else:
-            self.window.toasts.push("No active CAN TX session grants")
+            self.window.toasts.push("No active bus TX session grants")
         self._refresh_chrome()
 
     def _load_models_for_dialog(self, engine_name: str, binary_override: str) -> ModelCatalog:
@@ -368,12 +373,12 @@ class AgentWorkbenchPlugin:
             auto_act.setChecked(bool(self.window.controller.settings.agent.mcp_auto_start))
         revoke_act = menu_actions.get("agent.revoke_can_grants")
         if revoke_act is not None:
-            grants = self.bridge.can_tx_gate().granted_tx_ids()
-            revoke_act.setEnabled(bool(grants))
+            grant_count = self.bridge.can_tx_gate().total_grant_count()
+            revoke_act.setEnabled(grant_count > 0)
             revoke_act.setText(
-                f"Revoke CAN TX Session Grants ({len(grants)})"
-                if grants
-                else "Revoke CAN TX Session Grants"
+                f"Revoke Bus TX Session Grants ({grant_count})"
+                if grant_count > 0
+                else "Revoke Bus TX Session Grants"
             )
 
     def _on_theme_changed(self, theme: ThemeTokens) -> None:
