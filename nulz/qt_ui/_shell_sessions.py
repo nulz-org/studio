@@ -327,6 +327,7 @@ class _ShellSessionsMixin:
         notice: str | None = None,
         preserve_clean_state: bool = False,
         paint: bool = True,
+        tabs_only: bool = False,
     ) -> None:
         was_clean = preserve_clean_state and not self.is_workspace_dirty()
         self._workspace = workspace
@@ -339,7 +340,10 @@ class _ShellSessionsMixin:
         if was_clean:
             self._saved_workspace = workspace
             self._saved_workspace_snapshot = workspace_content_snapshot(workspace)
-        self._sync_workspace_ui(paint=paint)
+        if tabs_only:
+            self.tab_bar.set_tabs(self._workspace.tabs, self._workspace.active_tab_id)
+        else:
+            self._sync_workspace_ui(paint=paint)
         self._refresh_window_title()
         if notice is not None and notice != "":
             self.toasts.push(notice)

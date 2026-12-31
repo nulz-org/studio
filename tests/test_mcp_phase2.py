@@ -8,6 +8,7 @@ import threading
 import time
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 from urllib.request import Request, urlopen
 
 from nulz import PRODUCT_NAME
@@ -24,6 +25,7 @@ from nulz.mcp.protocol import McpProtocolHandler, ToolRegistry, ToolSpec
 from nulz.mcp.server import DashboardMcpServer
 from nulz.plugins import McpExtensionProvider, McpExtensionRegistry
 from nulz.rom.tracker import RomLiveTracker
+from nulz.workspace import TabSpec, Workspace
 from tests._mcp_phase2_helpers import (
     _attach_fake_active_pcan,
     _call_tool,
@@ -1219,5 +1221,73 @@ def test_manage_presets_parity_and_legacy_restore_default_removal(tmp_path):
         assert user_id not in ids_after
         assert dashboard_presets.BUILTIN_PRESET_ID in ids_after
         assert "acme-track" in ids_after
+    finally:
+        ctrl.close()
+
+
+def test_manage_tabs_delete_selects_neighbor_and_reorder_skips_noop(tmp_path):
+    ctrl = DashboardController(settings_path=tmp_path / "settings.json")
+    initial_tabs = tuple(TabSpec(id=f"tab-{idx}", name=f"Tab {idx}") for idx in range(4))
+    ws = Workspace(active_tab_id="tab-2", tabs=initial_tabs)
+    bridge = HeadlessWorkbenchBridge(ctrl, workspace=ws, artifacts_dir=tmp_path / "artifacts")
+    server = DashboardMcpServer(
+        bridge,
+        auth=AuthStore(config_dir=tmp_path / "cfg"),
+        port=0,
+        write_runtime_file=False,
+        auto_register_repo_proxies=False,
+    )
+    try:
+        # Deleting an active middle tab selects its right neighbor, not tab-0.
+        del_mid = _tool_json(server, "manage_tabs", {"action": "delete", "tab_id": "tab-2"})
+        assert del_mid == {
+            "action": "delete",
+            "deleted_tab_id": "tab-2",
+            "active_tab_id": "tab-3",
+        }
+        assert bridge.workspace().active_tab_id == "tab-3"
+
+        # Deleting the active last tab selects its left neighbor.
+        del_last = _tool_json(server, "manage_tabs", {"action": "delete", "tab_id": "tab-3"})
+        assert del_last == {
+            "action": "delete",
+            "deleted_tab_id": "tab-3",
+            "active_tab_id": "tab-1",
+        }
+        assert bridge.workspace().active_tab_id == "tab-1"
+
+        # Deleting a tab when active_tab_id is dangling sanitizes it to a neighbor.
+        bridge.commit_workspace(
+            Workspace(
+                active_tab_id="missing-tab",
+                tabs=(
+                    TabSpec(id="tab-a", name="A"),
+                    TabSpec(id="tab-b", name="B"),
+                    TabSpec(id="tab-c", name="C"),
+                ),
+            )
+        )
+        del_dangling = _tool_json(server, "manage_tabs", {"action": "delete", "tab_id": "tab-b"})
+        assert del_dangling["active_tab_id"] == "tab-c"
+        assert bridge.workspace().active_tab_id == "tab-c"
+
+        # No-op reorder returns the clamped index without calling commit_workspace.
+        with patch.object(bridge, "commit_workspace", wraps=bridge.commit_workspace) as mock_commit:
+            noop_res = _tool_json(
+                server,
+                "manage_tabs",
+                {"action": "reorder", "tab_id": "tab-c", "target_index": 99},
+            )
+            assert noop_res == {"action": "reorder", "tab_id": "tab-c", "index": 1}
+            assert mock_commit.call_count == 0
+
+            move_res = _tool_json(
+                server,
+                "manage_tabs",
+                {"action": "reorder", "tab_id": "tab-c", "target_index": 0},
+            )
+            assert move_res == {"action": "reorder", "tab_id": "tab-c", "index": 0}
+            assert mock_commit.call_count == 1
+            assert [t.id for t in bridge.workspace().tabs] == ["tab-c", "tab-a"]
     finally:
         ctrl.close()
