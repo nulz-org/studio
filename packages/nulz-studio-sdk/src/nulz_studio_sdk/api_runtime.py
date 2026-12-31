@@ -30,7 +30,18 @@ class FlashResult:
 
 @runtime_checkable
 class FlashProvider(Protocol):
-    """ECU read/verify/write/recovery plugin contract consumed by ``FlashStateMachine``."""
+    """ECU read/verify/write/recovery plugin contract consumed by ``FlashStateMachine``.
+
+    Plugins may also implement an optional duck-typed write-constraint hook (Plugin API 1.6+):
+
+    ``evaluate_write_constraints(image: bytes, *, reference_image: bytes | None = None,
+    resolution: RomImageResolution | None = None, rom_definition: Any = None) ->
+    FlashWriteConstraints | None``
+
+    When present, ``FlashStateMachine`` invokes it during preflight (and again against
+    post-readback ECU bytes before erasing) to enforce fail-closed full-write requirements
+    and calibration-only blocked address windows.
+    """
 
     provider_id: str
     display_name: str

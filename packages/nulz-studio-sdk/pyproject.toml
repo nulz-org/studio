@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nulz-studio-sdk"
-version = "1.5.1"
+version = "1.6.0"
 description = "Toolkit-free Plugin API v1 SDK, contracts, registries, PluginHost, UDS/ISO-TP base, Service Actions, Data Pack assets, MCP contracts, and contract verifier for nulz studio plugins"
 readme = "README.md"
 license = "MIT"

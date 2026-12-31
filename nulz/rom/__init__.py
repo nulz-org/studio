@@ -131,6 +131,8 @@ from nulz.rom.overlays import (
 )
 from nulz.rom.providers import (
     NativeJsonProvider,
+    RomBuilderProvider,
+    RomBuilderRegistry,
     RomFormatProvider,
     RomFormatRegistry,
     default_format_registry,
@@ -195,6 +197,8 @@ __all__ = [
     "OverlayTableSpec",
     "ParamCompareInfo",
     "PclinkExpr",
+    "RomBuilderProvider",
+    "RomBuilderRegistry",
     "RomDefinition",
     "RomDefinitionOverlay",
     "RomDefinitionOverlayProvider",

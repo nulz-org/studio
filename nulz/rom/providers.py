@@ -13,6 +13,8 @@ from pathlib import Path
 from typing import cast
 
 from nulz_studio_sdk.rom import (
+    RomBuilderProvider,
+    RomBuilderRegistry,
     RomDefinitionOverlayProvider,
     RomDefinitionOverlayRegistry,
     RomFormatProvider,
@@ -149,6 +151,8 @@ def default_format_registry() -> StudioRomFormatRegistry:
 
 __all__ = [
     "NativeJsonProvider",
+    "RomBuilderProvider",
+    "RomBuilderRegistry",
     "RomDefinitionOverlayProvider",
     "RomDefinitionOverlayRegistry",
     "RomFormatProvider",

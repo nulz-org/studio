@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal
 
@@ -42,6 +43,104 @@ class FlashSafetyError(RuntimeError):
 
 class FlashAbortedError(RuntimeError):
     """Raised when the operator cancels an in-flight flashing operation."""
+
+
+def _validate_window_int(value: object, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be an integer, got {value!r}")
+    return value
+
+
+@dataclass(frozen=True)
+class ProtectedWriteWindow:
+    """Half-open address range ``[start, end)`` that constrains calibration-only flashing."""
+
+    start: int
+    end: int
+    label: str = ""
+    reason: str = ""
+
+    def __post_init__(self) -> None:
+        start = _validate_window_int(self.start, "ProtectedWriteWindow.start")
+        end = _validate_window_int(self.end, "ProtectedWriteWindow.end")
+        if start < 0:
+            raise ValueError(f"ProtectedWriteWindow.start must be non-negative, got {start!r}")
+        if end <= start:
+            raise ValueError(f"ProtectedWriteWindow.end ({end:#x}) must be > start ({start:#x})")
+        if not isinstance(self.label, str):
+            raise ValueError(f"ProtectedWriteWindow.label must be a string, got {self.label!r}")
+        if not isinstance(self.reason, str):
+            raise ValueError(f"ProtectedWriteWindow.reason must be a string, got {self.reason!r}")
+        object.__setattr__(self, "label", self.label.strip())
+        object.__setattr__(self, "reason", self.reason.strip())
+
+    @property
+    def size(self) -> int:
+        return self.end - self.start
+
+    def overlaps(self, range_start: int, range_end: int) -> bool:
+        """Return True if this window intersects half-open ``[range_start, range_end)``."""
+        start = _validate_window_int(range_start, "range_start")
+        end = _validate_window_int(range_end, "range_end")
+        if end <= start:
+            return False
+        return self.start < end and start < self.end
+
+
+@dataclass(frozen=True)
+class FlashWriteConstraints:
+    """Declarative write-mode constraints reported by a ROM builder or flash provider."""
+
+    requires_full_write: bool = False
+    full_write_reason: str = ""
+    cal_only_blocked_windows: tuple[ProtectedWriteWindow, ...] = ()
+    flash_command_hint: str = ""
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.requires_full_write, bool):
+            raise ValueError(
+                "FlashWriteConstraints.requires_full_write must be a bool, "
+                f"got {self.requires_full_write!r}"
+            )
+        if not isinstance(self.full_write_reason, str):
+            raise ValueError(
+                "FlashWriteConstraints.full_write_reason must be a string, "
+                f"got {self.full_write_reason!r}"
+            )
+        if not isinstance(self.flash_command_hint, str):
+            raise ValueError(
+                "FlashWriteConstraints.flash_command_hint must be a string, "
+                f"got {self.flash_command_hint!r}"
+            )
+        raw_windows: object = self.cal_only_blocked_windows
+        if isinstance(raw_windows, (str, bytes)) or not isinstance(raw_windows, Sequence):
+            raise TypeError(
+                "FlashWriteConstraints.cal_only_blocked_windows must be a sequence of "
+                f"ProtectedWriteWindow, got {type(raw_windows).__name__}"
+            )
+        windows: list[ProtectedWriteWindow] = []
+        for idx, item in enumerate(raw_windows):
+            if not isinstance(item, ProtectedWriteWindow):
+                raise TypeError(
+                    f"FlashWriteConstraints.cal_only_blocked_windows[{idx}] must be "
+                    f"ProtectedWriteWindow, got {type(item).__name__}"
+                )
+            windows.append(item)
+        object.__setattr__(self, "full_write_reason", self.full_write_reason.strip())
+        object.__setattr__(self, "flash_command_hint", self.flash_command_hint.strip())
+        object.__setattr__(self, "cal_only_blocked_windows", tuple(windows))
+
+    def blocks_range(self, range_start: int, range_end: int) -> bool:
+        """Return True if any blocked window intersects ``[range_start, range_end)``."""
+        return any(
+            window.overlaps(range_start, range_end) for window in self.cal_only_blocked_windows
+        )
+
+    def blocks_cal_region(self, cal_region_range: tuple[int, int] | None) -> bool:
+        """Return True if any blocked window intersects ``cal_region_range``."""
+        if cal_region_range is None:
+            return False
+        return self.blocks_range(cal_region_range[0], cal_region_range[1])
 
 
 @dataclass(frozen=True)
@@ -140,6 +239,38 @@ class FlashPreflightReport:
     expected_token: str = ""
     supersession: RomSupersession | None = None
     rom_id_mismatch: bool = False
+    requires_full_write: bool = False
+    full_write_reason: str = ""
+    write_constraints: FlashWriteConstraints | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.requires_full_write, bool):
+            raise ValueError(
+                "FlashPreflightReport.requires_full_write must be a bool, "
+                f"got {self.requires_full_write!r}"
+            )
+        if not isinstance(self.full_write_reason, str):
+            raise ValueError(
+                "FlashPreflightReport.full_write_reason must be a string, "
+                f"got {self.full_write_reason!r}"
+            )
+        if self.write_constraints is not None and not isinstance(
+            self.write_constraints, FlashWriteConstraints
+        ):
+            raise TypeError(
+                "FlashPreflightReport.write_constraints must be FlashWriteConstraints or None, "
+                f"got {type(self.write_constraints).__name__}"
+            )
+        if (
+            self.write_constraints is not None
+            and self.write_constraints.requires_full_write
+            and not self.requires_full_write
+        ):
+            raise ValueError(
+                "FlashPreflightReport.requires_full_write cannot be False when "
+                "write_constraints.requires_full_write is True"
+            )
+        object.__setattr__(self, "full_write_reason", self.full_write_reason.strip())
 
     @property
     def blocking_failures(self) -> tuple[FlashPreflightCheck, ...]:
@@ -188,6 +319,14 @@ class FlashPolicy:
     min_battery_voltage: float = 11.8
     max_battery_voltage: float = 15.5
     backup_dir: Path | None = None
+    bind_supersession_in_token: bool = False
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.bind_supersession_in_token, bool):
+            raise ValueError(
+                "FlashPolicy.bind_supersession_in_token must be a bool, "
+                f"got {self.bind_supersession_in_token!r}"
+            )
 
 
 @dataclass(frozen=True)
@@ -275,7 +414,9 @@ __all__ = [
     "FlashSafetyError",
     "FlashSessionOutcome",
     "FlashState",
+    "FlashWriteConstraints",
     "FlashWriteMode",
+    "ProtectedWriteWindow",
     "expected_confirmation_token",
     "is_active_flash_state",
     "is_point_of_no_return_state",

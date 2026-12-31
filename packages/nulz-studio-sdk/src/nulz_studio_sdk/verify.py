@@ -20,6 +20,12 @@ from nulz_studio_sdk._verify_ast import (
     path_is_under_roots,
     scan_plugin_path_imports,
 )
+from nulz_studio_sdk._verify_capabilities import (
+    _CAPABILITY_OWNED_KEYS,
+    _UI_CAPABILITIES,
+    CAPABILITY_MIN_API_VERSIONS,
+    find_capability_api_mismatches,
+)
 from nulz_studio_sdk.api import (
     PLUGIN_API_VERSION,
     PluginManifest,
@@ -41,54 +47,6 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
 SDK_CONTRACT_VERSION = PLUGIN_API_VERSION
-
-_CAPABILITY_OWNED_KEYS: Mapping[str, tuple[str, ...]] = {
-    "transport": ("transport",),
-    "protocol": ("protocol",),
-    "rom_format": ("rom_format",),
-    "rom_definition_source": ("rom_definition_source",),
-    "rom_image_resolver": ("rom_image_resolver",),
-    "rom_overlay_provider": ("rom_overlay_provider",),
-    "checksum": ("checksum",),
-    "log_format": ("log_format",),
-    "diagnostics": ("diagnostics",),
-    "service_action": ("service_action",),
-    "preset": ("preset", "dyno_preset"),
-    "dyno_preset": ("dyno_preset",),
-    "can_decoder": ("can_decoder",),
-    "demo_source": ("demo_source",),
-    "dynamic_watch": ("dynamic_watch",),
-    "logparam_alias": ("logparam_alias",),
-    "event_rule": ("event_rule",),
-    "axis_binding": ("axis_binding",),
-    "mcp_extension": ("mcp_extension",),
-    "flash": ("flash", "flasher"),
-    "flasher": ("flash", "flasher"),
-    "live_tuning": ("live_tuning",),
-    "widget": ("widget",),
-    "dock": ("dock",),
-    "menu": ("menu",),
-    "toolbar": ("toolbar",),
-    "toolbar_item": ("toolbar_item",),
-    "status_pill": ("status_pill",),
-    "status_bar_contributor": ("status_bar_contributor",),
-    "protocol_info_contributor": ("protocol_info_contributor",),
-    "settings_section": ("settings_section",),
-}
-
-_UI_CAPABILITIES: frozenset[str] = frozenset(
-    {
-        "widget",
-        "dock",
-        "menu",
-        "toolbar",
-        "toolbar_item",
-        "status_pill",
-        "status_bar_contributor",
-        "protocol_info_contributor",
-        "settings_section",
-    }
-)
 
 
 @dataclass(frozen=True)
@@ -381,6 +339,7 @@ def _registry_counts(host: PluginHost) -> dict[str, int]:
         "rom_definition_source": host.rom_definition_source_count(),
         "rom_image_resolver": len(host.rom_image_resolvers.providers()),
         "rom_overlay_provider": len(host.rom_overlay_providers.providers()),
+        "rom_builder": len(host.rom_builders.providers()),
         "checksum": len(host.checksums.providers()),
         "log_format": len(host.log_formats.all()),
         "diagnostics": len(host.diagnostics.providers()),
@@ -541,6 +500,12 @@ def _check_declared_capabilities(
     owned: Mapping[str, tuple[str, ...]],
     issues: list[ContractIssue],
 ) -> None:
+    issues.extend(
+        ContractIssue("error", "capability_api_version_mismatch", msg)
+        for msg in find_capability_api_mismatches(
+            manifest.api_version, manifest.capabilities, owned
+        )
+    )
     for cap in manifest.capabilities:
         norm_cap = cap.strip().lower()
         if norm_cap not in _CAPABILITY_OWNED_KEYS:
@@ -784,6 +749,7 @@ def verify_plugin_contract(
 
 
 __all__ = [
+    "CAPABILITY_MIN_API_VERSIONS",
     "SDK_CONTRACT_VERSION",
     "ContractIssue",
     "ContractReport",
