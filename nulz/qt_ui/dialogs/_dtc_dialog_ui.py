@@ -423,30 +423,41 @@ def _sync_target_controls(dlg: DtcManagerDialog, tgt: DiagnosticTargetSpec) -> N
         dlg._set_status(f"Ready{desc}", tip)  # noqa: SLF001
 
 
-def sync_dtc_controls(dlg: DtcManagerDialog) -> None:
+def sync_dtc_controls(
+    dlg: DtcManagerDialog,
+    *,
+    preserve_status: bool = False,
+    prev_enabled: tuple[bool, bool, bool] | None = None,
+) -> None:
     if dlg._worker_busy:  # noqa: SLF001
         return
+    prev_text = dlg.status_label.text()
+    prev_tip = dlg.status_label.toolTip()
     sess = dlg.current_session()
     if sess is not None:
         _sync_session_controls(dlg, sess)
-        return
-    if dlg.is_scan_all_selected():
+    elif dlg.is_scan_all_selected():
         _sync_scan_all_controls(dlg)
-        return
-    tgt = dlg.current_target()
-    if tgt is not None:
+    elif (tgt := dlg.current_target()) is not None:
         _sync_target_controls(dlg, tgt)
-        return
-    dlg.read_btn.setEnabled(False)
-    dlg.freeze_btn.setEnabled(False)
-    dlg.freeze_btn.setToolTip("No diagnostic module selected.")
-    dlg.clear_btn.setEnabled(False)
-    dlg.clear_btn.setToolTip("No diagnostic module selected.")
-    _set_obd_checkboxes(dlg, visible=False)
-    dlg.session_combo.setToolTip("")
-    dlg._set_status(  # noqa: SLF001
-        "No diagnostic protocol session attached (OBD-II / UDS / plugin diagnostic protocol)."
+    else:
+        dlg.read_btn.setEnabled(False)
+        dlg.freeze_btn.setEnabled(False)
+        dlg.freeze_btn.setToolTip("No diagnostic module selected.")
+        dlg.clear_btn.setEnabled(False)
+        dlg.clear_btn.setToolTip("No diagnostic module selected.")
+        _set_obd_checkboxes(dlg, visible=False)
+        dlg.session_combo.setToolTip("")
+        dlg._set_status(  # noqa: SLF001
+            "No diagnostic protocol session attached (OBD-II / UDS / plugin diagnostic protocol)."
+        )
+    now_enabled = (
+        dlg.read_btn.isEnabled(),
+        dlg.freeze_btn.isEnabled(),
+        dlg.clear_btn.isEnabled(),
     )
+    if preserve_status and (prev_enabled is None or now_enabled == prev_enabled):
+        dlg._set_status(prev_text, prev_tip)  # noqa: SLF001
 
 
 def update_adapter_label(dlg: DtcManagerDialog) -> None:

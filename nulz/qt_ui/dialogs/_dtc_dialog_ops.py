@@ -12,22 +12,81 @@ from nulz.diagnostics import (
     format_diagnostic_error,
 )
 from nulz.qt_ui.dialogs._dtc_clear_all import run_clear_all_targets
-from nulz.qt_ui.dialogs._dtc_dialog_transport import run_scan_all_targets_detailed
+from nulz.qt_ui.dialogs._dtc_dialog_transport import (
+    acquire_bus_lease,
+    bus_exclusive_lease,
+    release_bus_lease,
+    run_scan_all_targets_detailed,
+)
 from nulz.qt_ui.dialogs._ecu_tools_ops import capture_session_id, run_with_borrowed_session
 
 if TYPE_CHECKING:
     import threading
+    from collections.abc import Callable
+    from typing import Literal
 
     from nulz.protocols.base import DtcEntry
     from nulz.qt_ui.dialogs.dtc_manager_dialog import DtcManagerDialog
 
 
-def ensure_bus_available(dlg: DtcManagerDialog) -> bool:
-    reason = (
+def _start_target_worker(
+    dlg: DtcManagerDialog,
+    fn: Callable[[int, threading.Event], Callable[[], None]],
+    *,
+    cancellable: bool = False,
+    cancel_target: Literal["read", "clear"] | None = None,
+    initial_status: str = "",
+) -> None:
+    if dlg._worker_busy:  # noqa: SLF001
+        return
+    owner = acquire_bus_lease(dlg.controller, "dtc_manager:worker")
+    worker_entered = False
+
+    def _wrapped(op_id: int, cancel_ev: threading.Event) -> None:
+        nonlocal worker_entered
+        worker_entered = True
+        try:
+            emit_fn = fn(op_id, cancel_ev)
+        finally:
+            release_bus_lease(dlg.controller, owner)
+        emit_fn()
+
+    try:
+        dlg._start_worker(  # noqa: SLF001
+            _wrapped,
+            cancellable=cancellable,
+            cancel_target=cancel_target,
+            initial_status=initial_status,
+        )
+    except Exception:
+        if not worker_entered:
+            release_bus_lease(dlg.controller, owner)
+        raise
+
+
+def _live_conflict_reason(dlg: DtcManagerDialog) -> str:
+    return (
         (dlg._live_bus_conflict_provider() or "").strip()  # noqa: SLF001
         if callable(dlg._live_bus_conflict_provider)  # noqa: SLF001
         else ""
     )
+
+
+def _ensure_not_bus_exclusive(dlg: DtcManagerDialog) -> bool:
+    if bool(getattr(dlg.controller, "bus_exclusive_active", False)):
+        reason = _live_conflict_reason(dlg)
+        detail = f" ({reason})" if reason else ""
+        dlg._set_status(  # noqa: SLF001
+            f"Adapter is busy with an exclusive bus operation{detail}. Wait for it to finish first."
+        )
+        return False
+    return True
+
+
+def ensure_bus_available(dlg: DtcManagerDialog) -> bool:
+    if not _ensure_not_bus_exclusive(dlg):
+        return False
+    reason = _live_conflict_reason(dlg)
     if not reason:
         return True
     if not callable(dlg._on_disconnect_live_bus):  # noqa: SLF001
@@ -51,15 +110,10 @@ def ensure_bus_available(dlg: DtcManagerDialog) -> bool:
         dlg._populate_sessions()  # noqa: SLF001
         dlg._restore_selection_key(prev_key)  # noqa: SLF001
     dlg._sync_controls()  # noqa: SLF001
-    remaining = (
-        (dlg._live_bus_conflict_provider() or "").strip()  # noqa: SLF001
-        if callable(dlg._live_bus_conflict_provider)  # noqa: SLF001
-        else ""
-    )
+    remaining = _live_conflict_reason(dlg)
     if remaining:
         dlg._set_status(f"Adapter is still busy ({remaining}).")  # noqa: SLF001
-        return False
-    return True
+    return not remaining
 
 
 def _emit_clear_ok(dlg: DtcManagerDialog, op_id: int, status: str) -> None:
@@ -86,10 +140,12 @@ def _start_read_session(
     include_pending: bool,
     include_permanent: bool,
 ) -> None:
+    if not _ensure_not_bus_exclusive(dlg):
+        return
     label = _session_display_label(dlg, prov)
     sid = capture_session_id(dlg.controller, prov.session)
 
-    def _run_sess(op_id: int, _cancel: threading.Event) -> None:
+    def _run_sess(op_id: int, _cancel: threading.Event) -> Callable[[], None]:
         try:
             entries = run_with_borrowed_session(
                 dlg.controller,
@@ -106,12 +162,13 @@ def _start_read_session(
                 if entries
                 else f"No DTCs stored in {label}."
             )
-            dlg._signals.read_finished.emit(op_id, rows, msg, "", "")  # noqa: SLF001
+            return lambda: dlg._signals.read_finished.emit(op_id, rows, msg, "", "")  # noqa: SLF001
         except Exception as exc:  # noqa: BLE001
             u_msg, tech = format_diagnostic_error(exc, action="Read DTCs")
-            dlg._signals.read_finished.emit(op_id, [], "", u_msg, tech)  # noqa: SLF001
+            return lambda u=u_msg, t=tech: dlg._signals.read_finished.emit(op_id, [], "", u, t)  # noqa: SLF001
 
-    dlg._start_worker(  # noqa: SLF001
+    _start_target_worker(
+        dlg,
         _run_sess,
         initial_status=f"Reading DTCs from {label}...",
     )
@@ -132,7 +189,7 @@ def _start_read_scan_all(
     adapter = dlg._adapter_snapshot()  # noqa: SLF001
     catalog = dlg._build_catalog()  # noqa: SLF001
 
-    def _run_scan(op_id: int, cancel_ev: threading.Event) -> None:
+    def _run_scan(op_id: int, cancel_ev: threading.Event) -> Callable[[], None]:
         try:
             payload = run_scan_all_targets_detailed(
                 dlg,
@@ -144,12 +201,13 @@ def _start_read_scan_all(
                 cancel_event=cancel_ev,
                 on_progress=lambda text: dlg._signals.progress.emit(op_id, text),  # noqa: SLF001
             )
-            dlg._signals.scan_all_finished.emit(op_id, payload, "", "")  # noqa: SLF001
+            return lambda: dlg._signals.scan_all_finished.emit(op_id, payload, "", "")  # noqa: SLF001
         except Exception as exc:  # noqa: BLE001
             u_msg, tech = format_diagnostic_error(exc, action="Module scan")
-            dlg._signals.scan_all_finished.emit(op_id, None, u_msg, tech)  # noqa: SLF001
+            return lambda u=u_msg, t=tech: dlg._signals.scan_all_finished.emit(op_id, None, u, t)  # noqa: SLF001
 
-    dlg._start_worker(  # noqa: SLF001
+    _start_target_worker(
+        dlg,
         _run_scan,
         cancellable=True,
         cancel_target="read",
@@ -193,7 +251,7 @@ def on_read_clicked(dlg: DtcManagerDialog) -> None:
     adapter = dlg._adapter_snapshot()  # noqa: SLF001
     catalog = dlg._build_catalog()  # noqa: SLF001
 
-    def _run_tgt(op_id: int, _cancel: threading.Event) -> None:
+    def _run_tgt(op_id: int, _cancel: threading.Event) -> Callable[[], None]:
         try:
             rows, msg = dlg._run_read_single_target(  # noqa: SLF001
                 tgt,
@@ -202,12 +260,12 @@ def on_read_clicked(dlg: DtcManagerDialog) -> None:
                 include_pending=include_pending,
                 include_permanent=include_permanent,
             )
-            dlg._signals.read_finished.emit(op_id, rows, msg, "", "")  # noqa: SLF001
+            return lambda: dlg._signals.read_finished.emit(op_id, rows, msg, "", "")  # noqa: SLF001
         except Exception as exc:  # noqa: BLE001
             u_msg, tech = format_diagnostic_error(exc, action="Read DTCs", target_name=tgt.name)
-            dlg._signals.read_finished.emit(op_id, [], "", u_msg, tech)  # noqa: SLF001
+            return lambda u=u_msg, t=tech: dlg._signals.read_finished.emit(op_id, [], "", u, t)  # noqa: SLF001
 
-    dlg._start_worker(_run_tgt, initial_status=f"Reading DTCs from {tgt.name}...")  # noqa: SLF001
+    _start_target_worker(dlg, _run_tgt, initial_status=f"Reading DTCs from {tgt.name}...")
 
 
 def on_freeze_clicked(dlg: DtcManagerDialog) -> None:
@@ -217,10 +275,12 @@ def on_freeze_clicked(dlg: DtcManagerDialog) -> None:
 
     prov = dlg._provider()  # noqa: SLF001
     if prov is not None:
+        if not _ensure_not_bus_exclusive(dlg):
+            return
         active_prov = prov
         sid = capture_session_id(dlg.controller, active_prov.session)
 
-        def _run_sess_ff(op_id: int, _cancel: threading.Event) -> None:
+        def _run_sess_ff(op_id: int, _cancel: threading.Event) -> Callable[[], None]:
             try:
                 snap = run_with_borrowed_session(
                     dlg.controller,
@@ -228,12 +288,12 @@ def on_freeze_clicked(dlg: DtcManagerDialog) -> None:
                     lambda _s: active_prov.read_freeze_frame(dtc_entry=selected),
                     session_id=sid,
                 )
-                dlg._signals.freeze_finished.emit(op_id, snap, "", "")  # noqa: SLF001
+                return lambda: dlg._signals.freeze_finished.emit(op_id, snap, "", "")  # noqa: SLF001
             except Exception as exc:  # noqa: BLE001
                 u_msg, tech = format_diagnostic_error(exc, action="Read Freeze Frame")
-                dlg._signals.freeze_finished.emit(op_id, None, u_msg, tech)  # noqa: SLF001
+                return lambda u=u_msg, t=tech: dlg._signals.freeze_finished.emit(op_id, None, u, t)  # noqa: SLF001
 
-        dlg._start_worker(_run_sess_ff, initial_status="Reading Freeze Frame...")  # noqa: SLF001
+        _start_target_worker(dlg, _run_sess_ff, initial_status="Reading Freeze Frame...")
         return
 
     tgt = dlg.current_target()
@@ -245,7 +305,7 @@ def on_freeze_clicked(dlg: DtcManagerDialog) -> None:
     adapter = dlg._adapter_snapshot()  # noqa: SLF001
     catalog = dlg._build_catalog()  # noqa: SLF001
 
-    def _run_tgt_ff(op_id: int, _cancel: threading.Event) -> None:
+    def _run_tgt_ff(op_id: int, _cancel: threading.Event) -> Callable[[], None]:
         try:
             snap = dlg._run_on_target(  # noqa: SLF001
                 tgt,
@@ -253,22 +313,26 @@ def on_freeze_clicked(dlg: DtcManagerDialog) -> None:
                 catalog,
                 lambda dprov: dprov.read_freeze_frame(dtc_entry=selected),
             )
-            dlg._signals.freeze_finished.emit(op_id, snap, "", "")  # noqa: SLF001
+            return lambda: dlg._signals.freeze_finished.emit(op_id, snap, "", "")  # noqa: SLF001
         except Exception as exc:  # noqa: BLE001
             u_msg, tech = format_diagnostic_error(
                 exc, action="Read Freeze Frame", target_name=tgt.name
             )
-            dlg._signals.freeze_finished.emit(op_id, None, u_msg, tech)  # noqa: SLF001
+            return lambda u=u_msg, t=tech: dlg._signals.freeze_finished.emit(op_id, None, u, t)  # noqa: SLF001
 
-    dlg._start_worker(_run_tgt_ff, initial_status=f"Reading Freeze Frame ({tgt.name})...")  # noqa: SLF001
+    _start_target_worker(dlg, _run_tgt_ff, initial_status=f"Reading Freeze Frame ({tgt.name})...")
 
 
 def _start_clear_session(dlg: DtcManagerDialog, prov: DiagnosticsProvider) -> None:
+    if not _ensure_not_bus_exclusive(dlg):
+        return
     if not dlg._confirm_clear_prompt(f"ECU ({prov.protocol_id})"):  # noqa: SLF001
+        return
+    if not _ensure_not_bus_exclusive(dlg):
         return
     sid = capture_session_id(dlg.controller, prov.session)
 
-    def _run_sess_clr(op_id: int, _cancel: threading.Event) -> None:
+    def _run_sess_clr(op_id: int, _cancel: threading.Event) -> Callable[[], None]:
         try:
             run_with_borrowed_session(
                 dlg.controller,
@@ -277,12 +341,15 @@ def _start_clear_session(dlg: DtcManagerDialog, prov: DiagnosticsProvider) -> No
                 mutating=True,
                 session_id=sid,
             )
-            _emit_clear_ok(dlg, op_id, f"DTCs cleared via {prov.protocol_id}.")
+            msg = f"DTCs cleared via {prov.protocol_id}."
+            return lambda: _emit_clear_ok(dlg, op_id, msg)
         except Exception as exc:  # noqa: BLE001
             u_msg, tech = format_diagnostic_error(exc, action="Clear DTCs")
-            _emit_clear_error(dlg, op_id, u_msg, tech)
+            return lambda u=u_msg, t=tech: _emit_clear_error(dlg, op_id, u, t)
 
-    dlg._start_worker(_run_sess_clr, initial_status=f"Clearing DTCs ({prov.protocol_id})...")  # noqa: SLF001
+    _start_target_worker(
+        dlg, _run_sess_clr, initial_status=f"Clearing DTCs ({prov.protocol_id})..."
+    )
 
 
 def _resolve_clear_target(dlg: DtcManagerDialog) -> DiagnosticTargetSpec | None:
@@ -325,7 +392,7 @@ def _start_clear_all(dlg: DtcManagerDialog) -> None:
     catalog = dlg._build_catalog()  # noqa: SLF001
     dlg._hide_clear_summary()  # noqa: SLF001
 
-    def _run_clr_all(op_id: int, cancel_ev: threading.Event) -> None:
+    def _run_clr_all(op_id: int, cancel_ev: threading.Event) -> Callable[[], None]:
         try:
             report = run_clear_all_targets(
                 dlg,
@@ -336,12 +403,13 @@ def _start_clear_all(dlg: DtcManagerDialog) -> None:
                 cancel_event=cancel_ev,
                 on_progress=lambda text: dlg._signals.progress.emit(op_id, text),  # noqa: SLF001
             )
-            dlg._signals.clear_all_finished.emit(op_id, report, "", "")  # noqa: SLF001
+            return lambda: dlg._signals.clear_all_finished.emit(op_id, report, "", "")  # noqa: SLF001
         except Exception as exc:  # noqa: BLE001
             u_msg, tech = format_diagnostic_error(exc, action="Clear DTCs")
-            dlg._signals.clear_all_finished.emit(op_id, None, u_msg, tech)  # noqa: SLF001
+            return lambda u=u_msg, t=tech: dlg._signals.clear_all_finished.emit(op_id, None, u, t)  # noqa: SLF001
 
-    dlg._start_worker(  # noqa: SLF001
+    _start_target_worker(
+        dlg,
         _run_clr_all,
         cancellable=True,
         cancel_target="clear",
@@ -369,17 +437,18 @@ def on_clear_clicked(dlg: DtcManagerDialog) -> None:
     adapter = dlg._adapter_snapshot()  # noqa: SLF001
     catalog = dlg._build_catalog()  # noqa: SLF001
 
-    def _run_tgt_clr(op_id: int, _cancel: threading.Event) -> None:
+    def _run_tgt_clr(op_id: int, _cancel: threading.Event) -> Callable[[], None]:
         try:
             dlg._run_on_target(  # noqa: SLF001
                 tgt, adapter, catalog, lambda dprov: dprov.clear_dtcs(confirmed=True)
             )
-            _emit_clear_ok(dlg, op_id, f"DTCs cleared on {tgt.name}.")
+            msg = f"DTCs cleared on {tgt.name}."
+            return lambda: _emit_clear_ok(dlg, op_id, msg)
         except Exception as exc:  # noqa: BLE001
             u_msg, tech = format_diagnostic_error(exc, action="Clear DTCs", target_name=tgt.name)
-            _emit_clear_error(dlg, op_id, u_msg, tech)
+            return lambda u=u_msg, t=tech: _emit_clear_error(dlg, op_id, u, t)
 
-    dlg._start_worker(_run_tgt_clr, initial_status=f"Clearing DTCs on {tgt.name}...")  # noqa: SLF001
+    _start_target_worker(dlg, _run_tgt_clr, initial_status=f"Clearing DTCs on {tgt.name}...")
 
 
 def _read_dtcs_sync_session(
@@ -389,8 +458,10 @@ def _read_dtcs_sync_session(
     include_pending: bool,
     include_permanent: bool,
 ) -> list[DtcEntry]:
+    if not _ensure_not_bus_exclusive(dlg):
+        return []
     try:
-        with dlg._busy():  # noqa: SLF001
+        with dlg._busy(), bus_exclusive_lease(dlg.controller, "dtc_manager"):  # noqa: SLF001
             entries = run_with_borrowed_session(
                 dlg.controller,
                 prov.session,
@@ -497,6 +568,27 @@ def read_dtcs_sync(dlg: DtcManagerDialog) -> list[DtcEntry]:
     )
 
 
+def _read_freeze_frame_sync_session(
+    dlg: DtcManagerDialog,
+    prov: DiagnosticsProvider,
+    selected: DtcEntry | None,
+) -> None:
+    if not _ensure_not_bus_exclusive(dlg):
+        return
+    try:
+        with dlg._busy(), bus_exclusive_lease(dlg.controller, "dtc_manager"):  # noqa: SLF001
+            snap = run_with_borrowed_session(
+                dlg.controller,
+                prov.session,
+                lambda _s: prov.read_freeze_frame(dtc_entry=selected),
+            )
+    except Exception as exc:  # noqa: BLE001
+        u_msg, tech = format_diagnostic_error(exc, action="Read Freeze Frame")
+        dlg._set_status(u_msg, tech)  # noqa: SLF001
+        return
+    dlg._render_freeze_frame(snap)  # noqa: SLF001
+
+
 def read_freeze_frame_sync(dlg: DtcManagerDialog) -> None:
     if dlg._worker_busy:  # noqa: SLF001
         return
@@ -504,18 +596,7 @@ def read_freeze_frame_sync(dlg: DtcManagerDialog) -> None:
 
     prov = dlg._provider()  # noqa: SLF001
     if prov is not None:
-        try:
-            with dlg._busy():  # noqa: SLF001
-                snap = run_with_borrowed_session(
-                    dlg.controller,
-                    prov.session,
-                    lambda _s: prov.read_freeze_frame(dtc_entry=selected),
-                )
-        except Exception as exc:  # noqa: BLE001
-            u_msg, tech = format_diagnostic_error(exc, action="Read Freeze Frame")
-            dlg._set_status(u_msg, tech)  # noqa: SLF001
-            return
-        dlg._render_freeze_frame(snap)  # noqa: SLF001
+        _read_freeze_frame_sync_session(dlg, prov, selected)
         return
 
     tgt = dlg.current_target()
@@ -542,10 +623,14 @@ def read_freeze_frame_sync(dlg: DtcManagerDialog) -> None:
 
 
 def _clear_dtcs_sync_session(dlg: DtcManagerDialog, prov: DiagnosticsProvider) -> bool:
+    if not _ensure_not_bus_exclusive(dlg):
+        return False
     if not dlg._confirm_clear_prompt(f"ECU ({prov.protocol_id})"):  # noqa: SLF001
         return False
+    if not _ensure_not_bus_exclusive(dlg):
+        return False
     try:
-        with dlg._busy():  # noqa: SLF001
+        with dlg._busy(), bus_exclusive_lease(dlg.controller, "dtc_manager"):  # noqa: SLF001
             run_with_borrowed_session(
                 dlg.controller,
                 prov.session,

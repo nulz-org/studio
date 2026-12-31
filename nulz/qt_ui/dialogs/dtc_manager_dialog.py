@@ -117,6 +117,7 @@ class DtcManagerDialog(QDialog):
         *,
         session: ProtocolSession | None = None,
         rom_session: object = None,
+        rom_session_provider: Callable[[], object] | None = None,
         transport_registry: TransportRegistry | None = None,
         protocol_registry: ProtocolRegistry | None = None,
         diagnostics_registry: DiagnosticsRegistry | None = None,
@@ -138,6 +139,7 @@ class DtcManagerDialog(QDialog):
         self.controller = controller
         self._explicit_session = session
         self._rom_session = rom_session
+        self._rom_session_provider = rom_session_provider
         plugin_host = getattr(controller, "plugin_host", None)
         self._transport_registry: TransportRegistry | None = transport_registry
         self._protocol_registry: ProtocolRegistry | None = (
@@ -236,6 +238,16 @@ class DtcManagerDialog(QDialog):
         self.ff_header_label.setText("No freeze frame loaded.")
         self._hide_clear_summary()
 
+    def _adapter_config_key(self) -> tuple[object, ...]:
+        opts = tuple(sorted((str(k), repr(v)) for k, v in self._transport_options.items()))
+        return (
+            self._transport_provider,
+            self._transport_interface,
+            self._channel,
+            self._bitrate,
+            opts,
+        )
+
     def sync_connection_settings(  # noqa: PLR0913
         self,
         *,
@@ -247,7 +259,7 @@ class DtcManagerDialog(QDialog):
         transport_options: Mapping[str, object] | None = None,
     ) -> None:
         """Refresh adapter settings after the user edits Settings -> Connection."""
-        prev_key = self._current_selection_key()
+        prev_cfg = self._adapter_config_key()
         self._transport_provider = (provider_id or "").strip().lower()
         self._transport_interface = (interface or "").strip().lower()
         self._channel = (channel or "").strip()
@@ -256,11 +268,32 @@ class DtcManagerDialog(QDialog):
         if transport_options is not None:
             self._transport_options = dict(transport_options)
         self._update_adapter_label()
+        if self._closed or self._worker_busy or self._adapter_config_key() == prev_cfg:
+            return
+        prev_key = self._current_selection_key()
         self._reset_diagnostic_view()
         with QSignalBlocker(self.session_combo):
             self._populate_sessions()
             self._restore_selection_key(prev_key)
         self._sync_controls()
+
+    def refresh_sessions(self) -> None:
+        """Refresh active sessions and plugin targets while idle without dropping results."""
+        if self._closed or self._worker_busy:
+            return
+        prev_key = self._current_selection_key()
+        prev_enabled = (
+            self.read_btn.isEnabled(),
+            self.freeze_btn.isEnabled(),
+            self.clear_btn.isEnabled(),
+        )
+        with QSignalBlocker(self.session_combo):
+            self._populate_sessions()
+            self._restore_selection_key(prev_key)
+        same_selection = self._current_selection_key() == prev_key
+        if not same_selection and prev_key[0] in {"session", "target"}:
+            self._reset_diagnostic_view()
+        self._sync_controls(preserve_status=same_selection, prev_enabled=prev_enabled)
 
     def _open_connection_settings(self) -> None:
         if self._worker_busy:
@@ -358,10 +391,15 @@ class DtcManagerDialog(QDialog):
         providers = (
             self._diagnostics_registry.providers() if self._diagnostics_registry is not None else ()
         )
+        rom_sess = (
+            self._rom_session_provider()
+            if callable(self._rom_session_provider)
+            else self._rom_session
+        )
         return DtcDescriptionCatalog(
             logger_def=getattr(session, "logger_def", None)
             or getattr(self.controller, "logger_xml_definition", None),
-            rom_session=self._rom_session,
+            rom_session=rom_sess,
             providers=providers,
         )
 
@@ -412,8 +450,13 @@ class DtcManagerDialog(QDialog):
         self.status_label.setText(text)
         self.status_label.setToolTip(tooltip)
 
-    def _sync_controls(self) -> None:
-        sync_dtc_controls(self)
+    def _sync_controls(
+        self,
+        *,
+        preserve_status: bool = False,
+        prev_enabled: tuple[bool, bool, bool] | None = None,
+    ) -> None:
+        sync_dtc_controls(self, preserve_status=preserve_status, prev_enabled=prev_enabled)
 
     def _ask_confirmation(self, title: str, message: str) -> bool:
         if self._confirm_fn is not None:

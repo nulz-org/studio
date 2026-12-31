@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 from nulz import analytics as dashboard_analytics
 from nulz import logfile as dashboard_log
+from nulz.qt_ui._shell_modeless import is_update_mutation_active
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -55,8 +56,9 @@ class _ShellFlashMixin:
             self._revoke_bridge_can_tx_grants("flash start")
         else:
             self.controller.release_bus_exclusive("flash")
-        self._sync_topbar_button_states()
-        self._sync_menu_states(force=True)
+        if not self.closed:
+            self._sync_topbar_button_states()
+            self._sync_menu_states(force=True)
 
     def _set_service_action_active(self: DashboardMainWindow, active: bool) -> None:  # noqa: FBT001
         new_val = bool(active)
@@ -68,18 +70,28 @@ class _ShellFlashMixin:
             self._revoke_bridge_can_tx_grants("service action start")
         else:
             self.controller.release_bus_exclusive("service_action")
-        self._sync_topbar_button_states()
-        self._sync_menu_states(force=True)
+        if not self.closed:
+            self._sync_topbar_button_states()
+            self._sync_menu_states(force=True)
 
     def _flash_bus_conflict_reason(self: DashboardMainWindow) -> str:
         safety = self.install_safety_state()
+        other_bus_excl = bool(
+            getattr(self.controller, "bus_exclusive_active", False)
+            and not safety.flashing
+            and not safety.service_action_active
+        )
         reasons: list[str] = []
-        if safety.live_connected:
+        if safety.flashing:
+            reasons.append("active ECU flashing")
+        if self._has_active_live_bus():
             reasons.append("active live CAN/diagnostic connection")
         if safety.recording:
             reasons.append("active telemetry recording")
         if safety.service_action_active:
             reasons.append("active service function")
+        elif other_bus_excl:
+            reasons.append("active diagnostic bus operation")
         lt = getattr(self.rom_plugin, "live_tuning", None) if self.rom_plugin is not None else None
         if lt is not None and getattr(lt, "armed", False):
             reasons.append("active Live Edit session")
@@ -244,6 +256,9 @@ class _ShellFlashMixin:
             else:
                 return
         if self.bus_exclusive_active:
+            return
+        if is_update_mutation_active(self):
+            self.toasts.push("Cannot open ECU Flasher while an update is being applied.")
             return
         dashboard_analytics.track("flash_dialog_opened", {})
 

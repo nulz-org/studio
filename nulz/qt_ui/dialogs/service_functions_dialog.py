@@ -37,6 +37,7 @@ from nulz.qt_ui.dialogs._service_functions_ui import (
     build_service_functions_ui,
     build_start_confirmation_text,
     build_update_confirmation_text,
+    ensure_service_bus_available,
     find_active_controller_session,
     format_adapter_label,
     populate_action_list_widget,
@@ -158,24 +159,7 @@ class ServiceFunctionsDialog(QDialog):
             self._registry,
             on_event=self._signals.runner_event.emit,
         )
-        self._session_lock = threading.Lock()
-        self._owned_sessions: dict[str, tuple[ProtocolSession, TransportConnection]] = {}
-        self._session_leases: dict[str, int] = {}
-        self._param_getters: dict[str, Callable[[], Any]] = {}
-        self._visible_specs: list[ServiceActionSpec] = []
-        self._selected_spec: ServiceActionSpec | None = None
-        self._rendered_action_id: str | None = None
-        self._last_results: dict[str, ServiceActionResult] = {}
-        self._poll_paused_actions: set[str] = set()
-        self._busy = False
-        self._close_pending = False
-        self._closed = False
-        self._last_active_flag = False
-
-        self._poll_timer = QTimer(self)
-        self._poll_timer.setSingleShot(True)
-        self._poll_timer.timeout.connect(self._on_poll_timer_tick)
-
+        self._init_runtime_state()
         build_service_functions_ui(self)
         attach_service_functions_ui_ids(self)
         wire_service_functions_signals(self)
@@ -183,6 +167,25 @@ class ServiceFunctionsDialog(QDialog):
         self._populate_targets()
         self._populate_action_list()
         self._sync_controls()
+
+    def _init_runtime_state(self) -> None:
+        self._session_lock = threading.Lock()
+        self._owned_sessions: dict[str, tuple[ProtocolSession, TransportConnection]] = {}
+        self._session_leases: dict[str, int] = {}
+        self._param_getters: dict[str, Callable[[], Any]] = {}
+        self._visible_specs: list[ServiceActionSpec] = []
+        self._selected_spec: ServiceActionSpec | None = None
+        self._rendered_action_id: str | None = None
+        self._rendered_spec: ServiceActionSpec | None = None
+        self._last_results: dict[str, ServiceActionResult] = {}
+        self._poll_paused_actions: set[str] = set()
+        self._busy = False
+        self._close_pending = False
+        self._closed = False
+        self._last_active_flag = False
+        self._poll_timer = QTimer(self)
+        self._poll_timer.setSingleShot(True)
+        self._poll_timer.timeout.connect(self._on_poll_timer_tick)
 
     def _snapshot_adapter_settings(self) -> AdapterSettings:
         return AdapterSettings(
@@ -239,6 +242,13 @@ class ServiceFunctionsDialog(QDialog):
         specs = [spec for _prov, spec in self._registry.all_actions()]
         populate_target_combo(self.target_combo, specs, self._all_targets_by_id())
 
+    def refresh_actions(self) -> None:
+        if self._closed or self._busy or self.runner.has_active_actions():
+            return
+        self._rendered_spec = None
+        self._populate_targets()
+        self._populate_action_list()
+
     def _refresh_action_badges(self) -> None:
         refresh_action_list_badges(
             self.action_list, self._visible_specs, set(self.runner.active_action_ids())
@@ -260,6 +270,7 @@ class ServiceFunctionsDialog(QDialog):
         if not self._visible_specs:
             self._selected_spec = None
             self._rendered_action_id = None
+            self._rendered_spec = None
             self._render_selected_spec()
             self._sync_controls()
             return
@@ -277,10 +288,11 @@ class ServiceFunctionsDialog(QDialog):
         new_spec = self._visible_specs[row] if 0 <= row < len(self._visible_specs) else None
         new_id = new_spec.action_id if new_spec is not None else None
         self._selected_spec = new_spec
-        if new_id != self._rendered_action_id:
-            if new_id is not None:
+        if new_id != self._rendered_action_id or new_spec != self._rendered_spec:
+            if new_id is not None and new_id != self._rendered_action_id:
                 self._poll_paused_actions.discard(new_id)
             self._rendered_action_id = new_id
+            self._rendered_spec = new_spec
             self._render_selected_spec()
         self._sync_controls()
 
@@ -308,37 +320,7 @@ class ServiceFunctionsDialog(QDialog):
         return res == QMessageBox.StandardButton.Yes
 
     def _ensure_bus_available(self) -> bool:
-        reason = (
-            (self._live_bus_conflict_provider() or "").strip()
-            if self._live_bus_conflict_provider is not None
-            else ""
-        )
-        if not reason:
-            return True
-        if not callable(self._on_disconnect_live_bus):
-            self.status_label.setText(f"Adapter is busy ({reason}). Stop live capture first.")
-            return False
-        ok = self._confirm(
-            "Live Bus Busy",
-            f"Cannot run service function while {reason}.\n\nDisconnect live stream now?",
-        )
-        if not ok:
-            self.status_label.setText("Operation cancelled while live telemetry stream is active.")
-            return False
-        try:
-            self._on_disconnect_live_bus()
-        except Exception as exc:  # noqa: BLE001
-            self.status_label.setText(f"Could not disconnect live stream: {exc}")
-            return False
-        remaining = (
-            (self._live_bus_conflict_provider() or "").strip()
-            if self._live_bus_conflict_provider is not None
-            else ""
-        )
-        if remaining:
-            self.status_label.setText(f"Adapter is still busy ({remaining}).")
-            return False
-        return True
+        return ensure_service_bus_available(self)
 
     def _open_target_connection(
         self,

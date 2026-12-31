@@ -542,3 +542,42 @@ def render_selected_action_detail(
         param_getters[param.name] = getter
         dlg.params_layout.addRow(f"{param.label}:", widget)
     populate_values_table(dlg.values_table, last_result)
+
+
+def _service_live_conflict_reason(dlg: ServiceFunctionsDialog) -> str:
+    return (
+        (dlg._live_bus_conflict_provider() or "").strip()  # noqa: SLF001
+        if dlg._live_bus_conflict_provider is not None  # noqa: SLF001
+        else ""
+    )
+
+
+def ensure_service_bus_available(dlg: ServiceFunctionsDialog) -> bool:
+    reason = _service_live_conflict_reason(dlg)
+    if bool(getattr(dlg.controller, "bus_exclusive_active", False)):
+        detail = f" ({reason})" if reason else ""
+        dlg.status_label.setText(
+            f"Adapter is busy with an exclusive bus operation{detail}. Wait for it to finish first."
+        )
+        return False
+    if not reason:
+        return True
+    if not callable(dlg._on_disconnect_live_bus):  # noqa: SLF001
+        dlg.status_label.setText(f"Adapter is busy ({reason}). Stop live capture first.")
+        return False
+    ok = dlg._confirm(  # noqa: SLF001
+        "Live Bus Busy",
+        f"Cannot run service function while {reason}.\n\nDisconnect live stream now?",
+    )
+    if not ok:
+        dlg.status_label.setText("Operation cancelled while live telemetry stream is active.")
+        return False
+    try:
+        dlg._on_disconnect_live_bus()  # noqa: SLF001
+    except Exception as exc:  # noqa: BLE001
+        dlg.status_label.setText(f"Could not disconnect live stream: {exc}")
+        return False
+    remaining = _service_live_conflict_reason(dlg)
+    if remaining:
+        dlg.status_label.setText(f"Adapter is still busy ({remaining}).")
+    return not remaining

@@ -22,10 +22,18 @@ from nulz.plugins.catalog import (
     PluginUpdateInfo,
     VerifiedPluginPackage,
 )
+from nulz.qt_ui._shell_modeless import (
+    handle_open_update_singleton_guards,
+    is_modal_parent,
+    present_singleton_dialog,
+    sync_open_settings_update_preferences,
+    update_dialog_safety_state,
+)
 from nulz.qt_ui._shell_updates_helpers import (
     _call_catalog_loader,
     _call_catalog_refresher,
     _format_unified_update_notice,
+    _has_active_live_bus,
     _has_open_plugin_settings_dialog,
     _reconcile_plugin_info_skipped,
     _run_background_plugin_check,
@@ -84,14 +92,14 @@ class _ShellUpdatesMixin:
             f"<p style='color:{self._theme.muted};'>Python {py_ver} \u00b7 PySide6 {qt_ver}</p>",
         )
 
+    def _has_active_live_bus(self: DashboardMainWindow) -> bool:
+        return _has_active_live_bus(self)
+
     def install_safety_state(self: DashboardMainWindow) -> InstallSafetyState:
         """Return active recording/flashing/live/live-tuning/settings flags for safety gating."""
         pending = tuple(getattr(self.controller, "_pending_resources", ()))
         pending_recording_io = any(
             getattr(origin, "resource", "") in {"mlg", "trc", "excerpt"} for origin in pending
-        )
-        pending_live_io = any(
-            getattr(origin, "resource", "") in {"protocol", "external"} for origin in pending
         )
         bus_rec = getattr(self.controller, "bus_recording", None)
         bus_writer_active = bool(bus_rec.is_active()) if bus_rec is not None else False
@@ -99,35 +107,21 @@ class _ShellUpdatesMixin:
             (self.controller.recorder is not None) or bus_writer_active or pending_recording_io
         )
         flashing = bool(self._flashing_active)
-        worker_name = getattr(getattr(self.controller, "worker", None), "name", "")
-        live_can = bool(
-            self.controller.source_is_active()
-            and self.controller.player is None
-            and self.controller.replay_loading is None
-            and worker_name != "replay-loader"
-            and not self.controller.demo_source
+        service_action_active = bool(getattr(self, "_service_action_active", False))
+        other_bus_exclusive = bool(
+            getattr(self.controller, "bus_exclusive_active", False)
+            and not flashing
+            and not service_action_active
         )
-        retiring_live = bool(getattr(self.controller, "active_retiring_live_workers", tuple)())
-        live_protocols = bool(self.controller.active_protocol_sessions()) or bool(
-            getattr(self.controller, "has_primary_protocol_session", lambda: False)()
-        )
-        live_sensors = bool(self.controller.active_external_sensors())
-
         rom_plugin = getattr(self, "rom_plugin", None)
         lt_mgr = getattr(rom_plugin, "live_tuning", None) if rom_plugin is not None else None
-        live_tuning_armed = bool(getattr(lt_mgr, "armed", False))
-
-        plugin_settings_open = _has_open_plugin_settings_dialog(self)
-
         return InstallSafetyState(
             recording=recording,
             flashing=flashing,
-            live_connected=(
-                live_can or retiring_live or live_protocols or live_sensors or pending_live_io
-            ),
-            live_tuning_armed=live_tuning_armed,
-            service_action_active=bool(getattr(self, "_service_action_active", False)),
-            plugin_settings_dialog_open=plugin_settings_open,
+            live_connected=self._has_active_live_bus() or other_bus_exclusive,
+            live_tuning_armed=bool(getattr(lt_mgr, "armed", False)),
+            service_action_active=service_action_active,
+            plugin_settings_dialog_open=_has_open_plugin_settings_dialog(self),
         )
 
     def _effective_qpa_platform(
@@ -505,15 +499,22 @@ class _ShellUpdatesMixin:
         prev_channel = self.controller.settings.update_channel
         prev_explicit = self.controller.settings.update_channel_explicit
         norm_channel = dashboard_settings.normalize_update_channel(update_channel)
+        norm_skipped = dashboard_settings.normalize_skipped_version(skipped_version)
         self.controller.store_settings(
             auto_check_updates=bool(auto_check_updates),
             update_channel=norm_channel,
             update_channel_explicit=bool(prev_explicit or norm_channel != prev_channel),
-            skipped_version=dashboard_settings.normalize_skipped_version(skipped_version),
+            skipped_version=norm_skipped,
         )
         if norm_channel != prev_channel:
             self._invalidate_background_update_check()
         self._reconcile_available_update()
+        sync_open_settings_update_preferences(
+            self,
+            auto_check_updates=bool(auto_check_updates),
+            update_channel=norm_channel,
+            skipped_version=norm_skipped,
+        )
         self._sync_menu_states(force=True)
 
     def _save_skipped_plugin_releases(
@@ -568,6 +569,12 @@ class _ShellUpdatesMixin:
         self: DashboardMainWindow,
         verified: VerifiedPluginPackage,
     ) -> tuple[bool, PluginInstallResult | None, str]:
+        if self._active_flash_dialog is not None or self._active_plugins_dialog is not None:
+            return (
+                False,
+                None,
+                "Close ECU Flasher and Plugin Manager before applying plugin updates.",
+            )
         return self.apply_verified_plugin_live(
             verified,
             overwrite=True,
@@ -580,9 +587,10 @@ class _ShellUpdatesMixin:
         self._pending_discard_workspace = False
         if (
             self.closed
-            or self._flashing_active
-            or self._service_action_active
+            or self.bus_exclusive_active
             or self._plugin_apply_in_flight
+            or self._active_flash_dialog is not None
+            or self._active_plugins_dialog is not None
         ):
             return False
         for guard in tuple(self._close_guards):
@@ -657,6 +665,34 @@ class _ShellUpdatesMixin:
         _app_ver, _plugins, notify_key = self._current_notify_key()
         self._notified_update_key = notify_key
 
+    def _finalize_update_dialog(
+        self: DashboardMainWindow,
+        dlg: UpdateDialog,
+    ) -> tuple[bool, bool]:
+        prefs_modified = bool(getattr(dlg, "preferences_modified", False))
+        quit_requested = bool(getattr(dlg, "quit_requested", False))
+        try:
+            if not self.closed and not quit_requested:
+                dlg_plugin_updates = getattr(dlg, "plugin_updates", None)
+                dlg_plugin_channel = str(getattr(dlg, "plugin_updates_channel", "") or "")
+                self._sync_available_update_after_dialog(
+                    getattr(dlg, "current_result", None),
+                    dlg_plugin_updates if isinstance(dlg_plugin_updates, dict) else None,
+                    plugin_updates_channel=dlg_plugin_channel,
+                )
+        finally:
+            if self._active_update_dialog is dlg:
+                self._active_update_dialog = None
+            if not quit_requested:
+                self._pending_discard_workspace = False
+                self._update_quit_approved = False
+
+        if quit_requested and not self.closed:
+            self._apply_pending_workspace_discard()
+            self._update_quit_approved = True
+            QTimer.singleShot(0, self._quit_for_update)
+        return (prefs_modified, quit_requested)
+
     def open_update_dialog(
         self: DashboardMainWindow,
         *,
@@ -666,14 +702,19 @@ class _ShellUpdatesMixin:
         parent: QWidget | None = None,
     ) -> tuple[bool, bool]:
         """Open the unified operator-confirmed Software Updates dialog (app + plugins)."""
-        if self._active_update_dialog is not None:
-            try:
-                self._active_update_dialog.raise_()
-                self._active_update_dialog.activateWindow()
-            except RuntimeError:
-                self._active_update_dialog = None
-            else:
-                return (False, False)
+        if self.closed:
+            return (False, False)
+
+        modal_mode = is_modal_parent(self, parent)
+        if handle_open_update_singleton_guards(
+            self,
+            modal_mode=modal_mode,
+            auto_check=auto_check,
+            initial_preferences=initial_preferences,
+        ):
+            return (False, False)
+        if self.bus_exclusive_active:
+            return (False, False)
 
         self._invalidate_background_update_check()
         s = self.controller.settings
@@ -707,6 +748,7 @@ class _ShellUpdatesMixin:
         can_refresh_remote = callable(
             getattr(self.services.plugin_catalog, "refresh_remote_entries", None)
         )
+        eff_parent = parent if (modal_mode and parent is not None) else self
         dlg = UpdateDialog(
             auto_check_updates=bool(auto_upd),
             update_channel=channel,
@@ -714,7 +756,7 @@ class _ShellUpdatesMixin:
             initial_result=initial,
             auto_start_check=should_start_check,
             client=client if client is not None else self.services.updates.create_client(),
-            safety_provider=self.install_safety_state,
+            safety_provider=lambda: update_dialog_safety_state(self),
             on_save_preferences=self._save_update_preferences,
             on_confirm_quit=self.confirm_close_for_update,
             on_request_quit=None,
@@ -741,33 +783,16 @@ class _ShellUpdatesMixin:
             on_save_skipped_plugin_releases=self._save_skipped_plugin_releases,
             on_apply_verified_plugin=self._apply_plugin_update_from_dialog,
             on_plugin_updates_changed=self._sync_plugin_updates_from_dialog,
-            parent=self if parent is None else parent,
+            parent=eff_parent,
         )
         self.toasts.dismiss(UPDATE_TOAST_KEY)
-        self._active_update_dialog = dlg
-        prefs_modified = False
-        quit_requested = False
-        try:
-            dlg.exec()
-            prefs_modified = bool(dlg.preferences_modified)
-            quit_requested = bool(dlg.quit_requested)
-            if not self.closed and not quit_requested:
-                dlg_plugin_updates = getattr(dlg, "plugin_updates", None)
-                dlg_plugin_channel = str(getattr(dlg, "plugin_updates_channel", "") or "")
-                self._sync_available_update_after_dialog(
-                    dlg.current_result,
-                    dlg_plugin_updates if isinstance(dlg_plugin_updates, dict) else None,
-                    plugin_updates_channel=dlg_plugin_channel,
-                )
-        finally:
-            self._active_update_dialog = None
-            dlg.deleteLater()
-            if not quit_requested:
-                self._pending_discard_workspace = False
-                self._update_quit_approved = False
-
-        if quit_requested and not self.closed:
-            self._apply_pending_workspace_discard()
-            self._update_quit_approved = True
-            QTimer.singleShot(0, self._quit_for_update)
-        return (prefs_modified, quit_requested)
+        outcome = present_singleton_dialog(
+            self,
+            "_active_update_dialog",
+            dlg,
+            modal=modal_mode,
+            on_finished=lambda finished_dlg, _code: self._finalize_update_dialog(finished_dlg),
+        )
+        if modal_mode and outcome is not None:
+            return outcome
+        return (False, False)

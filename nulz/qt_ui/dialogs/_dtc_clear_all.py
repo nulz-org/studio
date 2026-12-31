@@ -14,6 +14,7 @@ from nulz.diagnostics import (
     format_diagnostic_error,
 )
 from nulz.qt_ui.dialogs._dtc_dialog_transport import (
+    bus_exclusive_lease,
     can_share_scan_connection,
     create_target_session,
     open_target_connection,
@@ -480,25 +481,26 @@ def run_clear_all_targets(  # noqa: PLR0913
     outcomes_by_id: dict[str, ModuleClearOutcome] = {}
     progress = _ClearAllProgress(total_selected=len(selected_list))
 
-    for grp_idx, group in enumerate(groups):
-        if cancel_event is not None and cancel_event.is_set():
-            for rem_group in groups[grp_idx:]:
-                _mark_cancelled(rem_group, outcomes_by_id, progress)
-            break
-        _clear_target_group(
-            dlg,
-            group,
-            adapter=adapter,
-            catalog=catalog,
-            outcomes_by_id=outcomes_by_id,
-            progress=progress,
-            cancel_event=cancel_event,
-            on_progress=on_progress,
-        )
-        if progress.cancelled:
-            for rem_group in groups[grp_idx + 1 :]:
-                _mark_cancelled(rem_group, outcomes_by_id, progress)
-            break
+    with bus_exclusive_lease(dlg.controller, "dtc_manager"):
+        for grp_idx, group in enumerate(groups):
+            if cancel_event is not None and cancel_event.is_set():
+                for rem_group in groups[grp_idx:]:
+                    _mark_cancelled(rem_group, outcomes_by_id, progress)
+                break
+            _clear_target_group(
+                dlg,
+                group,
+                adapter=adapter,
+                catalog=catalog,
+                outcomes_by_id=outcomes_by_id,
+                progress=progress,
+                cancel_event=cancel_event,
+                on_progress=on_progress,
+            )
+            if progress.cancelled:
+                for rem_group in groups[grp_idx + 1 :]:
+                    _mark_cancelled(rem_group, outcomes_by_id, progress)
+                break
 
     source_targets = all_targets if all_targets is not None else selected_targets
     return _assemble_clear_report(
