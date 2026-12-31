@@ -217,6 +217,55 @@ class TelemetryModel:
         """Return sorted lowercase decoder IDs that have decoded at least one frame."""
         return tuple(sorted(did for did, count in self._decoder_frame_counts.items() if count > 0))
 
+    @staticmethod
+    def _decoder_cache_key(provider: object) -> str:
+        raw_id: object = getattr(provider, "decoder_id", None)
+        did_raw = (
+            raw_id.strip()
+            if isinstance(raw_id, str) and raw_id.strip()
+            else type(provider).__name__
+        )
+        return did_raw.lower()
+
+    def clear_decoder_caches(
+        self,
+        *,
+        reset_providers: bool = False,
+        only_unregistered: bool = False,
+    ) -> bool:
+        """Clear cached CAN decoder hit counters, timestamps, and identity snapshots."""
+        if only_unregistered:
+            providers_fn = getattr(self.can_decoders, "providers", None)
+            providers = tuple(providers_fn()) if callable(providers_fn) else ()
+            keep_ids = {key for p in providers if (key := self._decoder_cache_key(p))}
+            had_state = False
+            for store in (
+                self._decoder_frame_counts,
+                self._decoder_last_seen_monotonic,
+                self._decoder_identity_snapshots,
+            ):
+                stale_keys = [k for k in store if k not in keep_ids]
+                for key in stale_keys:
+                    del store[key]
+                    had_state = True
+        else:
+            had_state = bool(
+                self._decoder_frame_counts
+                or self._decoder_last_seen_monotonic
+                or self._decoder_identity_snapshots
+            )
+            self._decoder_frame_counts.clear()
+            self._decoder_last_seen_monotonic.clear()
+            self._decoder_identity_snapshots.clear()
+        if reset_providers:
+            reset_all = getattr(self.can_decoders, "reset_all", None)
+            if callable(reset_all):
+                with contextlib.suppress(RuntimeError, ValueError, TypeError, OSError):
+                    reset_all()
+        if had_state:
+            self._mutation_rev += 1
+        return had_state
+
     def decoder_frame_count(self, decoder_id: str) -> int:
         """Return the number of CAN frames decoded by ``decoder_id`` in this model."""
         key = str(decoder_id or "").strip().lower()
@@ -239,13 +288,7 @@ class TelemetryModel:
         return (verified, list(rec) if isinstance(rec, tuple) else rec)
 
     def _record_decoder_hit(self, provider: object, mono: float | None) -> None:
-        raw_id: object = getattr(provider, "decoder_id", None)
-        did_raw = (
-            raw_id.strip()
-            if isinstance(raw_id, str) and raw_id.strip()
-            else type(provider).__name__
-        )
-        did = did_raw.lower()
+        did = self._decoder_cache_key(provider)
         if not did:
             return
         self._decoder_frame_counts[did] = self._decoder_frame_counts.get(did, 0) + 1

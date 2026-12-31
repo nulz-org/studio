@@ -13,7 +13,6 @@ from typing import TYPE_CHECKING
 
 from nulz import analytics as dashboard_analytics
 from nulz import logfile as dashboard_log
-from nulz import presentation as dashboard_presentation
 from nulz import settings as dashboard_settings
 from nulz._controller_catalog import _ControllerCatalogMixin
 from nulz._controller_protocol_live import (
@@ -52,6 +51,7 @@ from nulz.controller_types import (
     format_replay_time,
     hero_catalog,
     normalize_clean_boot_settings,
+    rebuild_controller_presentation,
     resolve_auto_demo_source,
     schema_status,
 )
@@ -249,10 +249,7 @@ class DashboardController(
         )
         self._bind_plugin_settings_store()
 
-        self.presentation = dashboard_presentation.build(
-            extra_descriptions=self._plugin_channel_descriptions()
-        )
-        self.hero_catalog, self.hero_choices = hero_catalog(self.presentation)
+        rebuild_controller_presentation(self, self._plugin_channel_descriptions())
         if not self.settings.hero:
             self.settings = replace(self.settings, hero=self.presentation.default_hero)
         self.settings = normalize_clean_boot_settings(self.settings)
@@ -381,9 +378,11 @@ class DashboardController(
             add_pre_unload(self._on_plugin_unloading)
 
     def on_plugins_reloaded(self) -> None:
-        """Reset transient plugin-backed managers after a live plugin reload."""
+        """Reset transient plugin-backed managers, caches, and replay after a live plugin reload."""
+        self._preset_owner_map_cache = None
+        self._plugin_channel_meta_cache = None
         self.watch_manager.on_plugins_reloaded()
-        self._rematch_replay_decoders_on_reload()
+        self._refresh_replay_on_plugins_reloaded()
         self.sync_workspace_runtime(refresh_plugin_metadata=True)
 
     def _init_recording_and_replay_state(self) -> None:
@@ -542,6 +541,7 @@ class DashboardController(
         self.raw_bus_monitor.clear()
         self._pending_seek = None
         self._loop_start_cache = None
+        self._clear_replay_plugin_signatures()
         if on_clear_player is not None:
             on_clear_player()
         elif self._on_replay_bar is not None:

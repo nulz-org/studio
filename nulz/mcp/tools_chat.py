@@ -507,6 +507,7 @@ def register_chat_tools(
             read_only=True,
         ),
         replace=replace_existing,
+        owner_id="chat",
     )
 
     registry.register(
@@ -530,6 +531,7 @@ def register_chat_tools(
             read_only=True,
         ),
         replace=replace_existing,
+        owner_id="chat",
     )
 
     registry.register(
@@ -555,6 +557,7 @@ def register_chat_tools(
             read_only=False,
         ),
         replace=replace_existing,
+        owner_id="chat",
     )
 
     registry.register(
@@ -581,4 +584,5 @@ def register_chat_tools(
             read_only=True,
         ),
         replace=replace_existing,
+        owner_id="chat",
     )

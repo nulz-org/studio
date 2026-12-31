@@ -192,6 +192,32 @@ class RomLiveTracker:
     def tracked_table_ids(self) -> tuple[str, ...]:
         return tuple(sorted(self._tracked_tables))
 
+    def invalidate_bindings(self) -> None:
+        """Invalidate cached axis bindings and breakpoints after plugin reload or session rebind."""
+        prev_bp = dict(self._bp_cache)
+        self._bp_cache.clear()
+        self._bp_cache_rev = -1
+        self._catalog_ref = None
+        self._revision += 1
+        if self._session is None:
+            self._bindings.clear()
+            self._states.clear()
+            self._tracked_tables.clear()
+            self._sync_controller_subscription()
+            return
+        self._refresh_auto_bindings()
+        self._bp_cache_rev = self._session.revision
+        axes: tuple[Literal["x", "y"], ...] = ("x", "y")
+        for tid, st in self._states.items():
+            for axis in axes:
+                if (tid, axis) not in prev_bp:
+                    continue
+                if self._numeric_breakpoints(tid, axis) != prev_bp[(tid, axis)]:
+                    st.reset_trail()
+                    st.reset_hits()
+                    st.clear_position()
+                    break
+
     def _sync_revision(self) -> None:
         if self._session is None:
             return
@@ -359,14 +385,40 @@ class RomLiveTracker:
     ) -> None:
         self.observe(values, timestamp, is_seek=is_seek)
 
+    def _prune_stale_table_state(self, valid_tables: dict[str, TableDef]) -> None:
+        valid_ids = set(valid_tables.keys())
+        for stale_id in [tid for tid in self._bindings if tid not in valid_ids]:
+            del self._bindings[stale_id]
+        for stale_id in [tid for tid in self._states if tid not in valid_ids]:
+            del self._states[stale_id]
+        self._custom_x_bindings.intersection_update(valid_ids)
+        self._custom_y_bindings.intersection_update(valid_ids)
+        if not self._tracked_tables.issubset(valid_ids):
+            self._tracked_tables.intersection_update(valid_ids)
+            self._sync_controller_subscription()
+        for tbl in valid_tables.values():
+            existing_state = self._states.get(tbl.id)
+            if existing_state is not None and (
+                existing_state.rows != tbl.rows or existing_state.cols != tbl.cols
+            ):
+                self._states[tbl.id] = MapTrackingState(
+                    table_id=tbl.id,
+                    rows=tbl.rows,
+                    cols=tbl.cols,
+                    trail_length=self._trail_length,
+                )
+
     def _refresh_auto_bindings(self) -> None:
         if self._session is None:
             return
         cat = self._active_catalog()
         self._catalog_ref = cat
-        for tbl in self._session.definition.tables:
-            if not (tbl.is_3d or tbl.is_2d):
-                continue
+        valid_tables = {
+            tbl.id: tbl for tbl in self._session.definition.tables if tbl.is_3d or tbl.is_2d
+        }
+        self._prune_stale_table_state(valid_tables)
+
+        for tbl in valid_tables.values():
             cur = self._bindings.get(tbl.id)
             if tbl.id in self._custom_x_bindings and cur is not None:
                 x_ch, x_scale, x_expr = cur.x_channel, cur.x_scale, cur.x_scale_expr
@@ -401,10 +453,18 @@ class RomLiveTracker:
             if (
                 cur is not None
                 and tbl.id in self._states
-                and (x_ch != cur.x_channel or y_ch != cur.y_channel)
+                and (
+                    x_ch != cur.x_channel
+                    or y_ch != cur.y_channel
+                    or x_scale != cur.x_scale
+                    or y_scale != cur.y_scale
+                    or x_expr != cur.x_scale_expr
+                    or y_expr != cur.y_scale_expr
+                )
             ):
                 st = self._states[tbl.id]
                 st.reset_trail()
+                st.reset_hits()
                 st.clear_position()
 
     def _numeric_breakpoints(

@@ -260,7 +260,7 @@ class _ShellRuntimeMixin(_ShellThemeMixin):
     def update_ecu_identity_label(self: DashboardMainWindow) -> None:
         """Display the active engine/MCU identity beside ROM when known; hide when unknown."""
         session = self.rom_plugin.session if self.rom_plugin is not None else None
-        sig = (id(session) if session is not None else 0,)
+        sig = (id(session), id(session.definition)) if session is not None else (0, 0)
         if sig == self._last_ecu_identity_sig:
             return
         self._last_ecu_identity_sig = sig

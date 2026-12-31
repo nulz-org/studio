@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from nulz_studio_sdk.mcp import (
+    BUILTIN_TOOL_OWNER,
     MAX_ACTIVITY_JSON_CHARS,
     MUTATING_ANNOTATIONS,
     READ_ONLY_ANNOTATIONS,
@@ -17,6 +18,15 @@ from nulz_studio_sdk.mcp import (
 
 from nulz import PRODUCT_NAME
 
+CHAT_TOOL_NAMES: frozenset[str] = frozenset(
+    {
+        "ask_user_question",
+        "read_chat_attachment",
+        "manage_session_agreements",
+        "set_session_title",
+    }
+)
+
 SERVER_INSTRUCTIONS = (
     f"{PRODUCT_NAME} universal ECU workbench MCP server. Provides live and replay "
     "telemetry inspection, raw CAN bus monitoring, event/acceleration analytics, "
@@ -26,6 +36,8 @@ SERVER_INSTRUCTIONS = (
 )
 
 __all__ = [
+    "BUILTIN_TOOL_OWNER",
+    "CHAT_TOOL_NAMES",
     "MAX_ACTIVITY_JSON_CHARS",
     "MUTATING_ANNOTATIONS",
     "READ_ONLY_ANNOTATIONS",

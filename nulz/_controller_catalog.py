@@ -28,6 +28,7 @@ from nulz.controller_types import (
     can_decoder_scope_for_demo_provider,
     demo_source_id_for_preset_id,
     infer_primary_source_for_plugin_preset_id,
+    rebuild_controller_presentation,
     replay_frame_decoders,
     resolve_catalog_speed_candidates,
     resolve_initial_primary_source,
@@ -605,6 +606,9 @@ class _ControllerCatalogMixin(_ControllerHost):
         workspace = dashboard_settings.effective_workspace(self.settings)
         virtuals = workspace.virtuals
         plugin_meta = self._plugin_channel_metadata(force_refresh=refresh_plugin_metadata)
+        rebuild_controller_presentation(
+            self, plugin_meta.descriptions, plugin_meta.descriptions_sig
+        )
         watch_rev = self.watch_manager.revision if hasattr(self, "watch_manager") else 0
         self._last_watch_runtime_rev = watch_rev
         watch_channels = (

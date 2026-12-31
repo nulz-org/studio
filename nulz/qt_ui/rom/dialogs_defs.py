@@ -24,6 +24,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from nulz.qt_ui.rom.plugin_def_ownership import (
+    collect_plugin_dirs,
+    is_plugin_owned_definition_path,
+)
 from nulz.qt_ui.services import resolve_dialog_service
 from nulz.qt_ui.theme import MONO_CSS
 from nulz.qt_ui.ui_ids import set_ui_ids
@@ -50,6 +54,10 @@ _FORMAT_LABELS: dict[str, str] = {
     "romraider-xml": "RomRaider XML",
     "mixed": "Mixed",
 }
+_PLUGIN_MANAGED_TOOLTIP = "Managed by plugin. Enable or disable the plugin in Plugin Manager."
+_USER_ABOVE_PLUGIN_TOOLTIP = (
+    "User definition sources always take priority over plugin-managed packs."
+)
 
 
 class DefinitionManagerDialog(QDialog):
@@ -76,6 +84,7 @@ class DefinitionManagerDialog(QDialog):
         self._updating_table = False
         self._origin_column_user_resized = False
         self._resizing_origin_column = False
+        self._plugin_managed_rows: set[int] = set()
 
         self.setWindowTitle("ROM Definition Manager")
         self.resize(980, 460)
@@ -199,7 +208,9 @@ class DefinitionManagerDialog(QDialog):
 
     def move_selected(self, delta: int) -> bool:
         row = self.table.currentRow()
-        if row < 0:
+        if row < 0 or row in self._plugin_managed_rows:
+            return False
+        if delta > 0 and (row + delta) in self._plugin_managed_rows:
             return False
         if not self._working_manager.move(row, delta):
             return False
@@ -208,7 +219,7 @@ class DefinitionManagerDialog(QDialog):
 
     def remove_selected(self) -> bool:
         row = self.table.currentRow()
-        if row < 0:
+        if row < 0 or row in self._plugin_managed_rows:
             return False
         if not self._working_manager.remove(row):
             return False
@@ -217,6 +228,8 @@ class DefinitionManagerDialog(QDialog):
         return True
 
     def set_row_enabled(self, row: int, enabled: bool) -> bool:  # noqa: FBT001
+        if row in self._plugin_managed_rows:
+            return False
         if not self._working_manager.set_enabled(row, enabled=enabled):
             return False
         self._reload_preview(select_row=row)
@@ -273,6 +286,8 @@ class DefinitionManagerDialog(QDialog):
         if self._updating_table or item.column() != 0:
             return
         row = item.row()
+        if row in self._plugin_managed_rows:
+            return
         enabled = item.checkState() == Qt.CheckState.Checked
         self._working_manager.set_enabled(row, enabled=enabled)
         self._reload_preview(select_row=row)
@@ -329,19 +344,28 @@ class DefinitionManagerDialog(QDialog):
 
     def _reload_preview(self, *, select_row: int | None = None) -> None:
         pack, statuses = self._working_manager.load_all()
-        plugin_sources = (
-            () if self._source_info_resolver is not None else self._resolve_plugin_sources()
-        )
+        resolved_plugin_sources = self._resolve_plugin_sources()
+        plugin_dirs = collect_plugin_dirs(self.parent())
+        plugin_sources = () if self._source_info_resolver is not None else resolved_plugin_sources
+        self._plugin_managed_rows = set()
         self._updating_table = True
         try:
             self.table.setRowCount(len(statuses))
             for idx, st in enumerate(statuses):
-                prio_item = QTableWidgetItem(f"#{idx + 1}")
-                prio_item.setFlags(
-                    Qt.ItemFlag.ItemIsEnabled
-                    | Qt.ItemFlag.ItemIsSelectable
-                    | Qt.ItemFlag.ItemIsUserCheckable
+                is_plugin_managed = is_plugin_owned_definition_path(
+                    st.entry.path,
+                    plugin_sources=resolved_plugin_sources,
+                    plugin_dirs=plugin_dirs,
                 )
+                if is_plugin_managed:
+                    self._plugin_managed_rows.add(idx)
+                prio_item = QTableWidgetItem(f"#{idx + 1}")
+                flags = Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+                if not is_plugin_managed:
+                    flags |= Qt.ItemFlag.ItemIsUserCheckable
+                else:
+                    prio_item.setToolTip(_PLUGIN_MANAGED_TOOLTIP)
+                prio_item.setFlags(flags)
                 prio_item.setCheckState(
                     Qt.CheckState.Checked if st.entry.enabled else Qt.CheckState.Unchecked
                 )
@@ -363,6 +387,8 @@ class DefinitionManagerDialog(QDialog):
                 status_item = QTableWidgetItem(self._format_source_status(st))
                 if st.error and st.entry.enabled:
                     status_item.setToolTip(st.error)
+                elif is_plugin_managed:
+                    status_item.setToolTip(_PLUGIN_MANAGED_TOOLTIP)
                 self.table.setItem(idx, 5, status_item)
         finally:
             self._updating_table = False
@@ -382,9 +408,21 @@ class DefinitionManagerDialog(QDialog):
     def _sync_buttons(self) -> None:
         row = self.table.currentRow()
         count = self.table.rowCount()
-        self.move_up_btn.setEnabled(row > 0)
-        self.move_down_btn.setEnabled(0 <= row < count - 1)
-        self.remove_btn.setEnabled(0 <= row < count)
+        is_plugin_row = row in self._plugin_managed_rows
+        next_is_plugin = (row + 1) in self._plugin_managed_rows
+        self.move_up_btn.setEnabled(row > 0 and not is_plugin_row)
+        self.move_down_btn.setEnabled(
+            0 <= row < count - 1 and not is_plugin_row and not next_is_plugin
+        )
+        self.remove_btn.setEnabled(0 <= row < count and not is_plugin_row)
+        if is_plugin_row:
+            self.move_up_btn.setToolTip(_PLUGIN_MANAGED_TOOLTIP)
+            self.move_down_btn.setToolTip(_PLUGIN_MANAGED_TOOLTIP)
+            self.remove_btn.setToolTip(_PLUGIN_MANAGED_TOOLTIP)
+        else:
+            self.move_up_btn.setToolTip("")
+            self.move_down_btn.setToolTip(_USER_ABOVE_PLUGIN_TOOLTIP if next_is_plugin else "")
+            self.remove_btn.setToolTip("")
         default_packs = self._default_pack_paths()
         if not default_packs:
             self.add_default_btn.setEnabled(False)

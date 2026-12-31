@@ -91,6 +91,7 @@ class _ControllerHost:
         presentation: dashboard_presentation.Presentation
         hero_catalog: dict[str, dashboard_presentation.Metric]
         hero_choices: tuple[dashboard_settings.HeroChoice, ...]
+        _presentation_descriptions_sig: tuple[tuple[str, str], ...] | None
 
         inbox: Inbox
         generation: int
@@ -218,6 +219,9 @@ class _ControllerHost:
         _next_seek_serial: int
         _pending_seek: _PendingSeek | None
         _loop_start_cache: tuple[int, float, float, TelemetryModel] | None
+        _replay_can_decoders_sig: tuple[object, ...] | None
+        _replay_event_rules_sig: tuple[object, ...] | None
+        _replay_log_format_sig: tuple[object, ...] | None
         data_epoch: int
         last_pump_result: PumpResult | None
 
@@ -353,6 +357,8 @@ class _ControllerHost:
         def apply_preset_demo_source(self, preset_id: str) -> None: ...
         def _preset_owner_map(self) -> dict[str, str]: ...
         def _rematch_replay_decoders_on_reload(self) -> None: ...
+        def _clear_replay_plugin_signatures(self) -> None: ...
+        def _refresh_replay_on_plugins_reloaded(self) -> None: ...
         def _on_plugin_unloading(self, plugin_id: str) -> None: ...
         def start_demo(
             self,

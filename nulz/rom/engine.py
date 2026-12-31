@@ -328,6 +328,27 @@ class RomSession(_RomSessionBase):
         self.compare_path = path
         self._bump_revision(clear_compare_only=True)
 
+    def rebind_definitions(
+        self,
+        pack: RomDefinitionPack | None = None,
+        *,
+        checksum_registry: ChecksumRegistry | None = None,
+        resolver_registry: RomImageResolverRegistry | None = None,
+        overlay_registry: RomDefinitionOverlayRegistry | None = None,
+        rebind_compare: bool = True,
+    ) -> bool:
+        """Re-resolve ROM definitions and checksum provider in place, preserving edits."""
+        from nulz.rom.rebind import rebind_session_definitions  # noqa: PLC0415
+
+        return rebind_session_definitions(
+            self,
+            pack,
+            checksum_registry=checksum_registry,
+            resolver_registry=resolver_registry,
+            overlay_registry=overlay_registry,
+            rebind_compare=rebind_compare,
+        )
+
     def active_scaling(self, table_id: str) -> ScalingDef:
         """Return the currently active unit scaling for ``table_id``."""
         selected = self._active_table_scalings.get(table_id)

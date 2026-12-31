@@ -50,7 +50,7 @@ if TYPE_CHECKING:
     from nulz.extensions import MenuContribution
     from nulz.qt_ui.shell import DashboardMainWindow
     from nulz.rom.def_manager import DefinitionSourceDisplayInfo
-    from nulz.rom.defs import RomDefinitionPack
+    from nulz.rom.defs import RomDefinition, RomDefinitionPack
     from nulz.rom.engine import RomSession
     from nulz.rom.live_tuning import (
         LiveAllocationItem,
@@ -117,6 +117,8 @@ class _RomPluginCore:
         self._last_tx_revision_seen: int = -1
         self._last_telemetry_ctx: dict[str, object] | None = None
         self._using_autoloaded_defs: bool = False
+        self._include_plugin_bundled_defs: bool = True
+        self._ephemeral_replace_only: bool = False
 
         self._lt_bridge = _LiveTuningSignalBridge(window)
         self._lt_bridge.bus_event.connect(self._handle_bus_lifecycle_event)
@@ -210,18 +212,7 @@ class _RomPluginCore:
 
     def _restore_startup_state(self) -> None:
         window = self.window
-        saved_sources = window.controller.settings.definition_sources
-        sources_configured = bool(
-            getattr(window.controller.settings, "definition_sources_configured", False)
-        )
-        if saved_sources:
-            with contextlib.suppress(Exception):
-                self.apply_definition_sources(
-                    [DefinitionSourceEntry(path=s.path, enabled=s.enabled) for s in saved_sources],
-                    persist=False,
-                )
-        elif not sources_configured:
-            self._autoload_default_definitions()
+        self._restore_and_migrate_definition_sources()
         smoke = bool(getattr(window.plan, "smoke_test", False))
         saved_rom = window.controller.settings.last_rom_path.strip()
         if not smoke and self._current_pack() is not None and saved_rom and "\x00" not in saved_rom:
@@ -536,6 +527,15 @@ class _RomPluginCore:
     def commit_live_to_rom_flash(self) -> None:
         raise NotImplementedError
 
+    def _format_pack_summary(self) -> str:
+        raise NotImplementedError
+
+    def _restore_and_migrate_definition_sources(self) -> None:
+        raise NotImplementedError
+
+    def _rebind_open_sessions(self) -> None:
+        raise NotImplementedError
+
     def _autoload_default_definitions(self) -> None:
         raise NotImplementedError
 
@@ -612,7 +612,12 @@ class _RomPluginCore:
     def _init_starter_workspace(self) -> None:
         raise NotImplementedError
 
-    def _autobind_rom_placeholders(self, *, prev_session: RomSession | None = None) -> None:
+    def _autobind_rom_placeholders(
+        self,
+        *,
+        prev_session: RomSession | None = None,
+        prev_definition: RomDefinition | None = None,
+    ) -> None:
         raise NotImplementedError
 
     def _revert_single_table(self, table_id: str) -> None:

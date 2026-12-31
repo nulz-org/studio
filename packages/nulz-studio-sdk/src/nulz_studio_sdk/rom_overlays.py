@@ -344,6 +344,8 @@ class RomImageResolution:
     overlay: RomDefinitionOverlay | None = None
     warnings: tuple[str, ...] = ()
     details: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
+    resolver_id: str = ""
+    overlay_provider_id: str = ""
 
     def __post_init__(self) -> None:
         if not isinstance(self.match_kind, str) or self.match_kind not in VALID_ROM_MATCH_KINDS:
@@ -351,7 +353,13 @@ class RomImageResolution:
                 f"RomImageResolution.match_kind must be one of "
                 f"{sorted(VALID_ROM_MATCH_KINDS)}, got {self.match_kind!r}"
             )
-        for attr in ("code_layout_id", "checksum_layout_id", "base_xmlid"):
+        for attr in (
+            "code_layout_id",
+            "checksum_layout_id",
+            "base_xmlid",
+            "resolver_id",
+            "overlay_provider_id",
+        ):
             val = getattr(self, attr)
             if not isinstance(val, str):
                 raise ValueError(

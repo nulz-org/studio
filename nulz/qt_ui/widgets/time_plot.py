@@ -158,6 +158,7 @@ class TimePlotWidgetCard(WidgetCardBase):
             all_keys,
             window_s,
             hist_ver,
+            getattr(ctrl, "data_epoch", 0),
             replay_pos,
             ctx.replay_active,
             unit_sig,

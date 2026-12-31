@@ -20,6 +20,7 @@ from nulz.mcp.bus_arbiter import bind_mcp_session_context
 from nulz.mcp.connect_snippets import default_stdio_command
 from nulz.mcp.grants import AgentGrants, AuthStore
 from nulz.mcp.protocol import (
+    CHAT_TOOL_NAMES,
     SERVER_INSTRUCTIONS,
     SUPPORTED_PROTOCOL_VERSIONS,
     McpProtocolHandler,
@@ -336,6 +337,8 @@ class DashboardMcpServer:
         self.builtin_tool_names: frozenset[str] = frozenset(
             spec.name for spec in self.registry.list_specs()
         )
+        self.registry.protect_names(self.builtin_tool_names)
+        self._reserved_plugin_tool_names: frozenset[str] = self.builtin_tool_names | CHAT_TOOL_NAMES
         if mcp_extensions is None:
             ctrl = bridge.controller()
             host = getattr(ctrl, "plugin_host", None)
@@ -345,7 +348,10 @@ class DashboardMcpServer:
             else:
                 mcp_extensions = default_plugin_host().mcp_extensions
         self._mcp_extensions = mcp_extensions
-        self._mcp_extensions.register_all_tools(self.registry, self.bridge)
+        self._lock = threading.Lock()
+        self._reload_lock = threading.Lock()
+        self._plugin_tool_owners: set[str] = set()
+        self.reload_plugin_tools(strict=False)
         self.protocol = McpProtocolHandler(
             self.registry,
             server_name=PRODUCT_SLUG,
@@ -357,34 +363,160 @@ class DashboardMcpServer:
             if auto_register_plugin_servers is None
             else bool(auto_register_plugin_servers)
         )
-        self._extra_servers: dict[str, McpProtocolHandler] = {}
+        self._manual_extra_servers: dict[str, McpProtocolHandler] = (
+            dict(extra_agent_servers) if extra_agent_servers is not None else {}
+        )
+        self._extra_servers: dict[str, McpProtocolHandler] = dict(self._manual_extra_servers)
         self._plugin_server_names: set[str] = set()
         if self._auto_register_plugin_servers:
             agent_cfg = bridge.controller().settings.agent
-            self._apply_plugin_servers_unlocked(agent_cfg)
-        if extra_agent_servers is not None:
-            self._extra_servers.update(extra_agent_servers)
+            self.reload_plugin_servers(agent_cfg)
 
-        self._lock = threading.Lock()
         self._httpd: _LoopbackHttpServer | None = None
         self._thread: threading.Thread | None = None
         self._started_at: float | None = None
         self._bound_port: int | None = None
 
-    def _apply_plugin_servers_unlocked(self, agent_cfg: AgentSettings) -> None:
-        for old_name in self._plugin_server_names:
-            self._extra_servers.pop(old_name, None)
-        self._plugin_server_names.clear()
-        built = self._mcp_extensions.build_readonly_servers(agent_cfg)
-        self._extra_servers.update(built)
-        self._plugin_server_names.update(built.keys())
+    def _stage_plugin_tools(self, *, strict: bool) -> dict[str, tuple[Any, ...]]:
+        """Collect per-provider plugin tools in isolated staging registries before atomic swap."""
+        specs_by_owner: dict[str, tuple[Any, ...]] = {}
+        claimed_names: set[str] = set()
+        with self._lock:
+            previous_plugin_owners = frozenset(self._plugin_tool_owners)
+        for provider in self._mcp_extensions.providers():
+            eid = provider.extension_id.strip().lower()
+            owner_id = f"plugin_ext:{eid}"
+            staging = ToolRegistry()
+            staging.protect_names(self._reserved_plugin_tool_names)
+            try:
+                provider.register_tools(staging, self.bridge)
+            except Exception:
+                if strict:
+                    raise
+                _LOGGER.warning(
+                    "Skipping MCP tools from plugin extension %r after registration error",
+                    eid,
+                    exc_info=True,
+                )
+                continue
+            staged_specs = staging.list_specs()
+            collision_msg = self._find_plugin_tool_collision(
+                owner_id,
+                staged_specs,
+                claimed_names=claimed_names,
+                previous_plugin_owners=previous_plugin_owners,
+            )
+            if collision_msg:
+                if strict:
+                    raise ValueError(collision_msg)
+                _LOGGER.warning(
+                    "Skipping MCP tools from plugin extension %r: %s",
+                    eid,
+                    collision_msg,
+                )
+                continue
+            specs_by_owner[owner_id] = staged_specs
+            claimed_names.update(spec.name for spec in staged_specs)
+        return specs_by_owner
+
+    def _find_plugin_tool_collision(
+        self,
+        owner_id: str,
+        staged_specs: tuple[Any, ...],
+        *,
+        claimed_names: set[str],
+        previous_plugin_owners: frozenset[str],
+    ) -> str:
+        for spec in staged_specs:
+            if spec.name in self._reserved_plugin_tool_names:
+                return f"cannot register reserved MCP tool name: {spec.name!r}"
+            if spec.name in claimed_names:
+                return f"duplicate MCP tool name: {spec.name!r}"
+            existing_owner = self.registry.owner_of(spec.name)
+            if (
+                existing_owner is not None
+                and existing_owner not in previous_plugin_owners
+                and existing_owner != owner_id
+            ):
+                return f"MCP tool name {spec.name!r} is already owned by {existing_owner!r}"
+        return ""
+
+    def _filter_staged_plugin_tools_unlocked(
+        self,
+        specs_by_owner: dict[str, tuple[Any, ...]],
+        *,
+        strict: bool,
+    ) -> dict[str, tuple[Any, ...]]:
+        previous_plugin_owners = frozenset(self._plugin_tool_owners)
+        claimed_names: set[str] = set()
+        filtered: dict[str, tuple[Any, ...]] = {}
+        for owner_id, staged_specs in specs_by_owner.items():
+            collision_msg = self._find_plugin_tool_collision(
+                owner_id,
+                staged_specs,
+                claimed_names=claimed_names,
+                previous_plugin_owners=previous_plugin_owners,
+            )
+            if collision_msg:
+                if strict:
+                    raise ValueError(collision_msg)
+                _LOGGER.warning(
+                    "Skipping MCP tools from plugin owner %r before commit: %s",
+                    owner_id,
+                    collision_msg,
+                )
+                continue
+            filtered[owner_id] = staged_specs
+            claimed_names.update(spec.name for spec in staged_specs)
+        return filtered
+
+    def reload_plugin_tools(self, *, strict: bool = False) -> tuple[str, ...]:
+        """Atomically re-register all plugin MCP tools while preserving builtin and chat tools."""
+        with self._reload_lock:
+            specs_by_owner = self._stage_plugin_tools(strict=strict)
+            with self._lock:
+                validated = self._filter_staged_plugin_tools_unlocked(specs_by_owner, strict=strict)
+                stale_owners = self._plugin_tool_owners - set(validated.keys())
+                applied = self.registry.replace_owners_tools(
+                    validated,
+                    clear_owners=stale_owners,
+                )
+                self._plugin_tool_owners = set(validated.keys())
+        return tuple(sorted(name for names in applied.values() for name in names))
+
+    def _build_plugin_servers(self, agent_cfg: AgentSettings) -> dict[str, McpProtocolHandler]:
+        built: dict[str, McpProtocolHandler] = {}
+        for provider in self._mcp_extensions.providers():
+            try:
+                servers = provider.build_readonly_servers(agent_cfg) or {}
+            except Exception:
+                _LOGGER.warning(
+                    "Skipping MCP readonly servers from plugin extension %r after build error",
+                    provider.extension_id,
+                    exc_info=True,
+                )
+                continue
+            for name, handler in servers.items():
+                if name and handler is not None:
+                    built[str(name)] = cast("McpProtocolHandler", handler)
+        return built
 
     def reload_plugin_servers(self, agent_cfg: AgentSettings | None = None) -> tuple[str, ...]:
         """Rebuild optional read-only plugin MCP servers from updated AgentSettings."""
+        if not self._auto_register_plugin_servers:
+            with self._lock:
+                return tuple(sorted(self._extra_servers.keys()))
         cfg = agent_cfg if agent_cfg is not None else self.bridge.controller().settings.agent
-        with self._lock:
-            self._apply_plugin_servers_unlocked(cfg)
-            return tuple(sorted(self._extra_servers.keys()))
+        with self._reload_lock:
+            built = self._build_plugin_servers(cfg)
+            with self._lock:
+                merged = dict(built)
+                merged.update(self._manual_extra_servers)
+                self._extra_servers = merged
+                self._plugin_server_names = {
+                    name for name in built if name not in self._manual_extra_servers
+                }
+                return tuple(sorted(self._extra_servers.keys()))
 
     def reload_repo_proxies(self, agent_cfg: AgentSettings | None = None) -> tuple[str, ...]:
         """Backward-compatible alias for ``reload_plugin_servers``."""
@@ -401,7 +533,9 @@ class DashboardMcpServer:
 
     def register_extra_server(self, name: str, handler: McpProtocolHandler) -> None:
         with self._lock:
+            self._manual_extra_servers[name] = handler
             self._extra_servers[name] = handler
+            self._plugin_server_names.discard(name)
 
     def available_extra_servers(self) -> tuple[str, ...]:
         with self._lock:

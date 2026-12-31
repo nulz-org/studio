@@ -33,7 +33,7 @@ from nulz.mcp.grants import (
     ConnectionGrant,
     ToolActivity,
 )
-from nulz.mcp.protocol import McpProtocolHandler, ToolRegistry, ToolSpec
+from nulz.mcp.protocol import BUILTIN_TOOL_OWNER, McpProtocolHandler, ToolRegistry, ToolSpec
 from nulz.mcp.read_result import ReadResults
 from nulz.mcp.server import DashboardMcpServer
 from nulz.mcp.stdio_proxy import (
@@ -45,6 +45,7 @@ from nulz.mcp.stdio_proxy import (
 __all__ = [
     "AGENT_CLIENTS",
     "AGENT_CLIENT_LABELS",
+    "BUILTIN_TOOL_OWNER",
     "MCP_SERVER_KEY",
     "MCP_TOKEN_ENV",
     "MCP_URL_ENV",

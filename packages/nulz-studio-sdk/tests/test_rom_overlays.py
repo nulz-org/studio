@@ -113,7 +113,7 @@ class _SampleOverlayProvider:
 
 class RomOverlaySdkContractsTest(unittest.TestCase):
     def test_sdk_version_and_match_kind_contracts(self) -> None:
-        self.assertEqual(sdk.__version__, "1.5.0")
+        self.assertEqual(sdk.__version__, "1.5.1")
         self.assertEqual(PLUGIN_API_VERSION, "1.5")
         self.assertIs(RomLiveTuningMeta, LiveTuningRomMeta)
         self.assertTrue(is_api_compatible("1.4", PLUGIN_API_VERSION))
