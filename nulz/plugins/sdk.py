@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from nulz_studio_sdk.verify import (
     _CAPABILITY_OWNED_KEYS,
+    CAPABILITY_MIN_API_VERSIONS,
     SDK_CONTRACT_VERSION,
     ContractIssue,
     ContractReport,
@@ -14,6 +15,7 @@ from nulz_studio_sdk.verify import (
 )
 
 __all__ = [
+    "CAPABILITY_MIN_API_VERSIONS",
     "SDK_CONTRACT_VERSION",
     "_CAPABILITY_OWNED_KEYS",
     "ContractIssue",

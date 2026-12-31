@@ -5,10 +5,9 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass
-from types import MappingProxyType
 from typing import TYPE_CHECKING
 
-from nulz_studio_sdk.verify import _CAPABILITY_OWNED_KEYS
+from nulz_studio_sdk.verify import _CAPABILITY_OWNED_KEYS, CAPABILITY_MIN_API_VERSIONS
 
 from nulz.plugins.api import (
     PLUGIN_API_VERSION,
@@ -49,43 +48,6 @@ _ENTRY_KEYS = frozenset(
 _OPTIONAL_STR_ENTRY_FIELDS = ("description", "author", "homepage")
 _RULE_KEYS = frozenset({"min_version", "api_version"})
 _MIN_SUPPORTED_API_VERSION = (1, 0)
-
-# Minimum Plugin API v1 minor version introducing each recognized SDK capability.
-CAPABILITY_MIN_API_VERSIONS: Mapping[str, str] = MappingProxyType(
-    {
-        "transport": "1.0",
-        "protocol": "1.0",
-        "rom_format": "1.0",
-        "rom_definition_source": "1.0",
-        "rom_image_resolver": "1.5",
-        "rom_overlay_provider": "1.5",
-        "checksum": "1.0",
-        "log_format": "1.0",
-        "diagnostics": "1.0",
-        "service_action": "1.1",
-        "preset": "1.0",
-        "dyno_preset": "1.0",
-        "can_decoder": "1.0",
-        "demo_source": "1.0",
-        "dynamic_watch": "1.0",
-        "logparam_alias": "1.0",
-        "event_rule": "1.0",
-        "axis_binding": "1.0",
-        "mcp_extension": "1.0",
-        "flash": "1.0",
-        "flasher": "1.0",
-        "live_tuning": "1.0",
-        "widget": "1.0",
-        "dock": "1.0",
-        "menu": "1.0",
-        "toolbar": "1.0",
-        "toolbar_item": "1.0",
-        "status_pill": "1.0",
-        "status_bar_contributor": "1.0",
-        "protocol_info_contributor": "1.0",
-        "settings_section": "1.0",
-    }
-)
 
 
 @dataclass(frozen=True)

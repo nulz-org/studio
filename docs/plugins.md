@@ -91,7 +91,7 @@ Before any code is imported, `inspect_plugin_package()` and `PluginHost` enforce
 - `plugin.toml` sits at package root and is <= 256 KiB with valid `[plugin]` syntax and entrypoint format.
 - Zero symlinks in `.zip` archives or plugin directories.
 - No absolute paths, NUL bytes, or `..` traversal segments.
-- Zip limits: <= 512 entries and <= 32 MiB total uncompressed size.
+- Zip limits: <= 4096 entries and <= 32 MiB total uncompressed size.
 - `[plugin].id` must match `PluginManifest.plugin_id` returned by `entrypoint`.
 
 ### Python Entry Points
@@ -114,7 +114,12 @@ Installed Python packages can also expose plugins automatically via `pyproject.t
 | `ctx.register_transport(provider)` | `transport` | Register a CAN, J2534, K-Line, or external sensor `TransportProvider`. |
 | `ctx.register_protocol(provider)` | `protocol` | Register a live polling, DTC, ECU ID, or diagnostic `ProtocolProvider`. |
 | `ctx.register_can_decoder(provider)` | `can_decoder` | Register a `CanFrameDecoderProvider` to decode custom broadcast CAN frames in live and `.trc`/`candump` replay sessions. |
+| `ctx.register_demo_source(provider)` | `demo_source` | Register a `DemoSourceProvider` for RX-only synthetic CAN frame or snapshot demo telemetry. |
 | `ctx.register_rom_format(provider)` | `rom_format` | Register a `RomFormatProvider` for custom ROM definition formats. |
+| `ctx.register_rom_definition_source(path)` | `rom_definition_source` | Register a bundled ROM definition pack (`.json`, `.xml`, `.zip`, or split directory). |
+| `ctx.register_rom_image_resolver(resolver)` | `rom_image_resolver` | Register a `RomImageResolver` for fingerprint/layout ROM image classification and overlays. |
+| `ctx.register_rom_overlay_provider(provider)` | `rom_overlay_provider` | Register a `RomDefinitionOverlayProvider` contributing image-detected feature overlays and patch tables. |
+| `ctx.register_rom_builder(provider)` | `rom_builder` | Register a toolkit-free, thread-safe `RomBuilderProvider` for in-app custom ROM inspection, planning, and building. |
 | `ctx.register_checksum(provider)` | `checksum` | Register a `ChecksumProvider` for ROM checksum verification and recalculation. |
 | `ctx.register_log_format(provider)` | `log_format` | Register a `LogFormatProvider` for custom log readers/writers. |
 | `ctx.register_diagnostics(provider)` | `diagnostics` | Register a `DiagnosticsExtensionProvider` contributing DTC tables and routines. |
@@ -161,6 +166,7 @@ Plugins implement `FlashProvider` and declare exact hardware capabilities on `Fl
 
 - Standard controls: `supports_read`, `supports_verify`, `supports_write`, `supports_block_write`, `supports_recovery`, `write_hardware_qualified`, `read_only_default`, `supported_transports`, `expected_rom_sizes`, `block_size`, `erase_blocks`, `protected_prefix_bytes`, `self_verifying_write`.
 - Extended capabilities: declarative EEPROM read/write support, ECU reset/reboot actions, and explicit protected memory address ranges enforced by `FlashStateMachine` before any erase or write command reaches the bus.
+- Declarative write constraints (Plugin API 1.6+): plugins may implement the optional duck-typed `FlashProvider.evaluate_write_constraints(image, *, reference_image=None, resolution=None, rom_definition=None) -> FlashWriteConstraints | None` hook returning `FlashWriteConstraints` (`requires_full_write`, `full_write_reason`, `cal_only_blocked_windows: tuple[ProtectedWriteWindow, ...]`, `flash_command_hint`), surfaced on `FlashPreflightReport` and enforced fail-closed before erase/write.
 
 ### Custom CAN Frame Decoders (`CanFrameDecoderProvider`)
 

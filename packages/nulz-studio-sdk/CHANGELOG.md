@@ -5,6 +5,13 @@ All notable changes to `nulz-studio-sdk` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.0] - 2026-12-31
+
+### Added
+- Toolkit-free, thread-safe Plugin API 1.6 custom ROM builder contracts in `nulz_studio_sdk.rom_builder` (`RomBuilderProvider`, `RomBuilderRegistry`, `RomBuilderCapabilities`, `RomBuilderFeatureSpec`, `RomBuilderFeatureOptionSpec`, `RomBuilderFeatureOptionChoice`, `ExcludedAddressRange`, `MemoryWindowSpec`, `MemoryAllocationSpan`, `ResourceBudgetSummary`, `RomBuilderDiagnostic`, `RomBuilderFeatureFitHint`, `RomBuilderInspection`, `RomBuilderRequest`, `RomBuilderPlan`, `RomBuilderProgress`, `RomBuilderResult`, and structured `RomBuilderError` / `RomBuilderErrorCode` hierarchy).
+- Declarative flasher write-constraint contracts in `nulz_studio_sdk.flashing` (`ProtectedWriteWindow`, `FlashWriteConstraints`), defaulted `requires_full_write` / `full_write_reason` / `write_constraints` fields on `FlashPreflightReport`, opt-in `bind_supersession_in_token` on `FlashPolicy`, and documented optional duck-typed `FlashProvider.evaluate_write_constraints(...)` hook.
+- `PluginHost.rom_builders`, `PluginContext.register_rom_builder()` with scoped `_ScopedOwnership` LIFO rollback, and `verify_plugin_contract()` coverage for the `"rom_builder"` capability, registry leak tracking, and single-source `CAPABILITY_MIN_API_VERSIONS` enforcement (`capability_api_version_mismatch`).
+
 ## [1.5.1] - 2026-12-31
 
 ### Changed
@@ -61,6 +68,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - Hardened contract import auditing for thread safety, clean scope teardown, strict PEP 440 version parity, and fail-closed oversized zip archive handling.
 
+[1.6.0]: https://github.com/nulz-org/studio/compare/sdk-v1.5.1...sdk-v1.6.0
 [1.5.1]: https://github.com/nulz-org/studio/compare/sdk-v1.5.0...sdk-v1.5.1
 [1.5.0]: https://github.com/nulz-org/studio/compare/sdk-v1.4.0...sdk-v1.5.0
 [1.4.0]: https://github.com/nulz-org/studio/compare/sdk-v1.3.1...sdk-v1.4.0

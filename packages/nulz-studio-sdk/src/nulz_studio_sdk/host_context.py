@@ -25,6 +25,7 @@ if TYPE_CHECKING:
         PluginManifest,
         PresetProvider,
         ProtocolProvider,
+        RomBuilderProvider,
         RomDefinitionOverlayProvider,
         RomFormatProvider,
         RomImageResolver,
@@ -268,6 +269,18 @@ class PluginContext:
             "rom_overlay_provider",
             pid,
             lambda p=pid: self._host.rom_overlay_providers.unregister(p),
+        )
+
+    def register_rom_builder(self, provider: RomBuilderProvider) -> None:
+        """Register a toolkit-free, thread-safe custom ROM builder provider."""
+        pid = str(getattr(provider, "provider_id", "") or "").strip().lower()
+        if not pid:
+            raise ValueError("RomBuilderProvider.provider_id cannot be empty")
+        self._host.rom_builders.register(provider, replace=False)
+        self._own.track(
+            "rom_builder",
+            pid,
+            lambda p=pid: self._host.rom_builders.unregister(p),
         )
 
     def register_checksum(self, provider: ChecksumProvider) -> None:

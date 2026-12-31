@@ -80,13 +80,21 @@ class HygieneChecksTest(unittest.TestCase):
         import nulz_studio_sdk
 
         from nulz.events import EventRecord
-        from nulz.flashing.types import FlashCapabilities
+        from nulz.flashing.types import (
+            FlashCapabilities,
+            FlashWriteConstraints,
+            ProtectedWriteWindow,
+        )
         from nulz.mcp.errors import McpToolError
         from nulz.mcp.protocol import McpProtocolHandler
         from nulz.model import FrameRecord, SnapshotRecord
         from nulz.plugins.api import (
             DataPackManifest,
             PluginManifest,
+            RomBuilderCapabilities,
+            RomBuilderError,
+            RomBuilderProvider,
+            RomBuilderRegistry,
             ServiceActionProvider,
             ServiceActionRegistry,
             ServiceActionRunner,
@@ -94,6 +102,12 @@ class HygieneChecksTest(unittest.TestCase):
         from nulz.plugins.host import PluginHost
         from nulz.protocols.uds import UdsProtocol, UdsSession
         from nulz.rom.checksums import ChecksumError, default_checksum_registry
+        from nulz.rom.providers import (
+            RomBuilderProvider as RomProvidersBuilderProvider,
+        )
+        from nulz.rom.providers import (
+            RomBuilderRegistry as RomProvidersBuilderRegistry,
+        )
         from nulz.transport.isotp import IsoTpError, IsoTpTimeoutError
         from nulz.workspace import TabSpec, WidgetSpec, Workspace
 
@@ -119,6 +133,14 @@ class HygieneChecksTest(unittest.TestCase):
             (ServiceActionRunner, nulz_studio_sdk.ServiceActionRunner),
             (DataPackManifest, nulz_studio_sdk.DataPackManifest),
             (FlashCapabilities, nulz_studio_sdk.FlashCapabilities),
+            (FlashWriteConstraints, nulz_studio_sdk.FlashWriteConstraints),
+            (ProtectedWriteWindow, nulz_studio_sdk.ProtectedWriteWindow),
+            (RomBuilderCapabilities, nulz_studio_sdk.RomBuilderCapabilities),
+            (RomBuilderError, nulz_studio_sdk.RomBuilderError),
+            (RomBuilderProvider, nulz_studio_sdk.RomBuilderProvider),
+            (RomBuilderRegistry, nulz_studio_sdk.RomBuilderRegistry),
+            (RomProvidersBuilderProvider, nulz_studio_sdk.RomBuilderProvider),
+            (RomProvidersBuilderRegistry, nulz_studio_sdk.RomBuilderRegistry),
             (McpToolError, nulz_studio_sdk.McpToolError),
             (McpProtocolHandler, nulz_studio_sdk.McpProtocolHandler),
             (UdsSession, nulz_studio_sdk.UdsSession),
@@ -145,9 +167,10 @@ class HygieneChecksTest(unittest.TestCase):
         )
 
     def test_plugin_catalog_schema_ordering_and_capability_consistency(self) -> None:
-        from nulz_studio_sdk.verify import _CAPABILITY_OWNED_KEYS
+        from nulz_studio_sdk.verify import _CAPABILITY_OWNED_KEYS, CAPABILITY_MIN_API_VERSIONS
 
         self.assertEqual(check_hygiene.check_plugin_catalog(), [])
+        self.assertIs(plugin_catalog_check.CAPABILITY_MIN_API_VERSIONS, CAPABILITY_MIN_API_VERSIONS)
         self.assertEqual(
             frozenset(plugin_catalog_check.CAPABILITY_MIN_API_VERSIONS),
             frozenset(_CAPABILITY_OWNED_KEYS),
@@ -273,6 +296,24 @@ class HygieneChecksTest(unittest.TestCase):
         self.assertTrue(any("exceeds entry api_version '1.3'" in e for e in exceeding_errs))
 
         # Capability requiring newer Plugin API than declared entry api_version.
+        cap_drift_16 = _base_doc(
+            api_version="1.5",
+            capabilities=["protocol", "rom_builder"],
+            release_api_versions=[
+                {"min_version": "1.0.0", "api_version": "1.0"},
+                {"min_version": "1.14.0", "api_version": "1.5"},
+            ],
+        )
+        cap_drift_16_errs = plugin_catalog_check.validate_plugin_catalog_payload(
+            cap_drift_16, host_api_version="1.6"
+        )
+        self.assertTrue(
+            any(
+                "capability 'rom_builder' requires Plugin API >= 1.6" in e
+                for e in cap_drift_16_errs
+            )
+        )
+
         cap_drift_15 = _base_doc(
             api_version="1.3",
             capabilities=["protocol", "rom_overlay_provider"],

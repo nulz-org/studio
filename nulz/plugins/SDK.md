@@ -127,6 +127,7 @@ class MyPlugin:
 | `register_rom_definition_source(path)` | `rom_definition_source` | Bundled ROM definition pack (`.json`, `.xml`, `.zip`, or split folder) |
 | `register_rom_image_resolver(resolver)` | `rom_image_resolver` | Dynamic ROM image identification (fingerprint/layout matching and overlays) |
 | `register_rom_overlay_provider(provider)` | `rom_overlay_provider` | Image-detected feature overlays (display renames, patch tables, Live Tuning metadata) |
+| `register_rom_builder(provider)` | `rom_builder` | Toolkit-free, thread-safe custom ROM inspection, planning, and modular building |
 | `register_checksum(provider)` | `checksum` | ECU checksum verification and recalculation |
 | `register_log_format(provider)` | `log_format` | Replay/export log reader/writer |
 | `register_logparam_aliases(mapping)` | `logparam_alias` | External logger parameter ID -> canonical channel key map |

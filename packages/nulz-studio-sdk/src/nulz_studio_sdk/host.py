@@ -26,6 +26,7 @@ from nulz_studio_sdk.api import (
     PluginManifest,
     PresetRegistry,
     ProtocolRegistry,
+    RomBuilderRegistry,
     RomDefinitionOverlayRegistry,
     RomFormatRegistry,
     RomImageResolverRegistry,
@@ -61,7 +62,6 @@ from nulz_studio_sdk.host_context import record_key as _record_key
 from nulz_studio_sdk.host_discovery import (
     collect_bundled_rom_definition_paths,
     collect_bundled_rom_definition_sources,
-    discover_plugin_bundled_rom_defs,
     load_dir_plugin,
     load_entry_point_plugins,
     load_plugin_dir_item,
@@ -128,6 +128,7 @@ class PluginHost:
         rom_formats: RomFormatRegistry | None = None,
         rom_image_resolvers: RomImageResolverRegistry | None = None,
         rom_overlay_providers: RomDefinitionOverlayRegistry | None = None,
+        rom_builders: RomBuilderRegistry | None = None,
         checksums: ChecksumRegistry | None = None,
         log_formats: LogFormatRegistry | None = None,
         diagnostics: DiagnosticsRegistry | None = None,
@@ -161,6 +162,7 @@ class PluginHost:
         self.rom_formats = _reg(rom_formats, RomFormatRegistry)
         self.rom_image_resolvers = _reg(rom_image_resolvers, RomImageResolverRegistry)
         self.rom_overlay_providers = _reg(rom_overlay_providers, RomDefinitionOverlayRegistry)
+        self.rom_builders = _reg(rom_builders, RomBuilderRegistry)
         self.checksums = _reg(checksums, ChecksumRegistry)
         self.log_formats = _reg(log_formats, LogFormatRegistry)
         self.diagnostics = _reg(diagnostics, DiagnosticsRegistry)
@@ -749,15 +751,6 @@ class PluginHost:
 
     def rom_definition_source_count(self) -> int:
         return len(self._rom_definition_sources)
-
-    def _register_rom_definition_source(self, plugin_id: str, path: Path) -> int:
-        return self.register_rom_definition_source(plugin_id, path)
-
-    def _unregister_rom_definition_source(self, entry_id: int) -> None:
-        self.unregister_rom_definition_source(entry_id)
-
-    def _discover_plugin_bundled_rom_defs(self, source_path: Path) -> tuple[Path, ...]:
-        return discover_plugin_bundled_rom_defs(source_path, self.rom_formats)
 
     def bundled_rom_definition_paths(self) -> tuple[Path, ...]:
         """Return ordered, deduplicated ROM definition paths bundled by loaded plugins."""
