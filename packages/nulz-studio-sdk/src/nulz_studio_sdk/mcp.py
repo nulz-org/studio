@@ -5,8 +5,9 @@ from __future__ import annotations
 import json
 import logging
 import math
+import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -35,6 +36,7 @@ MUTATING_ANNOTATIONS: dict[str, bool] = {
 }
 
 MAX_ACTIVITY_JSON_CHARS = 8_000
+BUILTIN_TOOL_OWNER = "builtin"
 
 
 @dataclass(frozen=True)
@@ -78,26 +80,220 @@ class ToolSpec:
         }
 
 
+def _normalize_owner_id(owner_id: str | None) -> str:
+    if owner_id is None:
+        return BUILTIN_TOOL_OWNER
+    if not isinstance(owner_id, str) or not owner_id.strip():
+        raise ValueError("owner_id must be a non-empty string")
+    return owner_id.strip()
+
+
+def _validate_tool_spec(spec: ToolSpec) -> str:
+    if not spec.name or not isinstance(spec.name, str):
+        raise ValueError("tool name must be a non-empty string")
+    return spec.name
+
+
 class ToolRegistry:
-    """Ordered registry of MCP tools with read-only filtering."""
+    """Thread-safe ordered registry of MCP tools with owner tracking and read-only filtering."""
 
     def __init__(self) -> None:
+        self._lock = threading.RLock()
         self._tools: dict[str, ToolSpec] = {}
+        self._owners: dict[str, str] = {}
+        self._snapshot: tuple[ToolSpec, ...] = ()
+        self._protected_names: frozenset[str] = frozenset()
 
-    def register(self, spec: ToolSpec, *, replace: bool = False) -> None:
-        if not spec.name or not isinstance(spec.name, str):
-            raise ValueError("tool name must be a non-empty string")
-        if spec.name in self._tools and not replace:
-            raise ValueError(f"duplicate MCP tool name: {spec.name!r}")
-        self._tools[spec.name] = spec
+    def protect_names(self, names: Iterable[str]) -> None:
+        """Mark ``names`` as protected builtin tool names immune to non-builtin mutation."""
+        cleaned = {name for name in names if name}
+        if not cleaned:
+            return
+        with self._lock:
+            self._protected_names = self._protected_names | frozenset(cleaned)
+
+    def protected_names(self) -> frozenset[str]:
+        """Return the set of protected builtin MCP tool names."""
+        return self._protected_names
+
+    def owner_of(self, name: str) -> str | None:
+        """Return the owner identifier currently holding ``name``, or ``None``."""
+        return self._owners.get(name)
+
+    def list_owners(self) -> tuple[str, ...]:
+        """Return sorted owner identifiers currently holding at least one registered tool."""
+        owners = self._owners
+        return tuple(sorted(set(owners.values())))
+
+    def register(
+        self,
+        spec: ToolSpec,
+        *,
+        replace: bool = False,
+        owner_id: str | None = None,
+    ) -> None:
+        name = _validate_tool_spec(spec)
+        owner = _normalize_owner_id(owner_id)
+        with self._lock:
+            if name in self._protected_names and owner != BUILTIN_TOOL_OWNER:
+                raise ValueError(f"cannot register protected builtin MCP tool name: {name!r}")
+            existing_owner = self._owners.get(name)
+            if existing_owner is not None:
+                if existing_owner != owner:
+                    raise ValueError(
+                        f"MCP tool name {name!r} is already owned by {existing_owner!r}"
+                    )
+                if not replace:
+                    raise ValueError(f"duplicate MCP tool name: {name!r}")
+            next_tools = dict(self._tools)
+            next_owners = dict(self._owners)
+            next_tools[name] = spec
+            next_owners[name] = owner
+            self._tools = next_tools
+            self._owners = next_owners
+            self._snapshot = tuple(next_tools.values())
+
+    def unregister(self, name: str, *, owner_id: str | None = None) -> bool:
+        """Remove a single tool by ``name`` atomically, honoring protection and ownership."""
+        with self._lock:
+            if name not in self._tools:
+                return False
+            existing_owner = self._owners.get(name)
+            if owner_id is not None:
+                owner = _normalize_owner_id(owner_id)
+                if name in self._protected_names and owner != BUILTIN_TOOL_OWNER:
+                    raise ValueError(f"cannot unregister protected builtin MCP tool name: {name!r}")
+                if existing_owner != owner:
+                    raise ValueError(
+                        f"MCP tool {name!r} is owned by {existing_owner!r}, not {owner!r}"
+                    )
+            elif name in self._protected_names:
+                raise ValueError(f"cannot unregister protected builtin MCP tool name: {name!r}")
+            next_tools = dict(self._tools)
+            next_owners = dict(self._owners)
+            del next_tools[name]
+            next_owners.pop(name, None)
+            self._tools = next_tools
+            self._owners = next_owners
+            self._snapshot = tuple(next_tools.values())
+            return True
+
+    def unregister_owner(self, owner_id: str) -> tuple[str, ...]:
+        """Atomically remove every tool owned by non-builtin ``owner_id``."""
+        owner = _normalize_owner_id(owner_id)
+        if owner == BUILTIN_TOOL_OWNER:
+            raise ValueError("cannot bulk-unregister builtin MCP tools")
+        with self._lock:
+            removed = tuple(
+                name
+                for name, item_owner in self._owners.items()
+                if item_owner == owner and name not in self._protected_names
+            )
+            if not removed:
+                return ()
+            removed_set = set(removed)
+            next_tools = {k: v for k, v in self._tools.items() if k not in removed_set}
+            next_owners = {k: v for k, v in self._owners.items() if k not in removed_set}
+            self._tools = next_tools
+            self._owners = next_owners
+            self._snapshot = tuple(next_tools.values())
+            return removed
+
+    def replace_owner_tools(
+        self,
+        owner_id: str,
+        specs: Iterable[ToolSpec],
+    ) -> tuple[str, ...]:
+        """Atomically replace all tools belonging to ``owner_id`` with ``specs``."""
+        owner = _normalize_owner_id(owner_id)
+        applied = self.replace_owners_tools({owner: specs})
+        return applied.get(owner, ())
+
+    @staticmethod
+    def _normalize_owner_batch(
+        specs_by_owner: Mapping[str, Iterable[ToolSpec]],
+        clear_owners: Iterable[str],
+    ) -> tuple[dict[str, tuple[ToolSpec, ...]], set[str]]:
+        normalized_specs: dict[str, tuple[ToolSpec, ...]] = {}
+        incoming_owner_by_name: dict[str, str] = {}
+        for raw_owner, raw_specs in specs_by_owner.items():
+            owner = _normalize_owner_id(raw_owner)
+            if owner == BUILTIN_TOOL_OWNER:
+                raise ValueError("cannot bulk-replace builtin MCP tools")
+            validated: list[ToolSpec] = []
+            for spec in raw_specs:
+                name = _validate_tool_spec(spec)
+                if name in incoming_owner_by_name:
+                    raise ValueError(f"duplicate MCP tool name: {name!r}")
+                incoming_owner_by_name[name] = owner
+                validated.append(spec)
+            normalized_specs[owner] = tuple(validated)
+
+        normalized_clear: set[str] = set()
+        for raw_owner in clear_owners:
+            owner = _normalize_owner_id(raw_owner)
+            if owner == BUILTIN_TOOL_OWNER:
+                raise ValueError("cannot bulk-unregister builtin MCP tools")
+            normalized_clear.add(owner)
+        return normalized_specs, normalized_clear
+
+    def _validate_batch_conflicts_unlocked(
+        self,
+        normalized_specs: Mapping[str, tuple[ToolSpec, ...]],
+        affected_owners: set[str],
+    ) -> None:
+        for specs in normalized_specs.values():
+            for spec in specs:
+                if spec.name in self._protected_names:
+                    raise ValueError(
+                        f"cannot register protected builtin MCP tool name: {spec.name!r}"
+                    )
+                existing_owner = self._owners.get(spec.name)
+                if existing_owner is not None and existing_owner not in affected_owners:
+                    raise ValueError(
+                        f"MCP tool name {spec.name!r} is already owned by {existing_owner!r}"
+                    )
+
+    def replace_owners_tools(
+        self,
+        specs_by_owner: Mapping[str, Iterable[ToolSpec]],
+        *,
+        clear_owners: Iterable[str] = (),
+    ) -> dict[str, tuple[str, ...]]:
+        """Atomically replace/clear tools across multiple non-builtin owners in one swap."""
+        normalized_specs, normalized_clear = self._normalize_owner_batch(
+            specs_by_owner, clear_owners
+        )
+        affected_owners = set(normalized_specs.keys()) | normalized_clear
+        with self._lock:
+            self._validate_batch_conflicts_unlocked(normalized_specs, affected_owners)
+            next_tools: dict[str, ToolSpec] = {}
+            next_owners: dict[str, str] = {}
+            for name, spec in self._tools.items():
+                existing_owner = self._owners.get(name, BUILTIN_TOOL_OWNER)
+                if existing_owner in affected_owners and name not in self._protected_names:
+                    continue
+                next_tools[name] = spec
+                next_owners[name] = existing_owner
+            for owner, specs in normalized_specs.items():
+                for spec in specs:
+                    next_tools[spec.name] = spec
+                    next_owners[spec.name] = owner
+            self._tools = next_tools
+            self._owners = next_owners
+            self._snapshot = tuple(next_tools.values())
+        return {
+            owner: tuple(spec.name for spec in specs) for owner, specs in normalized_specs.items()
+        }
 
     def get(self, name: str) -> ToolSpec | None:
         return self._tools.get(name)
 
     def list_specs(self, *, read_only: bool = False) -> tuple[ToolSpec, ...]:
+        snap = self._snapshot
         if read_only:
-            return tuple(spec for spec in self._tools.values() if spec.read_only)
-        return tuple(self._tools.values())
+            return tuple(spec for spec in snap if spec.read_only)
+        return snap
 
 
 def _jsonrpc_error(ident: object, code: int, message: str) -> dict[str, Any]:
@@ -464,6 +660,7 @@ def is_tool_call_payload(payload: object) -> bool:
 
 
 __all__ = [
+    "BUILTIN_TOOL_OWNER",
     "MAX_ACTIVITY_JSON_CHARS",
     "MUTATING_ANNOTATIONS",
     "READ_ONLY_ANNOTATIONS",

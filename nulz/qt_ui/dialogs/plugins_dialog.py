@@ -114,7 +114,7 @@ class PluginManagerDialog(QDialog):
         on_refresh_catalog: Callable[[threading.Event], Sequence[CatalogEntry]] | None = None,
         initial_update_info: Mapping[str, PluginUpdateInfo] | None = None,
         etag_cache: ReleaseETagCache | None = None,
-        safety_check: Callable[[], Sequence[str] | str | bool | None] | None = None,
+        safety_check: Callable[..., Sequence[str] | str | bool | None] | None = None,
         catalog_entries: Sequence[CatalogEntry] | None = None,
         urlopen_fn: Callable[..., Any] | None = None,
         include_prereleases: bool = False,
@@ -463,19 +463,58 @@ class PluginManagerDialog(QDialog):
         self.refresh(select_id=pid)
         return False
 
-    def set_plugin_enabled(self, plugin_id: str, enabled: bool) -> bool:  # noqa: FBT001
-        """Enable or disable ``plugin_id``, persist preference, and apply live to ``PluginHost``."""
+    def _reload_after_toggle(
+        self,
+        pid: str,
+        *,
+        enabled: bool,
+        was_disabled: bool,
+        was_enabled: bool,
+    ) -> bool:
+        try:
+            if self._on_reload_plugins is not None:
+                self._invoke_reload_callback()
+            elif enabled:
+                self._reload_host()
+        except Exception as exc:  # noqa: BLE001
+            if enabled:
+                if was_disabled:
+                    self._disabled.add(pid)
+                if not was_enabled:
+                    self._enabled.discard(pid)
+                self._persist_toggle_state()
+                self.status_label.setText(f"Failed to enable plugin {pid!r}: {exc}")
+            else:
+                self.status_label.setText(f"Disabled plugin {pid!r}, but live reload failed: {exc}")
+            self.refresh(select_id=pid)
+            return False
+        return True
+
+    @staticmethod
+    def _validate_toggle_plugin_id(plugin_id: str) -> str | None:
         pid = plugin_id.strip().lower()
         if not pid or pid == _CORE_PROTECTED_PLUGIN_ID:
-            return False
+            return None
         try:
-            pid = validate_plugin_id(pid)
+            return validate_plugin_id(pid)
         except ValueError:
+            return None
+
+    def set_plugin_enabled(self, plugin_id: str, enabled: bool) -> bool:  # noqa: FBT001
+        """Enable or disable ``plugin_id``, persist preference, and apply live to ``PluginHost``."""
+        pid = self._validate_toggle_plugin_id(plugin_id)
+        if pid is None:
             return False
         if enabled and pid in self._cli_disabled:
             self.status_label.setText(
                 f"Plugin {pid!r} is disabled via CLI (--disable-plugin) for this session."
             )
+            self.refresh(select_id=pid)
+            return False
+        action = "enable" if enabled else "disable"
+        blocker = self._evaluate_safety_blockers(plugin_id=pid, action=action)
+        if blocker:
+            self.status_label.setText(f"Cannot {action} plugin {pid!r}: {blocker}.")
             self.refresh(select_id=pid)
             return False
         prev_rec = self._host.status(pid)
@@ -489,10 +528,13 @@ class PluginManagerDialog(QDialog):
             self._disabled.add(pid)
             self._host.unload_plugin(pid)
             self._persist_toggle_state()
-        if self._on_reload_plugins is not None:
-            self._invoke_reload_callback()
-        elif enabled:
-            self._reload_host()
+        if not self._reload_after_toggle(
+            pid,
+            enabled=enabled,
+            was_disabled=was_disabled,
+            was_enabled=was_enabled,
+        ):
+            return False
         rec = self._host.status(pid)
         eff_manifest = (
             rec.manifest
@@ -522,7 +564,16 @@ class PluginManagerDialog(QDialog):
         rec = self.selected_record()
         if rec is None:
             return
-        self.set_plugin_enabled(rec.plugin_id, enabled=(rec.state == "disabled"))
+        target_enabled = rec.state == "disabled"
+        action = "enable" if target_enabled else "disable"
+        blocker = self._evaluate_safety_blockers(plugin_id=rec.plugin_id, action=action)
+        if blocker:
+            msg = f"Cannot {action} plugin {rec.plugin_id!r}: {blocker}."
+            self.status_label.setText(msg)
+            self.refresh(select_id=rec.plugin_id)
+            QMessageBox.warning(self, "Plugin Toggle Blocked", msg)
+            return
+        self.set_plugin_enabled(rec.plugin_id, enabled=target_enabled)
 
     # ------------------------------------------------------------------
     # Catalog 1-click install & background updater (two-phase + cancel)
@@ -570,10 +621,27 @@ class PluginManagerDialog(QDialog):
     def _on_update_check_finished(self, seq: int, infos_obj: object, err_text: str) -> None:
         on_update_check_finished(self, seq, infos_obj, err_text)
 
-    def _evaluate_safety_blockers(self) -> str:
-        if self._safety_check is None:
+    def _evaluate_safety_blockers(
+        self,
+        *,
+        plugin_id: str | None = None,
+        action: str = "",
+    ) -> str:
+        cb = self._safety_check
+        if cb is None:
             return ""
-        outcome = self._safety_check()
+        kwargs: dict[str, object] = {}
+        try:
+            sig = inspect.signature(cb)
+            params = sig.parameters
+            has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            if has_varkw or "plugin_id" in params:
+                kwargs["plugin_id"] = plugin_id
+            if has_varkw or "action" in params:
+                kwargs["action"] = action
+        except (TypeError, ValueError):
+            kwargs = {}
+        outcome = cb(**kwargs) if kwargs else cb()
         if outcome is False:
             return "blocked by active session safety check"
         if isinstance(outcome, str) and outcome.strip():
@@ -645,11 +713,19 @@ class PluginManagerDialog(QDialog):
         rec = self._host.status(plugin_id)
         if rec is None or not self._is_managed_external(rec):
             return False
+        blocker = self._evaluate_safety_blockers(plugin_id=rec.plugin_id, action="remove")
+        if blocker:
+            self.status_label.setText(f"Cannot uninstall plugin {rec.plugin_id!r}: {blocker}.")
+            self.refresh(select_id=rec.plugin_id)
+            return False
         self._host.unload_plugin(rec.plugin_id)
         try:
             removed = uninstall_plugin_package(rec.source_path, self._plugins_dir)
         except Exception as exc:  # noqa: BLE001
-            self._reload_host()
+            if self._on_reload_plugins is not None:
+                self._invoke_reload_callback()
+            else:
+                self._reload_host()
             self.status_label.setText(f"Failed to remove plugin {rec.plugin_id!r}: {exc}")
             self.refresh(select_id=rec.plugin_id)
             return False
@@ -675,6 +751,13 @@ class PluginManagerDialog(QDialog):
             return
         rec = self.selected_record()
         if rec is None or not self._is_managed_external(rec):
+            return
+        blocker = self._evaluate_safety_blockers(plugin_id=rec.plugin_id, action="remove")
+        if blocker:
+            msg = f"Cannot uninstall plugin {rec.plugin_id!r}: {blocker}."
+            self.status_label.setText(msg)
+            self.refresh(select_id=rec.plugin_id)
+            QMessageBox.warning(self, "Plugin Uninstall Blocked", msg)
             return
         ans = QMessageBox.question(
             self,

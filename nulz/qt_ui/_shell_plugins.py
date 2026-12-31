@@ -19,9 +19,12 @@ from nulz.plugins.catalog import (
     apply_verified_plugin,
     validate_apply_preconditions,
 )
+from nulz.qt_ui._shell_plugins_reload import (
+    evaluate_plugin_safety_blockers,
+    reset_stale_transport_on_plugin_reload,
+)
 from nulz.qt_ui.theme import scaled_px
 from nulz.qt_ui.ui_ids import set_ui_id
-from nulz.updater import check_plugin_install_safety
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -435,8 +438,13 @@ class _ShellPluginsMixin:
                 changes["enabled_plugins"] = norm_enabled
         self.controller.store_settings(**changes)
 
-    def _plugin_update_safety_check(self: DashboardMainWindow) -> list[str]:
-        return list(check_plugin_install_safety(self.install_safety_state()))
+    def _plugin_update_safety_check(
+        self: DashboardMainWindow,
+        *,
+        plugin_id: str | None = None,
+        action: str = "",
+    ) -> list[str]:
+        return evaluate_plugin_safety_blockers(self, plugin_id=plugin_id, action=action)
 
     def _compute_apply_toggle_plan(
         self: DashboardMainWindow,
@@ -557,7 +565,10 @@ class _ShellPluginsMixin:
         """Phase B (GUI thread): gate safety, swap verified package, reload, commit or rollback."""
         if self._plugin_apply_in_flight:
             return False, None, "Another plugin apply operation is already in progress."
-        blockers = self._plugin_update_safety_check()
+        blockers = self._plugin_update_safety_check(
+            plugin_id=verified.plugin_id,
+            action="update" if overwrite else "install",
+        )
         if blockers:
             return False, None, "; ".join(blockers)
 
@@ -602,7 +613,6 @@ class _ShellPluginsMixin:
             else getattr(self.controller.settings, "enabled_plugins", self._enabled_plugins_cache)
         )
         effective_enabled = _norm_plugin_ids(base_enabled, exclude=effective_disabled)
-        self._enabled_plugins_cache = effective_enabled
         if hasattr(self.controller, "watch_manager"):
             self.controller.watch_manager.on_plugins_reloaded()
         self.plugin_host.load_core(
@@ -611,9 +621,7 @@ class _ShellPluginsMixin:
             disabled_ids=effective_disabled,
             enabled_ids=effective_enabled,
         )
-        if not self._transport_interface:
-            self._resolve_default_transport_interface()
-            self._sync_controller_adapter_config()
+        reset_stale_transport_on_plugin_reload(self)
         self.plugin_host.load_ui(self)
         self.mount_plugin_ui_contributions()
         refresh_defs = getattr(self.rom_plugin, "refresh_plugin_definitions", None)
@@ -638,8 +646,12 @@ class _ShellPluginsMixin:
         on_reloaded = getattr(self.rom_plugin, "on_plugins_reloaded", None)
         if callable(on_reloaded):
             on_reloaded()
+        on_agent_reloaded = getattr(self.agent_plugin, "on_plugins_reloaded", None)
+        if callable(on_agent_reloaded):
+            on_agent_reloaded()
         self._sync_workspace_ui()
         self._sync_menu_states(force=True)
+        self._enabled_plugins_cache = effective_enabled
 
     def _prompt_load_plugin_preset(
         self: DashboardMainWindow, plugin_name: str, preset: SessionPreset

@@ -129,7 +129,7 @@ class DashboardMainWindow(
         self.agent_plugin: AgentWorkbenchPlugin | None = None
         self._active_flash_dialog: FlashDialog | None = None
         self._active_settings_dialog: SettingsDialog | None = None
-        self._last_ecu_identity_sig: tuple[int] | None = None
+        self._last_ecu_identity_sig: tuple[int, int] | None = None
         self._last_dock_catalog_sig: tuple[object, ...] | None = None
 
         self._init_connection_and_controller(

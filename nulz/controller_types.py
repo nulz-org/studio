@@ -5,10 +5,11 @@ from __future__ import annotations
 import math
 import time
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from nulz import PRODUCT_SLUG, __version__
 from nulz import channels as dashboard_channels
+from nulz import presentation as dashboard_presentation
 from nulz import presets as dashboard_presets
 from nulz import settings as dashboard_settings
 from nulz import units as dashboard_units
@@ -226,6 +227,26 @@ def hero_catalog(layout: Presentation) -> tuple[dict[str, Metric], tuple[HeroCho
                     )
                 )
     return metrics, tuple(choices)
+
+
+def rebuild_controller_presentation(
+    controller: Any,  # noqa: ANN401
+    extra_descriptions: Mapping[str, str],
+    sig: tuple[tuple[str, str], ...] | None = None,
+) -> bool:
+    """Rebuild ``presentation``, ``hero_catalog``, and ``hero_choices`` when descriptions change."""
+    eff_sig = (
+        sig
+        if sig is not None
+        else tuple(sorted((str(k), str(v)) for k, v in extra_descriptions.items()))
+    )
+    if eff_sig == getattr(controller, "_presentation_descriptions_sig", None):
+        return False
+    controller._presentation_descriptions_sig = eff_sig  # noqa: SLF001
+    presentation = dashboard_presentation.build(extra_descriptions=extra_descriptions)
+    controller.presentation = presentation
+    controller.hero_catalog, controller.hero_choices = hero_catalog(presentation)
+    return True
 
 
 def schema_status(model: object) -> str:

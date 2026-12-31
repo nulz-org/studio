@@ -2,19 +2,33 @@
 
 from __future__ import annotations
 
-import contextlib
 import os
-from collections.abc import Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from PySide6.QtWidgets import QMessageBox
 
-from nulz import settings as dashboard_settings
+from nulz.qt_ui.rom.compare_ui import session_allows_compare_view
 from nulz.qt_ui.rom.dialogs import DefinitionManagerDialog
 from nulz.qt_ui.rom.plugin_compare import _RomPluginCompareBase
 from nulz.qt_ui.rom.plugin_core import ROM_DOCK_ID
-from nulz.rom.def_manager import DefinitionManager, DefinitionSourceEntry
+from nulz.qt_ui.rom.plugin_def_ownership import (
+    apply_definition_sources as _apply_definition_sources,
+)
+from nulz.qt_ui.rom.plugin_def_ownership import (
+    collect_bundled_plugin_definition_paths,
+    load_effective_sources,
+    norm_resolved_path,
+)
+from nulz.qt_ui.rom.plugin_def_ownership import (
+    load_definition_pack_into_plugin as _load_definition_pack_into_plugin,
+)
+from nulz.qt_ui.rom.plugin_def_ownership import (
+    refresh_plugin_definitions as _refresh_plugin_definitions,
+)
+from nulz.qt_ui.rom.plugin_def_ownership import (
+    restore_and_migrate_definition_sources as _restore_and_migrate_definition_sources,
+)
 from nulz.rom.defs import RomDefinitionPack, default_definition_pack_path
 from nulz.rom.manager import RomPathCollisionError
 
@@ -22,6 +36,7 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from nulz.rom.codec import MirrorMismatch
+    from nulz.rom.def_manager import DefinitionSourceEntry
     from nulz.rom.engine import RomSession
     from nulz.rom.manager import ManagedRomSession
 
@@ -60,15 +75,8 @@ class _RomPluginSessionsBase(_RomPluginCompareBase):
         candidates: list[Path] = []
         seen: set[str] = set()
         self._append_existing_path(candidates, seen, default_definition_pack_path())
-        host = getattr(self.window, "plugin_host", None)
-        bundled_fn = getattr(host, "bundled_rom_definition_paths", None)
-        if callable(bundled_fn):
-            with contextlib.suppress(Exception):
-                raw_paths = bundled_fn()
-                if isinstance(raw_paths, Iterable) and not isinstance(raw_paths, (str, bytes)):
-                    for p in raw_paths:
-                        if isinstance(p, (Path, os.PathLike, str)):
-                            self._append_existing_path(candidates, seen, Path(p))
+        for path in collect_bundled_plugin_definition_paths(self.window):
+            self._append_existing_path(candidates, seen, path)
         return candidates
 
     def _clear_autoloaded_definitions(self) -> None:
@@ -79,55 +87,57 @@ class _RomPluginSessionsBase(_RomPluginCompareBase):
         self._refresh_chrome()
         self.window.update_ecu_identity_label()
 
+    def _restore_and_migrate_definition_sources(self) -> None:
+        _restore_and_migrate_definition_sources(self)
+
     def _autoload_default_definitions(self) -> None:
         """Auto-load unpersisted default / plugin-bundled ROM definitions."""
-        candidates: list[Path] = []
-        seen: set[str] = set()
-        saved_defs = self.window.controller.settings.last_defs_path.strip()
-        if saved_defs and "\x00" not in saved_defs:
-            with contextlib.suppress(OSError, ValueError):
-                self._append_existing_path(candidates, seen, Path(saved_defs))
-        for cand in self._default_definition_candidates():
-            self._append_existing_path(candidates, seen, cand)
-
-        if not candidates:
-            self._clear_autoloaded_definitions()
-            return
-
-        entries = [DefinitionSourceEntry(path=str(cand), enabled=True) for cand in candidates]
-        probe = DefinitionManager(entries, registry=self.def_manager.registry)
-        pack, statuses = probe.load_all()
-        loaded_entries = [st.entry for st in statuses if st.loaded]
-        if len(loaded_entries) == len(entries):
-            self.def_manager = probe
-            self.pack = pack if pack.roms else None
-            self._using_autoloaded_defs = True
-            self.tree_dock.set_pack_summary(self._format_pack_summary())
-            self._refresh_chrome()
-            self.window.update_ecu_identity_label()
-        elif loaded_entries:
-            self.apply_definition_sources(loaded_entries, persist=False)
-            self._using_autoloaded_defs = True
-        else:
-            self._clear_autoloaded_definitions()
+        self._include_plugin_bundled_defs = True
+        self._using_autoloaded_defs = True
+        self._ephemeral_replace_only = False
+        load_effective_sources(
+            self,
+            (),
+            include_plugin_bundled=True,
+            last_defs_path=self.window.controller.settings.last_defs_path,
+        )
+        self.tree_dock.set_pack_summary(self._format_pack_summary())
+        self._refresh_chrome()
+        self.window.update_ecu_identity_label()
 
     def refresh_plugin_definitions(self) -> None:
-        """Re-sync auto-loaded plugin definitions after live plugin install/toggle."""
-        saved_sources = self.window.controller.settings.definition_sources
-        sources_configured = bool(
-            getattr(self.window.controller.settings, "definition_sources_configured", False)
-        )
-        if saved_sources or sources_configured:
-            return
-        if self.pack is not None and not self._using_autoloaded_defs:
-            return
-        self._autoload_default_definitions()
+        """Re-sync dynamic plugin-bundled ROM definitions alongside persisted user sources."""
+        _refresh_plugin_definitions(self)
 
-    def on_plugins_reloaded(self) -> None:
-        """Re-bind Live Tuning manager after live plugin load/unload/toggle."""
+    def _rebind_open_sessions(self) -> None:
+        """Rebind open ROM sessions, invalidate tracker caches, and refresh ROM UI."""
+        active = self.session
+        prev_def = active.definition if active is not None else None
+        if self.session_manager.sessions:
+            self.session_manager.rebind_definitions(self.pack)
+        self.tracker.invalidate_bindings()
         self._teardown_live_tuning()
         self._sync_live_tuning_for_active_session()
         self._refresh_live_tuning_ui()
+        active = self.session
+        if active is not None:
+            if not session_allows_compare_view(active):
+                self._compare_view = "current"
+            self.tree_dock.set_open_sessions(
+                self.session_manager.sessions,
+                self.session_manager.active_session_id,
+            )
+            self.tree_dock.set_session(active)
+            self._stage_open_cards_view_mode()
+            self._autobind_rom_placeholders(prev_session=active, prev_definition=prev_def)
+            self._refresh_open_cards()
+        self.tree_dock.set_pack_summary(self._format_pack_summary())
+        self._refresh_chrome(tree_mode="none" if active is not None else "badges")
+        self.window.update_ecu_identity_label()
+
+    def on_plugins_reloaded(self) -> None:
+        """Rebind open ROM sessions, tracker bindings, and Live Tuning after plugin reload."""
+        self._rebind_open_sessions()
 
     def apply_definition_sources(
         self,
@@ -135,26 +145,7 @@ class _RomPluginSessionsBase(_RomPluginCompareBase):
         *,
         persist: bool = True,
     ) -> RomDefinitionPack:
-        self.def_manager.replace_entries(entries)
-        pack, _statuses = self.def_manager.load_all()
-        self.pack = pack if pack.roms else None
-        if persist:
-            self._using_autoloaded_defs = False
-            settings_sources = tuple(
-                dashboard_settings.DefinitionSourceSetting(path=e.path, enabled=e.enabled)
-                for e in self.def_manager.entries()
-            )
-            primary_path = str(pack.source_path) if pack.source_path is not None else ""
-            self.window.controller.store_settings(
-                definition_sources=settings_sources,
-                definition_sources_configured=True,
-                last_defs_path=primary_path,
-            )
-            self.window.controller.flush_settings()
-        self.tree_dock.set_pack_summary(self._format_pack_summary())
-        self._refresh_chrome()
-        self.window.update_ecu_identity_label()
-        return pack
+        return _apply_definition_sources(self, entries, persist=persist)
 
     def load_definition_pack(
         self,
@@ -163,47 +154,9 @@ class _RomPluginSessionsBase(_RomPluginCompareBase):
         persist: bool = True,
         replace_sources: bool = True,
     ) -> RomDefinitionPack:
-        resolved = Path(path).expanduser().resolve()
-        if not resolved.exists():
-            raise FileNotFoundError(f"definition pack not found: {resolved}")
-        if replace_sources:
-            new_entries: list[DefinitionSourceEntry] = [
-                DefinitionSourceEntry(path=str(resolved), enabled=True)
-            ]
-        else:
-            new_entries = [DefinitionSourceEntry(path=str(resolved), enabled=True)]
-            for entry in self.def_manager.entries():
-                try:
-                    same = Path(entry.path).expanduser().resolve() == resolved
-                except OSError:
-                    same = entry.path == str(resolved)
-                if not same:
-                    new_entries.append(entry)
-
-        probe = DefinitionManager(new_entries, registry=self.def_manager.registry)
-        pack, statuses = probe.load_all()
-        if not statuses or not statuses[0].loaded:
-            err = statuses[0].error if statuses else f"failed to load {resolved.name}"
-            raise ValueError(err)
-
-        self.def_manager = probe
-        self.pack = pack if pack.roms else None
-        self._using_autoloaded_defs = False
-        if persist:
-            settings_sources = tuple(
-                dashboard_settings.DefinitionSourceSetting(path=e.path, enabled=e.enabled)
-                for e in self.def_manager.entries()
-            )
-            self.window.controller.store_settings(
-                last_defs_path=str(resolved),
-                definition_sources=settings_sources,
-                definition_sources_configured=True,
-            )
-            self.window.controller.flush_settings()
-        self.tree_dock.set_pack_summary(self._format_pack_summary())
-        self._refresh_chrome()
-        self.window.update_ecu_identity_label()
-        return pack
+        return _load_definition_pack_into_plugin(
+            self, path, persist=persist, replace_sources=replace_sources
+        )
 
     def open_definition_manager(self) -> None:
         dlg = DefinitionManagerDialog(
@@ -674,7 +627,12 @@ class _RomPluginSessionsBase(_RomPluginCompareBase):
         try:
             resolved = Path(chosen).expanduser().resolve()
             pack = self.load_definition_pack(resolved, persist=True, replace_sources=False)
-            st0 = self.def_manager.statuses()[0]
+            statuses = self.def_manager.statuses()
+            _, resolved_key = norm_resolved_path(resolved)
+            st0 = next(
+                (st for st in statuses if norm_resolved_path(st.entry.path)[1] == resolved_key),
+                statuses[0],
+            )
             self.window.toasts.push(
                 f"Loaded {st0.rom_count} ROM(s) from {resolved.name} ({len(pack.roms)} total)"
             )

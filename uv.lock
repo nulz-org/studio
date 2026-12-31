@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = "==3.11.*"
 
 [manifest]
@@ -270,7 +270,7 @@ wheels = [
 
 [[package]]
 name = "nulz-studio-sdk"
-version = "1.5.0"
+version = "1.5.1"
 source = { editable = "packages/nulz-studio-sdk" }
 dependencies = [
     { name = "nulz-telemetry" },

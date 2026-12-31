@@ -18,6 +18,7 @@ from nulz.rom.codec import (
 from nulz.rom.engine import RomSession
 from nulz.rom.manager_paths import paths_equal as _paths_equal
 from nulz.rom.manager_paths import resolve_path as _resolve_path
+from nulz.rom.rebind import rebind_manager_definitions
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -742,6 +743,23 @@ class RomSessionManager:
 
     def dirty_sessions(self) -> tuple[ManagedRomSession, ...]:
         return tuple(entry for entry in self.sessions if entry.is_dirty)
+
+    def rebind_definitions(
+        self,
+        pack: RomDefinitionPack | None = None,
+        *,
+        checksum_registry: ChecksumRegistry | None = None,
+        resolver_registry: RomImageResolverRegistry | None = None,
+        overlay_registry: RomDefinitionOverlayRegistry | None = None,
+    ) -> int:
+        """Rebind every open ROM session and standalone compare against updated definitions."""
+        return rebind_manager_definitions(
+            self,
+            pack,
+            checksum_registry=checksum_registry,
+            resolver_registry=resolver_registry,
+            overlay_registry=overlay_registry,
+        )
 
     def set_compare_session(self, target_session_id: str, compare_session_id: str | None) -> None:
         target = self.entry(target_session_id)

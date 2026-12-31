@@ -117,6 +117,8 @@ def _run_image_resolvers(
         if not accepted:
             continue
         ctx.warnings.extend(res.warnings)
+        if not res.resolver_id and rid:
+            res = replace(res, resolver_id=rid)
         return next_base, res
     return matched_base, None
 
@@ -138,6 +140,7 @@ def _merge_overlay_provider_result(
                     base_definition=matched_base,
                     base_xmlid=matched_base.rom_id.xmlid,
                     overlay=ov_res,
+                    overlay_provider_id=provider_id,
                 ),
             )
         merged = RomImageResolution(
@@ -149,6 +152,8 @@ def _merge_overlay_provider_result(
             overlay=ov_res,
             warnings=existing.warnings,
             details=existing.details,
+            resolver_id=existing.resolver_id,
+            overlay_provider_id=provider_id,
         )
         return matched_base, merged
 
@@ -165,6 +170,8 @@ def _merge_overlay_provider_result(
             overlay=ov_res.overlay,
             warnings=ov_res.warnings,
             details=ov_res.details,
+            resolver_id=ov_res.resolver_id,
+            overlay_provider_id=ov_res.overlay_provider_id or provider_id,
         )
         ctx.warnings.extend(ov_res.warnings)
         return next_base, final_res
@@ -177,6 +184,8 @@ def _merge_overlay_provider_result(
         overlay=ov_res.overlay,
         warnings=(*existing.warnings, *ov_res.warnings),
         details={**dict(ov_res.details), **dict(existing.details)},
+        resolver_id=existing.resolver_id or ov_res.resolver_id,
+        overlay_provider_id=ov_res.overlay_provider_id or provider_id,
     )
     ctx.warnings.extend(ov_res.warnings)
     return next_base, merged
@@ -259,13 +268,14 @@ def resolve_rom_image(  # noqa: PLR0913
     return matched_base, resolution
 
 
-def resolve_compare_image_definition(
+def resolve_compare_image_definition(  # noqa: PLR0913
     data: bytes,
     primary_base: RomDefinition,
     *,
     pack: RomDefinitionPack | None,
     resolver_registry: RomImageResolverRegistry | None,
     overlay_registry: RomDefinitionOverlayRegistry | None,
+    tolerate_overlay_error: bool = False,
 ) -> tuple[RomDefinition | None, RomDefinition | None, RomImageResolution | None, list[str]]:
     """Resolve a compare ROM image with optional pack, image resolvers, and overlay providers."""
     cmp_notes: list[str] = []
@@ -304,7 +314,17 @@ def resolve_compare_image_definition(
             )
         else:
             cmp_notes.extend(probe_notes)
-    cmp_def = materialize_rom_overlay(cmp_base, cmp_res) if cmp_base is not None else None
+    if cmp_base is None:
+        cmp_def = None
+    elif tolerate_overlay_error:
+        try:
+            cmp_def = materialize_rom_overlay(cmp_base, cmp_res)
+        except ValueError as exc:
+            cmp_notes.append(f"ROM overlay materialization failed: {exc}")
+            cmp_def = cmp_base
+            cmp_res = None
+    else:
+        cmp_def = materialize_rom_overlay(cmp_base, cmp_res)
     return cmp_base, cmp_def, cmp_res, cmp_notes
 
 

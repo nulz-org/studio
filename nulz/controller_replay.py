@@ -12,12 +12,14 @@ from typing import TYPE_CHECKING, Literal, cast
 from nulz import analytics as dashboard_analytics
 from nulz import settings as dashboard_settings
 from nulz._controller_host import _ControllerHost
-from nulz._replay_timelines import FrameTimeline
+from nulz._replay_loaders import build_analysis
+from nulz._replay_timelines import CsvTimeline, FrameTimeline, RecordTimeline
 from nulz.controller_types import (
     DEFAULT_REPLAY_BUDGET,
     SeekToken,
     _PendingSeek,
     format_replay_time,
+    same_identities,
 )
 from nulz.inbox import Origin
 from nulz.model import FrameRecord, SnapshotRecord, TelemetryModel
@@ -205,6 +207,7 @@ class _ControllerReplayMixin(_ControllerHost):
         timeline.ensure_timer_ranges(self._timer_ranges)
         self.history.clear()
         self.player = ReplayPlayer(timeline, self.replay_speed, loop=self.replay_loop)
+        self._capture_replay_plugin_signatures(timeline)
         self._rebuild_protocol_channel_defs()
         self._rebuild_external_runtime()
         self._set_replay_note("")
@@ -536,6 +539,35 @@ class _ControllerReplayMixin(_ControllerHost):
             self.sync_workspace_runtime()
         return new_snapshot, consumed, more_work
 
+    def _log_format_signature_for_path(self, path: Path) -> tuple[object, ...] | None:
+        reg = getattr(self.plugin_host, "log_formats", None)
+        if reg is None:
+            return None
+        suffix = path.suffix.lower()
+        all_fn = getattr(reg, "all", None)
+        if callable(all_fn):
+            return tuple(
+                p
+                for p in all_fn()
+                if suffix in {str(ext).lower() for ext in getattr(p, "extensions", ())}
+            )
+        for_path_fn = getattr(reg, "for_path", None)
+        if callable(for_path_fn):
+            provider = for_path_fn(path)
+            if provider is not None:
+                return (provider,)
+        return ()
+
+    def _capture_replay_plugin_signatures(self, timeline: Timeline) -> None:
+        self._replay_can_decoders_sig = tuple(self.plugin_host.can_decoders.providers())
+        self._replay_event_rules_sig = tuple(self.plugin_host.event_rules.providers())
+        self._replay_log_format_sig = self._log_format_signature_for_path(timeline.path)
+
+    def _clear_replay_plugin_signatures(self) -> None:
+        self._replay_can_decoders_sig = None
+        self._replay_event_rules_sig = None
+        self._replay_log_format_sig = None
+
     def _rematch_replay_decoders_on_reload(self) -> None:
         player = self.player
         if player is not None and isinstance(player.timeline, FrameTimeline):
@@ -543,6 +575,92 @@ class _ControllerReplayMixin(_ControllerHost):
                 player.timeline,
                 self.plugin_host.can_decoders,
             )
+
+    def _rebuild_timeline_analysis(self, timeline: Timeline) -> None:
+        timeline.auto_events, timeline.series = build_analysis(
+            timeline,
+            can_decoders=self.plugin_host.can_decoders,
+            rule_registry=self.plugin_host.event_rules,
+        )
+        timeline.rebuild_events()
+
+    def _refresh_frame_timeline_on_reload(
+        self,
+        player: ReplayPlayer,
+        timeline: FrameTimeline,
+        *,
+        can_changed: bool,
+        rules_changed: bool,
+        pending_target: float | None,
+    ) -> bool:
+        updated_analysis = False
+        if can_changed or rules_changed:
+            self._rebuild_timeline_analysis(timeline)
+            updated_analysis = True
+        else:
+            self._rematch_replay_decoders_on_reload()
+        if can_changed or pending_target is not None:
+            target = pending_target if pending_target is not None else player.position
+            self.replay_seek(target, keep_recording=True)
+        elif updated_analysis:
+            self.data_epoch += 1
+        return updated_analysis
+
+    def _refresh_replay_on_plugins_reloaded(self) -> None:
+        """Refresh decoder caches and open ReplayPlayer after plugin registries change."""
+        self._loop_start_cache = None
+        pending_target = self._pending_seek.target if self._pending_seek is not None else None
+        self._pending_seek = None
+
+        player = self.player
+        if player is None:
+            self.model.clear_decoder_caches()
+            return
+        timeline = player.timeline
+        can_sig = tuple(self.plugin_host.can_decoders.providers())
+        rules_sig = tuple(self.plugin_host.event_rules.providers())
+        fmt_sig = self._log_format_signature_for_path(timeline.path)
+
+        prev_can_sig = getattr(self, "_replay_can_decoders_sig", None)
+        prev_rules_sig = getattr(self, "_replay_event_rules_sig", None)
+        prev_fmt_sig = getattr(self, "_replay_log_format_sig", None)
+
+        can_changed = prev_can_sig is None or not same_identities(prev_can_sig, can_sig)
+        rules_changed = prev_rules_sig is None or not same_identities(prev_rules_sig, rules_sig)
+        fmt_changed = prev_fmt_sig is not None and (
+            fmt_sig is None or not same_identities(prev_fmt_sig, fmt_sig)
+        )
+
+        self._replay_can_decoders_sig = can_sig
+        self._replay_event_rules_sig = rules_sig
+        self._replay_log_format_sig = fmt_sig
+
+        updated_analysis = False
+        if isinstance(timeline, FrameTimeline):
+            self.model.clear_decoder_caches(only_unregistered=not can_changed)
+            updated_analysis = self._refresh_frame_timeline_on_reload(
+                player,
+                timeline,
+                can_changed=can_changed,
+                rules_changed=rules_changed,
+                pending_target=pending_target,
+            )
+        else:
+            self.model.clear_decoder_caches()
+            if isinstance(timeline, (RecordTimeline, CsvTimeline)):
+                if rules_changed:
+                    self._rebuild_timeline_analysis(timeline)
+                    self.data_epoch += 1
+                    updated_analysis = True
+                if pending_target is not None:
+                    self.replay_seek(pending_target, keep_recording=True)
+
+        if fmt_changed:
+            self._set_replay_note(
+                "Log format plugins changed; reopen replay to re-parse the source file."
+            )
+        if (updated_analysis or fmt_changed) and self._on_replay_bar is not None:
+            self._on_replay_bar()
 
     def advance_replay(self, now: float) -> bool:
         if self._pending_seek is not None:

@@ -5,6 +5,13 @@ All notable changes to `nulz-studio-sdk` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.1] - 2026-12-31
+
+### Changed
+- Made `ToolRegistry` thread-safe using copy-on-write snapshots with `owner_id` tracking, `BUILTIN_TOOL_OWNER` protection (`protect_names()` / `protected_names()`), `owner_of()` / `list_owners()`, and atomic per-owner `unregister()` / `unregister_owner()` / `replace_owner_tools()` / `replace_owners_tools()`.
+- Guarded `EventRuleRegistry` and `McpExtensionRegistry` with `threading.RLock()` for safe live plugin reload alongside background readers.
+- Added optional `resolver_id` and `overlay_provider_id` provenance fields to `RomImageResolution` so host safety checks can track plugin ownership of open ROM resolutions.
+
 ## [1.5.0] - 2026-12-30
 
 ### Added
@@ -54,6 +61,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - Hardened contract import auditing for thread safety, clean scope teardown, strict PEP 440 version parity, and fail-closed oversized zip archive handling.
 
+[1.5.1]: https://github.com/nulz-org/studio/compare/sdk-v1.5.0...sdk-v1.5.1
 [1.5.0]: https://github.com/nulz-org/studio/compare/sdk-v1.4.0...sdk-v1.5.0
 [1.4.0]: https://github.com/nulz-org/studio/compare/sdk-v1.3.1...sdk-v1.4.0
 [1.3.1]: https://github.com/nulz-org/studio/compare/sdk-v1.3.0...sdk-v1.3.1

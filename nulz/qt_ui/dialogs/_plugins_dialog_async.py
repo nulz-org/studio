@@ -205,7 +205,10 @@ def apply_verified_package_transactional(
                 dlg._enabled.add(pid)  # noqa: SLF001
         return ok, result, err
 
-    blocker = dlg._evaluate_safety_blockers()  # noqa: SLF001
+    blocker = dlg._evaluate_safety_blockers(  # noqa: SLF001
+        plugin_id=verified.plugin_id,
+        action="update" if overwrite else "install",
+    )
     if blocker:
         return False, None, blocker
     pid = verified.plugin_id.strip().lower()
@@ -255,7 +258,10 @@ def start_catalog_install_flow(
 ) -> bool:
     if dlg._busy:  # noqa: SLF001
         return False
-    blocker = dlg._evaluate_safety_blockers()  # noqa: SLF001
+    blocker = dlg._evaluate_safety_blockers(  # noqa: SLF001
+        plugin_id=entry.plugin_id,
+        action="install",
+    )
     if blocker:
         msg = f"Plugin install blocked while active: {blocker}."
         dlg.status_label.setText(msg)
@@ -462,7 +468,11 @@ def start_update_plugins_flow(
     ids = [str(p).strip().lower() for p in plugin_ids if str(p).strip()]
     if not ids:
         return False
-    blocker = dlg._evaluate_safety_blockers()  # noqa: SLF001
+    blocker = ""
+    for pid in ids:
+        blocker = dlg._evaluate_safety_blockers(plugin_id=pid, action="update")  # noqa: SLF001
+        if blocker:
+            break
     if blocker:
         msg = f"Plugin update blocked while active: {blocker}."
         dlg.status_label.setText(msg)

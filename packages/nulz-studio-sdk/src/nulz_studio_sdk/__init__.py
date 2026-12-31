@@ -218,6 +218,7 @@ from nulz_studio_sdk.live_tuning import (
     LiveTuningStatus,
 )
 from nulz_studio_sdk.mcp import (
+    BUILTIN_TOOL_OWNER,
     MUTATING_ANNOTATIONS,
     READ_ONLY_ANNOTATIONS,
     SUPPORTED_PROTOCOL_VERSIONS,
@@ -346,6 +347,7 @@ from nulz_studio_sdk.workspace import (
 __version__ = SDK_VERSION
 
 __all__ = [
+    "BUILTIN_TOOL_OWNER",
     "CORE_PLUGIN_ID",
     "DEFAULT_BITRATE",
     "DEFAULT_ENTRY_POINT_GROUP",

@@ -48,7 +48,7 @@ from nulz.workspace import TabSpec, WidgetSpec, Workspace
 
 if TYPE_CHECKING:
     from nulz.qt_ui.shell import DashboardMainWindow
-    from nulz.rom.defs import TableDef
+    from nulz.rom.defs import RomDefinition, TableDef
     from nulz.rom.engine import RomSession
 
 
@@ -306,10 +306,15 @@ class RomWorkbenchPlugin(_RomPluginSessionsBase):
         title: str,
         cur_tbl: TableDef,
         prev_session: RomSession | None,
+        prev_definition: RomDefinition | None = None,
     ) -> bool:
         clean = title.strip()
         if not clean or clean == cur_tbl.name:
             return False
+        if prev_definition is not None:
+            prev_def_tbl = prev_definition.table_by_id(cur_tbl.id)
+            if prev_def_tbl is not None and clean == prev_def_tbl.name:
+                return True
         if prev_session is not None:
             prev_tbl = prev_session.definition.table_by_id(cur_tbl.id)
             if prev_tbl is not None and clean == prev_tbl.name:
@@ -332,6 +337,7 @@ class RomWorkbenchPlugin(_RomPluginSessionsBase):
         valid_ids: set[str],
         *,
         prev_session: RomSession | None = None,
+        prev_definition: RomDefinition | None = None,
     ) -> tuple[WidgetSpec, bool]:
         if w.type == "romparams":
             cat = str(w.options.get("category", "")).strip()
@@ -358,11 +364,18 @@ class RomWorkbenchPlugin(_RomPluginSessionsBase):
             self.tracker.watch_table(cur_tid)
             if self.session is not None:
                 cur_tbl = self.session.table(cur_tid)
-                if self._should_sync_auto_table_title(w.title, cur_tbl, prev_session):
+                if self._should_sync_auto_table_title(
+                    w.title, cur_tbl, prev_session, prev_definition=prev_definition
+                ):
                     updated = replace(w, title=cur_tbl.name)
         return (updated, True) if updated is not None else (w, False)
 
-    def _autobind_rom_placeholders(self, *, prev_session: RomSession | None = None) -> None:
+    def _autobind_rom_placeholders(
+        self,
+        *,
+        prev_session: RomSession | None = None,
+        prev_definition: RomDefinition | None = None,
+    ) -> None:
         if self.session is None:
             return
         resolved = self._resolve_default_tables(self.session)
@@ -374,7 +387,11 @@ class RomWorkbenchPlugin(_RomPluginSessionsBase):
             new_widgets: list[WidgetSpec] = []
             for w in tab.widgets:
                 updated_w, w_changed = self._rebind_widget_placeholder(
-                    w, resolved, valid_ids, prev_session=prev_session
+                    w,
+                    resolved,
+                    valid_ids,
+                    prev_session=prev_session,
+                    prev_definition=prev_definition,
                 )
                 if w_changed:
                     changed = True

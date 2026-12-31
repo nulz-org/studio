@@ -446,6 +446,11 @@ class AgentWorkbenchPlugin:
         if callable(sync_fn):
             sync_fn(force=True)
 
+    def on_plugins_reloaded(self) -> None:
+        """Refresh plugin-contributed MCP tools and read-only servers after live plugin reload."""
+        self.server.reload_plugin_tools()
+        self.server.reload_plugin_servers()
+
     def shutdown(self) -> None:
         self.element_picker.stop(emit_cancel=False)
         self.chat_dock.shutdown()

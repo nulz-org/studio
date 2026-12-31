@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
@@ -50,6 +51,7 @@ class EventRuleRegistry:
     """Ordered registry of ``EventRuleProvider`` plugins."""
 
     def __init__(self, providers: Sequence[EventRuleProvider] = ()) -> None:
+        self._lock = threading.RLock()
         self._providers: dict[str, EventRuleProvider] = {}
         self._order: list[str] = []
         for provider in providers:
@@ -59,20 +61,23 @@ class EventRuleRegistry:
         pid = provider.provider_id.strip().lower()
         if not pid:
             raise ValueError("EventRuleProvider.provider_id cannot be empty")
-        if pid in self._providers and not replace:
-            raise ValueError(f"event rule provider {pid!r} already registered")
-        if pid not in self._providers:
-            self._order.append(pid)
-        self._providers[pid] = provider
+        with self._lock:
+            if pid in self._providers and not replace:
+                raise ValueError(f"event rule provider {pid!r} already registered")
+            if pid not in self._providers:
+                self._order.append(pid)
+            self._providers[pid] = provider
 
     def unregister(self, provider_id: str) -> None:
         key = provider_id.strip().lower()
-        self._providers.pop(key, None)
-        if key in self._order:
-            self._order.remove(key)
+        with self._lock:
+            self._providers.pop(key, None)
+            if key in self._order:
+                self._order.remove(key)
 
     def providers(self) -> tuple[EventRuleProvider, ...]:
-        return tuple(self._providers[pid] for pid in self._order if pid in self._providers)
+        with self._lock:
+            return tuple(self._providers[pid] for pid in self._order if pid in self._providers)
 
     def create_rules(self) -> tuple[EventRule, ...]:
         rules: list[EventRule] = []
@@ -351,6 +356,7 @@ class McpExtensionRegistry:
     """Ordered registry of ``McpExtensionProvider`` plugins."""
 
     def __init__(self, providers: Sequence[McpExtensionProvider] = ()) -> None:
+        self._lock = threading.RLock()
         self._providers: dict[str, McpExtensionProvider] = {}
         self._order: list[str] = []
         for provider in providers:
@@ -360,20 +366,23 @@ class McpExtensionRegistry:
         eid = provider.extension_id.strip().lower()
         if not eid:
             raise ValueError("McpExtensionProvider.extension_id cannot be empty")
-        if eid in self._providers and not replace:
-            raise ValueError(f"MCP extension {eid!r} already registered")
-        if eid not in self._providers:
-            self._order.append(eid)
-        self._providers[eid] = provider
+        with self._lock:
+            if eid in self._providers and not replace:
+                raise ValueError(f"MCP extension {eid!r} already registered")
+            if eid not in self._providers:
+                self._order.append(eid)
+            self._providers[eid] = provider
 
     def unregister(self, extension_id: str) -> None:
         key = extension_id.strip().lower()
-        self._providers.pop(key, None)
-        if key in self._order:
-            self._order.remove(key)
+        with self._lock:
+            self._providers.pop(key, None)
+            if key in self._order:
+                self._order.remove(key)
 
     def providers(self) -> tuple[McpExtensionProvider, ...]:
-        return tuple(self._providers[eid] for eid in self._order if eid in self._providers)
+        with self._lock:
+            return tuple(self._providers[eid] for eid in self._order if eid in self._providers)
 
     def register_all_tools(
         self,

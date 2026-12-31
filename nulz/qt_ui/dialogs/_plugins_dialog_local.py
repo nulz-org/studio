@@ -179,7 +179,7 @@ def install_from_path_flow(
     overwrite: bool = False,
 ) -> tuple[bool, str]:
     src = Path(source)
-    blocker = dlg._evaluate_safety_blockers()  # noqa: SLF001
+    blocker = dlg._evaluate_safety_blockers(action="update" if overwrite else "install")  # noqa: SLF001
     if blocker:
         msg = f"Plugin install blocked while active: {blocker}."
         dlg.status_label.setText(msg)
@@ -193,6 +193,17 @@ def install_from_path_flow(
         dlg.status_label.setText(msg)
         dlg.refresh()
         return False, msg
+
+    if overwrite:
+        plugin_blocker = dlg._evaluate_safety_blockers(  # noqa: SLF001
+            plugin_id=verified.plugin_id,
+            action="update",
+        )
+        if plugin_blocker:
+            msg = f"Plugin install blocked while active: {plugin_blocker}."
+            dlg.status_label.setText(msg)
+            dlg.refresh()
+            return False, msg
 
     ok, result, err = dlg._apply_verified_package_transactional(  # noqa: SLF001
         verified,
