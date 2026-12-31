@@ -5,9 +5,9 @@ from __future__ import annotations
 import contextlib
 import threading
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, TypeVar, cast
+from typing import TYPE_CHECKING, Literal, TypeVar, cast
 
-from PySide6.QtCore import QSignalBlocker, Qt
+from PySide6.QtCore import QSignalBlocker
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
@@ -20,18 +20,23 @@ from nulz.diagnostics import (
     DiagnosticsProvider,
     DiagnosticTargetSpec,
     DtcDescriptionCatalog,
-    format_diagnostic_error,
-    format_target_tooltip,
 )
-from nulz.model import format_bitrate_label
 from nulz.protocols.base import DtcEntry, ProtocolSession
+from nulz.qt_ui.dialogs._dtc_clear_all import ClearAllReport, clear_all_analytics_props
+from nulz.qt_ui.dialogs._dtc_clear_all_dialog import (
+    MultiModuleClearConfirmDialog,
+    apply_clear_all_result,
+    hide_clear_summary_panel,
+)
 from nulz.qt_ui.dialogs._dtc_dialog_ops import (
     clear_dtcs_sync,
+    ensure_bus_available,
     on_clear_clicked,
     on_freeze_clicked,
     on_read_clicked,
     read_dtcs_sync,
     read_freeze_frame_sync,
+    scan_all_targets_sync,
 )
 from nulz.qt_ui.dialogs._dtc_dialog_transport import (
     available_targets,
@@ -47,22 +52,26 @@ from nulz.qt_ui.dialogs._dtc_dialog_transport import (
 )
 from nulz.qt_ui.dialogs._dtc_dialog_ui import (
     _ALL_TARGETS_SENTINEL,
+    TargetScanSummary,
     _AdapterSnapshot,
     _DtcWorkerSignals,
     _opt_int,
+    _ScanAllPayload,
     _transport_kind_for,
     build_dtc_dialog_ui,
     populate_dtc_table,
+    populate_sessions,
     render_freeze_frame,
+    set_busy_ui,
     sync_dtc_controls,
+    update_adapter_label,
 )
-from nulz.transport.sm2_defs import format_sm2_channel_label
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Mapping
 
     from PySide6.QtGui import QCloseEvent
-    from PySide6.QtWidgets import QCheckBox, QComboBox, QLabel, QPushButton, QTableWidget
+    from PySide6.QtWidgets import QCheckBox, QComboBox, QGroupBox, QLabel, QPushButton, QTableWidget
 
     from nulz.diagnostics import FreezeFrameSnapshot
     from nulz.plugins.api import DiagnosticsRegistry, ProtocolRegistry, TransportRegistry
@@ -93,6 +102,11 @@ class DtcManagerDialog(QDialog):
     freeze_btn: QPushButton
     clear_btn: QPushButton
     dtc_table: QTableWidget
+    clear_summary_box: QGroupBox
+    clear_summary_label: QLabel
+    clear_summary_dismiss_btn: QPushButton
+    clear_summary_table: QTableWidget
+    ff_box: QGroupBox
     ff_header_label: QLabel
     ff_table: QTableWidget
     status_label: QLabel
@@ -149,10 +163,15 @@ class DtcManagerDialog(QDialog):
         self._on_open_connection_settings = on_open_connection_settings
         self._confirm_fn = confirm_fn
         self._entries: list[tuple[str, DtcEntry]] = []
+        self._table_rows: list[tuple[str, str, DtcEntry]] = []
+        self._table_row_target_ids: list[str] = []
+        self._scan_summaries: dict[str, TargetScanSummary] = {}
+        self._last_clear_report: ClearAllReport | None = None
         self._closed = False
         self._close_after_worker = False
         self._worker_busy = False
         self._worker_cancellable = False
+        self._worker_cancel_target: Literal["read", "clear"] | None = None
         self._worker_op_id = 0
         self._cancel_event = threading.Event()
         self._worker_thread: threading.Thread | None = None
@@ -161,8 +180,10 @@ class DtcManagerDialog(QDialog):
         self._signals = _DtcWorkerSignals()
         self._signals.progress.connect(self._on_worker_progress)
         self._signals.read_finished.connect(self._on_worker_read_finished)
+        self._signals.scan_all_finished.connect(self._on_worker_scan_all_finished)
         self._signals.freeze_finished.connect(self._on_worker_freeze_finished)
         self._signals.clear_finished.connect(self._on_worker_clear_finished)
+        self._signals.clear_all_finished.connect(self._on_worker_clear_all_finished)
 
         self.setWindowTitle("DTC Manager")
         self.setMinimumSize(760, 500)
@@ -203,6 +224,18 @@ class DtcManagerDialog(QDialog):
                 self.session_combo.setCurrentIndex(idx)
                 return
 
+    def _reset_diagnostic_view(self) -> None:
+        """Clear cached DTC rows, scan summaries, freeze frame, and clear summary state."""
+        self._entries.clear()
+        self._table_rows.clear()
+        self._table_row_target_ids.clear()
+        self._scan_summaries.clear()
+        self._last_clear_report = None
+        self.dtc_table.setRowCount(0)
+        self.ff_table.setRowCount(0)
+        self.ff_header_label.setText("No freeze frame loaded.")
+        self._hide_clear_summary()
+
     def sync_connection_settings(  # noqa: PLR0913
         self,
         *,
@@ -223,6 +256,7 @@ class DtcManagerDialog(QDialog):
         if transport_options is not None:
             self._transport_options = dict(transport_options)
         self._update_adapter_label()
+        self._reset_diagnostic_view()
         with QSignalBlocker(self.session_combo):
             self._populate_sessions()
             self._restore_selection_key(prev_key)
@@ -235,31 +269,7 @@ class DtcManagerDialog(QDialog):
             self._on_open_connection_settings()
 
     def _update_adapter_label(self) -> None:
-        if self._connection_factory is not None and self._transport_registry is None:
-            self.adapter_label.setText("Adapter: custom diagnostic connection")
-            return
-        if self._transport_registry is None:
-            self.adapter_label.setText("")
-            return
-        ch_disp = (
-            self._channel_label
-            or (
-                format_sm2_channel_label(self._channel)
-                if (self._transport_provider == "sm2" and self._channel)
-                else self._channel
-            )
-            or "(not selected)"
-        )
-        proto = (
-            f"{self._transport_provider}/{self._transport_interface}"
-            if self._transport_interface
-            else (self._transport_provider or "none")
-        )
-        if self._transport_provider == "serial-kline":
-            self.adapter_label.setText(f"Adapter: {proto} · {ch_disp}")
-            return
-        br_txt = format_bitrate_label(self._bitrate, can_unit="kbps")
-        self.adapter_label.setText(f"Adapter: {proto} · {ch_disp} · {br_txt}")
+        update_adapter_label(self)
 
     def _available_targets(self) -> list[DiagnosticTargetSpec]:
         return available_targets(self)
@@ -281,6 +291,7 @@ class DtcManagerDialog(QDialog):
         self._close_after_worker = True
         self._cancel_event.set()
         self.read_btn.setEnabled(False)
+        self.clear_btn.setEnabled(False)
         self._set_status(
             "Waiting for active diagnostic operation to finish before closing "
             "(click Close again to force)..."
@@ -295,8 +306,10 @@ class DtcManagerDialog(QDialog):
         for sig, slot in (
             (self._signals.progress, self._on_worker_progress),
             (self._signals.read_finished, self._on_worker_read_finished),
+            (self._signals.scan_all_finished, self._on_worker_scan_all_finished),
             (self._signals.freeze_finished, self._on_worker_freeze_finished),
             (self._signals.clear_finished, self._on_worker_clear_finished),
+            (self._signals.clear_all_finished, self._on_worker_clear_all_finished),
         ):
             with contextlib.suppress(RuntimeError, TypeError):
                 sig.disconnect(slot)
@@ -328,48 +341,7 @@ class DtcManagerDialog(QDialog):
         return compatible_targets_for_scan(self)
 
     def _populate_sessions(self) -> None:
-        self.session_combo.clear()
-        if self._explicit_session is not None:
-            self.session_combo.addItem(
-                f"{self._explicit_session.protocol_id} (active)",
-                self._explicit_session,
-            )
-        sessions = getattr(self.controller, "_protocol_sessions", {})
-        meta_fn = getattr(self.controller, "protocol_session_meta", None)
-        for sid, entry in sessions.items():
-            sess = entry[0]
-            if sess is self._explicit_session:
-                continue
-            meta = meta_fn(sid) if callable(meta_fn) else None
-            lbl = (
-                f"{meta.display_name} (active)"
-                if meta is not None and meta.display_name
-                else f"{sid} ({sess.protocol_id})"
-            )
-            self.session_combo.addItem(lbl, sess)
-
-        if self._transport_registry is not None or self._connection_factory is not None:
-            targets = self._available_targets()
-            compat_scan = self._compatible_targets_for_scan()
-            if len(compat_scan) >= 2:
-                self.session_combo.addItem(
-                    f"All Compatible Modules ({len(compat_scan)} modules · Scan)",
-                    _ALL_TARGETS_SENTINEL,
-                )
-            for tgt in targets:
-                mismatch = self._target_bus_mismatch_tag(tgt)
-                lbl = f"{tgt.name} [requires {mismatch}]" if mismatch else tgt.name
-                self.session_combo.addItem(lbl, tgt)
-                tip = format_target_tooltip(tgt)
-                if tip:
-                    self.session_combo.setItemData(
-                        self.session_combo.count() - 1,
-                        tip,
-                        Qt.ItemDataRole.ToolTipRole,
-                    )
-
-        if self.session_combo.count() == 0:
-            self.session_combo.addItem("No active diagnostic session", None)
+        populate_sessions(self)
 
     def current_session(self) -> ProtocolSession | None:
         data = self.session_combo.currentData()
@@ -415,30 +387,14 @@ class DtcManagerDialog(QDialog):
             diagnostics_registry=self._diagnostics_registry,
         )
 
-    def _set_busy_ui(self, *, busy: bool, cancellable: bool = False) -> None:
-        self._worker_busy = bool(busy)
-        self._worker_cancellable = bool(busy and cancellable)
-        if busy:
-            self.read_btn.setText("Cancel Scan" if cancellable else "Read DTCs")
-            self.read_btn.setEnabled(cancellable)
-            self.freeze_btn.setEnabled(False)
-            self.clear_btn.setEnabled(False)
-            self.session_combo.setEnabled(False)
-            self.connection_btn.setEnabled(False)
-            self.pending_cb.setEnabled(False)
-            self.permanent_cb.setEnabled(False)
-            if not self._cursor_active and QApplication.instance() is not None:
-                QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-                self._cursor_active = True
-        else:
-            self.read_btn.setText("Read DTCs")
-            if self._cursor_active:
-                self._cursor_active = False
-                if QApplication.instance() is not None:
-                    QApplication.restoreOverrideCursor()
-            self.session_combo.setEnabled(True)
-            self.connection_btn.setEnabled(True)
-            self._sync_controls()
+    def _set_busy_ui(
+        self,
+        *,
+        busy: bool,
+        cancellable: bool = False,
+        cancel_target: Literal["read", "clear"] | None = None,
+    ) -> None:
+        set_busy_ui(self, busy=busy, cancellable=cancellable, cancel_target=cancel_target)
 
     @contextmanager
     def _busy(self) -> Generator[None, None, None]:
@@ -449,10 +405,7 @@ class DtcManagerDialog(QDialog):
             self._set_busy_ui(busy=False)
 
     def _on_session_changed(self) -> None:
-        self._entries.clear()
-        self.dtc_table.setRowCount(0)
-        self.ff_table.setRowCount(0)
-        self.ff_header_label.setText("No freeze frame loaded.")
+        self._reset_diagnostic_view()
         self._sync_controls()
 
     def _set_status(self, text: str, tooltip: str = "") -> None:
@@ -475,43 +428,7 @@ class DtcManagerDialog(QDialog):
         return ans == QMessageBox.StandardButton.Yes
 
     def _ensure_bus_available(self) -> bool:
-        reason = (
-            (self._live_bus_conflict_provider() or "").strip()
-            if callable(self._live_bus_conflict_provider)
-            else ""
-        )
-        if not reason:
-            return True
-        if not callable(self._on_disconnect_live_bus):
-            self._set_status(f"Adapter is busy ({reason}). Stop live capture first.")
-            return False
-        ok = self._ask_confirmation(
-            "Disconnect Live Stream",
-            f"The adapter is currently in use ({reason}).\n\n"
-            "Disconnect the live telemetry stream so DTC Manager can query the vehicle?",
-        )
-        if not ok:
-            self._set_status("Operation cancelled while live telemetry stream is active.")
-            return False
-        prev_key = self._current_selection_key()
-        try:
-            self._on_disconnect_live_bus()
-        except Exception as exc:  # noqa: BLE001
-            self._set_status(f"Could not disconnect live stream: {exc}")
-            return False
-        with QSignalBlocker(self.session_combo):
-            self._populate_sessions()
-            self._restore_selection_key(prev_key)
-        self._sync_controls()
-        remaining = (
-            (self._live_bus_conflict_provider() or "").strip()
-            if callable(self._live_bus_conflict_provider)
-            else ""
-        )
-        if remaining:
-            self._set_status(f"Adapter is still busy ({remaining}).")
-            return False
-        return True
+        return ensure_bus_available(self)
 
     def _open_target_connection(
         self,
@@ -586,16 +503,63 @@ class DtcManagerDialog(QDialog):
             on_progress=on_progress,
         )
 
-    def _apply_read_result(self, rows: list[tuple[str, str, DtcEntry]], status: str) -> None:
+    def _hide_clear_summary(self) -> None:
+        hide_clear_summary_panel(self)
+
+    @property
+    def last_clear_report(self) -> ClearAllReport | None:
+        return self._last_clear_report
+
+    def _build_clear_all_dialog(
+        self,
+        clearable: list[DiagnosticTargetSpec],
+        unsupported: list[DiagnosticTargetSpec],
+    ) -> MultiModuleClearConfirmDialog:
+        return MultiModuleClearConfirmDialog(
+            clearable,
+            scan_summaries=self._scan_summaries,
+            unsupported_targets=unsupported,
+            parent=self,
+        )
+
+    def _prompt_clear_all_targets(
+        self,
+        clearable: list[DiagnosticTargetSpec],
+        unsupported: list[DiagnosticTargetSpec],
+    ) -> list[DiagnosticTargetSpec] | None:
+        dlg = self._build_clear_all_dialog(clearable, unsupported)
+        try:
+            if dlg.exec() == int(QDialog.DialogCode.Accepted):
+                return dlg.selected_targets()
+            return None
+        finally:
+            dlg.deleteLater()
+
+    def _apply_read_result(
+        self,
+        rows: list[tuple[str, str, DtcEntry]],
+        status: str,
+        *,
+        row_target_ids: list[str] | None = None,
+        scan_summaries: dict[str, TargetScanSummary] | None = None,
+    ) -> None:
+        self._table_rows = list(rows)
+        self._table_row_target_ids = (
+            list(row_target_ids) if row_target_ids is not None else [""] * len(rows)
+        )
+        self._scan_summaries = dict(scan_summaries) if scan_summaries is not None else {}
+        self._last_clear_report = None
+        self._hide_clear_summary()
         self._populate_dtc_table(rows)
         self._set_status(status)
 
     def _apply_clear_result(self, status: str) -> None:
-        self._entries.clear()
-        self.dtc_table.setRowCount(0)
-        self.ff_table.setRowCount(0)
+        self._reset_diagnostic_view()
         self.ff_header_label.setText("Freeze frame cleared.")
         self._set_status(status)
+
+    def _apply_clear_all_result(self, report: ClearAllReport) -> None:
+        apply_clear_all_result(self, report)
 
     def _finish_worker_op(self, op_id: int) -> bool:
         if self._closed or op_id != self._worker_op_id:
@@ -612,6 +576,7 @@ class DtcManagerDialog(QDialog):
         fn: Callable[[int, threading.Event], None],
         *,
         cancellable: bool = False,
+        cancel_target: Literal["read", "clear"] | None = None,
         initial_status: str = "",
     ) -> None:
         if self._worker_busy:
@@ -620,7 +585,7 @@ class DtcManagerDialog(QDialog):
         op_id = self._worker_op_id
         self._cancel_event = threading.Event()
         cancel_ev = self._cancel_event
-        self._set_busy_ui(busy=True, cancellable=cancellable)
+        self._set_busy_ui(busy=True, cancellable=cancellable, cancel_target=cancel_target)
         if initial_status:
             self._set_status(initial_status)
         th = threading.Thread(
@@ -661,6 +626,33 @@ class DtcManagerDialog(QDialog):
         )
         self._apply_read_result(typed_rows, status)
 
+    def _on_worker_scan_all_finished(
+        self,
+        op_id: int,
+        payload: object,
+        err: str,
+        err_tip: str,
+    ) -> None:
+        if not self._finish_worker_op(op_id):
+            return
+        if err or not isinstance(payload, _ScanAllPayload):
+            dashboard_analytics.track(
+                "dtc_scan_completed",
+                {"scope": "all", "dtcs_found_count": 0, "outcome": "failed"},
+            )
+            self._set_status(err or "Module scan failed.", err_tip)
+            return
+        dashboard_analytics.track(
+            "dtc_scan_completed",
+            {"scope": "all", "dtcs_found_count": len(payload.rows), "outcome": "ok"},
+        )
+        self._apply_read_result(
+            payload.rows,
+            payload.status,
+            row_target_ids=payload.row_target_ids,
+            scan_summaries=payload.summaries,
+        )
+
     def _on_worker_freeze_finished(
         self,
         op_id: int,
@@ -693,6 +685,31 @@ class DtcManagerDialog(QDialog):
         dashboard_analytics.track("dtc_cleared", {"outcome": "ok"})
         self._apply_clear_result(status)
 
+    def _on_worker_clear_all_finished(
+        self,
+        op_id: int,
+        report: object,
+        err: str,
+        err_tip: str,
+    ) -> None:
+        if not self._finish_worker_op(op_id):
+            return
+        if err or not isinstance(report, ClearAllReport):
+            dashboard_analytics.track(
+                "dtc_cleared",
+                {
+                    "scope": "all",
+                    "outcome": "failed",
+                    "cleared_count": 0,
+                    "failed_count": 0,
+                    "skipped_count": 0,
+                },
+            )
+            self._set_status(err or "Multi-module DTC clear failed.", err_tip)
+            return
+        dashboard_analytics.track("dtc_cleared", clear_all_analytics_props(report))
+        self._apply_clear_all_result(report)
+
     def _selected_dtc_entry(self) -> DtcEntry | None:
         row = self.dtc_table.currentRow()
         if 0 <= row < len(self._entries):
@@ -724,29 +741,7 @@ class DtcManagerDialog(QDialog):
         return read_dtcs_sync(self)
 
     def _scan_all_targets(self) -> list[DtcEntry]:
-        targets = self._compatible_targets_for_scan()
-        if not targets:
-            self._set_status("No compatible modules available to scan.")
-            return []
-        if not self._ensure_bus_available():
-            return []
-        adapter = self._adapter_snapshot()
-        catalog = self._build_catalog()
-        try:
-            with self._busy():
-                rows, msg = self._run_scan_all_targets(
-                    targets,
-                    adapter,
-                    catalog,
-                    include_pending=self.pending_cb.isChecked(),
-                    include_permanent=self.permanent_cb.isChecked(),
-                )
-        except Exception as exc:  # noqa: BLE001
-            u_msg, tech = format_diagnostic_error(exc, action="Module scan")
-            self._set_status(u_msg, tech)
-            return []
-        self._apply_read_result(rows, msg)
-        return [entry for _mod, _pid, entry in rows]
+        return scan_all_targets_sync(self)
 
     def read_freeze_frame(self) -> None:
         """Synchronously read Freeze Frame data for the selected session or module."""

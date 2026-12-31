@@ -4,11 +4,15 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from PySide6.QtCore import QSignalBlocker
+
 from nulz.diagnostics import (
     DiagnosticsProvider,
     DiagnosticTargetSpec,
     format_diagnostic_error,
 )
+from nulz.qt_ui.dialogs._dtc_clear_all import run_clear_all_targets
+from nulz.qt_ui.dialogs._dtc_dialog_transport import run_scan_all_targets_detailed
 from nulz.qt_ui.dialogs._ecu_tools_ops import capture_session_id, run_with_borrowed_session
 
 if TYPE_CHECKING:
@@ -16,6 +20,46 @@ if TYPE_CHECKING:
 
     from nulz.protocols.base import DtcEntry
     from nulz.qt_ui.dialogs.dtc_manager_dialog import DtcManagerDialog
+
+
+def ensure_bus_available(dlg: DtcManagerDialog) -> bool:
+    reason = (
+        (dlg._live_bus_conflict_provider() or "").strip()  # noqa: SLF001
+        if callable(dlg._live_bus_conflict_provider)  # noqa: SLF001
+        else ""
+    )
+    if not reason:
+        return True
+    if not callable(dlg._on_disconnect_live_bus):  # noqa: SLF001
+        dlg._set_status(f"Adapter is busy ({reason}). Stop live capture first.")  # noqa: SLF001
+        return False
+    ok = dlg._ask_confirmation(  # noqa: SLF001
+        "Disconnect Live Stream",
+        f"The adapter is currently in use ({reason}).\n\n"
+        "Disconnect the live telemetry stream so DTC Manager can query the vehicle?",
+    )
+    if not ok:
+        dlg._set_status("Operation cancelled while live telemetry stream is active.")  # noqa: SLF001
+        return False
+    prev_key = dlg._current_selection_key()  # noqa: SLF001
+    try:
+        dlg._on_disconnect_live_bus()  # noqa: SLF001
+    except Exception as exc:  # noqa: BLE001
+        dlg._set_status(f"Could not disconnect live stream: {exc}")  # noqa: SLF001
+        return False
+    with QSignalBlocker(dlg.session_combo):
+        dlg._populate_sessions()  # noqa: SLF001
+        dlg._restore_selection_key(prev_key)  # noqa: SLF001
+    dlg._sync_controls()  # noqa: SLF001
+    remaining = (
+        (dlg._live_bus_conflict_provider() or "").strip()  # noqa: SLF001
+        if callable(dlg._live_bus_conflict_provider)  # noqa: SLF001
+        else ""
+    )
+    if remaining:
+        dlg._set_status(f"Adapter is still busy ({remaining}).")  # noqa: SLF001
+        return False
+    return True
 
 
 def _emit_clear_ok(dlg: DtcManagerDialog, op_id: int, status: str) -> None:
@@ -90,7 +134,8 @@ def _start_read_scan_all(
 
     def _run_scan(op_id: int, cancel_ev: threading.Event) -> None:
         try:
-            rows, msg = dlg._run_scan_all_targets(  # noqa: SLF001
+            payload = run_scan_all_targets_detailed(
+                dlg,
                 targets,
                 adapter,
                 catalog,
@@ -99,21 +144,22 @@ def _start_read_scan_all(
                 cancel_event=cancel_ev,
                 on_progress=lambda text: dlg._signals.progress.emit(op_id, text),  # noqa: SLF001
             )
-            dlg._signals.read_finished.emit(op_id, rows, msg, "", "")  # noqa: SLF001
+            dlg._signals.scan_all_finished.emit(op_id, payload, "", "")  # noqa: SLF001
         except Exception as exc:  # noqa: BLE001
             u_msg, tech = format_diagnostic_error(exc, action="Module scan")
-            dlg._signals.read_finished.emit(op_id, [], "", u_msg, tech)  # noqa: SLF001
+            dlg._signals.scan_all_finished.emit(op_id, None, u_msg, tech)  # noqa: SLF001
 
     dlg._start_worker(  # noqa: SLF001
         _run_scan,
         cancellable=True,
+        cancel_target="read",
         initial_status=f"Scanning 1/{len(targets)}: {targets[0].name}...",
     )
 
 
 def on_read_clicked(dlg: DtcManagerDialog) -> None:
     if dlg._worker_busy:  # noqa: SLF001
-        if dlg._worker_cancellable:  # noqa: SLF001
+        if dlg._worker_cancellable and dlg._worker_cancel_target == "read":  # noqa: SLF001
             dlg._cancel_event.set()  # noqa: SLF001
             dlg.read_btn.setEnabled(False)
             dlg._set_status("Cancelling scan...")  # noqa: SLF001
@@ -252,12 +298,70 @@ def _resolve_clear_target(dlg: DtcManagerDialog) -> DiagnosticTargetSpec | None:
     return tgt
 
 
+def _resolve_clear_all_targets(
+    dlg: DtcManagerDialog,
+) -> tuple[list[DiagnosticTargetSpec], list[DiagnosticTargetSpec]] | None:
+    compat = dlg._compatible_targets_for_scan()  # noqa: SLF001
+    clearable = [t for t in compat if t.supports_clear]
+    unsupported = [t for t in compat if not t.supports_clear]
+    if not clearable:
+        dlg._set_status("No compatible modules support clearing DTCs.")  # noqa: SLF001
+        return None
+    selected = dlg._prompt_clear_all_targets(clearable, unsupported)  # noqa: SLF001
+    if selected is None or not selected:
+        dlg._set_status("Clear DTCs cancelled by operator.")  # noqa: SLF001
+        return None
+    if not dlg._ensure_bus_available():  # noqa: SLF001
+        return None
+    return selected, compat
+
+
+def _start_clear_all(dlg: DtcManagerDialog) -> None:
+    resolved = _resolve_clear_all_targets(dlg)
+    if resolved is None:
+        return
+    selected, compat = resolved
+    adapter = dlg._adapter_snapshot()  # noqa: SLF001
+    catalog = dlg._build_catalog()  # noqa: SLF001
+    dlg._hide_clear_summary()  # noqa: SLF001
+
+    def _run_clr_all(op_id: int, cancel_ev: threading.Event) -> None:
+        try:
+            report = run_clear_all_targets(
+                dlg,
+                selected,
+                adapter,
+                catalog,
+                all_targets=compat,
+                cancel_event=cancel_ev,
+                on_progress=lambda text: dlg._signals.progress.emit(op_id, text),  # noqa: SLF001
+            )
+            dlg._signals.clear_all_finished.emit(op_id, report, "", "")  # noqa: SLF001
+        except Exception as exc:  # noqa: BLE001
+            u_msg, tech = format_diagnostic_error(exc, action="Clear DTCs")
+            dlg._signals.clear_all_finished.emit(op_id, None, u_msg, tech)  # noqa: SLF001
+
+    dlg._start_worker(  # noqa: SLF001
+        _run_clr_all,
+        cancellable=True,
+        cancel_target="clear",
+        initial_status=f"Clearing 1/{len(selected)}: {selected[0].name}...",
+    )
+
+
 def on_clear_clicked(dlg: DtcManagerDialog) -> None:
     if dlg._worker_busy:  # noqa: SLF001
+        if dlg._worker_cancellable and dlg._worker_cancel_target == "clear":  # noqa: SLF001
+            dlg._cancel_event.set()  # noqa: SLF001
+            dlg.clear_btn.setEnabled(False)
+            dlg._set_status("Cancelling clear...")  # noqa: SLF001
         return
     prov = dlg._provider()  # noqa: SLF001
     if prov is not None:
         _start_clear_session(dlg, prov)
+        return
+    if dlg.is_scan_all_selected():
+        _start_clear_all(dlg)
         return
     tgt = _resolve_clear_target(dlg)
     if tgt is None:
@@ -331,6 +435,38 @@ def _read_dtcs_sync_target(
         return []
     dlg._apply_read_result(rows, msg)  # noqa: SLF001
     return [entry for _mod, _pid, entry in rows]
+
+
+def scan_all_targets_sync(dlg: DtcManagerDialog) -> list[DtcEntry]:
+    targets = dlg._compatible_targets_for_scan()  # noqa: SLF001
+    if not targets:
+        dlg._set_status("No compatible modules available to scan.")  # noqa: SLF001
+        return []
+    if not dlg._ensure_bus_available():  # noqa: SLF001
+        return []
+    adapter = dlg._adapter_snapshot()  # noqa: SLF001
+    catalog = dlg._build_catalog()  # noqa: SLF001
+    try:
+        with dlg._busy():  # noqa: SLF001
+            payload = run_scan_all_targets_detailed(
+                dlg,
+                targets,
+                adapter,
+                catalog,
+                include_pending=dlg.pending_cb.isChecked(),
+                include_permanent=dlg.permanent_cb.isChecked(),
+            )
+    except Exception as exc:  # noqa: BLE001
+        u_msg, tech = format_diagnostic_error(exc, action="Module scan")
+        dlg._set_status(u_msg, tech)  # noqa: SLF001
+        return []
+    dlg._apply_read_result(  # noqa: SLF001
+        payload.rows,
+        payload.status,
+        row_target_ids=payload.row_target_ids,
+        scan_summaries=payload.summaries,
+    )
+    return [entry for _mod, _pid, entry in payload.rows]
 
 
 def read_dtcs_sync(dlg: DtcManagerDialog) -> list[DtcEntry]:
@@ -424,12 +560,39 @@ def _clear_dtcs_sync_session(dlg: DtcManagerDialog, prov: DiagnosticsProvider) -
     return True
 
 
+def _clear_dtcs_sync_all(dlg: DtcManagerDialog) -> bool:
+    resolved = _resolve_clear_all_targets(dlg)
+    if resolved is None:
+        return False
+    selected, compat = resolved
+    adapter = dlg._adapter_snapshot()  # noqa: SLF001
+    catalog = dlg._build_catalog()  # noqa: SLF001
+    dlg._hide_clear_summary()  # noqa: SLF001
+    try:
+        with dlg._busy():  # noqa: SLF001
+            report = run_clear_all_targets(
+                dlg,
+                selected,
+                adapter,
+                catalog,
+                all_targets=compat,
+            )
+    except Exception as exc:  # noqa: BLE001
+        u_msg, tech = format_diagnostic_error(exc, action="Clear DTCs")
+        dlg._set_status(u_msg, tech)  # noqa: SLF001
+        return False
+    dlg._apply_clear_all_result(report)  # noqa: SLF001
+    return report.succeeded_fully
+
+
 def clear_dtcs_sync(dlg: DtcManagerDialog) -> bool:
     if dlg._worker_busy:  # noqa: SLF001
         return False
     prov = dlg._provider()  # noqa: SLF001
     if prov is not None:
         return _clear_dtcs_sync_session(dlg, prov)
+    if dlg.is_scan_all_selected():
+        return _clear_dtcs_sync_all(dlg)
     tgt = _resolve_clear_target(dlg)
     if tgt is None:
         return False

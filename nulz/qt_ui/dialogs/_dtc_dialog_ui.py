@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QDialogButtonBox,
@@ -22,8 +23,10 @@ from PySide6.QtWidgets import (
 )
 
 from nulz.diagnostics import DiagnosticTargetSpec, FreezeFrameSnapshot, format_target_tooltip
+from nulz.model import format_bitrate_label
 from nulz.protocols.base import DtcEntry, ProtocolSession, decode_j2012_dtc
 from nulz.qt_ui.dialogs._dialog_ids import attach_dtc_ui_ids
+from nulz.transport.sm2_defs import format_sm2_channel_label
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -89,13 +92,34 @@ class _AdapterSnapshot:
     transport_options: dict[str, object] = field(default_factory=dict)
 
 
+@dataclass(frozen=True)
+class TargetScanSummary:
+    """Per-target DTC scan outcome captured during an All Compatible Modules scan."""
+
+    target_id: str
+    responded: bool
+    entries: tuple[DtcEntry, ...] = ()
+
+
+@dataclass(frozen=True)
+class _ScanAllPayload:
+    """Full scan-all worker result carrying per-row target IDs and per-target summaries."""
+
+    rows: list[tuple[str, str, DtcEntry]]
+    row_target_ids: list[str]
+    summaries: dict[str, TargetScanSummary]
+    status: str
+
+
 class _DtcWorkerSignals(QObject):
     """Unparented signal bridge carrying background DTC worker updates to the Qt GUI thread."""
 
     progress = Signal(int, str)
     read_finished = Signal(int, object, str, str, str)
+    scan_all_finished = Signal(int, object, str, str)
     freeze_finished = Signal(int, object, str, str)
     clear_finished = Signal(int, bool, str, str, str)
+    clear_all_finished = Signal(int, object, str, str)
 
 
 def _build_dtc_table_box(dlg: DtcManagerDialog) -> QGroupBox:
@@ -128,7 +152,62 @@ def _build_freeze_frame_box(dlg: DtcManagerDialog) -> QGroupBox:
     ff_hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
     ff_hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
     ff_lay.addWidget(dlg.ff_table)
+    dlg.ff_box = ff_box
     return ff_box
+
+
+def _build_clear_summary_box(dlg: DtcManagerDialog) -> QGroupBox:
+    summary_box = QGroupBox("Clear DTC Summary", dlg)
+    lay = QVBoxLayout(summary_box)
+    lay.setSpacing(6)
+
+    hdr_row = QHBoxLayout()
+    dlg.clear_summary_label = QLabel("", summary_box)
+    dlg.clear_summary_label.setProperty("role", "muted")
+    hdr_row.addWidget(dlg.clear_summary_label, 1)
+
+    dlg.clear_summary_dismiss_btn = QPushButton("Hide", summary_box)
+    dlg.clear_summary_dismiss_btn.setAutoDefault(False)
+    dlg.clear_summary_dismiss_btn.setDefault(False)
+    dlg.clear_summary_dismiss_btn.clicked.connect(dlg._hide_clear_summary)  # noqa: SLF001
+    hdr_row.addWidget(dlg.clear_summary_dismiss_btn)
+    lay.addLayout(hdr_row)
+
+    dlg.clear_summary_table = QTableWidget(0, 3, summary_box)
+    dlg.clear_summary_table.setHorizontalHeaderLabels(["Module", "Result", "Details"])
+    dlg.clear_summary_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+    dlg.clear_summary_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+    dlg.clear_summary_table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+    dlg.clear_summary_table.setWordWrap(False)
+    dlg.clear_summary_table.verticalHeader().setVisible(False)
+    dlg.clear_summary_table.verticalHeader().setDefaultSectionSize(24)
+    shdr = dlg.clear_summary_table.horizontalHeader()
+    shdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+    shdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+    shdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+    dlg.clear_summary_table.setMinimumHeight(120)
+    lay.addWidget(dlg.clear_summary_table)
+
+    summary_box.hide()
+    dlg.clear_summary_box = summary_box
+    return summary_box
+
+
+def _build_action_buttons_row(dlg: DtcManagerDialog) -> QHBoxLayout:
+    btns = QHBoxLayout()
+    dlg.read_btn = QPushButton("Read DTCs", dlg)
+    dlg.read_btn.clicked.connect(dlg._on_read_clicked)  # noqa: SLF001
+    btns.addWidget(dlg.read_btn)
+
+    dlg.freeze_btn = QPushButton("Read Freeze Frame", dlg)
+    dlg.freeze_btn.clicked.connect(dlg._on_freeze_clicked)  # noqa: SLF001
+    btns.addWidget(dlg.freeze_btn)
+    btns.addStretch(1)
+
+    dlg.clear_btn = QPushButton("Clear DTCs...", dlg)
+    dlg.clear_btn.clicked.connect(dlg._on_clear_clicked)  # noqa: SLF001
+    btns.addWidget(dlg.clear_btn)
+    return btns
 
 
 def build_dtc_dialog_ui(dlg: DtcManagerDialog) -> None:
@@ -172,22 +251,9 @@ def build_dtc_dialog_ui(dlg: DtcManagerDialog) -> None:
     top.addWidget(dlg.permanent_cb)
     root.addLayout(top)
 
-    btns = QHBoxLayout()
-    dlg.read_btn = QPushButton("Read DTCs", dlg)
-    dlg.read_btn.clicked.connect(dlg._on_read_clicked)  # noqa: SLF001
-    btns.addWidget(dlg.read_btn)
-
-    dlg.freeze_btn = QPushButton("Read Freeze Frame", dlg)
-    dlg.freeze_btn.clicked.connect(dlg._on_freeze_clicked)  # noqa: SLF001
-    btns.addWidget(dlg.freeze_btn)
-    btns.addStretch(1)
-
-    dlg.clear_btn = QPushButton("Clear DTCs...", dlg)
-    dlg.clear_btn.clicked.connect(dlg._on_clear_clicked)  # noqa: SLF001
-    btns.addWidget(dlg.clear_btn)
-    root.addLayout(btns)
-
+    root.addLayout(_build_action_buttons_row(dlg))
     root.addWidget(_build_dtc_table_box(dlg), 2)
+    root.addWidget(_build_clear_summary_box(dlg), 2)
     root.addWidget(_build_freeze_frame_box(dlg), 1)
 
     dlg.status_label = QLabel("Ready.", dlg)
@@ -270,6 +336,11 @@ def _sync_session_controls(dlg: DtcManagerDialog, sess: ProtocolSession) -> None
         else "Requires an open active diagnostic session."
     )
     dlg.clear_btn.setEnabled(can_tx)
+    dlg.clear_btn.setToolTip(
+        "Clear stored/pending DTCs and freeze frames on the active session."
+        if can_tx
+        else "Requires an open active diagnostic session."
+    )
     is_obd = (sess.protocol_id or "").strip().lower() == "obd2"
     _set_obd_checkboxes(dlg, visible=is_obd)
     dlg.session_combo.setToolTip(f"Active diagnostic session ({sess.protocol_id}).")
@@ -285,25 +356,37 @@ def _sync_session_controls(dlg: DtcManagerDialog, sess: ProtocolSession) -> None
 
 def _sync_scan_all_controls(dlg: DtcManagerDialog) -> None:
     compat = dlg._compatible_targets_for_scan()  # noqa: SLF001
+    clearable = [t for t in compat if t.supports_clear]
     can_scan = bool(compat)
+    can_clear = bool(clearable)
     dlg.read_btn.setEnabled(can_scan)
     dlg.freeze_btn.setEnabled(False)
     dlg.freeze_btn.setToolTip(
         "Select a single module that supports Freeze Frame to read a snapshot."
     )
-    dlg.clear_btn.setEnabled(False)
+    dlg.clear_btn.setEnabled(can_clear)
+    dlg.clear_btn.setToolTip(
+        f"Select which of the {len(clearable)} compatible module(s) to clear DTCs on."
+        if can_clear
+        else "None of the compatible modules support clearing DTCs."
+    )
     has_obd = any(t.protocol_id.strip().lower() == "obd2" for t in compat)
     _set_obd_checkboxes(dlg, visible=has_obd)
     dlg.session_combo.setToolTip(
-        f"Scan {len(compat)} compatible vehicle module(s) on the current bus."
+        f"Scan or clear DTCs across {len(compat)} compatible vehicle module(s) on the current bus."
         if can_scan
         else "No compatible modules available for the current adapter."
     )
     if can_scan:
-        dlg._set_status(  # noqa: SLF001
-            f"Ready to scan {len(compat)} compatible module(s). "
-            "Select a single module to clear DTCs."
-        )
+        if can_clear:
+            dlg._set_status(  # noqa: SLF001
+                f"Ready to scan or clear {len(compat)} compatible module(s)."
+            )
+        else:
+            dlg._set_status(  # noqa: SLF001
+                f"Ready to scan {len(compat)} compatible module(s) "
+                "(no compatible modules support clearing DTCs)."
+            )
     else:
         dlg._set_status("No compatible modules available for the current adapter.")  # noqa: SLF001
 
@@ -322,7 +405,14 @@ def _sync_target_controls(dlg: DtcManagerDialog, tgt: DiagnosticTargetSpec) -> N
         dlg.freeze_btn.setToolTip(
             "Read sensor snapshot captured when the selected fault code was stored."
         )
-    dlg.clear_btn.setEnabled(ok and bool(tgt.supports_clear))
+    supports_clear = bool(tgt.supports_clear)
+    dlg.clear_btn.setEnabled(ok and supports_clear)
+    if not supports_clear:
+        dlg.clear_btn.setToolTip(f"Clearing DTCs is not supported by {tgt.name}.")
+    elif not ok:
+        dlg.clear_btn.setToolTip(reason)
+    else:
+        dlg.clear_btn.setToolTip(f"Clear stored/pending DTCs and freeze frames on {tgt.name}.")
     _set_obd_checkboxes(dlg, visible=(tgt.protocol_id.strip().lower() == "obd2"))
     tip = format_target_tooltip(tgt)
     dlg.session_combo.setToolTip(tip)
@@ -351,8 +441,120 @@ def sync_dtc_controls(dlg: DtcManagerDialog) -> None:
     dlg.freeze_btn.setEnabled(False)
     dlg.freeze_btn.setToolTip("No diagnostic module selected.")
     dlg.clear_btn.setEnabled(False)
+    dlg.clear_btn.setToolTip("No diagnostic module selected.")
     _set_obd_checkboxes(dlg, visible=False)
     dlg.session_combo.setToolTip("")
     dlg._set_status(  # noqa: SLF001
         "No diagnostic protocol session attached (OBD-II / UDS / plugin diagnostic protocol)."
     )
+
+
+def update_adapter_label(dlg: DtcManagerDialog) -> None:
+    if dlg._connection_factory is not None and dlg._transport_registry is None:  # noqa: SLF001
+        dlg.adapter_label.setText("Adapter: custom diagnostic connection")
+        return
+    if dlg._transport_registry is None:  # noqa: SLF001
+        dlg.adapter_label.setText("")
+        return
+    ch_disp = (
+        dlg._channel_label  # noqa: SLF001
+        or (
+            format_sm2_channel_label(dlg._channel)  # noqa: SLF001
+            if (dlg._transport_provider == "sm2" and dlg._channel)  # noqa: SLF001
+            else dlg._channel  # noqa: SLF001
+        )
+        or "(not selected)"
+    )
+    proto = (
+        f"{dlg._transport_provider}/{dlg._transport_interface}"  # noqa: SLF001
+        if dlg._transport_interface  # noqa: SLF001
+        else (dlg._transport_provider or "none")  # noqa: SLF001
+    )
+    if dlg._transport_provider == "serial-kline":  # noqa: SLF001
+        dlg.adapter_label.setText(f"Adapter: {proto} · {ch_disp}")
+        return
+    br_txt = format_bitrate_label(dlg._bitrate, can_unit="kbps")  # noqa: SLF001
+    dlg.adapter_label.setText(f"Adapter: {proto} · {ch_disp} · {br_txt}")
+
+
+def populate_sessions(dlg: DtcManagerDialog) -> None:
+    dlg.session_combo.clear()
+    if dlg._explicit_session is not None:  # noqa: SLF001
+        dlg.session_combo.addItem(
+            f"{dlg._explicit_session.protocol_id} (active)",  # noqa: SLF001
+            dlg._explicit_session,  # noqa: SLF001
+        )
+    sessions = getattr(dlg.controller, "_protocol_sessions", {})
+    meta_fn = getattr(dlg.controller, "protocol_session_meta", None)
+    for sid, entry in sessions.items():
+        sess = entry[0]
+        if sess is dlg._explicit_session:  # noqa: SLF001
+            continue
+        meta = meta_fn(sid) if callable(meta_fn) else None
+        lbl = (
+            f"{meta.display_name} (active)"
+            if meta is not None and meta.display_name
+            else f"{sid} ({sess.protocol_id})"
+        )
+        dlg.session_combo.addItem(lbl, sess)
+
+    if dlg._transport_registry is not None or dlg._connection_factory is not None:  # noqa: SLF001
+        targets = dlg._available_targets()  # noqa: SLF001
+        compat_scan = dlg._compatible_targets_for_scan()  # noqa: SLF001
+        if len(compat_scan) >= 2:
+            dlg.session_combo.addItem(
+                f"All Compatible Modules ({len(compat_scan)} modules)",
+                _ALL_TARGETS_SENTINEL,
+            )
+        for tgt in targets:
+            mismatch = dlg._target_bus_mismatch_tag(tgt)  # noqa: SLF001
+            lbl = f"{tgt.name} [requires {mismatch}]" if mismatch else tgt.name
+            dlg.session_combo.addItem(lbl, tgt)
+            tip = format_target_tooltip(tgt)
+            if tip:
+                dlg.session_combo.setItemData(
+                    dlg.session_combo.count() - 1,
+                    tip,
+                    Qt.ItemDataRole.ToolTipRole,
+                )
+
+    if dlg.session_combo.count() == 0:
+        dlg.session_combo.addItem("No active diagnostic session", None)
+
+
+def set_busy_ui(
+    dlg: DtcManagerDialog,
+    *,
+    busy: bool,
+    cancellable: bool = False,
+    cancel_target: Literal["read", "clear"] | None = None,
+) -> None:
+    dlg._worker_busy = bool(busy)  # noqa: SLF001
+    eff_target: Literal["read", "clear"] | None = (
+        (cancel_target or "read") if (busy and cancellable) else None
+    )
+    dlg._worker_cancellable = eff_target is not None  # noqa: SLF001
+    dlg._worker_cancel_target = eff_target  # noqa: SLF001
+    if busy:
+        dlg.read_btn.setText("Cancel Scan" if eff_target == "read" else "Read DTCs")
+        dlg.read_btn.setEnabled(eff_target == "read")
+        dlg.freeze_btn.setEnabled(False)
+        dlg.clear_btn.setText("Cancel Clear" if eff_target == "clear" else "Clear DTCs...")
+        dlg.clear_btn.setEnabled(eff_target == "clear")
+        dlg.session_combo.setEnabled(False)
+        dlg.connection_btn.setEnabled(False)
+        dlg.pending_cb.setEnabled(False)
+        dlg.permanent_cb.setEnabled(False)
+        if not dlg._cursor_active and QApplication.instance() is not None:  # noqa: SLF001
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            dlg._cursor_active = True  # noqa: SLF001
+    else:
+        dlg.read_btn.setText("Read DTCs")
+        dlg.clear_btn.setText("Clear DTCs...")
+        if dlg._cursor_active:  # noqa: SLF001
+            dlg._cursor_active = False  # noqa: SLF001
+            if QApplication.instance() is not None:
+                QApplication.restoreOverrideCursor()
+        dlg.session_combo.setEnabled(True)
+        dlg.connection_btn.setEnabled(True)
+        dlg._sync_controls()  # noqa: SLF001
