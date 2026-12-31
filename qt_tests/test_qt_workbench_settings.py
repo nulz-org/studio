@@ -484,6 +484,7 @@ class QtWorkbenchSettingsAndUpdateTest(unittest.TestCase):
             settings_path = root / "settings.json"
             win = DashboardMainWindow(make_plan(settings_path))
             try:
+                win.controller.store_settings(update_channel="stable")
                 # Menu exposes Help -> Check for Updates... and suppresses background check.
                 self.assertIn("app.check_updates", win._menu_actions)
                 self.assertEqual(
@@ -910,9 +911,10 @@ class QtWorkbenchSettingsAndUpdateTest(unittest.TestCase):
                                 parent=win,
                             )
                             try:
-                                # Initial sizing must not inherit Qt's default 640x480 geometry.
-                                self.assertLess(dlg_clean.height(), 480)
-                                self.assertLess(dlg_clean.width(), 640)
+                                # Expanded dialog opens wide (700-740 px) and clamped to screen.
+                                self.assertGreaterEqual(dlg_clean.width(), 700)
+                                self.assertLessEqual(dlg_clean.width(), 740)
+                                self.assertGreaterEqual(dlg_clean.height(), 560)
                                 dlg_clean._verified_download = fake_verified
                                 with mock.patch(
                                     "nulz.qt_ui.dialogs.update_dialog.prepare_verified_update",

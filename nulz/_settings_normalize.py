@@ -14,6 +14,7 @@ from nulz.extensions import (
     default_dock_registry,
 )
 from nulz.model import is_valid_live_can_bitrate
+from nulz.version import is_prerelease_version
 from nulz.workspace import (
     MAX_PRESETS,
     SessionPreset,
@@ -213,6 +214,17 @@ class DefinitionSourceSetting:
     enabled: bool = True
 
 
+def default_update_channel(app_version: str | None = None) -> str:
+    """Return the default update channel for ``app_version`` (or the running build)."""
+    if app_version is None:
+        import nulz  # noqa: PLC0415
+
+        version = nulz.__version__
+    else:
+        version = app_version
+    return "prerelease" if is_prerelease_version(version) else DEFAULT_UPDATE_CHANNEL
+
+
 @dataclass(frozen=True)
 class Settings:
     theme: str = DEFAULT_THEME
@@ -244,7 +256,8 @@ class Settings:
     connection: ConnectionSettings = field(default_factory=ConnectionSettings)
     auto_connect: bool = False
     auto_check_updates: bool = True
-    update_channel: str = DEFAULT_UPDATE_CHANNEL
+    update_channel: str = field(default_factory=default_update_channel)
+    update_channel_explicit: bool = False
     skipped_version: str = ""
     skipped_plugin_releases: dict[str, str] = field(default_factory=dict)
     disabled_plugins: tuple[str, ...] = ()
@@ -278,24 +291,6 @@ def normalize_sound_scheme(raw: object) -> str:
         if cleaned in {"system", "synth"}:
             return cleaned
     return "system"
-
-
-def normalize_update_channel(raw: object) -> str:
-    """Normalize update channel to 'stable' or 'prerelease'."""
-    if isinstance(raw, str):
-        cleaned = raw.strip().lower()
-        if cleaned in UPDATE_CHANNELS:
-            return cleaned
-    return DEFAULT_UPDATE_CHANNEL
-
-
-def normalize_toolbar_button_style(raw: object) -> str:
-    """Normalize toolbar button style to 'icon_text' or 'icon_only'."""
-    if isinstance(raw, str):
-        cleaned = raw.strip().lower()
-        if cleaned in TOOLBAR_BUTTON_STYLES:
-            return cleaned
-    return DEFAULT_TOOLBAR_BUTTON_STYLE
 
 
 def normalize_log_level(raw: object) -> str:

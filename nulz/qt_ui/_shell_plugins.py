@@ -706,7 +706,9 @@ class _ShellPluginsMixin:
         from nulz.qt_ui.dialogs.plugins_dialog import PluginManagerDialog  # noqa: PLC0415
 
         settings = self.controller.settings
-        pm_channel = str(getattr(settings, "update_channel", "stable") or "stable")
+        pm_channel = dashboard_settings.normalize_update_channel(
+            getattr(settings, "update_channel", None)
+        )
         pm_include_pre = pm_channel == "prerelease"
         eff_catalog: Sequence[CatalogEntry] = (
             self._load_catalog_entries_local_safe(include_prereleases=pm_include_pre)

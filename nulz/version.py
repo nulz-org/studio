@@ -29,6 +29,16 @@ SEMVER_RE = re.compile(
     r"(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$"
 )
 _GIT_DESCRIBE_RE = re.compile(r"^v(.+)-(\d+)-g([0-9a-fA-F]+)$")
+_PEP440_RE = re.compile(
+    r"^v?"
+    r"(?:(?P<epoch>[0-9]+)!)?"
+    r"(?P<release>[0-9]+(?:\.[0-9]+)*)"
+    r"(?P<pre>[-_.]?(?:a|b|c|rc|alpha|beta|pre|preview)(?:[-_.]?[0-9]+)?)?"
+    r"(?P<post>(?:-(?P<post_n1>[0-9]+))|(?:[-_.]?(?:post|rev|r)(?:[-_.]?[0-9]+)?))?"
+    r"(?P<dev>[-_.]?dev(?:[-_.]?[0-9]+)?)?"
+    r"(?:\+(?P<local>[a-z0-9]+(?:[-_.][a-z0-9]+)*))?$",
+    re.IGNORECASE,
+)
 _GIT_REPO_ENV_VARS = frozenset(
     {
         "GIT_DIR",
@@ -130,6 +140,21 @@ def parse_semver(raw: str) -> SemVer:
                 )
         pre_parts = parts
     return SemVer(major=major, minor=minor, patch=patch, prerelease=pre_parts, build=build)
+
+
+def is_prerelease_version(raw: str) -> bool:
+    """Return True when ``raw`` denotes a SemVer 2.0.0 or PEP 440 prerelease/dev build."""
+    cleaned = raw.strip()
+    if not cleaned:
+        return False
+    try:
+        return parse_semver(cleaned).is_prerelease
+    except ValueError:
+        pass
+    match = _PEP440_RE.fullmatch(cleaned)
+    if match is None:
+        return False
+    return bool(match.group("pre") or match.group("dev"))
 
 
 def normalize_semver(raw: str) -> str | None:
@@ -256,6 +281,7 @@ __all__ = [
     "DEFAULT_DEV_VERSION",
     "SEMVER_RE",
     "SemVer",
+    "is_prerelease_version",
     "normalize_semver",
     "parse_git_describe",
     "parse_semver",

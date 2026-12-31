@@ -810,7 +810,7 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 )
                 res = updater.UpdateCheckResult(
                     current_version="1.0.0",
-                    channel="stable",
+                    channel=win.controller.settings.update_channel,
                     repo=GITHUB_REPO,
                     platform_target=updater.PlatformTarget("macos", "arm64", True, "macOS arm64"),
                     is_packaged=True,

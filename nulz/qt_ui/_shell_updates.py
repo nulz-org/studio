@@ -503,10 +503,12 @@ class _ShellUpdatesMixin:
         skipped_version: str,
     ) -> None:
         prev_channel = self.controller.settings.update_channel
+        prev_explicit = self.controller.settings.update_channel_explicit
         norm_channel = dashboard_settings.normalize_update_channel(update_channel)
         self.controller.store_settings(
             auto_check_updates=bool(auto_check_updates),
             update_channel=norm_channel,
+            update_channel_explicit=bool(prev_explicit or norm_channel != prev_channel),
             skipped_version=dashboard_settings.normalize_skipped_version(skipped_version),
         )
         if norm_channel != prev_channel:

@@ -14,7 +14,12 @@ from nulz.qt_ui.dialogs._update_dialog_plugins import (
     selected_plugin_info,
     sync_selected_details_ui,
 )
-from nulz.qt_ui.dialogs._update_dialog_ui import _format_bytes, _safe_emit, set_button_accent
+from nulz.qt_ui.dialogs._update_dialog_ui import (
+    _format_bytes,
+    _safe_emit,
+    set_button_accent,
+    suspend_dialog_layout_resize,
+)
 from nulz.updater import (
     ChecksumError,
     InstallSafetyState,
@@ -130,9 +135,10 @@ def sync_summary_status(dlg: UpdateDialog) -> None:
 def render_app_update_result(dlg: UpdateDialog, result: UpdateCheckResult) -> None:
     dlg._result = result  # noqa: SLF001
     dlg._app_check_error = ""  # noqa: SLF001
-    refresh_updates_table(dlg)
-    dlg._sync_ui_state()  # noqa: SLF001
-    dlg._sync_dialog_size()  # noqa: SLF001
+    with suspend_dialog_layout_resize(dlg):
+        refresh_updates_table(dlg)
+        dlg._sync_ui_state()  # noqa: SLF001
+        dlg._sync_dialog_size()  # noqa: SLF001
 
 
 def _app_download_worker(
@@ -194,14 +200,15 @@ def start_app_download_flow(dlg: UpdateDialog, *, auto_install: bool = True) -> 
     dlg._downloading = True  # noqa: SLF001
     dlg._verified_download = None  # noqa: SLF001
     dlg._auto_install_on_finish = bool(auto_install)  # noqa: SLF001
-    dlg.cancel_dl_btn.setEnabled(True)
-    dlg.progress_bar.setRange(0, 100)
-    dlg.progress_bar.setValue(0)
-    dlg.progress_bar.show()
-    dlg.progress_detail.setText(f"Downloading v{release.version}...")
-    dlg.progress_detail.show()
-    dlg._sync_ui_state()  # noqa: SLF001
-    dlg._sync_dialog_size()  # noqa: SLF001
+    with suspend_dialog_layout_resize(dlg):
+        dlg.cancel_dl_btn.setEnabled(True)
+        dlg.progress_bar.setRange(0, 100)
+        dlg.progress_bar.setValue(0)
+        dlg.progress_bar.show()
+        dlg.progress_detail.setText(f"Downloading v{release.version}...")
+        dlg.progress_detail.show()
+        dlg._sync_ui_state()  # noqa: SLF001
+        dlg._sync_dialog_size()  # noqa: SLF001
 
     threading.Thread(
         target=_app_download_worker,
@@ -242,26 +249,27 @@ def on_app_download_finished(dlg: UpdateDialog, seq: int, verified: object) -> N
     dlg._downloading = False  # noqa: SLF001
     auto_install = dlg._auto_install_on_finish  # noqa: SLF001
     dlg._auto_install_on_finish = False  # noqa: SLF001
-    if isinstance(verified, VerifiedDownload):
-        dlg._verified_download = verified  # noqa: SLF001
-        blockers = check_install_safety(dlg._safety_provider())  # noqa: SLF001
-        if auto_install and not blockers:
-            dlg._launch_verified_download()  # noqa: SLF001
-            return
-        dlg.progress_bar.setRange(0, 100)
-        dlg.progress_bar.setValue(100)
-        if blockers:
-            btn_name = dlg._install_button_label().replace("&&", "&")  # noqa: SLF001
-            dlg.progress_detail.setText(
-                f"Ready to install v{verified.release.version}. "
-                f"Finish active sessions, then click {btn_name}."
-            )
-        else:
-            dlg.progress_detail.setText(f"Ready to install v{verified.release.version}.")
-        dlg.progress_detail.show()
-    refresh_updates_table(dlg)
-    dlg._sync_ui_state()  # noqa: SLF001
-    dlg._sync_dialog_size()  # noqa: SLF001
+    with suspend_dialog_layout_resize(dlg):
+        if isinstance(verified, VerifiedDownload):
+            dlg._verified_download = verified  # noqa: SLF001
+            blockers = check_install_safety(dlg._safety_provider())  # noqa: SLF001
+            if auto_install and not blockers:
+                dlg._launch_verified_download()  # noqa: SLF001
+                return
+            dlg.progress_bar.setRange(0, 100)
+            dlg.progress_bar.setValue(100)
+            if blockers:
+                btn_name = dlg._install_button_label().replace("&&", "&")  # noqa: SLF001
+                dlg.progress_detail.setText(
+                    f"Ready to install v{verified.release.version}. "
+                    f"Finish active sessions, then click {btn_name}."
+                )
+            else:
+                dlg.progress_detail.setText(f"Ready to install v{verified.release.version}.")
+            dlg.progress_detail.show()
+        refresh_updates_table(dlg)
+        dlg._sync_ui_state()  # noqa: SLF001
+        dlg._sync_dialog_size()  # noqa: SLF001
 
 
 def on_app_download_failed(dlg: UpdateDialog, seq: int, error_text: str) -> None:
@@ -273,14 +281,15 @@ def on_app_download_failed(dlg: UpdateDialog, seq: int, error_text: str) -> None
     dlg._downloading = False  # noqa: SLF001
     dlg._verified_download = None  # noqa: SLF001
     dlg._auto_install_on_finish = False  # noqa: SLF001
-    dlg.progress_bar.setRange(0, 100)
-    dlg.progress_bar.setValue(0)
-    dlg.progress_bar.hide()
-    dlg.progress_detail.setText(f"Download failed: {error_text}")
-    dlg.progress_detail.show()
-    refresh_updates_table(dlg)
-    dlg._sync_ui_state()  # noqa: SLF001
-    dlg._sync_dialog_size()  # noqa: SLF001
+    with suspend_dialog_layout_resize(dlg):
+        dlg.progress_bar.setRange(0, 100)
+        dlg.progress_bar.setValue(0)
+        dlg.progress_bar.hide()
+        dlg.progress_detail.setText(f"Download failed: {error_text}")
+        dlg.progress_detail.show()
+        refresh_updates_table(dlg)
+        dlg._sync_ui_state()  # noqa: SLF001
+        dlg._sync_dialog_size()  # noqa: SLF001
 
 
 def on_app_download_cancelled(dlg: UpdateDialog, seq: int) -> None:
@@ -289,14 +298,15 @@ def on_app_download_cancelled(dlg: UpdateDialog, seq: int) -> None:
     dlg._downloading = False  # noqa: SLF001
     dlg._verified_download = None  # noqa: SLF001
     dlg._auto_install_on_finish = False  # noqa: SLF001
-    dlg.progress_bar.setRange(0, 100)
-    dlg.progress_bar.setValue(0)
-    dlg.progress_bar.hide()
-    dlg.progress_detail.setText("Download cancelled.")
-    dlg.progress_detail.show()
-    refresh_updates_table(dlg)
-    dlg._sync_ui_state()  # noqa: SLF001
-    dlg._sync_dialog_size()  # noqa: SLF001
+    with suspend_dialog_layout_resize(dlg):
+        dlg.progress_bar.setRange(0, 100)
+        dlg.progress_bar.setValue(0)
+        dlg.progress_bar.hide()
+        dlg.progress_detail.setText("Download cancelled.")
+        dlg.progress_detail.show()
+        refresh_updates_table(dlg)
+        dlg._sync_ui_state()  # noqa: SLF001
+        dlg._sync_dialog_size()  # noqa: SLF001
 
 
 def _install_status_text(dlg: UpdateDialog, download: VerifiedDownload) -> str:
@@ -362,12 +372,13 @@ def _run_app_install_sequence(
 def _finish_install_ui(dlg: UpdateDialog, *, should_quit: bool) -> None:
     dlg._installing = False  # noqa: SLF001
     if not dlg._closed:  # noqa: SLF001
-        if not should_quit:
-            dlg.progress_bar.setRange(0, 100)
-            dlg.progress_bar.hide()
-        refresh_updates_table(dlg)
-        dlg._sync_ui_state()  # noqa: SLF001
-        dlg._sync_dialog_size()  # noqa: SLF001
+        with suspend_dialog_layout_resize(dlg):
+            if not should_quit:
+                dlg.progress_bar.setRange(0, 100)
+                dlg.progress_bar.hide()
+            refresh_updates_table(dlg)
+            dlg._sync_ui_state()  # noqa: SLF001
+            dlg._sync_dialog_size()  # noqa: SLF001
 
 
 def launch_verified_app_download(
@@ -390,12 +401,13 @@ def launch_verified_app_download(
         return
 
     dlg._installing = True  # noqa: SLF001
-    dlg._sync_ui_state()  # noqa: SLF001
-    dlg.progress_bar.setRange(0, 0)
-    dlg.progress_bar.show()
-    dlg.progress_detail.setText(_install_status_text(dlg, download))
-    dlg.progress_detail.show()
-    dlg._sync_dialog_size()  # noqa: SLF001
+    with suspend_dialog_layout_resize(dlg):
+        dlg._sync_ui_state()  # noqa: SLF001
+        dlg.progress_bar.setRange(0, 0)
+        dlg.progress_bar.show()
+        dlg.progress_detail.setText(_install_status_text(dlg, download))
+        dlg.progress_detail.show()
+        dlg._sync_dialog_size()  # noqa: SLF001
     dlg.repaint()
 
     should_quit = False
@@ -601,39 +613,43 @@ def sync_update_dialog_ui_state(dlg: UpdateDialog) -> None:
     )
     can_download_app = bool(has_update and rel is not None and rel.is_installable)
 
-    sync_summary_status(dlg)
-    app_blockers, plugin_blockers, safety_toggled = _sync_safety_banner(
-        dlg,
-        has_update=has_update,
-        has_plugin_update=has_plugin_update,
-    )
+    with suspend_dialog_layout_resize(dlg):
+        sync_summary_status(dlg)
+        app_blockers, plugin_blockers, safety_toggled = _sync_safety_banner(
+            dlg,
+            has_update=has_update,
+            has_plugin_update=has_plugin_update,
+        )
 
-    downloading_any = dlg._downloading or dlg._plugin_downloading  # noqa: SLF001
-    applying_any = dlg._installing or dlg._plugin_applying  # noqa: SLF001
-    busy = dlg._checking or downloading_any or applying_any  # noqa: SLF001
+        downloading_any = dlg._downloading or dlg._plugin_downloading  # noqa: SLF001
+        applying_any = dlg._installing or dlg._plugin_applying  # noqa: SLF001
+        busy = dlg._checking or downloading_any or applying_any  # noqa: SLF001
 
-    dlg.check_btn.setEnabled(not busy)
-    dlg.channel_combo.setEnabled(not downloading_any and not applying_any)
-    dlg.later_btn.setText("Remind Later" if (has_update or has_any_plugin_update) else "Close")
-    dlg.later_btn.setVisible(not downloading_any and not applying_any)
-    dlg.cancel_dl_btn.setVisible(downloading_any and not dlg._plugin_applying)  # noqa: SLF001
+        dlg.check_btn.setEnabled(not busy)
+        dlg.channel_combo.setEnabled(not downloading_any and not applying_any)
+        dlg.later_btn.setText("Remind Later" if (has_update or has_any_plugin_update) else "Close")
+        dlg.later_btn.setVisible(not downloading_any and not applying_any)
+        dlg.cancel_dl_btn.setVisible(downloading_any and not dlg._plugin_applying)  # noqa: SLF001
 
-    sync_selected_details_ui(dlg, busy=busy)
-    show_update_all = _sync_update_all_button(
-        dlg,
-        app_blockers=app_blockers,
-        plugin_blockers=plugin_blockers,
-        busy=busy,
-    )
-    _sync_selected_action_button(
-        dlg,
-        rel=rel,
-        can_download_app=can_download_app,
-        app_blockers=app_blockers,
-        plugin_blockers=plugin_blockers,
-        busy=busy,
-        show_update_all=show_update_all,
-    )
+        prev_asset_hidden = dlg.asset_label.isHidden()
+        sync_selected_details_ui(dlg, busy=busy)
+        asset_toggled = dlg.asset_label.isHidden() != prev_asset_hidden
 
-    if safety_toggled:
-        dlg._sync_dialog_size()  # noqa: SLF001
+        show_update_all = _sync_update_all_button(
+            dlg,
+            app_blockers=app_blockers,
+            plugin_blockers=plugin_blockers,
+            busy=busy,
+        )
+        _sync_selected_action_button(
+            dlg,
+            rel=rel,
+            can_download_app=can_download_app,
+            app_blockers=app_blockers,
+            plugin_blockers=plugin_blockers,
+            busy=busy,
+            show_update_all=show_update_all,
+        )
+
+        if safety_toggled or asset_toggled:
+            dlg._sync_dialog_size()  # noqa: SLF001

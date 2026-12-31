@@ -162,6 +162,7 @@ class _ShellDialogsMixin:
             parsed_def=general.logger_xml_def,
             unit_system=general.unit_system,
         )
+        norm_update_channel = dashboard_settings.normalize_update_channel(general.update_channel)
         store_kwargs: dict[str, object] = {
             "theme": general.theme,
             "logs_dir": general.logs_dir,
@@ -176,7 +177,7 @@ class _ShellDialogsMixin:
             "sound_scheme": norm_scheme,
             "sound_overrides": norm_overrides,
             "auto_check_updates": general.auto_check_updates,
-            "update_channel": general.update_channel,
+            "update_channel": norm_update_channel,
             "skipped_version": general.skipped_version,
             "toolbar_button_style": general.toolbar_button_style,
             "dock_hover_open": general.dock_hover_open,
@@ -185,6 +186,10 @@ class _ShellDialogsMixin:
             key
             for key, new_val in store_kwargs.items()
             if getattr(prev_settings, key, None) != new_val
+        )
+        store_kwargs["update_channel_explicit"] = bool(
+            prev_settings.update_channel_explicit
+            or norm_update_channel != prev_settings.update_channel
         )
         if ui_rate is not None:
             store_kwargs["ui_rate"] = ui_rate

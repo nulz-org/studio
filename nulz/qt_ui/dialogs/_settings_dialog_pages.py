@@ -705,7 +705,7 @@ def build_advanced_page(
 def build_updates_page(
     dlg: SettingsDialog,
     *,
-    update_channel: str,
+    update_channel: str | None,
     auto_check_updates: bool,
     on_check_updates: Callable[[], None] | None,
 ) -> QWidget:

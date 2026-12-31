@@ -236,6 +236,11 @@ class _ControllerCatalogMixin(_ControllerHost):
 
     def store_settings(self, **changes: Any) -> OSError | None:  # noqa: ANN401
         """Adopt changed settings and persist asynchronously when a file is configured."""
+        if "update_channel" in changes:
+            norm_ch = dashboard_settings.normalize_update_channel(changes["update_channel"])
+            changes["update_channel"] = norm_ch
+            if "update_channel_explicit" not in changes and norm_ch != self.settings.update_channel:
+                changes["update_channel_explicit"] = True
         prev_unit_sys = getattr(self.settings, "unit_system", dashboard_units.DEFAULT_UNIT_SYSTEM)
         prev_ch_units = dict(getattr(self.settings, "channel_units", {}) or {})
         self.settings = replace(self.settings, **changes)
