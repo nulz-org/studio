@@ -115,7 +115,9 @@ class WorkspaceTabBar(QWidget):
         inactive_color = QColor(self._theme.muted)
         cur = self.qtabbar.currentIndex()
         for idx in range(self.qtabbar.count()):
-            self.qtabbar.setTabTextColor(idx, active_color if idx == cur else inactive_color)
+            color = active_color if idx == cur else inactive_color
+            if self.qtabbar.tabTextColor(idx) != color:
+                self.qtabbar.setTabTextColor(idx, color)
 
     def add_hud_widget(self, widget: QWidget) -> None:
         """Mount a compact HUD widget (e.g. FPS pill) before the right tool buttons."""
@@ -137,29 +139,118 @@ class WorkspaceTabBar(QWidget):
         self._layout.invalidate()
         self._layout.activate()
 
+    @staticmethod
+    def _tab_label(name: str) -> str:
+        # Escape '&' so Qt does not render it as an Alt mnemonic underline.
+        return name.replace("&", "&&")
+
+    @staticmethod
+    def _tab_tooltip(name: str) -> str:
+        return f"{name} - Click to switch, double-click to rename, drag to reorder"
+
+    def _find_tab_index(self, tab_id: str, *, start: int = 0) -> int:
+        for idx in range(start, self.qtabbar.count()):
+            if self._tab_id_at(idx) == tab_id:
+                return idx
+        return -1
+
+    def _can_reconcile_incrementally(self, tabs: tuple[TabSpec, ...]) -> bool:
+        new_ids = [tab.id for tab in tabs]
+        if not all(new_ids) or len(set(new_ids)) != len(new_ids):
+            return False
+        old_ids = [self._tab_id_at(idx) for idx in range(self.qtabbar.count())]
+        return all(tid is not None for tid in old_ids) and len(set(old_ids)) == len(old_ids)
+
+    def _rebuild_tabs(self, tabs: tuple[TabSpec, ...]) -> None:
+        while self.qtabbar.count() > 0:
+            self.qtabbar.removeTab(0)
+        for idx, tab in enumerate(tabs):
+            self.qtabbar.addTab(self._tab_label(tab.name))
+            self.qtabbar.setTabData(idx, tab.id)
+            self.qtabbar.setTabToolTip(idx, self._tab_tooltip(tab.name))
+
+    def _visible_tab_limit_x(self) -> int:
+        scroll_buttons = [
+            btn
+            for btn in self.qtabbar.findChildren(QToolButton)
+            if btn.isVisible() and btn.width() > 0
+        ]
+        if scroll_buttons:
+            return min(btn.geometry().left() for btn in scroll_buttons)
+        return self.qtabbar.width()
+
+    def _ensure_tab_visible(self, index: int) -> None:
+        if not self.qtabbar.isVisible() or self.qtabbar.count() <= 1:
+            return
+        limit_x = self._visible_tab_limit_x()
+        if limit_x <= 0 or not (0 <= index < self.qtabbar.count()):
+            return
+        rect = self.qtabbar.tabRect(index)
+        if rect.left() >= 0 and rect.right() < limit_x:
+            return
+        neighbor = index - 1 if index > 0 else 1
+        self.qtabbar.setCurrentIndex(neighbor)
+        self.qtabbar.setCurrentIndex(index)
+
+    def _reconcile_tabs(self, tabs: tuple[TabSpec, ...]) -> tuple[bool, bool]:
+        """Incrementally align ``QTabBar`` items with ``tabs``; return ``(layout_dirty, moved)``."""
+        layout_dirty = False
+        moved_any = False
+        new_id_set = {tab.id for tab in tabs}
+        for idx in range(self.qtabbar.count() - 1, -1, -1):
+            if self._tab_id_at(idx) not in new_id_set:
+                self.qtabbar.removeTab(idx)
+                layout_dirty = True
+
+        for target_idx, tab in enumerate(tabs):
+            label = self._tab_label(tab.name)
+            tooltip = self._tab_tooltip(tab.name)
+            existing_idx = self._find_tab_index(tab.id, start=target_idx)
+            if existing_idx < 0:
+                self.qtabbar.insertTab(target_idx, label)
+                self.qtabbar.setTabData(target_idx, tab.id)
+                self.qtabbar.setTabToolTip(target_idx, tooltip)
+                layout_dirty = True
+                continue
+            if existing_idx != target_idx:
+                self.qtabbar.moveTab(existing_idx, target_idx)
+                moved_any = True
+            if self.qtabbar.tabText(target_idx) != label:
+                self.qtabbar.setTabText(target_idx, label)
+                layout_dirty = True
+            if self.qtabbar.tabToolTip(target_idx) != tooltip:
+                self.qtabbar.setTabToolTip(target_idx, tooltip)
+        return layout_dirty, moved_any
+
     def set_tabs(self, tabs: tuple[TabSpec, ...], active_tab_id: str | None) -> None:
         self._tabs = tuple(tabs)
-        self._active_id = active_tab_id
+        active_idx = next(
+            (idx for idx, tab in enumerate(self._tabs) if tab.id == active_tab_id),
+            -1,
+        )
+        if active_idx < 0 and self._tabs:
+            active_idx = 0
+        next_active_id = self._tabs[active_idx].id if active_idx >= 0 else None
+        prev_active_idx = self._find_tab_index(next_active_id) if next_active_id is not None else -1
+        self._active_id = next_active_id
+
         with QSignalBlocker(self.qtabbar):
-            while self.qtabbar.count() > 0:
-                self.qtabbar.removeTab(0)
-            active_idx = -1
-            for idx, tab in enumerate(self._tabs):
-                # Escape '&' so Qt does not render it as an Alt mnemonic underline.
-                self.qtabbar.addTab(tab.name.replace("&", "&&"))
-                self.qtabbar.setTabData(idx, tab.id)
-                self.qtabbar.setTabToolTip(
-                    idx,
-                    f"{tab.name} - Click to switch, double-click to rename, drag to reorder",
-                )
-                if tab.id == active_tab_id:
-                    active_idx = idx
+            if self._can_reconcile_incrementally(self._tabs):
+                layout_dirty, moved_any = self._reconcile_tabs(self._tabs)
+            else:
+                self._rebuild_tabs(self._tabs)
+                layout_dirty = True
+                moved_any = False
             if active_idx >= 0:
-                self.qtabbar.setCurrentIndex(active_idx)
+                if self.qtabbar.currentIndex() != active_idx:
+                    self.qtabbar.setCurrentIndex(active_idx)
+                elif moved_any and prev_active_idx >= 0 and active_idx != prev_active_idx:
+                    self._ensure_tab_visible(active_idx)
         self._sync_tab_text_colors()
-        self.qtabbar.updateGeometry()
-        self._layout.invalidate()
-        self._layout.activate()
+        if layout_dirty:
+            self.qtabbar.updateGeometry()
+            self._layout.invalidate()
+            self._layout.activate()
 
     def tab_rect_in_bar(self, tab_id: str) -> tuple[int, int] | None:
         """Return ``(left, right)`` x-coords in ``WorkspaceTabBar`` coordinates for ``tab_id``."""

@@ -32,13 +32,43 @@ from nulz.workspace import (
     TabSpec,
     WidgetSpec,
     Workspace,
+    delete_workspace_tab,
     find_free_rect,
     grid_cols_for,
     new_id,
+    reorder_workspace_tab,
 )
 
 if TYPE_CHECKING:
     from nulz.mcp.bridge import WorkbenchBridge
+
+
+def _delete_or_reorder_tab(
+    bridge: WorkbenchBridge,
+    ws: Workspace,
+    tab_id: str,
+    action: str,
+    args: dict[str, Any],
+) -> dict[str, Any]:
+    if action == "delete":
+        next_ws = delete_workspace_tab(ws, tab_id)
+        if next_ws is None:
+            raise NotFoundError(f"Unknown tab_id {tab_id!r}.")
+        bridge.commit_workspace(next_ws)
+        return {
+            "action": "delete",
+            "deleted_tab_id": tab_id,
+            "active_tab_id": next_ws.active_tab_id,
+        }
+    if "target_index" not in args:
+        raise ValidationError("target_index is required for action='reorder'.")
+    result = reorder_workspace_tab(ws, tab_id, int(args["target_index"]))
+    if result is None:
+        raise NotFoundError(f"Unknown tab_id {tab_id!r}.")
+    next_ws, dst, changed = result
+    if changed:
+        bridge.commit_workspace(next_ws)
+    return {"action": "reorder", "tab_id": tab_id, "index": dst}
 
 
 def _mutate_existing_tab(
@@ -90,24 +120,7 @@ def _mutate_existing_tab(
         )
         bridge.commit_workspace(next_ws, notice=f"Duplicated tab · {new_name}")
         return {"action": "duplicate", "tab_id": new_tid, "name": new_name}
-    if action == "delete":
-        remaining = tuple(t for t in ws.tabs if t.id != tab_id)
-        next_active = (
-            remaining[0].id
-            if remaining and ws.active_tab_id == tab_id
-            else (ws.active_tab_id if remaining else None)
-        )
-        bridge.commit_workspace(replace(ws, tabs=remaining, active_tab_id=next_active))
-        return {"action": "delete", "deleted_tab_id": tab_id, "active_tab_id": next_active}
-    if "target_index" not in args:
-        raise ValidationError("target_index is required for action='reorder'.")
-    tabs = list(ws.tabs)
-    cur_idx = next(i for i, t in enumerate(tabs) if t.id == tab_id)
-    moved = tabs.pop(cur_idx)
-    dst = max(0, min(len(tabs), int(args["target_index"])))
-    tabs.insert(dst, moved)
-    bridge.commit_workspace(replace(ws, tabs=tuple(tabs)))
-    return {"action": "reorder", "tab_id": tab_id, "index": dst}
+    return _delete_or_reorder_tab(bridge, ws, tab_id, action, args)
 
 
 def _handle_manage_tabs(bridge: WorkbenchBridge, args: dict[str, Any]) -> dict[str, Any]:

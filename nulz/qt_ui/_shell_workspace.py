@@ -14,7 +14,9 @@ from nulz.workspace import (
     WidgetSpec,
     Workspace,
     compute_resize_layout,
+    delete_workspace_tab,
     find_free_rect,
+    reorder_workspace_tab,
 )
 
 if TYPE_CHECKING:
@@ -171,39 +173,19 @@ class _ShellWorkspaceMixin:
             )
             if ans != QMessageBox.StandardButton.Yes:
                 return
-        remaining = tuple(t for t in self._workspace.tabs if t.id != tab_id)
-        next_active = (
-            remaining[0].id
-            if remaining and self._workspace.active_tab_id == tab_id
-            else (self._workspace.active_tab_id if remaining else None)
-        )
-        ws = Workspace(
-            version=self._workspace.version,
-            tabs=remaining,
-            active_tab_id=next_active,
-            virtuals=self._workspace.virtuals,
-            colors=dict(self._workspace.colors),
-            color_mode=self._workspace.color_mode,
-        )
+        ws = delete_workspace_tab(self._workspace, tab_id)
+        if ws is None:
+            return
         self.commit_workspace(ws)
 
     def reorder_tab(self: DashboardMainWindow, tab_id: str, target_index: int) -> None:
-        tabs = list(self._workspace.tabs)
-        cur_idx = next((i for i, t in enumerate(tabs) if t.id == tab_id), -1)
-        if cur_idx < 0:
+        result = reorder_workspace_tab(self._workspace, tab_id, target_index)
+        if result is None:
             return
-        tab = tabs.pop(cur_idx)
-        target_index = max(0, min(len(tabs), target_index))
-        tabs.insert(target_index, tab)
-        ws = Workspace(
-            version=self._workspace.version,
-            tabs=tuple(tabs),
-            active_tab_id=self._workspace.active_tab_id,
-            virtuals=self._workspace.virtuals,
-            colors=dict(self._workspace.colors),
-            color_mode=self._workspace.color_mode,
-        )
-        self.commit_workspace(ws)
+        ws, _dst, changed = result
+        if not changed:
+            return
+        self.commit_workspace(ws, tabs_only=True)
 
     def _replace_active_tab_widgets(
         self: DashboardMainWindow, widgets: tuple[WidgetSpec, ...]
