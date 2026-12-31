@@ -14,8 +14,10 @@ from nulz.diagnostics import (
 )
 from nulz.protocols.base import DtcEntry, ProtocolError, ProtocolSession
 from nulz.qt_ui.dialogs._dtc_dialog_ui import (
+    TargetScanSummary,
     _AdapterSnapshot,
     _opt_int,
+    _ScanAllPayload,
     _transport_kind_for,
 )
 from nulz.transport.base import (
@@ -286,6 +288,8 @@ class _ScanAllState:
     total_targets: int = 0
     multi_bus: bool = False
     rows: list[tuple[str, str, DtcEntry]] = field(default_factory=list)
+    row_target_ids: list[str] = field(default_factory=list)
+    summaries: dict[str, TargetScanSummary] = field(default_factory=dict)
     responded: int = 0
     no_response_count: int = 0
     cancelled: bool = False
@@ -344,6 +348,22 @@ def _query_one_scan_target(  # noqa: PLR0913
                 conn.close()
 
 
+def _record_group_no_response(
+    group: list[DiagnosticTargetSpec],
+    state: _ScanAllState,
+    exc: Exception,
+) -> None:
+    if state.first_open_error is None:
+        state.first_open_error = exc
+    for tgt in group:
+        state.summaries[tgt.target_id.strip().lower()] = TargetScanSummary(
+            target_id=tgt.target_id,
+            responded=False,
+        )
+    state.no_response_count += len(group)
+    state.progress_index += len(group)
+
+
 def _scan_target_group(  # noqa: PLR0913
     dlg: DtcManagerDialog,
     group: list[DiagnosticTargetSpec],
@@ -364,10 +384,7 @@ def _scan_target_group(  # noqa: PLR0913
                 shared_conn, shared_owns = open_target_connection(dlg, group[0], adapter)
             except _SCAN_IO_ERRORS as exc:
                 if state.multi_bus and is_unsupported_protocol_error(exc):
-                    if state.first_open_error is None:
-                        state.first_open_error = exc
-                    state.no_response_count += len(group)
-                    state.progress_index += len(group)
+                    _record_group_no_response(group, state, exc)
                     return
                 raise
             state.opened_any = True
@@ -388,18 +405,29 @@ def _scan_target_group(  # noqa: PLR0913
                 include_permanent=include_permanent,
                 state=state,
             )
+            tid_key = tgt.target_id.strip().lower()
             if ok and tgt_rows is not None:
                 state.responded += 1
                 state.rows.extend(tgt_rows)
+                state.row_target_ids.extend([tid_key] * len(tgt_rows))
+                state.summaries[tid_key] = TargetScanSummary(
+                    target_id=tgt.target_id,
+                    responded=True,
+                    entries=tuple(entry for _mod, _pid, entry in tgt_rows),
+                )
             else:
                 state.no_response_count += 1
+                state.summaries[tid_key] = TargetScanSummary(
+                    target_id=tgt.target_id,
+                    responded=False,
+                )
     finally:
         if shared_owns and shared_conn is not None:
             with contextlib.suppress(Exception):
                 shared_conn.close()
 
 
-def run_scan_all_targets(  # noqa: PLR0913
+def run_scan_all_targets_detailed(  # noqa: PLR0913
     dlg: DtcManagerDialog,
     targets: list[DiagnosticTargetSpec],
     adapter: _AdapterSnapshot,
@@ -409,7 +437,7 @@ def run_scan_all_targets(  # noqa: PLR0913
     include_permanent: bool,
     cancel_event: threading.Event | None = None,
     on_progress: Callable[[str], None] | None = None,
-) -> tuple[list[tuple[str, str, DtcEntry]], str]:
+) -> _ScanAllPayload:
     can_targets = [t for t in targets if (t.transport_hint or "").strip().lower() == "can"]
     other_targets = [t for t in targets if (t.transport_hint or "").strip().lower() != "can"]
     groups = [g for g in (can_targets, other_targets) if g]
@@ -440,4 +468,33 @@ def run_scan_all_targets(  # noqa: PLR0913
         no_response_count=state.no_response_count,
         cancelled=state.cancelled,
     )
-    return state.rows, msg
+    return _ScanAllPayload(
+        rows=state.rows,
+        row_target_ids=state.row_target_ids,
+        summaries=state.summaries,
+        status=msg,
+    )
+
+
+def run_scan_all_targets(  # noqa: PLR0913
+    dlg: DtcManagerDialog,
+    targets: list[DiagnosticTargetSpec],
+    adapter: _AdapterSnapshot,
+    catalog: DtcDescriptionCatalog,
+    *,
+    include_pending: bool,
+    include_permanent: bool,
+    cancel_event: threading.Event | None = None,
+    on_progress: Callable[[str], None] | None = None,
+) -> tuple[list[tuple[str, str, DtcEntry]], str]:
+    payload = run_scan_all_targets_detailed(
+        dlg,
+        targets,
+        adapter,
+        catalog,
+        include_pending=include_pending,
+        include_permanent=include_permanent,
+        cancel_event=cancel_event,
+        on_progress=on_progress,
+    )
+    return payload.rows, payload.status

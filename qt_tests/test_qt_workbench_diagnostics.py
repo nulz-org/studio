@@ -654,7 +654,7 @@ class QtWorkbenchDiagnosticsTest(unittest.TestCase):
                     # while OBD-II Standard remains selectable individually in the dropdown.
                     self.assertTrue(dlg.is_scan_all_selected())
                     self.assertTrue(dlg.read_btn.isEnabled())
-                    self.assertFalse(dlg.clear_btn.isEnabled())
+                    self.assertTrue(dlg.clear_btn.isEnabled())
                     self.assertTrue(
                         any(
                             isinstance(dlg.session_combo.itemData(i), DiagnosticTargetSpec)

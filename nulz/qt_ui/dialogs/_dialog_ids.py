@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 from nulz.qt_ui.ui_ids import set_ui_ids
 
 if TYPE_CHECKING:
+    from nulz.qt_ui.dialogs._dtc_clear_all_dialog import MultiModuleClearConfirmDialog
     from nulz.qt_ui.dialogs._flash_confirm_dialogs import (
         EepromWriteConfirmDialog,
         FlashConfirmDialog,
@@ -152,7 +153,26 @@ def attach_dtc_ui_ids(dlg: DtcManagerDialog) -> None:
             (dlg.clear_btn, "dialog.dtc.clear_btn"),
             (dlg.dtc_table, "dialog.dtc.table"),
             (dlg.ff_table, "dialog.dtc.ff_table"),
+            (dlg.clear_summary_box, "dialog.dtc.clear_summary"),
+            (dlg.clear_summary_table, "dialog.dtc.clear_summary_table"),
+            (dlg.clear_summary_dismiss_btn, "dialog.dtc.clear_summary_hide_btn"),
             (dlg.status_label, "dialog.dtc.status"),
+        ]
+    )
+
+
+def attach_dtc_clear_all_ui_ids(dlg: MultiModuleClearConfirmDialog) -> None:
+    """Attach stable ``ui_id`` properties to MultiModuleClearConfirmDialog controls."""
+    set_ui_ids(
+        [
+            (dlg, "dialog.dtc_clear_all"),
+            (dlg.targets_table, "dialog.dtc_clear_all.targets"),
+            (dlg.select_with_dtcs_btn, "dialog.dtc_clear_all.select_with_dtcs_btn"),
+            (dlg.select_all_btn, "dialog.dtc_clear_all.select_all_btn"),
+            (dlg.select_none_btn, "dialog.dtc_clear_all.select_none_btn"),
+            (dlg.powertrain_warning_label, "dialog.dtc_clear_all.powertrain_warning"),
+            (dlg.cancel_btn, "dialog.dtc_clear_all.cancel_btn"),
+            (dlg.confirm_btn, "dialog.dtc_clear_all.confirm_btn"),
         ]
     )
 
