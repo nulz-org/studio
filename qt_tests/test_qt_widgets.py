@@ -931,6 +931,420 @@ class TelemetryWidgetsOffscreenTest(unittest.TestCase):
                 win.deleteLater()
                 self.app.processEvents()
 
+    def test_channel_table_expands_long_status_values_and_cleans_paired_zero_suffix(self) -> None:
+        from PySide6.QtGui import QFontMetricsF
+
+        from nulz.channels import ChannelCatalog, ChannelSpec
+        from nulz.qt_ui.grid import WidgetRenderContext
+        from nulz.qt_ui.widgets.channel_table_delegate import _clean_paired_label
+
+        # Paired label helper strips bank suffixes and trailing 0/1 channel indices.
+        self.assertEqual(_clean_paired_label("Injection calc 0", "injection"), "Injection calc")
+        self.assertEqual(
+            _clean_paired_label("Throttle target channel 0", "throttle_target_channel"),
+            "Throttle target channel",
+        )
+        self.assertEqual(_clean_paired_label("AFR Bank 1", "afr"), "AFR")
+        self.assertEqual(_clean_paired_label("STFT B1", "stft"), "STFT")
+        self.assertEqual(_clean_paired_label("APP 1", "app"), "APP")
+        self.assertEqual(_clean_paired_label("Bank 1", "fallback"), "fallback")
+
+        cat = ChannelCatalog(
+            (
+                ChannelSpec(
+                    key="knock_surface_state",
+                    label="Knock surface state",
+                    group="Ignition",
+                    unit="",
+                    numeric=False,
+                ),
+                ChannelSpec(
+                    key="launch_reason",
+                    label="Launch Control reason",
+                    group="Launch",
+                    unit="",
+                    numeric=False,
+                ),
+                ChannelSpec(
+                    key="ascd_button",
+                    label="ASCD button",
+                    group="Switches",
+                    unit="",
+                    numeric=False,
+                ),
+                ChannelSpec(
+                    key="injection_0",
+                    label="Injection calc 0",
+                    group="Fuel",
+                    unit="ms",
+                    digits=2,
+                ),
+                ChannelSpec(
+                    key="injection_1",
+                    label="Injection calc 1",
+                    group="Fuel",
+                    unit="ms",
+                    digits=2,
+                ),
+            )
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            win = DashboardMainWindow(_make_plan(Path(td) / "settings.json", demo=False))
+            try:
+                win.controller.model.set_value("knock_surface_state", "HIGH_DETONATION")
+                win.controller.model.set_value("launch_reason", "PEDAL_NOT_DEPRESSED")
+                win.controller.model.set_value("ascd_button", "RELEASED")
+                win.controller.model.set_value("injection_0", 2.45)
+                win.controller.model.set_value("injection_1", 2.48)
+
+                ctx = WidgetRenderContext(
+                    controller=win.controller,
+                    catalog=cat,
+                    theme=win.theme,
+                    colors={},
+                    replay_active=False,
+                )
+
+                # 1) Headerless status table refreshed while narrow, then expanded to wide card:
+                # Value column must recover and fit every long status string without clipping.
+                status_card = ChannelTableWidgetCard(
+                    WidgetSpec(
+                        id="w-status-table",
+                        type="table",
+                        title="Knock & Launch/Map",
+                        ids=("knock_surface_state", "launch_reason", "ascd_button"),
+                        x=0,
+                        y=0,
+                        w=10,
+                        h=6,
+                        options={},
+                    )
+                )
+                status_card.resize(130, 180)
+                status_card.show()
+                self.app.processEvents()
+                status_card.refresh(ctx)
+
+                status_card.resize(520, 220)
+                self.app.processEvents()
+                val_fm = QFontMetricsF(status_card._val_font)
+                val_col_w = status_card.table.columnWidth(1)
+                for text in ("HIGH_DETONATION", "PEDAL_NOT_DEPRESSED", "RELEASED"):
+                    self.assertGreaterEqual(
+                        val_col_w,
+                        val_fm.horizontalAdvance(text) + 12.0,
+                        f"Value column ({val_col_w}px) too narrow for {text!r}",
+                    )
+                self.assertGreater(status_card.table.columnWidth(0), 120)
+                status_card.close()
+                status_card.deleteLater()
+
+                # 2) Paired table strips trailing " 0" from injection_0 / injection_1.
+                paired_card = ChannelTableWidgetCard(
+                    WidgetSpec(
+                        id="w-paired-inj",
+                        type="table",
+                        title="Bank 1 / Bank 2 Fueling",
+                        ids=("injection_0", "injection_1"),
+                        x=0,
+                        y=0,
+                        w=10,
+                        h=5,
+                        options={"paired": True},
+                    )
+                )
+                paired_card.resize(420, 160)
+                paired_card.refresh(ctx)
+                self.assertEqual(paired_card.table.rowCount(), 1)
+                item0 = paired_card.table.item(0, 0)
+                self.assertIsNotNone(item0)
+                assert item0 is not None
+                self.assertEqual(item0.text(), "Injection calc")
+                paired_card.deleteLater()
+
+                # 3) Header-visible table shown BEFORE first refresh() must not falsely flag
+                # columns as user-resized, and narrow multi-column layout must not overflow vp_w.
+                trend_card = ChannelTableWidgetCard(
+                    WidgetSpec(
+                        id="w-trend-table",
+                        type="table",
+                        title="Status With Trend",
+                        ids=("knock_surface_state", "launch_reason", "ascd_button"),
+                        x=0,
+                        y=0,
+                        w=10,
+                        h=6,
+                        options={"history": True},
+                    )
+                )
+                trend_card.resize(520, 220)
+                trend_card.show()
+                self.app.processEvents()
+                trend_card.refresh(ctx)
+                self.app.processEvents()
+                self.assertEqual(trend_card._user_resized_cols, set())
+                self.assertGreaterEqual(
+                    trend_card.table.columnWidth(1),
+                    val_fm.horizontalAdvance("PEDAL_NOT_DEPRESSED") + 12.0,
+                )
+
+                # Switching catalog instance (e.g. unit switch) keeps _desired_signal_w intact.
+                cat_imp = ChannelCatalog(
+                    (
+                        ChannelSpec(
+                            key="knock_surface_state",
+                            label="Knock surface state",
+                            group="Ignition",
+                            unit="",
+                            numeric=False,
+                        ),
+                        ChannelSpec(
+                            key="launch_reason",
+                            label="Launch Control reason",
+                            group="Launch",
+                            unit="",
+                            numeric=False,
+                        ),
+                        ChannelSpec(
+                            key="ascd_button",
+                            label="ASCD button",
+                            group="Switches",
+                            unit="",
+                            numeric=False,
+                        ),
+                    )
+                )
+                sig_w_before = trend_card._desired_signal_w
+                self.assertGreater(sig_w_before, 80)
+                trend_card.refresh(
+                    WidgetRenderContext(
+                        controller=win.controller,
+                        catalog=cat_imp,
+                        theme=win.theme,
+                        colors={},
+                        replay_active=False,
+                    )
+                )
+                self.assertEqual(trend_card._desired_signal_w, sig_w_before)
+                trend_card.close()
+                trend_card.deleteLater()
+
+                # 4) Narrow 8-column table respects minimumSectionSize without exceeding viewport.
+                wide_cols_card = ChannelTableWidgetCard(
+                    WidgetSpec(
+                        id="w-all-cols",
+                        type="table",
+                        title="All Columns Narrow",
+                        ids=("injection_0", "injection_1"),
+                        x=0,
+                        y=0,
+                        w=8,
+                        h=5,
+                        options={"paired": True, "minMax": True, "mean": True, "history": True},
+                    )
+                )
+                wide_cols_card.resize(292, 160)
+                wide_cols_card.show()
+                self.app.processEvents()
+                wide_cols_card.refresh(ctx)
+                self.app.processEvents()
+                total_w = sum(
+                    wide_cols_card.table.columnWidth(c)
+                    for c in range(wide_cols_card.table.columnCount())
+                )
+                self.assertLessEqual(total_w, wide_cols_card.table.viewport().width())
+                wide_cols_card.close()
+                wide_cols_card.deleteLater()
+            finally:
+                win.shutdown()
+                win.deleteLater()
+                self.app.processEvents()
+
+    def test_combined_bars_per_channel_bounds_mixed_unit_header_and_adaptive_labels(self) -> None:
+        from PySide6.QtGui import QColor, QFontMetricsF
+
+        from nulz.qt_ui.widgets.bars import _BarItem, _BarsCanvas, _BarsState, _mono_font
+
+        canvas = _BarsCanvas()
+        try:
+            # 1) Tiny negative deltas & negative-only vacuum must not saturate 100% bar width.
+            mixed_items = (
+                _BarItem(
+                    key="delta_v",
+                    label="O2 Bank Delta",
+                    unit="V",
+                    digits=2,
+                    value=-0.02,
+                    color=QColor("#4cc9f0"),
+                    inactive_page=None,
+                    alert_thresholds=(),
+                    alerted=False,
+                ),
+                _BarItem(
+                    key="delta_trim",
+                    label="Trim Bank Delta",
+                    unit="%",
+                    digits=2,
+                    value=-0.63,
+                    color=QColor("#f72585"),
+                    inactive_page=None,
+                    alert_thresholds=(),
+                    alerted=False,
+                ),
+                _BarItem(
+                    key="delta_afr",
+                    label="AFR Bank Delta",
+                    unit="AFR",
+                    digits=2,
+                    value=-0.12,
+                    color=QColor("#72efdd"),
+                    inactive_page=None,
+                    alert_thresholds=(),
+                    alerted=False,
+                ),
+                _BarItem(
+                    key="manifold_gauge",
+                    label="Manifold Gauge",
+                    unit="kPa",
+                    digits=1,
+                    value=-77.3,
+                    color=QColor("#ffd166"),
+                    inactive_page=None,
+                    alert_thresholds=(),
+                    alerted=False,
+                ),
+            )
+            canvas.set_state(
+                _BarsState(
+                    items=mixed_items,
+                    orientation="horizontal",
+                    scale_mode="per-channel",
+                    fixed_min=0.0,
+                    fixed_max=100.0,
+                )
+            )
+            for item, max_frac in (
+                (mixed_items[0], 0.05),
+                (mixed_items[1], 0.08),
+                (mixed_items[2], 0.08),
+                (mixed_items[3], 0.45),
+            ):
+                lo, hi = canvas._bounds_for(item, (0.0, 1.0))
+                self.assertLess(lo, 0.0)
+                self.assertGreater(hi, 0.0)
+                assert item.value is not None
+                fill_frac = abs(item.value) / (hi - lo)
+                self.assertLess(
+                    fill_frac,
+                    max_frac,
+                    f"{item.key} filled {fill_frac:.2%} of track (bounds {lo}..{hi})",
+                )
+
+            # 2) Canonical display units like kPa(g) and psig normalize via nulz.units.
+            gauge_items = (
+                _BarItem(
+                    key="boost_kpag",
+                    label="Boost Gauge",
+                    unit="kPa(g)",
+                    digits=1,
+                    value=-0.50,
+                    color=QColor("#4cc9f0"),
+                    inactive_page=None,
+                    alert_thresholds=(),
+                    alerted=False,
+                ),
+                _BarItem(
+                    key="boost_psig",
+                    label="Boost PSI",
+                    unit="psig",
+                    digits=2,
+                    value=-0.20,
+                    color=QColor("#72efdd"),
+                    inactive_page=None,
+                    alert_thresholds=(),
+                    alerted=False,
+                ),
+            )
+            canvas.set_state(
+                _BarsState(
+                    items=gauge_items,
+                    orientation="horizontal",
+                    scale_mode="per-channel",
+                    fixed_min=0.0,
+                    fixed_max=100.0,
+                )
+            )
+            self.assertEqual(canvas._bounds_for(gauge_items[0], (0.0, 1.0)), (-100.0, 100.0))
+            self.assertEqual(canvas._bounds_for(gauge_items[1], (0.0, 1.0)), (-15.0, 15.0))
+            self.assertEqual(canvas._format_scale_label((0.0, 1.0)), "Per-ch")
+
+            # 3) Mixed-unit Per-ch header omits the single-unit suffix; uniform units keep it.
+            canvas.set_state(
+                _BarsState(
+                    items=mixed_items,
+                    orientation="horizontal",
+                    scale_mode="per-channel",
+                    fixed_min=0.0,
+                    fixed_max=100.0,
+                )
+            )
+            self.assertEqual(canvas._format_scale_label((0.0, 1.0)), "Per-ch")
+
+            uniform_items = (
+                _BarItem(
+                    key="oil_p",
+                    label="Oil Pressure",
+                    unit="kPa",
+                    digits=1,
+                    value=320.0,
+                    color=QColor("#4cc9f0"),
+                    inactive_page=None,
+                    alert_thresholds=(),
+                    alerted=False,
+                ),
+                _BarItem(
+                    key="fuel_p",
+                    label="Fuel Pressure",
+                    unit="kPa",
+                    digits=1,
+                    value=410.0,
+                    color=QColor("#72efdd"),
+                    inactive_page=None,
+                    alert_thresholds=(),
+                    alerted=False,
+                ),
+            )
+            canvas.set_state(
+                _BarsState(
+                    items=uniform_items,
+                    orientation="horizontal",
+                    scale_mode="per-channel",
+                    fixed_min=0.0,
+                    fixed_max=100.0,
+                )
+            )
+            self.assertEqual(canvas._format_scale_label((0.0, 1.0)), "Per-ch kPa")
+
+            # 3) Wide horizontal cards expand label width past 130px so long names do not clip.
+            fm = QFontMetricsF(_mono_font(10, bold=False))
+            long_labels = ("Accelerator pedal 0x05", "Throttle target channel 0")
+            needed = max(fm.horizontalAdvance(lbl) for lbl in long_labels) + 4.0
+            wide_lbl_w = canvas._horizontal_label_width(540.0, 54.0, needed)
+            self.assertGreaterEqual(wide_lbl_w, needed)
+            self.assertGreater(wide_lbl_w, 130.0)
+            # Narrow cards still keep generous bar track width instead of letting label consume it.
+            narrow_lbl_w = canvas._horizontal_label_width(220.0, 54.0, needed)
+            self.assertLessEqual(narrow_lbl_w, 220.0 * 0.40)
+
+            # Render both wide and narrow horizontal cards onto QImage to exercise QPainter paths.
+            canvas.resize(540, 160)
+            img = _render_to_image(canvas)
+            self.assertFalse(img.isNull())
+        finally:
+            canvas.deleteLater()
+            self.app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()

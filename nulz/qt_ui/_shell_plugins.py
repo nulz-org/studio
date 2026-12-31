@@ -623,19 +623,10 @@ class _ShellPluginsMixin:
             self.controller.on_plugins_reloaded()
         else:
             self.controller.sync_workspace_runtime()
-        keep_builtin_demo = (
-            self.controller.active_demo_provider is None
-            and self.controller.primary_source(include_replay=False).kind == "builtin_demo"
-            and (self._demo_source or "auto").strip().lower() == "auto"
-        )
-        if keep_builtin_demo and self.plugin_host.demo_sources.default_provider() is not None:
-            self._demo_source = "universal"
-            self.controller.set_demo_source_selection("universal")
         if (
             self._demo
             and self.controller.demo_source
             and self.controller.player is None
-            and not keep_builtin_demo
             and hasattr(self.controller, "resolve_demo_source")
         ):
             next_prov, next_id, _next_name = self.controller.resolve_demo_source(self._demo_source)

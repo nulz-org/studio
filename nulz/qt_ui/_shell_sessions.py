@@ -7,7 +7,7 @@ import json
 import shutil
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QInputDialog, QMenu, QMessageBox
@@ -301,8 +301,8 @@ class _ShellSessionsMixin:
 
     def _apply_loaded_session_preset(self: DashboardMainWindow, preset: SessionPreset) -> None:
         self.controller.apply_catalog_source_for_preset(preset)
+        self._set_active_session_baseline(preset.id, preset.name, preset.workspace, persist=False)
         self.commit_workspace(preset.workspace, notice=f"Loaded session \u00b7 {preset.name}")
-        self._set_active_session_baseline(preset.id, preset.name, preset.workspace)
         target_demo = demo_source_id_for_preset_id(self.plugin_host, preset.id)
         if target_demo is not None:
             self._demo_source = target_demo
@@ -330,7 +330,12 @@ class _ShellSessionsMixin:
     ) -> None:
         was_clean = preserve_clean_state and not self.is_workspace_dirty()
         self._workspace = workspace
-        self.controller.store_settings(workspace=workspace)
+        changes: dict[str, Any] = {"workspace": workspace}
+        if self.controller.settings.active_preset_id != self._active_preset_id:
+            changes["active_preset_id"] = self._active_preset_id
+        if self.controller.settings.active_preset_name != self._active_preset_name:
+            changes["active_preset_name"] = self._active_preset_name
+        self.controller.store_settings(**changes)
         if was_clean:
             self._saved_workspace = workspace
             self._saved_workspace_snapshot = workspace_content_snapshot(workspace)
@@ -778,8 +783,8 @@ class _ShellSessionsMixin:
                 )
                 if ans != QMessageBox.StandardButton.Yes:
                     return
+        self._set_active_session_baseline("", Path(chosen).stem, ws, persist=False)
         self.commit_workspace(ws, notice=f"Imported session \u00b7 {Path(chosen).name}")
-        self._set_active_session_baseline("", Path(chosen).stem, ws)
 
     def _on_replay_speed_changed(self: DashboardMainWindow, speed: float) -> None:
         if self.controller.player is not None:

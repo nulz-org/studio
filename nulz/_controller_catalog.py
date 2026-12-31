@@ -24,6 +24,7 @@ from nulz.controller_types import (
     PrimarySourceKind,
     ReplayCatalogInputs,
     build_replay_candidate_catalogs,
+    cached_preset_owner_map,
     can_decoder_scope_for_demo_provider,
     demo_source_id_for_preset_id,
     infer_primary_source_for_plugin_preset_id,
@@ -98,40 +99,31 @@ class _ControllerCatalogMixin(_ControllerHost):
 
     def dyno_presets(self) -> dict[str, dashboard_dyno.VehicleDynoProfile]:
         """Return merged built-in generic and plugin-registered Road Dyno presets."""
-        merged = dict(dashboard_dyno.VEHICLE_DYNO_PRESETS)
-        merged.update(self.plugin_host.dyno_presets.all())
-        return merged
+        return {**dashboard_dyno.VEHICLE_DYNO_PRESETS, **self.plugin_host.dyno_presets.all()}
 
     def builtin_and_plugin_presets(self) -> tuple[dashboard_workspace.SessionPreset, ...]:
         """Return deduplicated built-in and plugin-registered session presets."""
-        seen: set[str] = set()
-        out: list[dashboard_workspace.SessionPreset] = []
+        by_id: dict[str, dashboard_workspace.SessionPreset] = {}
         for preset in (
             *dashboard_presets.builtin_presets(),
             *self.plugin_host.presets.all_presets(),
         ):
-            if preset.id in seen:
-                continue
-            seen.add(preset.id)
-            out.append(preset)
-        return tuple(out)
+            by_id.setdefault(preset.id, preset)
+        return tuple(by_id.values())
 
     def all_presets(self) -> tuple[dashboard_workspace.SessionPreset, ...]:
         """Return built-in, plugin-registered, and user-saved session presets."""
-        base = self.builtin_and_plugin_presets()
-        seen = {preset.id for preset in base}
-        out = list(base)
+        by_id = {p.id: p for p in self.builtin_and_plugin_presets()}
         for preset in self.settings.presets:
-            if preset.id in seen:
-                continue
-            seen.add(preset.id)
-            out.append(preset)
-        return tuple(out)
+            by_id.setdefault(preset.id, preset)
+        return tuple(by_id.values())
 
     def _init_catalog_state(self) -> None:
         self._replay_channel_specs: tuple[dashboard_channels.ChannelSpec, ...] = ()
-        self._primary_source: PrimarySource = resolve_initial_primary_source(
-            self.settings, self.plugin_host
+        self._primary_source: PrimarySource = (
+            PrimarySource("builtin_demo", "builtin_demo")
+            if self.settings.active_preset_id == dashboard_presets.BUILTIN_PRESET_ID
+            else resolve_initial_primary_source(self.settings, self.plugin_host)
         )
 
     def primary_source(self, *, include_replay: bool = True) -> PrimarySource:
@@ -198,9 +190,20 @@ class _ControllerCatalogMixin(_ControllerHost):
     ) -> None:
         if provider is None:
             self.set_primary_source("builtin_demo", "builtin_demo", persist=True)
-        else:
-            scope = can_decoder_scope_for_demo_provider(self.plugin_host, provider, resolved_id)
-            self.set_primary_source("can_decoder", scope, persist=True)
+            return
+        scope = can_decoder_scope_for_demo_provider(self.plugin_host, provider, resolved_id)
+        if self.settings.active_preset_id == dashboard_presets.BUILTIN_PRESET_ID:
+            self._primary_source = PrimarySource("can_decoder", scope)
+            self.sync_workspace_runtime()
+            return
+        self.set_primary_source("can_decoder", scope, persist=True)
+
+    def _preset_owner_map(self) -> dict[str, str]:
+        entry = cached_preset_owner_map(
+            self.plugin_host, getattr(self, "_preset_owner_map_cache", None)
+        )
+        self._preset_owner_map_cache = entry
+        return entry[1]
 
     def _clear_replay_catalog_state(self, *, had_player: bool) -> None:
         had_specs = bool(self._replay_channel_specs)
@@ -354,6 +357,7 @@ class _ControllerCatalogMixin(_ControllerHost):
     def _on_plugin_unloading(self, plugin_id: str) -> None:
         self.watch_manager.on_plugin_unloading(plugin_id)
         self._plugin_channel_meta_cache = None
+        self._preset_owner_map_cache = None
 
     def _plugin_channel_metadata(self, *, force_refresh: bool = False) -> _PluginChannelMeta:
         preset_providers = self.plugin_host.presets.providers()

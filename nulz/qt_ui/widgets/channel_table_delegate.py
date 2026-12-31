@@ -8,14 +8,18 @@ from dataclasses import dataclass
 from functools import lru_cache
 
 from PySide6.QtCore import QModelIndex, QPersistentModelIndex, QPointF, Qt
-from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPixmap
+from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QStyledItemDelegate, QStyleOptionViewItem, QWidget
 
+from nulz.channels import bank_part
 from nulz.events import SparklineData
-from nulz.qt_ui.theme import DARK_THEME, MONO_FONT_FAMILIES, ThemeTokens
+from nulz.qt_ui.theme import DARK_THEME, MONO_FONT_FAMILIES, ThemeTokens, scaled_px
 from nulz.qt_ui.widgets.time_plot import _draw_crisp_polyline
 
-_BANK_SUFFIX_RE = re.compile(r"\s*(?:bank\s*[12]|b[12])$", re.IGNORECASE)
+_BANK_SUFFIX_RE = re.compile(
+    r"(?:\s*(?:\(\s*)?(?:bank\s*[12]|b[12])(?:\s*\))?|\s+[01])$",
+    re.IGNORECASE,
+)
 
 
 @lru_cache(maxsize=32)
@@ -32,6 +36,131 @@ def _clean_paired_label(label1: str, fallback: str) -> str:
     return cleaned or fallback
 
 
+def _needed_column_width(
+    text: str,
+    *,
+    header: str,
+    fm: QFontMetricsF,
+    is_value_font: bool,
+) -> int:
+    pad = scaled_px(20) if is_value_font else scaled_px(14)
+    max_w = (
+        scaled_px(320)
+        if header == "Value"
+        else (scaled_px(180) if header in {"B1", "B2"} else scaled_px(140))
+    )
+    min_w = scaled_px(34) if header == "Unit" else 0
+    return min(max_w, max(min_w, math.ceil(fm.horizontalAdvance(text)) + pad))
+
+
+def _base_column_widths(*, show_header: bool) -> dict[str, int]:
+    return {
+        "Signal": scaled_px(120),
+        "Value": scaled_px(60),
+        "B1": scaled_px(54),
+        "B2": scaled_px(54),
+        "Min": scaled_px(48),
+        "Max": scaled_px(48),
+        "Mean": scaled_px(48),
+        "Trend": scaled_px(60),
+        "Unit": scaled_px(38) if show_header else scaled_px(8),
+    }
+
+
+def _plan_table_rows(
+    ids: tuple[str, ...],
+    catalog: object | None,
+    *,
+    paired: bool,
+) -> list[tuple[str, str, str | None]]:
+    label_fn = getattr(catalog, "label_for", None)
+    labels = {k: (label_fn(k) if callable(label_fn) else k) for k in ids}
+    if not paired:
+        return [(labels[k], k, None) for k in ids]
+    bank_lookup: dict[tuple[str, int], str] = {}
+    for k in ids:
+        part = bank_part(k, labels[k])
+        if part is not None:
+            bank_lookup[(part[0], part[1])] = k
+    consumed: set[str] = set()
+    rows: list[tuple[str, str, str | None]] = []
+    for k in ids:
+        if k in consumed:
+            continue
+        lbl = labels[k]
+        part = bank_part(k, lbl)
+        if part is not None and part[1] == 1 and (part[0], 2) in bank_lookup:
+            k2 = bank_lookup[(part[0], 2)]
+            consumed.add(k)
+            consumed.add(k2)
+            rows.append((_clean_paired_label(lbl, part[0]), k, k2))
+        elif part is not None and part[1] == 2 and (part[0], 1) in bank_lookup:
+            continue
+        else:
+            consumed.add(k)
+            rows.append((lbl, k, None))
+    return rows
+
+
+def _measure_signal_width(
+    rows: list[tuple[str, str, str | None]],
+    font: QFont,
+) -> int:
+    if not rows:
+        return 0
+    fm = QFontMetricsF(font)
+    pad = scaled_px(20)
+    return max(math.ceil(fm.horizontalAdvance(lbl)) + pad for lbl, _k1, _k2 in rows)
+
+
+def _compute_fitted_column_widths(
+    *,
+    vp_w: int,
+    desired_signal_w: int,
+    target_non_signal: dict[int, int],
+    has_user_resizes: bool,
+    min_section_w: int = 8,
+) -> dict[int, int]:
+    """Compute column widths fitting ``vp_w`` while respecting ``min_section_w``."""
+    n_cols = len(target_non_signal) + 1
+    avail = max(40, vp_w - 2)
+    sec_min = max(1, int(min_section_w))
+    widths = {c: max(sec_min, int(w)) for c, w in target_non_signal.items()}
+    other_w = sum(widths.values())
+    sig_desired = max(scaled_px(56), sec_min, desired_signal_w)
+    if not has_user_resizes and n_cols > 1 and sig_desired + other_w > avail:
+        min_sig = min(sig_desired, max(scaled_px(56), sec_min, int(avail * 0.42)))
+        budget_other = max(0, avail - min_sig)
+        if other_w > budget_other and other_w > 0:
+            soft_floor = max(sec_min, scaled_px(24))
+            floor_by_col = {c: max(sec_min, min(widths[c], soft_floor)) for c in range(1, n_cols)}
+            floor_sum = sum(floor_by_col.values())
+            if budget_other >= floor_sum:
+                extra_budget = budget_other - floor_sum
+                extra_want = sum(max(0, widths[c] - floor_by_col[c]) for c in range(1, n_cols))
+                if extra_want > 0:
+                    for c in range(1, n_cols):
+                        want_c = max(0, widths[c] - floor_by_col[c])
+                        widths[c] = floor_by_col[c] + int(extra_budget * (want_c / extra_want))
+                else:
+                    widths = dict(floor_by_col)
+            else:
+                hard_sum = sec_min * (n_cols - 1)
+                rem = max(0, budget_other - hard_sum)
+                want_over_hard = sum(max(0, widths[c] - sec_min) for c in range(1, n_cols))
+                if want_over_hard > 0 and rem > 0:
+                    for c in range(1, n_cols):
+                        widths[c] = sec_min + int(
+                            rem * (max(0, widths[c] - sec_min) / want_over_hard)
+                        )
+                else:
+                    for c in range(1, n_cols):
+                        widths[c] = sec_min
+        other_w = sum(widths.values())
+    widths[0] = max(min(48, sec_min) if avail - other_w < 48 else 48, sec_min, avail - other_w)
+    return widths
+
+
 def _fmt(val: object, digits: int, *, hexadecimal: bool = False) -> str:
     if val is None:
         return "--"
@@ -44,6 +173,38 @@ def _fmt(val: object, digits: int, *, hexadecimal: bool = False) -> str:
     if hexadecimal:
         return f"0x{int(val):02X}"
     return f"{val:.0f}" if digits <= 0 else f"{val:.{digits}f}"
+
+
+@dataclass(frozen=True)
+class _CellStyle:
+    fg: QColor
+    font: QFont | None = None
+    align: Qt.AlignmentFlag | None = None
+    alert: bool | None = None
+
+
+@dataclass(frozen=True)
+class _RowFlags:
+    paired: bool
+    show_minmax: bool
+    show_mean: bool
+    show_spark: bool
+
+
+def _headers_for_flags(flags: _RowFlags) -> tuple[str, ...]:
+    headers_list = ["Signal"]
+    if flags.paired:
+        headers_list.extend(["B1", "B2"])
+    else:
+        headers_list.append("Value")
+    if flags.show_minmax:
+        headers_list.extend(["Min", "Max"])
+    if flags.show_mean:
+        headers_list.append("Mean")
+    if flags.show_spark:
+        headers_list.append("Trend")
+    headers_list.append("Unit")
+    return tuple(headers_list)
 
 
 @dataclass(frozen=True)

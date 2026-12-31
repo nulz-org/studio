@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import math
 import zlib
-from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QPoint, Qt
-from PySide6.QtGui import QColor, QFont, QFontMetricsF, QResizeEvent
+from PySide6.QtCore import QEvent, QObject, QPoint, Qt
+from PySide6.QtGui import QColor, QFontMetricsF, QResizeEvent
 from PySide6.QtWidgets import (
     QFrame,
     QHeaderView,
@@ -19,7 +18,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from nulz.channels import bank_part, is_channel_alerted
+from nulz.channels import is_channel_alerted
 from nulz.events import ChannelStats, SparklineData
 from nulz.qt_ui.card_base import base_metric_value
 from nulz.qt_ui.grid import WidgetCardBase, WidgetRenderContext
@@ -31,9 +30,16 @@ from nulz.qt_ui.theme import (
 )
 from nulz.qt_ui.widgets._common import as_controller, controller_monotonic
 from nulz.qt_ui.widgets.channel_table_delegate import (
-    _clean_paired_label,
+    _base_column_widths,
+    _CellStyle,
+    _compute_fitted_column_widths,
     _fmt,
+    _headers_for_flags,
+    _measure_signal_width,
     _mono_font,
+    _needed_column_width,
+    _plan_table_rows,
+    _RowFlags,
     _SignalRowDelegate,
 )
 
@@ -45,22 +51,6 @@ COLOR_ROLE = Qt.ItemDataRole.UserRole + 11
 ALERT_ROLE = Qt.ItemDataRole.UserRole + 12
 STATS_CACHE_SECONDS = 0.25
 SPARK_CACHE_SECONDS = 0.20
-
-
-@dataclass(frozen=True)
-class _CellStyle:
-    fg: QColor
-    font: QFont | None = None
-    align: Qt.AlignmentFlag | None = None
-    alert: bool | None = None
-
-
-@dataclass(frozen=True)
-class _RowFlags:
-    paired: bool
-    show_minmax: bool
-    show_mean: bool
-    show_spark: bool
 
 
 class ChannelTableWidgetCard(WidgetCardBase):
@@ -86,6 +76,8 @@ class ChannelTableWidgetCard(WidgetCardBase):
         self._last_show_header: bool | None = None
         self._last_row_h: int = -1
         self._col_widths: dict[int, int] = {}
+        self._desired_col_widths: dict[int, int] = {}
+        self._desired_signal_w: int = 0
         self._user_resized_cols: set[int] = set()
         self._programmatic_resize: bool = False
         self._rows_plan_key: tuple[object, ...] | None = None
@@ -112,6 +104,7 @@ class ChannelTableWidgetCard(WidgetCardBase):
         self.table.customContextMenuRequested.connect(self._on_table_context_menu)
         self.table.cellClicked.connect(self._on_cell_clicked)
         self.table.horizontalHeader().sectionResized.connect(self._on_section_resized)
+        self.table.viewport().installEventFilter(self)
         self.table.setStyleSheet(
             f"QTableWidget {{ border: none; background-color: {DARK_THEME.surface}; }} "
             "QTableWidget::item { padding: 0 3px; border: none; }"
@@ -119,38 +112,43 @@ class ChannelTableWidgetCard(WidgetCardBase):
         self.table.viewport().setAutoFillBackground(True)
         layout.addWidget(self.table)
 
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if watched is self.table.viewport() and event.type() == QEvent.Type.Resize:
+            self._fit_signal_col_width()
+        return super().eventFilter(watched, event)
+
     def _fit_signal_col_width(self) -> None:
-        if 0 in self._user_resized_cols or self.table.columnCount() <= 0:
+        if 0 in self._user_resized_cols or not self._last_headers or self.table.columnCount() <= 0:
             return
         vp_w = self.table.viewport().width()
         if vp_w <= 0:
             return
         n_cols = self.table.columnCount()
-        other_w = sum(self.table.columnWidth(c) for c in range(1, n_cols))
-        avail = max(40, vp_w - 2)
-        if not self._user_resized_cols and n_cols > 1 and other_w + 56 > avail:
-            # Shrink non-signal columns proportionally so no horizontal scrollbar appears.
-            target_other = max(24 * (n_cols - 1), avail - 56)
-            scale = target_other / max(1, other_w)
-            self._programmatic_resize = True
-            try:
-                new_other = 0
-                for c in range(1, n_cols):
-                    w_c = max(24, int(self.table.columnWidth(c) * scale))
+        target_non_signal = {
+            c: (
+                self._col_widths.get(c, self.table.columnWidth(c))
+                if c in self._user_resized_cols
+                else self._desired_col_widths.get(c, self.table.columnWidth(c))
+            )
+            for c in range(1, n_cols)
+        }
+        target_widths = _compute_fitted_column_widths(
+            vp_w=vp_w,
+            desired_signal_w=self._desired_signal_w,
+            target_non_signal=target_non_signal,
+            has_user_resizes=bool(self._user_resized_cols),
+            min_section_w=self.table.horizontalHeader().minimumSectionSize(),
+        )
+        prev = self._programmatic_resize
+        self._programmatic_resize = True
+        try:
+            for c in range(n_cols):
+                w_c = target_widths[c]
+                if abs(self.table.columnWidth(c) - w_c) > 1 or self._col_widths.get(c) != w_c:
                     self.table.setColumnWidth(c, w_c)
                     self._col_widths[c] = w_c
-                    new_other += w_c
-                other_w = new_other
-            finally:
-                self._programmatic_resize = False
-        sig_w = max(48, avail - other_w)
-        if abs(self.table.columnWidth(0) - sig_w) > 1:
-            self._programmatic_resize = True
-            try:
-                self.table.setColumnWidth(0, sig_w)
-                self._col_widths[0] = sig_w
-            finally:
-                self._programmatic_resize = False
+        finally:
+            self._programmatic_resize = prev
 
     def resizeEvent(self, event: QResizeEvent) -> None:
         super().resizeEvent(event)
@@ -161,19 +159,14 @@ class ChannelTableWidgetCard(WidgetCardBase):
             return
         self._user_resized_cols.add(logical_index)
         self._col_widths[logical_index] = new_size
+        self._desired_col_widths[logical_index] = new_size
         self.table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
 
     def _sync_scaled_fonts(self) -> None:
         self._val_font = _mono_font(scaled_px(12), bold=True)
         self._unit_font = _mono_font(scaled_px(10), bold=False)
-        self._val_fm_w = max(
-            7.6 * current_ui_scale(),
-            QFontMetricsF(self._val_font).horizontalAdvance("0") * 1.06,
-        )
-        self._unit_fm_w = max(
-            6.4 * current_ui_scale(),
-            QFontMetricsF(self._unit_font).horizontalAdvance("m") * 1.06,
-        )
+        self._val_fm = QFontMetricsF(self._val_font)
+        self._unit_fm = QFontMetricsF(self._unit_font)
 
     def set_theme(self, theme: ThemeTokens) -> None:
         super().set_theme(theme)
@@ -185,6 +178,8 @@ class ChannelTableWidgetCard(WidgetCardBase):
         )
         self._cell_cache.clear()
         self._col_widths.clear()
+        self._desired_col_widths.clear()
+        self._desired_signal_w = 0
         self._last_headers = ()
         self._last_row_h = -1
         self._last_refresh_sig = None
@@ -284,93 +279,72 @@ class ChannelTableWidgetCard(WidgetCardBase):
         plan_key: tuple[object, ...] = (self.spec.ids, paired, id(ctx.catalog))
         if plan_key == self._rows_plan_key:
             return self._rows_plan
-        ids = list(self.spec.ids)
-        rows: list[tuple[str, str, str | None]] = []
-        if not paired:
-            rows = [
-                (
-                    ctx.catalog.label_for(k) if ctx.catalog is not None else k,
-                    k,
-                    None,
-                )
-                for k in ids
-            ]
-        else:
-            consumed: set[str] = set()
-            bank_lookup: dict[tuple[str, int], str] = {}
-            for k in ids:
-                lbl = ctx.catalog.label_for(k) if ctx.catalog is not None else k
-                part = bank_part(k, lbl)
-                if part is not None:
-                    bank_lookup[(part[0], part[1])] = k
-
-            for k in ids:
-                if k in consumed:
-                    continue
-                lbl = ctx.catalog.label_for(k) if ctx.catalog is not None else k
-                part = bank_part(k, lbl)
-                if part is not None and part[1] == 1 and (part[0], 2) in bank_lookup:
-                    k2 = bank_lookup[(part[0], 2)]
-                    consumed.add(k)
-                    consumed.add(k2)
-                    rows.append((_clean_paired_label(lbl, part[0]), k, k2))
-                elif part is not None and part[1] == 2 and (part[0], 1) in bank_lookup:
-                    continue
-                else:
-                    consumed.add(k)
-                    rows.append((lbl, k, None))
+        rows = _plan_table_rows(self.spec.ids, ctx.catalog, paired=paired)
+        prev_key = self._rows_plan_key
+        ids_or_pair_changed = prev_key is None or prev_key[:2] != plan_key[:2]
         self._rows_plan_key = plan_key
         self._rows_plan = rows
+        new_sig_w = _measure_signal_width(rows, self.table.font())
+        if new_sig_w != self._desired_signal_w:
+            self._desired_signal_w = new_sig_w
+            self._col_widths_dirty = True
+        if ids_or_pair_changed and self._last_headers:
+            base = _base_column_widths(show_header=bool(self._last_show_header))
+            for col, name in enumerate(self._last_headers):
+                if col not in self._user_resized_cols:
+                    self._desired_col_widths[col] = base.get(name, scaled_px(52))
+            self._cell_cache.clear()
+            self._col_widths_dirty = True
         return rows
 
     def _configure_columns(self, headers: tuple[str, ...], *, show_header: bool) -> None:
-        if self._last_headers != headers:
-            self._last_headers = headers
-            self._cell_cache.clear()
-            self._col_widths.clear()
-            self._user_resized_cols.clear()
-            self.table.clearContents()
-            self.table.setColumnCount(len(headers))
-            self.table.setHorizontalHeaderLabels(list(headers))
+        prev = self._programmatic_resize
+        self._programmatic_resize = True
+        try:
             hdr = self.table.horizontalHeader()
-            hdr.setStretchLastSection(False)
-            hdr.setMinimumSectionSize(28)
-            base_widths = {
-                "Signal": 120,
-                "Value": 60,
-                "B1": 54,
-                "B2": 54,
-                "Min": 48,
-                "Max": 48,
-                "Mean": 48,
-                "Trend": 60,
-                "Unit": 38,
-            }
-            self._programmatic_resize = True
-            try:
+            if self._last_headers != headers:
+                self._last_headers = headers
+                self._cell_cache.clear()
+                self._col_widths.clear()
+                self._desired_col_widths.clear()
+                self._desired_signal_w = 0
+                self._user_resized_cols.clear()
+                self.table.clearContents()
+                self.table.setColumnCount(len(headers))
+                self.table.setHorizontalHeaderLabels(list(headers))
+                hdr.setStretchLastSection(False)
+                hdr.setMinimumSectionSize(scaled_px(28) if show_header else scaled_px(8))
+                base_widths = _base_column_widths(show_header=show_header)
                 for col, name in enumerate(headers):
-                    w_init = base_widths.get(name, 52)
+                    w_init = base_widths.get(name, scaled_px(52))
                     hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
                     self.table.setColumnWidth(col, w_init)
                     self._col_widths[col] = w_init
-            finally:
-                self._programmatic_resize = False
-            self._fit_signal_col_width()
-            self._last_show_header = None
-        if self._last_show_header != show_header:
-            self._last_show_header = show_header
-            self.table.horizontalHeader().setVisible(show_header)
-            if show_header:
-                self.table.horizontalHeader().setFixedHeight(20)
-                for col, htext in enumerate(headers):
-                    item = self.table.horizontalHeaderItem(col)
-                    if item is not None:
-                        align = (
-                            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
-                            if col == 0 or htext == "Unit"
-                            else Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
-                        )
-                        item.setTextAlignment(align)
+                    self._desired_col_widths[col] = w_init
+                self._fit_signal_col_width()
+                self._last_show_header = None
+            if self._last_show_header != show_header:
+                self._last_show_header = show_header
+                hdr.setMinimumSectionSize(scaled_px(28) if show_header else scaled_px(8))
+                hdr.setVisible(show_header)
+                if show_header:
+                    hdr.setFixedHeight(20)
+                    for col, htext in enumerate(headers):
+                        if htext == "Unit" and col not in self._user_resized_cols:
+                            self._desired_col_widths[col] = max(
+                                self._desired_col_widths.get(col, 0), scaled_px(38)
+                            )
+                        item = self.table.horizontalHeaderItem(col)
+                        if item is not None:
+                            h_align = (
+                                Qt.AlignmentFlag.AlignLeft
+                                if col == 0 or htext == "Unit"
+                                else Qt.AlignmentFlag.AlignRight
+                            )
+                            item.setTextAlignment(h_align | Qt.AlignmentFlag.AlignVCenter)
+                    self._fit_signal_col_width()
+        finally:
+            self._programmatic_resize = prev
 
     def _ensure_cell(self, row: int, col: int) -> QTableWidgetItem:
         item = self.table.item(row, col)
@@ -378,6 +352,35 @@ class ChannelTableWidgetCard(WidgetCardBase):
             item = QTableWidgetItem()
             self.table.setItem(row, col, item)
         return item
+
+    def _note_cell_width(self, col: int, text: str, font: object) -> None:
+        if not text:
+            return
+        width_changed = False
+        if col == 0:
+            sig_w = math.ceil(QFontMetricsF(self.table.font()).horizontalAdvance(text)) + scaled_px(
+                20
+            )
+            if sig_w > self._desired_signal_w:
+                self._desired_signal_w = sig_w
+                width_changed = True
+        elif col not in self._user_resized_cols:
+            is_val = font is self._val_font
+            hdr = self._last_headers[col] if col < len(self._last_headers) else ""
+            needed = _needed_column_width(
+                text,
+                header=hdr,
+                fm=self._val_fm if is_val else self._unit_fm,
+                is_value_font=is_val,
+            )
+            if needed > self._desired_col_widths.get(col, 0):
+                self._desired_col_widths[col] = needed
+                width_changed = True
+        if width_changed:
+            if self._lazy_batch_active:
+                self._col_widths_dirty = True
+            else:
+                self._fit_signal_col_width()
 
     def _update_cell(self, row: int, col: int, text: str, style: _CellStyle) -> bool:
         font = style.font
@@ -405,22 +408,7 @@ class ChannelTableWidgetCard(WidgetCardBase):
             item.setTextAlignment(align)
         if style.alert is not None and col == 0:
             self._delegate.set_row_alert(row, alerted=style.alert)
-        # Grow auto-sized non-label columns lazily unless the user manually resized them.
-        if col > 0 and text and col not in self._user_resized_cols:
-            char_w = self._val_fm_w if font is self._val_font else self._unit_fm_w
-            needed = min(scaled_px(140), math.ceil(len(text) * char_w) + scaled_px(16))
-            cur_w = self._col_widths.get(col, 0)
-            if needed > cur_w:
-                self._col_widths[col] = needed
-                self._programmatic_resize = True
-                try:
-                    self.table.setColumnWidth(col, needed)
-                finally:
-                    self._programmatic_resize = False
-                if self._lazy_batch_active:
-                    self._col_widths_dirty = True
-                else:
-                    self._fit_signal_col_width()
+        self._note_cell_width(col, text, font)
         return True
 
     def _refresh_stats_cache(
@@ -664,19 +652,7 @@ class ChannelTableWidgetCard(WidgetCardBase):
         return spark_dirty
 
     def _headers_for(self, flags: _RowFlags) -> tuple[str, ...]:
-        headers_list = ["Signal"]
-        if flags.paired:
-            headers_list.extend(["B1", "B2"])
-        else:
-            headers_list.append("Value")
-        if flags.show_minmax:
-            headers_list.extend(["Min", "Max"])
-        if flags.show_mean:
-            headers_list.append("Mean")
-        if flags.show_spark:
-            headers_list.append("Trend")
-        headers_list.append("Unit")
-        return tuple(headers_list)
+        return _headers_for_flags(flags)
 
     def _sync_table_rows_and_height(
         self,
@@ -763,13 +739,13 @@ class ChannelTableWidgetCard(WidgetCardBase):
             now=now,
             meta=(data_epoch, unit_system, cat_id),
         )
+        self._col_widths_dirty = False
         rows_plan = self._build_rows_plan(ctx)
         self._sync_table_rows_and_height(rows_plan, show_header=show_header)
 
         spark_dirty = False
         self._lazy_batch_active = True
         self._lazy_updates_disabled = False
-        self._col_widths_dirty = False
         try:
             for r_idx, row_info in enumerate(rows_plan):
                 if self._render_row(ctx, r_idx, row_info, flags, spark_series_map):
