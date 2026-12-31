@@ -385,15 +385,16 @@ def test_chat_dock_streaming_lifecycle_interleaved_tools_questions_errors_and_re
 ):
     window, dock = _make_dock(qt_app, tmp_path)
     try:
+        sid = dock.agent.active_session_id
         # 1. Interleaved: text_delta -> tool_activity -> text_delta -> message_added.
         dock._handle_agent_event(
-            AgentEvent(kind="status", session_id="s1", payload={"status": "running"})
+            AgentEvent(kind="status", session_id=sid, payload={"status": "running"})
         )
         dock._handle_agent_event(
-            AgentEvent(kind="text_delta", session_id="s1", payload={"delta": "Checking "})
+            AgentEvent(kind="text_delta", session_id=sid, payload={"delta": "Checking "})
         )
         dock._handle_agent_event(
-            AgentEvent(kind="text_delta", session_id="s1", payload={"delta": "ROM map..."})
+            AgentEvent(kind="text_delta", session_id=sid, payload={"delta": "ROM map..."})
         )
         first_bubble = dock._active_text_bubble
         assert first_bubble is not None
@@ -403,7 +404,7 @@ def test_chat_dock_streaming_lifecycle_interleaved_tools_questions_errors_and_re
         dock._handle_agent_event(
             AgentEvent(
                 kind="tool_activity",
-                session_id="s1",
+                session_id=sid,
                 payload=ToolActivityRecord(
                     tool="read_rom_table", label="read", status="running"
                 ).to_dict(),
@@ -415,14 +416,14 @@ def test_chat_dock_streaming_lifecycle_interleaved_tools_questions_errors_and_re
         dock._handle_agent_event(
             AgentEvent(
                 kind="tool_activity",
-                session_id="s1",
+                session_id=sid,
                 payload=ToolActivityRecord(
                     tool="read_rom_table", label="read", status="done", duration_ms=12
                 ).to_dict(),
             )
         )
         dock._handle_agent_event(
-            AgentEvent(kind="text_delta", session_id="s1", payload={"delta": "Table looks clean."})
+            AgentEvent(kind="text_delta", session_id=sid, payload={"delta": "Table looks clean."})
         )
         second_bubble = dock._active_text_bubble
         assert second_bubble is not None and second_bubble is not first_bubble
@@ -455,7 +456,7 @@ def test_chat_dock_streaming_lifecycle_interleaved_tools_questions_errors_and_re
             ),
         )
         dock._handle_agent_event(
-            AgentEvent(kind="message_added", session_id="s1", payload=final_msg.to_dict())
+            AgentEvent(kind="message_added", session_id=sid, payload=final_msg.to_dict())
         )
         assert not second_bubble._render_timer.isActive()
         assert stale_syncs == 0
@@ -476,27 +477,27 @@ def test_chat_dock_streaming_lifecycle_interleaved_tools_questions_errors_and_re
 
         # 2. Question prompt flow: waiting_question & question_resolved flush pending text.
         dock._handle_agent_event(
-            AgentEvent(kind="status", session_id="s1", payload={"status": "running"})
+            AgentEvent(kind="status", session_id=sid, payload={"status": "running"})
         )
         dock._handle_agent_event(
-            AgentEvent(kind="text_delta", session_id="s1", payload={"delta": "Choose step size."})
+            AgentEvent(kind="text_delta", session_id=sid, payload={"delta": "Choose step size."})
         )
         q_bubble = dock._active_text_bubble
         assert q_bubble is not None and q_bubble._render_timer.isActive()
         dock._handle_agent_event(
-            AgentEvent(kind="status", session_id="s1", payload={"status": "waiting_question"})
+            AgentEvent(kind="status", session_id=sid, payload={"status": "waiting_question"})
         )
         assert not q_bubble._render_timer.isActive()
         assert _bubble_plain_text(q_bubble) == "Choose step size."
 
         dock._handle_agent_event(
-            AgentEvent(kind="text_delta", session_id="s1", payload={"delta": " Waiting..."})
+            AgentEvent(kind="text_delta", session_id=sid, payload={"delta": " Waiting..."})
         )
         assert q_bubble._render_timer.isActive()
         dock._handle_agent_event(
             AgentEvent(
                 kind="question_resolved",
-                session_id="s1",
+                session_id=sid,
                 payload={
                     "request_id": "q-1",
                     "qa": {
@@ -517,29 +518,29 @@ def test_chat_dock_streaming_lifecycle_interleaved_tools_questions_errors_and_re
 
         # 3. Turn ending without message_added flushes on status -> idle and status -> error.
         dock._handle_agent_event(
-            AgentEvent(kind="text_delta", session_id="s1", payload={"delta": "Stopped mid-turn."})
+            AgentEvent(kind="text_delta", session_id=sid, payload={"delta": "Stopped mid-turn."})
         )
         idle_bubble = dock._active_text_bubble
         assert idle_bubble is not None and idle_bubble._render_timer.isActive()
         dock._handle_agent_event(
-            AgentEvent(kind="status", session_id="s1", payload={"status": "idle"})
+            AgentEvent(kind="status", session_id=sid, payload={"status": "idle"})
         )
         assert not idle_bubble._render_timer.isActive()
         assert _bubble_plain_text(idle_bubble) == "Stopped mid-turn."
 
         dock._handle_agent_event(
-            AgentEvent(kind="text_delta", session_id="s1", payload={"delta": " Before error."})
+            AgentEvent(kind="text_delta", session_id=sid, payload={"delta": " Before error."})
         )
         assert idle_bubble._render_timer.isActive()
         dock._handle_agent_event(
-            AgentEvent(kind="status", session_id="s1", payload={"status": "error"})
+            AgentEvent(kind="status", session_id=sid, payload={"status": "error"})
         )
         assert not idle_bubble._render_timer.isActive()
         assert _bubble_plain_text(idle_bubble) == "Stopped mid-turn. Before error."
 
         # 4. Error event cancels pending timers before deleteLater without an extra render.
         dock._handle_agent_event(
-            AgentEvent(kind="text_delta", session_id="s1", payload={"delta": " Aborted text"})
+            AgentEvent(kind="text_delta", session_id=sid, payload={"delta": " Aborted text"})
         )
         aborted_bubble = dock._active_text_bubble
         assert aborted_bubble is not None and aborted_bubble._render_timer.isActive()
@@ -553,7 +554,7 @@ def test_chat_dock_streaming_lifecycle_interleaved_tools_questions_errors_and_re
 
         monkeypatch.setattr(aborted_bubble, "_sync_html", _spy_aborted_sync)
         dock._handle_agent_event(
-            AgentEvent(kind="error", session_id="s1", payload={"error": "Engine disconnected"})
+            AgentEvent(kind="error", session_id=sid, payload={"error": "Engine disconnected"})
         )
         assert not aborted_bubble._render_timer.isActive()
         assert aborted_syncs == 0
@@ -562,10 +563,10 @@ def test_chat_dock_streaming_lifecycle_interleaved_tools_questions_errors_and_re
 
         # 5. reload_active_session_view cancels pending timers before deleteLater.
         dock._handle_agent_event(
-            AgentEvent(kind="status", session_id="s1", payload={"status": "running"})
+            AgentEvent(kind="status", session_id=sid, payload={"status": "running"})
         )
         dock._handle_agent_event(
-            AgentEvent(kind="text_delta", session_id="s1", payload={"delta": "Transient draft"})
+            AgentEvent(kind="text_delta", session_id=sid, payload={"delta": "Transient draft"})
         )
         reload_bubble = dock._active_text_bubble
         assert reload_bubble is not None and reload_bubble._render_timer.isActive()
@@ -588,10 +589,10 @@ def test_chat_dock_streaming_lifecycle_interleaved_tools_questions_errors_and_re
 
         # 6. Theme switch mid-stream refreshes both pending bubble text and expanded thinking.
         dock._handle_agent_event(
-            AgentEvent(kind="status", session_id="s1", payload={"status": "running"})
+            AgentEvent(kind="status", session_id=sid, payload={"status": "running"})
         )
         dock._handle_agent_event(
-            AgentEvent(kind="thinking_delta", session_id="s1", payload={"delta": "Checking boost"})
+            AgentEvent(kind="thinking_delta", session_id=sid, payload={"delta": "Checking boost"})
         )
         wg = dock._active_work_group
         assert wg is not None
@@ -599,11 +600,11 @@ def test_chat_dock_streaming_lifecycle_interleaved_tools_questions_errors_and_re
         step = wg._step_widgets[0]
         step.toggle_btn.setChecked(True)
         dock._handle_agent_event(
-            AgentEvent(kind="thinking_delta", session_id="s1", payload={"delta": "\nmore detail"})
+            AgentEvent(kind="thinking_delta", session_id=sid, payload={"delta": "\nmore detail"})
         )
         assert step._detail_timer.isActive()
         dock._handle_agent_event(
-            AgentEvent(kind="text_delta", session_id="s1", payload={"delta": "Live reply text."})
+            AgentEvent(kind="text_delta", session_id=sid, payload={"delta": "Live reply text."})
         )
         # Transitioning to text_delta marks work group idle and flushes expanded thinking detail.
         assert not step._detail_timer.isActive()
@@ -642,16 +643,16 @@ def test_chat_dock_streaming_lifecycle_interleaved_tools_questions_errors_and_re
 
         # 8. shutdown() suppresses already-queued QueuedConnection events and stops timers.
         dock._handle_agent_event(
-            AgentEvent(kind="text_delta", session_id="s1", payload={"delta": " before"})
+            AgentEvent(kind="text_delta", session_id=sid, payload={"delta": " before"})
         )
         assert live_bubble._render_timer.isActive()
         text_before_shutdown = live_bubble.raw_text
         dock._on_agent_event_from_thread(
-            AgentEvent(kind="text_delta", session_id="s1", payload={"delta": " AFTER_SHUTDOWN"})
+            AgentEvent(kind="text_delta", session_id=sid, payload={"delta": " AFTER_SHUTDOWN"})
         )
         dock.shutdown()
         dock._on_agent_event_from_thread(
-            AgentEvent(kind="text_delta", session_id="s1", payload={"delta": " LATE_EVENT"})
+            AgentEvent(kind="text_delta", session_id=sid, payload={"delta": " LATE_EVENT"})
         )
         _wait_qt(qt_app, 0.12)
         assert not live_bubble._render_timer.isActive()

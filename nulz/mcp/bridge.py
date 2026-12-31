@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import contextlib
 import tempfile
-import threading
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeVar
 
 from nulz import settings as dashboard_settings
+from nulz.mcp.bus_arbiter import CanTxGate
 from nulz.mcp.errors import BridgeClosedError, McpToolError
 from nulz.rom.def_manager import DefinitionManager, DefinitionSourceEntry
 from nulz.rom.defs import (
@@ -156,95 +156,6 @@ class RomEditConfirmationRequest:
     rationale: str
     changed_cells: int
     preview: tuple[dict[str, Any], ...] = ()
-
-
-class CanTxGate:
-    """Thread-safe session grant store and fail-closed CAN TX confirmation gate."""
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._session_tx_ids: set[int] = set()
-        self._grant_scope: tuple[str, int, int | None] | None = None
-        self._revocation_epoch: int = 0
-
-    def granted_tx_ids(self) -> tuple[int, ...]:
-        with self._lock:
-            return tuple(sorted(self._session_tx_ids))
-
-    def revoke_session_grants(self) -> list[int]:
-        with self._lock:
-            revoked = sorted(self._session_tx_ids)
-            self._session_tx_ids.clear()
-            self._grant_scope = None
-            self._revocation_epoch += 1
-            return revoked
-
-    @staticmethod
-    def _scope_for(request: CanTxConfirmationRequest) -> tuple[str, int, int | None]:
-        return (
-            str(request.interface or ""),
-            int(request.bitrate or 0),
-            request.source_generation,
-        )
-
-    def evaluate(
-        self,
-        request: CanTxConfirmationRequest,
-        confirmer: Callable[[CanTxConfirmationRequest], CanTxApprovalDecision] | None,
-    ) -> tuple[bool, str, bool]:
-        """Return ``(approved, detail, used_session_grant)``.
-
-        Fail-closed when ``confirmer`` is missing or returns ``deny``.
-        Session TX ID grants are strictly scoped to ``(interface, bitrate, source_generation)``.
-        """
-        req_scope = self._scope_for(request)
-        can_auto = (
-            request.kind == "send_frames"
-            and request.allow_session_grant
-            and not request.dangerous_sids
-            and bool(request.tx_ids)
-        )
-        with self._lock:
-            if (
-                request.kind == "send_frames"
-                and self._grant_scope is not None
-                and self._grant_scope != req_scope
-            ):
-                self._session_tx_ids.clear()
-                self._grant_scope = None
-            if (
-                can_auto
-                and self._grant_scope == req_scope
-                and all(cid in self._session_tx_ids for cid in request.tx_ids)
-            ):
-                return True, "approved via active session TX ID grant", True
-            epoch_before = self._revocation_epoch
-
-        if confirmer is None:
-            return (
-                False,
-                "CAN transmit denied: no interactive operator confirmer is available.",
-                False,
-            )
-
-        decision = confirmer(request)
-        if decision.decision == "approve_once":
-            return True, decision.note or "approved once by operator", False
-        if decision.decision == "approve_session_ids":
-            if can_auto:
-                with self._lock:
-                    if self._revocation_epoch == epoch_before:
-                        if self._grant_scope != req_scope:
-                            self._session_tx_ids.clear()
-                            self._grant_scope = req_scope
-                        self._session_tx_ids.update(request.tx_ids)
-                return (
-                    True,
-                    decision.note or "approved and granted TX IDs for this session",
-                    False,
-                )
-            return True, decision.note or "approved once (session grant disallowed)", False
-        return False, decision.note or "CAN transmit denied by operator", False
 
 
 @dataclass(frozen=True)
@@ -430,6 +341,9 @@ class HeadlessWorkbenchBridge:
         if hasattr(controller, "add_source_stop_listener"):
             controller.add_source_stop_listener(self._source_stop_cb)
         self._can_tx_confirmer = can_tx_confirmer
+        self._session_can_tx_confirmer: (
+            Callable[[str, CanTxConfirmationRequest], CanTxApprovalDecision | None] | None
+        ) = None
         self._rom_edit_confirmer = rom_edit_confirmer
         self._image_capturer = image_capturer
         self._artifacts_dir = Path(artifacts_dir) if artifacts_dir is not None else None
@@ -462,6 +376,25 @@ class HeadlessWorkbenchBridge:
         confirmer: Callable[[CanTxConfirmationRequest], CanTxApprovalDecision] | None,
     ) -> None:
         self._can_tx_confirmer = confirmer
+
+    def set_session_can_tx_confirmer(
+        self,
+        confirmer: Callable[[str, CanTxConfirmationRequest], CanTxApprovalDecision | None] | None,
+    ) -> None:
+        self._session_can_tx_confirmer = confirmer
+
+    def confirm_can_tx_for_session(
+        self,
+        session_id: str,
+        request: CanTxConfirmationRequest,
+    ) -> CanTxApprovalDecision | None:
+        if self.is_flashing_active():
+            return CanTxApprovalDecision("deny", "Blocked while ECU flashing is active.")
+        if self.is_service_action_active():
+            return CanTxApprovalDecision("deny", "Blocked while a service function is active.")
+        if self._session_can_tx_confirmer is None:
+            return None
+        return self._session_can_tx_confirmer(session_id, request)
 
     def set_rom_edit_confirmer(
         self,

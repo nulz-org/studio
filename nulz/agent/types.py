@@ -469,6 +469,7 @@ class AgentEvent:
     session_id: str
     payload: dict[str, Any] = field(default_factory=dict)
     timestamp: float = field(default_factory=time.time)
+    seq: int = 0
 
 
 @dataclass

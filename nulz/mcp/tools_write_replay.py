@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 from nulz.controller_types import default_recording_name
 from nulz.excerpt import ExcerptError, save_excerpt
 from nulz.mcp.bridge import bus_exclusive_block_reason
+from nulz.mcp.bus_arbiter import acquire_bus_access
 from nulz.mcp.errors import McpToolError, SafetyDeniedError, ValidationError
 from nulz.mcp.protocol import ToolRegistry, ToolSpec
 from nulz.mcp.tools_write_common import _safe_filename, _unique_timestamped_path
@@ -148,7 +149,8 @@ def _open_replay_file(bridge: WorkbenchBridge, args: dict[str, Any]) -> dict[str
     except ReplayError as error:
         raise McpToolError(str(error)) from error
 
-    return bridge.invoke(lambda: _install_replay_timeline(bridge, timeline, replay_path, args))
+    with acquire_bus_access(bridge, "control_replay:open"):
+        return bridge.invoke(lambda: _install_replay_timeline(bridge, timeline, replay_path, args))
 
 
 def _apply_replay_loop_action(
@@ -326,7 +328,10 @@ def _handle_control_recording(bridge: WorkbenchBridge, args: dict[str, Any]) -> 
             }
         return _start_recording(bridge, ctrl, args)
 
-    return bridge.invoke(_run)
+    if action == "status":
+        return bridge.invoke(_run)
+    with acquire_bus_access(bridge, f"control_recording:{action}"):
+        return bridge.invoke(_run)
 
 
 def _add_markers(ctrl: DashboardController, args: dict[str, Any]) -> dict[str, Any]:

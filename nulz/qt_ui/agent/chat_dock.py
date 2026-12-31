@@ -1,4 +1,4 @@
-"""Left-side embedded AgentChatDock with rounded bubbles, work groups, and smart scroll."""
+"""Left-side embedded AgentChatDock with isolated multi-session views and live-turn restore."""
 
 from __future__ import annotations
 
@@ -6,17 +6,10 @@ import contextlib
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from PySide6.QtCore import QSignalBlocker, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import Qt, QTimer, QUrl, Signal
 from PySide6.QtWidgets import QFrame, QWidget
 
-from nulz.agent.types import (
-    AgentEvent,
-    ChatMessage,
-    ContextUsage,
-    ToolActivityRecord,
-    UiAttachment,
-    new_agent_id,
-)
+from nulz.agent.session_runtime import BUSY_STATUSES
 from nulz.qt_ui.agent.agreements_dialog import AgreementsDialog
 from nulz.qt_ui.agent.chat_attachments import (
     _AttachmentTray,
@@ -55,6 +48,13 @@ from nulz.qt_ui.agent.chat_feed_items import (
     _QuestionSummaryCard,
     _WorkGroupWidget,
 )
+from nulz.qt_ui.agent.chat_sessions_ui import (
+    compute_aggregate_dock_status,
+    dispatch_active_agent_event,
+    handle_background_agent_event,
+    restore_live_turn_widgets,
+    sync_session_selector,
+)
 from nulz.qt_ui.agent.chat_widgets import NEAR_BOTTOM_PX, plain_notification_preview
 from nulz.qt_ui.theme import ThemeTokens, current_ui_scale
 
@@ -64,6 +64,7 @@ if TYPE_CHECKING:
     from PySide6.QtGui import QDragEnterEvent, QDropEvent
 
     from nulz.agent.chat_agent import ChatAgent
+    from nulz.agent.types import AgentEvent, ChatMessage, UiAttachment
     from nulz.mcp.bridge import CanTxApprovalDecision, CanTxConfirmationRequest
     from nulz.qt_ui.agent.can_confirm_card import CanTxConfirmCard
     from nulz.qt_ui.agent.question_card import QuestionCard
@@ -101,6 +102,10 @@ class AgentChatDock(QFrame):
         self._active_turn_widgets: list[QWidget] = []
         self._active_work_group: _WorkGroupWidget | None = None
         self._active_text_bubble: _MessageBubble | None = None
+        self._rendered_session_id: str = ""
+        self._snapshot_event_seq: int = 0
+        self._active_session_status: str = "idle"
+        self._session_drafts: dict[str, tuple[str, tuple[UiAttachment, ...]]] = {}
         self._is_busy = False
         self._queued_items: list[dict[str, Any]] = []
         self._queue_paused = False
@@ -234,6 +239,7 @@ class AgentChatDock(QFrame):
         self._sync_composer_buttons()
         self._cards_panel.set_theme(theme)
         self._attachments.set_theme(theme)
+        self.refresh_sessions_combo()
 
     def _sync_composer_buttons(self) -> None:
         has_draft = bool(self.prompt_edit.toPlainText().strip() or self._attachments.has_items())
@@ -317,23 +323,55 @@ class AgentChatDock(QFrame):
 
     # --- Sessions ---
 
+    def _save_session_draft(self, session_id: str) -> None:
+        if not session_id:
+            return
+        text = self.prompt_edit.toPlainText()
+        atts = self._attachments.items
+        if text or atts:
+            self._session_drafts[session_id] = (text, atts)
+        else:
+            self._session_drafts.pop(session_id, None)
+
+    def _restore_session_draft(self, session_id: str) -> None:
+        text, atts = self._session_drafts.get(session_id, ("", ()))
+        self.prompt_edit.setPlainText(text)
+        self._attachments.clear()
+        for att in atts:
+            self._attachments.add(att)
+
+    def _emit_aggregate_status(self) -> None:
+        agg = compute_aggregate_dock_status(
+            self.agent.session_statuses(),
+            active_id=self._rendered_session_id or self.agent.active_session_id,
+            active_override=self._active_session_status,
+        )
+        self.status_changed.emit(agg)
+
     def refresh_sessions_combo(self) -> None:
-        sessions = self.agent.list_sessions()
-        active_id = self.agent.active_session_id
-        with QSignalBlocker(self.session_combo):
-            self.session_combo.clear()
-            sel_idx = 0
-            for idx, meta in enumerate(sessions):
-                self.session_combo.addItem(meta.title, meta.id)
-                if meta.id == active_id:
-                    sel_idx = idx
-            self.session_combo.setCurrentIndex(sel_idx)
+        sync_session_selector(
+            self.session_combo,
+            sessions=self.agent.list_sessions(),
+            active_id=self.agent.active_session_id,
+            statuses=self.agent.session_statuses(),
+            theme=self._theme,
+        )
+
+    def _switch_to_session(self, session_id: str) -> None:
+        if not session_id or session_id == self.agent.active_session_id:
+            return
+        try:
+            self.agent.select_session(session_id)
+        except FileNotFoundError:
+            self.refresh_sessions_combo()
+            return
+        self.refresh_sessions_combo()
+        self.reload_active_session_view()
 
     def _on_session_selected(self, index: int) -> None:
         sid = self.session_combo.itemData(index)
         if isinstance(sid, str) and sid and sid != self.agent.active_session_id:
-            self.agent.select_session(sid)
-            self.reload_active_session_view()
+            self._switch_to_session(sid)
 
     def _create_new_session(self) -> None:
         self.agent.create_session()
@@ -386,9 +424,11 @@ class AgentChatDock(QFrame):
             self.reload_active_session_view()
 
     def _delete_session(self) -> None:
-        self.agent.delete_session(self.agent.active_session_id)
+        sid = self.agent.active_session_id
+        self._session_drafts.pop(sid, None)
+        self.agent.delete_session(sid)
         self.refresh_sessions_combo()
-        self.reload_active_session_view()
+        self.reload_active_session_view(save_prev_draft=False)
 
     # --- Attachments ---
 
@@ -475,6 +515,7 @@ class AgentChatDock(QFrame):
         if not res.get("preserve_draft"):
             self.prompt_edit.clear()
             self.clear_attachments()
+            self._session_drafts.pop(self.agent.active_session_id, None)
         elif res.get("accepted"):
             self.prompt_edit.clear()
 
@@ -507,20 +548,81 @@ class AgentChatDock(QFrame):
             dispose_feed_widget(self._feed_layout, w)
         self._reset_active_turn_refs()
 
-    def reload_active_session_view(self) -> None:
+    def _insert_active_qa_card(self, card: _QuestionSummaryCard) -> None:
+        if self._active_work_group is not None:
+            self._active_work_group.set_working(working=False)
+            self._active_work_group = None
+        if self._active_text_bubble is not None:
+            self._active_text_bubble.flush_pending_render()
+            self._active_text_bubble = None
+        self._insert_feed_widget(card)
+        self._active_turn_widgets.append(card)
+
+    def _finalize_restored_live_turn(self, still_working: bool) -> None:  # noqa: FBT001
+        self._flush_active_turn_renders()
+        if self._active_work_group is not None:
+            self._active_work_group.set_working(working=still_working)
+
+    def reload_active_session_view(self, *, save_prev_draft: bool = True) -> None:
+        prev_sid = self._rendered_session_id
+        snap = self.agent.session_view_snapshot(self.agent.active_session_id)
+        if save_prev_draft and prev_sid and prev_sid != snap.session_id:
+            self._save_session_draft(prev_sid)
+        self._rendered_session_id = snap.session_id
+        self._snapshot_event_seq = snap.event_seq
+        self._active_session_status = snap.status
+        self._is_busy = snap.status in BUSY_STATUSES
+
         self._reset_active_turn_refs()
         clear_feed_layout(self._feed_layout)
-        meta = self.agent.active_metadata()
-        for msg in self.agent.active_messages():
+        self._cards_panel.clear_all()
+
+        for msg in snap.messages:
             self._append_message(msg)
-        update_context_bar(self.context_label, self.compact_btn, meta.context_usage, self._theme)
-        update_agreements_bar(self.agreements_btn, [a.to_dict() for a in meta.agreements])
-        q_items, q_paused = self.agent.queue_snapshot()
-        self._queued_items = [i.to_dict() for i in q_items]
-        self._queue_paused = q_paused
+
+        restore_live_turn_widgets(
+            status=snap.status,
+            live_turn_active=snap.live_turn_active,
+            live_parts=snap.live_parts,
+            theme=self._theme,
+            feed_host=self._feed_host,
+            ensure_work_group=self._ensure_active_work_group,
+            ensure_text_bubble=self._ensure_active_text_bubble,
+            insert_qa_card=self._insert_active_qa_card,
+            flush_and_finalize=self._finalize_restored_live_turn,
+        )
+
+        update_context_bar(
+            self.context_label, self.compact_btn, snap.metadata.context_usage, self._theme
+        )
+        update_agreements_bar(self.agreements_btn, [a.to_dict() for a in snap.metadata.agreements])
+        if snap.status == "compacting":
+            set_compact_btn_busy(self.compact_btn, busy=True)
+        elif snap.status in BUSY_STATUSES:
+            set_compact_btn_busy(self.compact_btn, busy=False)
+            self.compact_btn.setEnabled(False)
+        else:
+            set_compact_btn_busy(self.compact_btn, busy=False)
+
+        self._queued_items = [i.to_dict() for i in snap.queued_items]
+        self._queue_paused = snap.queue_paused
         sync_queue_bar(
             self._refs, self._queued_items, paused=self._queue_paused, is_busy=self._is_busy
         )
+        self.activity_banner.hide()
+
+        for q_payload in snap.pending_questions:
+            self._cards_panel.show_question_card(q_payload, notify=False)
+        for p_payload in snap.pending_permissions:
+            self._cards_panel.show_permission_card(p_payload, notify=False)
+        for tx_payload in snap.pending_can_tx:
+            self._cards_panel.show_can_tx_confirm_payload(tx_payload, notify=False)
+
+        if prev_sid and prev_sid != snap.session_id:
+            self._restore_session_draft(snap.session_id)
+        self._sync_composer_buttons()
+        self.refresh_sessions_combo()
+        self._emit_aggregate_status()
         self.show_latest()
 
     def _make_bubble(
@@ -597,7 +699,7 @@ class AgentChatDock(QFrame):
     def clear_inline_can_tx_card(self) -> None:
         self._cards_panel.clear_can_tx_card()
 
-    def _reveal_chat_from_notification(self) -> None:
+    def _reveal_chat_from_notification(self, target_session_id: str | None = None) -> None:
         with contextlib.suppress(RuntimeError, AttributeError):
             if not self._main_window.dock_host.is_dock_visible("agent_chat"):
                 self._main_window.dock_host.set_dock_visible("agent_chat", visible=True)
@@ -605,22 +707,42 @@ class AgentChatDock(QFrame):
                 refresh_fn = getattr(plugin, "_refresh_chrome", None)
                 if callable(refresh_fn):
                     refresh_fn()
-            self.show_latest()
+            if (
+                target_session_id is not None
+                and target_session_id
+                and target_session_id != self.agent.active_session_id
+            ):
+                self._switch_to_session(target_session_id)
+            else:
+                self.show_latest()
 
-    def _latest_assistant_preview(self) -> str:
-        return latest_assistant_preview(self.agent, self._active_text_bubble)
+    def _latest_assistant_preview(self, *, session_id: str | None = None) -> str:
+        bubble = (
+            self._active_text_bubble
+            if (session_id is None or session_id == self._rendered_session_id)
+            else None
+        )
+        return latest_assistant_preview(self.agent, bubble, session_id=session_id)
 
-    def _notify_agent(self, title: str, body: str, *, cue: str = "agent_wait") -> None:
+    def _notify_agent(
+        self,
+        title: str,
+        body: str,
+        *,
+        cue: str = "agent_wait",
+        target_session_id: str | None = None,
+    ) -> None:
         notify_fn = getattr(self._main_window, "notify_desktop", None)
         if callable(notify_fn):
             enabled = bool(self._main_window.controller.settings.agent.desktop_notifications)
             chat_visible = bool(self._main_window.dock_host.is_dock_visible("agent_chat"))
+            is_bg = bool(target_session_id and target_session_id != self._rendered_session_id)
             notify_fn(
                 title,
                 body,
                 enabled=enabled,
-                is_surface_visible=chat_visible,
-                on_click=self._reveal_chat_from_notification,
+                is_surface_visible=(False if is_bg else chat_visible),
+                on_click=lambda sid=target_session_id: self._reveal_chat_from_notification(sid),
             )
         play_fn = getattr(self._main_window, "play_cue", None)
         if callable(play_fn):
@@ -632,157 +754,15 @@ class AgentChatDock(QFrame):
         if not self._closed:
             self._agent_event_signal.emit(event)
 
-    def _handle_status_event(self, payload: dict[str, Any]) -> None:
-        st = str(payload.get("status", "idle"))
-        self._is_busy = st not in {"idle", "error"}
-        self._sync_composer_buttons()
-        if st == "compacting":
-            set_compact_btn_busy(self.compact_btn, busy=True)
-        elif st == "running":
-            self.compact_btn.setEnabled(False)
-            if not self._active_turn_widgets:
-                self._ensure_active_work_group()
-                self._scroll_if_following()
-        elif st == "waiting_question":
-            self.compact_btn.setEnabled(False)
-            self._flush_active_turn_renders()
-        else:
-            set_compact_btn_busy(self.compact_btn, busy=False)
-            self._flush_active_turn_renders()
-            if self._active_work_group is not None:
-                self._active_work_group.set_working(working=False)
-        self.activity_banner.hide()
-        sync_queue_bar(
-            self._refs, self._queued_items, paused=self._queue_paused, is_busy=self._is_busy
-        )
-        self.status_changed.emit(st)
-
-    def _handle_message_added(self, payload: dict[str, Any]) -> None:
-        msg = ChatMessage.from_dict(payload)
-        if msg.role == "assistant":
-            self._clear_active_turn_widgets()
-            self._append_message(msg)
-            self.refresh_sessions_combo()
-            self._scroll_if_following()
-        elif msg.role == "user":
-            self._append_message(msg, before_active_turn=True)
-            self.refresh_sessions_combo()
-            self.show_latest()
-        else:
-            self._append_message(msg)
-            self.refresh_sessions_combo()
-            self._scroll_if_following()
-
-    def _handle_question_resolved(self, payload: dict[str, Any]) -> None:
-        self._cards_panel.clear_question_card(
-            request_id=str(payload.get("request_id") or "") or None
-        )
-        qa = payload.get("qa")
-        if isinstance(qa, dict):
-            if self._active_work_group is not None:
-                self._active_work_group.set_working(working=False)
-                self._active_work_group = None
-            if self._active_text_bubble is not None:
-                self._active_text_bubble.flush_pending_render()
-                self._active_text_bubble = None
-            qa_card = _QuestionSummaryCard(qa, theme=self._theme, parent=self._feed_host)
-            self._insert_feed_widget(qa_card)
-            self._active_turn_widgets.append(qa_card)
-            self._scroll_if_following()
-
-    def _handle_streaming_event(self, kind: str, payload: dict[str, Any]) -> bool:
-        if kind == "status":
-            self._handle_status_event(payload)
-        elif kind == "text_delta":
-            delta = str(payload.get("delta", ""))
-            if delta and (self._active_text_bubble is not None or delta.strip()):
-                self._ensure_active_text_bubble().append_text(delta)
-                self._scroll_if_following()
-        elif kind == "thinking_delta":
-            delta = str(payload.get("delta", ""))
-            if delta:
-                self._ensure_active_work_group().append_thinking(delta)
-                self._scroll_if_following()
-        elif kind == "tool_activity":
-            rec = ToolActivityRecord.from_dict(payload)
-            self._ensure_active_work_group().add_tool_activity(rec)
-            self._scroll_if_following()
-        elif kind == "message_added":
-            self._handle_message_added(payload)
-        else:
-            return False
-        return True
-
-    def _handle_card_and_meta_event(self, kind: str, payload: dict[str, Any]) -> bool:
-        if kind == "context_usage":
-            update_context_bar(
-                self.context_label, self.compact_btn, ContextUsage.from_dict(payload), self._theme
-            )
-        elif kind == "question_asked":
-            self._cards_panel.show_question_card(payload)
-        elif kind == "permission_asked":
-            self._cards_panel.show_permission_card(payload)
-        elif kind == "permission_resolved":
-            self._cards_panel.clear_permission_card(
-                request_id=str(payload.get("request_id") or "") or None
-            )
-        elif kind == "question_resolved":
-            self._handle_question_resolved(payload)
-        elif kind == "queue_changed":
-            self._queued_items = list(payload.get("items") or ())
-            self._queue_paused = bool(payload.get("paused", False))
-            sync_queue_bar(
-                self._refs, self._queued_items, paused=self._queue_paused, is_busy=self._is_busy
-            )
-        elif kind == "agreements_changed":
-            update_agreements_bar(self.agreements_btn, list(payload.get("agreements") or ()))
-        elif kind == "session_updated":
-            self.refresh_sessions_combo()
-        else:
-            return False
-        return True
-
     def _handle_agent_event(self, event: AgentEvent) -> None:
         if self._closed:
             return
-        kind = event.kind
-        payload = event.payload
-        if self._handle_streaming_event(kind, payload) or self._handle_card_and_meta_event(
-            kind, payload
-        ):
+        if event.session_id != self._rendered_session_id:
+            handle_background_agent_event(self, event)
             return
-        if kind == "turn_done":
-            self._flush_active_turn_renders()
-            if not payload.get("stopped"):
-                preview = self._latest_assistant_preview() or "Response is ready."
-                self._notify_agent("AI Agent", preview, cue="agent_done")
-        elif kind == "compacted":
-            if isinstance(payload.get("context_usage"), dict):
-                update_context_bar(
-                    self.context_label,
-                    self.compact_btn,
-                    ContextUsage.from_dict(payload["context_usage"]),
-                    self._theme,
-                )
-            ok = bool(payload.get("ok", True))
-            detail = str(
-                payload.get("detail") or ("Context compacted." if ok else "Compaction failed.")
-            )
-            self._main_window.toasts.push(detail)
-        elif kind == "error":
-            self._clear_active_turn_widgets()
-            err_text = str(payload.get("error", "Unknown agent error"))
-            err_msg = ChatMessage(
-                id=new_agent_id("err"),
-                role="system",
-                text=f"**Error:** {err_text}",
-                metadata={"error": True},
-            )
-            self._append_message(err_msg)
-            self._scroll_if_following()
-            self._notify_agent(
-                "AI Agent error", self._plain_notification_preview(err_text, 160), cue="error"
-            )
+        if event.seq > 0 and event.seq <= self._snapshot_event_seq:
+            return
+        dispatch_active_agent_event(self, event)
 
     def shutdown(self) -> None:
         if self._closed:

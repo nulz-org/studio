@@ -8,19 +8,14 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
-from PySide6.QtCore import QEventLoop, QSize
+from PySide6.QtCore import QSize
 from PySide6.QtWidgets import QPushButton, QToolButton
 
 from nulz.agent.chat_agent import ChatAgent, EngineFactory
 from nulz.agent.session_store import SessionStore
 from nulz.extensions import DockSpec, MenuContribution, MenuItemSpec
-from nulz.mcp.bridge import (
-    CanTxApprovalDecision,
-    CanTxConfirmationRequest,
-)
 from nulz.mcp.grants import AuthStore
 from nulz.mcp.server import DashboardMcpServer
-from nulz.qt_ui.agent.can_confirm_dialog import CanTxConfirmDialog
 from nulz.qt_ui.agent.chat_dock import AgentChatDock
 from nulz.qt_ui.agent.element_picker import ElementPickerController
 from nulz.qt_ui.agent.external_dialog import ExternalAgentDialog
@@ -140,10 +135,6 @@ class AgentWorkbenchPlugin:
         self.element_picker.attachment_picked.connect(self._on_element_picked)
         self.element_picker.cancelled.connect(self._on_picker_cancelled)
 
-        # Route CAN TX confirmation inline into AgentChatDock during active embedded turns,
-        # falling back to modal CanTxConfirmDialog for external MCP agents.
-        self.bridge.set_can_tx_confirmer(self._confirm_can_tx_adaptive)
-
         self.status_pill = QToolButton(window)
         self.status_pill.setObjectName("McpPillBtn")
         set_ui_id(self.status_pill, "agent.pill.mcp")
@@ -225,22 +216,6 @@ class AgentWorkbenchPlugin:
                 ),
             ),
         )
-
-    def _confirm_can_tx_adaptive(self, request: CanTxConfirmationRequest) -> CanTxApprovalDecision:
-        if self.chat_agent.is_busy and self.window.dock_host.is_dock_visible(AGENT_DOCK_ID):
-            loop = QEventLoop(self.chat_dock)
-            result_box: list[CanTxApprovalDecision] = []
-
-            def _on_decided(dec: CanTxApprovalDecision) -> None:
-                result_box.append(dec)
-                loop.quit()
-
-            self.chat_dock.show_inline_can_tx_confirm(request, _on_decided)
-            loop.exec()
-            return result_box[0] if result_box else CanTxApprovalDecision("deny", "Cancelled")
-        dlg = CanTxConfirmDialog(request, parent=self.window)
-        dlg.exec()
-        return dlg.decision()
 
     def attach_to_chat(self, attachment: UiAttachment, *, show_dock: bool = True) -> bool:
         """Attach a UiAttachment chip to the AI Chat composer and reveal the dock."""
@@ -419,11 +394,11 @@ class AgentWorkbenchPlugin:
 
         chat_open = self.window.dock_host.is_dock_visible(AGENT_DOCK_ID)
         icon_color = t.text if chat_open else t.soft
-        if self._chat_status == "waiting_question":
+        if self._chat_status in {"waiting_question", "waiting_can_tx"}:
             dock_label = "AI Agent ?"
             icon_color = t.amber
             self.chat_toggle_btn.setStyleSheet(f"color: {t.amber}; font-weight: 700;")
-        elif self._chat_status in {"running", "compacting"}:
+        elif self._chat_status in {"running", "compacting", "stopping"}:
             dock_label = "AI Agent *"
             icon_color = t.cyan
             self.chat_toggle_btn.setStyleSheet(f"color: {t.cyan}; font-weight: 700;")

@@ -16,6 +16,7 @@ from urllib.parse import urlparse
 from nulz import PRODUCT_NAME, PRODUCT_SLUG, __version__
 from nulz import analytics as dashboard_analytics
 from nulz.mcp._protocol_state import resolve_protocol_state
+from nulz.mcp.bus_arbiter import bind_mcp_session_context
 from nulz.mcp.connect_snippets import default_stdio_command
 from nulz.mcp.grants import AgentGrants, AuthStore
 from nulz.mcp.protocol import (
@@ -259,7 +260,8 @@ class _McpRequestHandler(BaseHTTPRequestHandler):
             status, err_body = payload
             self._send_json(status, err_body)
             return
-        response = self._owner.protocol.handle_payload(payload, read_only=False)
+        with bind_mcp_session_context(None):
+            response = self._owner.protocol.handle_payload(payload, read_only=False)
         self._track_tool_call(payload, response)
         self._send_protocol_response(response)
 
@@ -280,11 +282,12 @@ class _McpRequestHandler(BaseHTTPRequestHandler):
         if is_tool_call_payload(payload) and not self._owner.grants.is_active(token):
             self._send_json(HTTPStatus.FORBIDDEN, {"error": "No active agent turn for tool call"})
             return
-        response = handler.handle_payload(
-            payload,
-            read_only=grant.read_only,
-            on_activity=grant.on_activity,
-        )
+        with bind_mcp_session_context(grant.session_id):
+            response = handler.handle_payload(
+                payload,
+                read_only=grant.read_only,
+                on_activity=grant.on_activity,
+            )
         self._track_tool_call(payload, response)
         self._send_protocol_response(response)
 

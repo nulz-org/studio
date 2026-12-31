@@ -13,6 +13,7 @@ from nulz.mcp.bridge import (
     bus_exclusive_block_reason,
     detect_dangerous_sids,
 )
+from nulz.mcp.bus_arbiter import acquire_bus_access, evaluate_can_tx
 from nulz.mcp.errors import McpToolError
 from nulz.raw_bus import RawCanFrame, parse_hex_bytes
 from nulz.transport.isotp import (
@@ -124,11 +125,7 @@ def _confirm_tx(
     bridge: WorkbenchBridge,
     request: CanTxConfirmationRequest,
 ) -> tuple[bool, str, bool]:
-    gate = bridge.can_tx_gate()
-    return gate.evaluate(
-        request,
-        confirmer=lambda req: bridge.invoke(lambda: bridge.confirm_can_tx(req), timeout_s=300.0),
-    )
+    return evaluate_can_tx(bridge, request)
 
 
 class _BusChangedError(Exception):
@@ -517,39 +514,40 @@ def _handle_send_can_frames(bridge: WorkbenchBridge, args: dict[str, Any]) -> di
             "dangerous_sids": confirm_req.to_dict()["dangerous_sids"],
         }
 
-    try:
-        request_ids, queued_count, since_seq = _submit_frames_chunked(
-            bridge,
-            frames,
-            expected_generation=gen_pre,
-        )
-    except _BusChangedError as exc:
-        return {
-            "transmitted": False,
-            "approved": False,
-            "reason": str(exc),
+    with acquire_bus_access(bridge, "send_can_frames"):
+        try:
+            request_ids, queued_count, since_seq = _submit_frames_chunked(
+                bridge,
+                frames,
+                expected_generation=gen_pre,
+            )
+        except _BusChangedError as exc:
+            return {
+                "transmitted": False,
+                "approved": False,
+                "reason": str(exc),
+                "dangerous_sids": confirm_req.to_dict()["dangerous_sids"],
+            }
+        out: dict[str, Any] = {
+            "transmitted": True,
+            "approved": True,
+            "approval_detail": decision_detail,
+            "used_session_grant": used_grant,
+            "queued_frames": queued_count,
+            "request_ids": request_ids,
+            "frames": [f.to_dict() for f in frames],
             "dangerous_sids": confirm_req.to_dict()["dangerous_sids"],
         }
-    out: dict[str, Any] = {
-        "transmitted": True,
-        "approved": True,
-        "approval_detail": decision_detail,
-        "used_session_grant": used_grant,
-        "queued_frames": queued_count,
-        "request_ids": request_ids,
-        "frames": [f.to_dict() for f in frames],
-        "dangerous_sids": confirm_req.to_dict()["dangerous_sids"],
-    }
-    if expect_opts is not None:
-        out["response"] = _collect_responses(
-            bridge,
-            since_seq=since_seq,
-            can_ids=expect_opts.can_ids,
-            timeout_ms=expect_opts.timeout_ms,
-            max_frames=expect_opts.max_frames,
-            isotp_reassemble=expect_opts.isotp_reassemble,
-            flow_control_tx_id=expect_opts.flow_control_tx_id,
-            flow_control_extended=expect_opts.flow_control_ext,
-            expected_generation=gen_pre,
-        )
-    return out
+        if expect_opts is not None:
+            out["response"] = _collect_responses(
+                bridge,
+                since_seq=since_seq,
+                can_ids=expect_opts.can_ids,
+                timeout_ms=expect_opts.timeout_ms,
+                max_frames=expect_opts.max_frames,
+                isotp_reassemble=expect_opts.isotp_reassemble,
+                flow_control_tx_id=expect_opts.flow_control_tx_id,
+                flow_control_extended=expect_opts.flow_control_ext,
+                expected_generation=gen_pre,
+            )
+        return out

@@ -14,7 +14,8 @@ from nulz.diagnostics import (
     DtcDescriptionCatalog,
     format_diagnostic_error,
 )
-from nulz.mcp.bridge import CanTxConfirmationRequest
+from nulz.mcp.bridge import CanTxConfirmationRequest, bus_exclusive_block_reason
+from nulz.mcp.bus_arbiter import acquire_bus_access, evaluate_can_tx
 from nulz.mcp.errors import McpToolError
 from nulz.protocols.base import DtcEntry, ProtocolSession
 
@@ -52,6 +53,7 @@ class _DiagnosticsSnapshot:
     diag_reg: DiagnosticsRegistry | None = None
     session_meta: Mapping[str, Any] = field(default_factory=dict)
     controller: object = None
+    bridge: WorkbenchBridge | None = None
 
 
 def _opt_int(options: Mapping[str, object] | None, key: str, default: int = -1) -> int:
@@ -225,6 +227,7 @@ def _snapshot_diagnostics_context(bridge: WorkbenchBridge) -> _DiagnosticsSnapsh
         diag_reg=diag_reg,
         session_meta=session_meta,
         controller=ctrl,
+        bridge=bridge,
     )
 
 
@@ -374,23 +377,80 @@ def _make_diag_provider(
     )
 
 
+def _verify_adapter_still_ready(
+    expected: _DiagAdapterInfo,
+    ctrl: object,
+    *,
+    service_action_active: bool,
+) -> None:
+    if not hasattr(ctrl, "source_is_active"):
+        return
+    fresh = _build_adapter_info(ctrl, service_action_active=service_action_active)
+    if fresh.live_bus_busy_reason:
+        raise McpToolError(
+            f"Adapter is busy ({fresh.live_bus_busy_reason}). "
+            "Stop the live telemetry stream first via "
+            "control_can_connection(action='disconnect')."
+        )
+    if fresh.source_generation != expected.source_generation or (
+        fresh.provider_id,
+        fresh.interface,
+        fresh.channel,
+        fresh.bitrate,
+    ) != (
+        expected.provider_id,
+        expected.interface,
+        expected.channel,
+        expected.bitrate,
+    ):
+        raise McpToolError(
+            "CAN/diagnostic adapter state changed while waiting for bus access; "
+            "retry the diagnostic request."
+        )
+
+
+def _recheck_bus_ready_after_acquire(snap: _DiagnosticsSnapshot) -> None:
+    bridge = snap.bridge
+    if bridge is not None:
+
+        def _check() -> None:
+            block_reason = bus_exclusive_block_reason(bridge)
+            if block_reason is not None:
+                raise McpToolError(block_reason)
+            ctrl = bridge.controller()
+            svc_fn = getattr(bridge, "is_service_action_active", None)
+            service_active = bool(svc_fn()) if callable(svc_fn) else False
+            _verify_adapter_still_ready(snap.adapter, ctrl, service_action_active=service_active)
+
+        bridge.invoke(_check)
+        return
+    ctrl = snap.controller
+    if ctrl is None:
+        return
+    if getattr(ctrl, "bus_exclusive_active", False):
+        raise McpToolError("Blocked while an exclusive bus operation is active.")
+    _verify_adapter_still_ready(snap.adapter, ctrl, service_action_active=False)
+
+
 def _run_on_target(
     target: DiagnosticTargetSpec,
     snap: _DiagnosticsSnapshot,
     fn: Callable[[DiagnosticsProvider], T],
 ) -> T:
-    _preflight_target(target, snap)
-    if snap.proto_reg is None:
-        raise McpToolError("No protocol registry configured.")
-    conn = _open_target_connection(target, snap.adapter, snap.transport_reg)
-    try:
-        proto_prov = snap.proto_reg.get(target.protocol_id)
-        sess = proto_prov.create_session(conn, **dict(target.protocol_options or {}))
-        with sess:
-            dprov = _make_diag_provider(sess, snap, target_id=target.target_id)
-            return fn(dprov)
-    finally:
-        _close_connection_quietly(conn)
+    with acquire_bus_access(snap.controller or snap, f"diagnostics:{target.target_id}"):
+        _recheck_bus_ready_after_acquire(snap)
+        _preflight_target(target, snap)
+        if snap.proto_reg is None:
+            raise McpToolError("No protocol registry configured.")
+        conn = _open_target_connection(target, snap.adapter, snap.transport_reg)
+        try:
+            proto_prov = snap.proto_reg.get(target.protocol_id)
+            sess = proto_prov.create_session(conn, **dict(target.protocol_options or {}))
+            with sess:
+                dprov = _make_diag_provider(sess, snap, target_id=target.target_id)
+                return fn(dprov)
+        finally:
+            _close_connection_quietly(conn)
 
 
 def _serialize_dtc(
@@ -443,11 +503,12 @@ def _run_with_mcp_borrowed_session(
     *,
     mutating: bool = False,
 ) -> T:
-    borrow_fn = getattr(snap.controller, "borrow_protocol_session", None)
-    if callable(borrow_fn):
-        with borrow_fn(sid, mutating=mutating) as borrowed:
-            return fn(borrowed)
-    return fn(sess)
+    with acquire_bus_access(snap.controller or snap, f"diagnostics_session:{sid}"):
+        borrow_fn = getattr(snap.controller, "borrow_protocol_session", None)
+        if callable(borrow_fn):
+            with borrow_fn(sid, mutating=mutating) as borrowed:
+                return fn(borrowed)
+        return fn(sess)
 
 
 def _find_matching_session(
@@ -527,10 +588,7 @@ def _confirm_diagnostic_tx(  # noqa: PLR0913
         allow_session_grant=can_grant,
         source_generation=adapter.source_generation,
     )
-    return bridge.can_tx_gate().evaluate(
-        req,
-        confirmer=lambda r: bridge.invoke(lambda: bridge.confirm_can_tx(r), timeout_s=300.0),
-    )
+    return evaluate_can_tx(bridge, req)
 
 
 def _parse_timeout(args: Mapping[str, Any], default: float) -> float:

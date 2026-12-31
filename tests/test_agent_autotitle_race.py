@@ -231,7 +231,7 @@ def test_standalone_forced_worker_guards_concurrent_user_rename(tmp_path: Path) 
             release=release,
             reply_text="Stale Standalone Title",
         ),
-        emit=lambda _k, _p: None,
+        emit=lambda _sid, _k, _p: None,
         allow_refine=True,
         force=True,
         target_turns=1,
