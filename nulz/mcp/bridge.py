@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeVar
 
 from nulz import settings as dashboard_settings
 from nulz.mcp.bus_arbiter import CanTxGate
+from nulz.mcp.bus_sessions import close_bus_sessions
 from nulz.mcp.errors import BridgeClosedError, McpToolError
 from nulz.rom.def_manager import DefinitionManager, DefinitionSourceEntry
 from nulz.rom.defs import (
@@ -48,22 +49,26 @@ DANGEROUS_UDS_SIDS: dict[int, str] = {
 
 @dataclass(frozen=True)
 class CanTxFrameSpec:
-    """Validated CAN frame ready for confirmation and transmission."""
+    """Validated CAN or non-CAN raw bus frame ready for confirmation and transmission."""
 
     can_id: int
     data: bytes
     is_extended_id: bool = False
     is_remote_frame: bool = False
     delay_ms: float = 0.0
+    target_label: str = ""
+    meta_label: str = ""
 
     def id_hex(self) -> str:
+        if self.target_label:
+            return self.target_label
         return f"0x{self.can_id:08X}" if self.is_extended_id else f"0x{self.can_id:03X}"
 
     def data_hex(self) -> str:
         return self.data.hex(" ").upper()
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "can_id": self.id_hex(),
             "can_id_int": self.can_id,
             "data_hex": self.data_hex(),
@@ -72,6 +77,11 @@ class CanTxFrameSpec:
             "is_remote_frame": self.is_remote_frame,
             "delay_ms": self.delay_ms,
         }
+        if self.target_label:
+            out["target_label"] = self.target_label
+        if self.meta_label:
+            out["meta_label"] = self.meta_label
+        return out
 
 
 def detect_dangerous_sids(
@@ -105,7 +115,7 @@ def detect_dangerous_sids(
 
 @dataclass(frozen=True)
 class CanTxConfirmationRequest:
-    """Operator confirmation payload for any CAN TX or active/ACK bus action."""
+    """Operator confirmation payload for CAN or non-CAN raw bus TX and link actions."""
 
     kind: Literal["send_frames", "control_connection"]
     action: str
@@ -118,9 +128,48 @@ class CanTxConfirmationRequest:
     dangerous_sids: tuple[tuple[int, int, str], ...] = ()
     allow_session_grant: bool = True
     source_generation: int | None = None
+    bus_type: str = "can"
+    protocol: str = ""
+    bus_details: tuple[tuple[str, str], ...] = ()
+
+    @property
+    def is_can(self) -> bool:
+        return (self.bus_type or "can").strip().lower() == "can"
+
+    def bus_label(self) -> str:
+        norm = (self.bus_type or "can").strip().lower()
+        if norm == "can":
+            return "CAN"
+        if norm == "kline":
+            return "K-Line"
+        if norm == "lin":
+            return "LIN"
+        return norm.upper() or "Bus"
+
+    def header_title(self) -> str:
+        return f"Confirm Bus Transmit: {self.action}"
+
+    def meta_summary(self) -> str:
+        if self.is_can:
+            mode_str = "active/ACK" if self.ack_mode else "listen-only"
+            return f"CAN · {self.interface} · {self.bitrate} bit/s · {mode_str}"
+        mode_str = "active TX" if self.ack_mode else "passive"
+        parts = [self.bus_label(), self.interface]
+        if self.bitrate > 0:
+            parts.append(f"{self.bitrate} baud")
+        parts.append(mode_str)
+        return " · ".join(parts)
+
+    def details_summary(self) -> str:
+        from nulz.mcp.bus_arbiter import format_bus_details_summary  # noqa: PLC0415
+
+        return format_bus_details_summary(self)
+
+    def session_grant_label(self) -> str:
+        return "Allow TX ID(s) in Session" if self.is_can else "Allow Target(s) in Session"
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "kind": self.kind,
             "action": self.action,
             "rationale": self.rationale,
@@ -135,7 +184,13 @@ class CanTxConfirmationRequest:
             ],
             "allow_session_grant": self.allow_session_grant,
             "source_generation": self.source_generation,
+            "bus_type": self.bus_type,
         }
+        if self.protocol:
+            out["protocol"] = self.protocol
+        if self.bus_details:
+            out["bus_details"] = [[k, v] for k, v in self.bus_details]
+        return out
 
 
 @dataclass(frozen=True)
@@ -403,10 +458,15 @@ class HeadlessWorkbenchBridge:
         self._rom_edit_confirmer = confirmer
 
     def _on_source_stop(self) -> None:
-        self._can_tx_gate.revoke_session_grants()
+        self._can_tx_gate.revoke_session_grants(bus_type="can")
+        if self._controller.closing:
+            self._can_tx_gate.revoke_session_grants()
+            close_bus_sessions(self)
 
     def set_flashing_active(self, active: bool) -> None:  # noqa: FBT001
         self._flashing_active = bool(active)
+        if self._flashing_active:
+            close_bus_sessions(self)
 
     def is_flashing_active(self) -> bool:
         return bool(self._flashing_active)
@@ -415,12 +475,14 @@ class HeadlessWorkbenchBridge:
         self._service_action_active = bool(active)
         if self._service_action_active:
             self._can_tx_gate.revoke_session_grants()
+            close_bus_sessions(self)
 
     def is_service_action_active(self) -> bool:
         return bool(self._service_action_active)
 
     def close(self) -> None:
         self._closed = True
+        close_bus_sessions(self)
         if hasattr(self._controller, "remove_source_stop_listener"):
             self._controller.remove_source_stop_listener(self._source_stop_cb)
         if self._temp_artifacts is not None:

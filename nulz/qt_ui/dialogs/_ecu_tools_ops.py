@@ -83,6 +83,12 @@ def run_ecu_tools_on_target(
         acquire_fn(owner)
         lease_held = True
     try:
+        close_ext = getattr(dlg.controller, "close_external_bus_sessions", None)
+        if callable(close_ext) and not close_ext(wait_timeout_s=2.0):
+            raise RuntimeError(
+                "Active raw bus (K-Line) I/O did not stop within timeout; "
+                "adapter may still be busy."
+            )
         conn, owns = open_target_connection(dlg, target, adapter)
         try:
             sess = create_target_session(dlg, target, conn)

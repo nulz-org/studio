@@ -140,6 +140,11 @@ def _build_adapter_info(
         busy_parts.append("active CAN bus recording")
     if service_action_active:
         busy_parts.append("active service function session")
+    ext_conflict_fn = getattr(ctrl, "external_bus_conflict_reason", None)
+    if callable(ext_conflict_fn) and provider_id:
+        ext_conflict = ext_conflict_fn(provider_id, channel)
+        if isinstance(ext_conflict, str) and ext_conflict:
+            busy_parts.append(ext_conflict)
     raw_opts = getattr(ctrl, "transport_options", None)
     opts_tuple = (
         tuple(sorted((str(k), v) for k, v in raw_opts.items()))
@@ -344,6 +349,8 @@ def _open_target_connection(
     if reason:
         raise McpToolError(f"{target.name}: {reason}")
     if adapter.live_bus_busy_reason:
+        if "control_bus_connection" in adapter.live_bus_busy_reason:
+            raise McpToolError(f"Adapter is busy ({adapter.live_bus_busy_reason}).")
         raise McpToolError(
             f"Adapter is busy ({adapter.live_bus_busy_reason}). "
             "Stop the live telemetry stream first via control_can_connection(action='disconnect')."
@@ -387,6 +394,8 @@ def _verify_adapter_still_ready(
         return
     fresh = _build_adapter_info(ctrl, service_action_active=service_action_active)
     if fresh.live_bus_busy_reason:
+        if "control_bus_connection" in fresh.live_bus_busy_reason:
+            raise McpToolError(f"Adapter is busy ({fresh.live_bus_busy_reason}).")
         raise McpToolError(
             f"Adapter is busy ({fresh.live_bus_busy_reason}). "
             "Stop the live telemetry stream first via "

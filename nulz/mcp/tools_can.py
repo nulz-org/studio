@@ -7,8 +7,10 @@ from typing import TYPE_CHECKING, Any
 
 from nulz.mcp.bridge import CanTxConfirmationRequest, bus_exclusive_block_reason
 from nulz.mcp.bus_arbiter import acquire_bus_access, current_mcp_session_id
+from nulz.mcp.bus_sessions import active_bus_session_conflict
 from nulz.mcp.errors import McpToolError
 from nulz.mcp.protocol import ToolRegistry, ToolSpec
+from nulz.mcp.tools_bus import register_bus_tools
 from nulz.mcp.tools_can_tx import (
     ISOTP_FLOW_CONTROL,
     MAX_EXPECT_FRAMES,
@@ -137,7 +139,7 @@ def _can_connection_disconnect(bridge: WorkbenchBridge) -> dict[str, Any]:
     block_reason = bus_exclusive_block_reason(bridge)
     if block_reason is not None:
         raise McpToolError(block_reason)
-    revoked = bridge.can_tx_gate().revoke_session_grants()
+    revoked = bridge.can_tx_gate().revoke_session_grants(bus_type="can")
     ctrl = bridge.controller()
     ctrl.stop_source()
     return {
@@ -159,6 +161,16 @@ class _ValidatedConnectParams:
     can_id: int | None
     eff_bitrate: int
     bitrate_val: int | None
+
+
+def _check_bus_session_conflict(bridge: WorkbenchBridge, provider_id: str, channel: str) -> None:
+    bus_conflict = active_bus_session_conflict(bridge, provider_id=provider_id, channel=channel)
+    if bus_conflict is not None:
+        raise McpToolError(
+            f"Adapter {provider_id} ({channel}) is currently held by open "
+            f"{bus_conflict.bus_type} session {bus_conflict.session_id!r}. Close it first via "
+            "control_bus_connection(action='close')."
+        )
 
 
 def _validate_connect_params(
@@ -212,6 +224,7 @@ def _validate_connect_params(
         ch = "0"
     if not ch:
         raise McpToolError(f"{action} requires a non-empty 'channel' for {norm_prov}/{norm_iface}")
+    _check_bus_session_conflict(bridge, norm_prov, ch)
     can_id_val = args.get("can_id")
     cid: int | None
     if can_id_val is None:
@@ -243,6 +256,7 @@ def _execute_can_connect(
     block_reason = bus_exclusive_block_reason(bridge)
     if block_reason is not None:
         raise McpToolError(block_reason)
+    _check_bus_session_conflict(bridge, params.provider_id, params.channel)
     ctrl = bridge.controller()
     prev_provider = str(getattr(ctrl, "transport_provider", "") or "").strip().lower()
     preserved_opts = (
@@ -345,7 +359,7 @@ def _handle_control_can_connection(bridge: WorkbenchBridge, args: dict[str, Any]
     # Always revoke prior session TX grants when opening/switching a CAN transport
     # so approvals granted on e.g. virtual:vcan0 cannot carry over to a live vehicle bus.
     with acquire_bus_access(bridge, f"control_can_connection:{action}"):
-        revoked = bridge.can_tx_gate().revoke_session_grants()
+        revoked = bridge.can_tx_gate().revoke_session_grants(bus_type="can")
         return bridge.invoke(lambda: _execute_can_connect(bridge, params, revoked))
 
 
@@ -451,3 +465,4 @@ def register_can_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> None:
             read_only=False,
         )
     )
+    register_bus_tools(registry, bridge)
