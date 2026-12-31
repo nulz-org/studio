@@ -759,6 +759,7 @@ class QtUnifiedUpdatesTest(unittest.TestCase):
 
                 with mock.patch("nulz.qt_ui._shell_updates.UpdateDialog", side_effect=_capture_dlg):
                     win.open_update_dialog(auto_check=None)
+                    win._active_update_dialog = None
                 self.assertEqual(captured_auto, [True])
 
                 # Switching update channel clears cached plugin updates and channel tag.

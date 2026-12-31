@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 )
 
 from nulz.model import format_bitrate_label
+from nulz.qt_ui.dialogs._dtc_dialog_transport import target_compatibility_reason
 from nulz.qt_ui.theme import configure_form_layout
 from nulz.transport.sm2_defs import format_sm2_channel_label
 
@@ -225,3 +226,65 @@ def update_ecu_tools_adapter_label(dlg: EcuToolsDialog) -> None:
         return
     br_txt = format_bitrate_label(dlg._bitrate, can_unit="kbps")  # noqa: SLF001
     dlg.adapter_label.setText(f"Adapter: {proto} \u00b7 {ch_disp} \u00b7 {br_txt}")
+
+
+def sync_ecu_tools_controls(
+    dlg: EcuToolsDialog,
+    *,
+    preserve_status: bool = False,
+    prev_enabled: tuple[bool, bool, bool, bool] | None = None,
+) -> None:
+    if dlg._worker_busy:  # noqa: SLF001
+        return
+    prev_text = dlg.status_label.text()
+    prev_tip = dlg.status_label.toolTip()
+    sess = dlg.current_session()
+    tgt = dlg.current_target()
+    has_model = getattr(dlg.controller, "model", None) is not None
+    dlg._sync_reset_mode_combo(dlg._desired_reset_modes(sess, tgt))  # noqa: SLF001
+
+    if sess is not None:
+        conn = getattr(sess, "connection", None)
+        cfg = getattr(conn, "config", None) if conn is not None else None
+        listen_only = bool(getattr(cfg, "listen_only", True))
+        is_open = bool(getattr(sess, "is_open", False) and getattr(conn, "is_open", False))
+        can_tx = is_open and not listen_only
+        dlg.info_btn.setEnabled(can_tx)
+        dlg.probe_btn.setEnabled(can_tx)
+        dlg.reset_btn.setEnabled(can_tx)
+        dlg.reset_mode_combo.setEnabled(can_tx)
+        dlg.ltv_btn.setEnabled(can_tx)
+        if not is_open:
+            dlg._set_status(  # noqa: SLF001
+                "Selected diagnostic session is closed; active ECU Info / Reset disabled."
+            )
+        elif listen_only:
+            dlg._set_status(  # noqa: SLF001
+                "Session is in listen-only mode; active ECU Info / Reset disabled."
+            )
+        else:
+            dlg._set_status(f"Ready ({sess.protocol_id}).")  # noqa: SLF001
+    elif tgt is not None:
+        incompat = target_compatibility_reason(dlg, tgt)
+        can_run = not incompat
+        dlg.info_btn.setEnabled(can_run)
+        dlg.probe_btn.setEnabled(can_run)
+        dlg.ltv_btn.setEnabled(can_run)
+        dlg.reset_btn.setEnabled(can_run and tgt.supports_clear)
+        dlg.reset_mode_combo.setEnabled(can_run and tgt.supports_clear)
+        dlg._set_status(incompat or f"Ready ({tgt.name}).")  # noqa: SLF001
+    else:
+        dlg.info_btn.setEnabled(False)
+        dlg.probe_btn.setEnabled(False)
+        dlg.reset_btn.setEnabled(False)
+        dlg.reset_mode_combo.setEnabled(False)
+        dlg.ltv_btn.setEnabled(has_model)
+        dlg._set_status("Ready (telemetry model read-only LTV).")  # noqa: SLF001
+    now_enabled = (
+        dlg.info_btn.isEnabled(),
+        dlg.probe_btn.isEnabled(),
+        dlg.ltv_btn.isEnabled(),
+        dlg.reset_btn.isEnabled(),
+    )
+    if preserve_status and (prev_enabled is None or now_enabled == prev_enabled):
+        dlg._set_status(prev_text, prev_tip)  # noqa: SLF001

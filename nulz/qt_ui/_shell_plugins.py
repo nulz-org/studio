@@ -19,6 +19,7 @@ from nulz.plugins.catalog import (
     apply_verified_plugin,
     validate_apply_preconditions,
 )
+from nulz.qt_ui._shell_modeless import is_update_mutation_active
 from nulz.qt_ui._shell_plugins_reload import (
     evaluate_plugin_safety_blockers,
     reset_stale_transport_on_plugin_reload,
@@ -713,6 +714,9 @@ class _ShellPluginsMixin:
         urlopen_fn: Callable[..., Any] | None = None,
     ) -> None:
         if self.bus_exclusive_active:
+            return
+        if is_update_mutation_active(self):
+            self.toasts.push("Cannot open Plugin Manager while an update is being applied.")
             return
         self._invalidate_background_update_check()
         from nulz.qt_ui.dialogs.plugins_dialog import PluginManagerDialog  # noqa: PLC0415

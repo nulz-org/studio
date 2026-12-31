@@ -437,7 +437,6 @@ class QtSettingsIndependentPersistenceTest(unittest.TestCase):
         from PySide6.QtWidgets import QLabel
 
         from nulz.extensions import SettingsSectionSpec
-        from nulz.qt_ui.dialogs import DtcManagerDialog
 
         with tempfile.TemporaryDirectory() as tmp:
             settings_path = Path(tmp) / "settings.json"
@@ -460,35 +459,32 @@ class QtSettingsIndependentPersistenceTest(unittest.TestCase):
                     )
                 )
 
-                observed_dtc_bitrate: list[int] = []
-                observed_changed: list[bool] = []
+                win.open_dtc_manager_dialog()
+                dtc_dlg = win._active_dtc_dialog
+                self.assertIsNotNone(dtc_dlg)
+                assert dtc_dlg is not None
+                self.assertFalse(dtc_dlg.isModal())
+                cb = dtc_dlg._on_open_connection_settings
+                self.assertIsNotNone(cb)
+                assert cb is not None
+                self.assertTrue(bool(cb()))
 
-                def _fake_settings_exec(sdlg: SettingsDialog) -> int:
-                    sdlg.bitrate_combo.setCurrentText("250000")
-                    sdlg._on_apply()
-                    self.assertIsNone(sdlg.result_value)
-                    self.assertFalse(sdlg.error_label.isHidden())
-                    sdlg.reject()
-                    return int(SettingsDialog.DialogCode.Rejected)
+                sdlg = win._active_settings_dialog
+                self.assertIsNotNone(sdlg)
+                assert sdlg is not None
+                self.assertFalse(sdlg.isModal())
+                sdlg.bitrate_combo.setCurrentText("250000")
+                sdlg._on_apply()
+                self.assertIsNone(sdlg.result_value)
+                self.assertFalse(sdlg.error_label.isHidden())
+                sdlg.reject()
+                self.app.processEvents()
 
-                def _fake_dtc_exec(dtc_dlg: DtcManagerDialog) -> int:
-                    cb = dtc_dlg._on_open_connection_settings
-                    self.assertIsNotNone(cb)
-                    assert cb is not None
-                    observed_changed.append(bool(cb()))
-                    observed_dtc_bitrate.append(dtc_dlg._bitrate)
-                    return int(DtcManagerDialog.DialogCode.Accepted)
-
-                with (
-                    mock.patch.object(SettingsDialog, "exec", _fake_settings_exec),
-                    mock.patch.object(DtcManagerDialog, "exec", _fake_dtc_exec),
-                ):
-                    win.open_dtc_manager_dialog()
-
-                self.assertEqual(observed_changed, [True])
-                self.assertEqual(observed_dtc_bitrate, [250_000])
+                self.assertEqual(dtc_dlg._bitrate, 250_000)
                 self.assertEqual(win._bitrate, 250_000)
                 self.assertEqual(settings.load(settings_path).connection.bitrate, 250_000)
+                dtc_dlg.reject()
+                self.app.processEvents()
             finally:
                 win.shutdown()
                 win.deleteLater()

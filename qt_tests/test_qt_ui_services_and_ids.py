@@ -340,15 +340,26 @@ def test_workbench_services_di_for_dialogs_plugins_and_updates(tmp_path: Path) -
                 self.preferences_modified = False
                 self.quit_requested = False
                 self.current_result = None
+                self.shown = False
 
-            def exec(self) -> int:
-                return 0
+            def show(self) -> None:
+                self.shown = True
+
+            def raise_(self) -> None:
+                pass
+
+            def activateWindow(self) -> None:
+                pass
 
             def deleteLater(self) -> None:
                 pass
 
         with mock.patch("nulz.qt_ui._shell_updates.UpdateDialog", side_effect=_FakeUpdateDialog):
             win.open_update_dialog(auto_check=False)
+            fake_upd = win._active_update_dialog
+            assert isinstance(fake_upd, _FakeUpdateDialog)
+            assert fake_upd.shown is True
+            win._active_update_dialog = None
         assert len(captured_update_kwargs) == 1
         assert captured_update_kwargs[0]["client"] is fake_client
         assert captured_update_kwargs[0]["install_popen_fn"] is _fake_popen

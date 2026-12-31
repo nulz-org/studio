@@ -21,6 +21,7 @@ from nulz.qt_ui._shell_bus_hooks import UiBusHooks
 from nulz.qt_ui._shell_dialogs import _ShellDialogsMixin
 from nulz.qt_ui._shell_flash import _ShellFlashMixin
 from nulz.qt_ui._shell_layout import _ShellLayoutMixin
+from nulz.qt_ui._shell_modeless import close_modeless_tool_dialogs
 from nulz.qt_ui._shell_plugins import _ShellPluginsMixin
 from nulz.qt_ui._shell_runtime import _ShellRuntimeMixin
 from nulz.qt_ui._shell_sessions import (
@@ -52,7 +53,13 @@ if TYPE_CHECKING:
     from nulz.extensions import DockRegistry, MenuRegistry, WidgetRegistry
     from nulz.plugins.catalog import PluginUpdateInfo
     from nulz.qt_ui.agent.plugin import AgentWorkbenchPlugin
-    from nulz.qt_ui.dialogs import SettingsDialog, UpdateDialog
+    from nulz.qt_ui.dialogs import (
+        DtcManagerDialog,
+        EcuToolsDialog,
+        ServiceFunctionsDialog,
+        SettingsDialog,
+        UpdateDialog,
+    )
     from nulz.qt_ui.dialogs.flash_dialog import FlashDialog
     from nulz.qt_ui.dialogs.plugins_dialog import PluginManagerDialog
     from nulz.qt_ui.rom.plugin import RomWorkbenchPlugin
@@ -129,6 +136,10 @@ class DashboardMainWindow(
         self.agent_plugin: AgentWorkbenchPlugin | None = None
         self._active_flash_dialog: FlashDialog | None = None
         self._active_settings_dialog: SettingsDialog | None = None
+        self._active_dtc_dialog: DtcManagerDialog | None = None
+        self._active_ecu_tools_dialog: EcuToolsDialog | None = None
+        self._active_service_functions_dialog: ServiceFunctionsDialog | None = None
+        self._last_diag_dialog_session_sig: tuple[object, ...] | None = None
         self._last_ecu_identity_sig: tuple[int, int] | None = None
         self._last_dock_catalog_sig: tuple[object, ...] | None = None
 
@@ -700,6 +711,7 @@ class DashboardMainWindow(
         if self.closed:
             return
         self.closed = True
+        close_modeless_tool_dialogs(self)
         self._ui_bus_hooks.shutdown()
         app = QApplication.instance()
         if app is not None:
@@ -733,8 +745,14 @@ class DashboardMainWindow(
             return "Cannot close while ECU flashing is active."
         if self._service_action_active:
             return "Cannot close while a diagnostic service function is active."
+        if bool(getattr(self.controller, "bus_exclusive_active", False)):
+            return "Cannot close while a diagnostic bus operation is active."
         if self._plugin_apply_in_flight:
             return "Cannot close while a plugin update is being applied."
+        if self._active_update_dialog is not None and bool(
+            getattr(self._active_update_dialog, "_installing", False)
+        ):
+            return "Cannot close while an application update is being installed."
         return ""
 
     def closeEvent(self, event: QCloseEvent) -> None:

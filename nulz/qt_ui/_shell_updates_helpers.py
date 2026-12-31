@@ -123,6 +123,27 @@ def _run_background_plugin_check(  # noqa: PLR0913
         return None
 
 
+def _has_active_live_bus(win: DashboardMainWindow) -> bool:
+    pending = tuple(getattr(win.controller, "_pending_resources", ()))
+    pending_live_io = any(
+        getattr(origin, "resource", "") in {"protocol", "external"} for origin in pending
+    )
+    worker_name = getattr(getattr(win.controller, "worker", None), "name", "")
+    live_can = bool(
+        win.controller.source_is_active()
+        and win.controller.player is None
+        and win.controller.replay_loading is None
+        and worker_name != "replay-loader"
+        and not win.controller.demo_source
+    )
+    retiring_live = bool(getattr(win.controller, "active_retiring_live_workers", tuple)())
+    live_protocols = bool(win.controller.active_protocol_sessions()) or bool(
+        getattr(win.controller, "has_primary_protocol_session", lambda: False)()
+    )
+    live_sensors = bool(win.controller.active_external_sensors())
+    return live_can or retiring_live or live_protocols or live_sensors or pending_live_io
+
+
 def _has_open_plugin_settings_dialog(win: DashboardMainWindow) -> bool:
     settings_dlg = getattr(win, "_active_settings_dialog", None)
     if settings_dlg is not None:
@@ -208,6 +229,7 @@ __all__ = [
     "_call_catalog_loader",
     "_call_catalog_refresher",
     "_format_unified_update_notice",
+    "_has_active_live_bus",
     "_has_open_plugin_settings_dialog",
     "_reconcile_plugin_info_skipped",
     "_run_background_plugin_check",

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import itertools
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, TypeVar
 
@@ -30,7 +31,7 @@ from nulz.transport.isotp import IsoTpError
 
 if TYPE_CHECKING:
     import threading
-    from collections.abc import Callable
+    from collections.abc import Callable, Generator
 
     from nulz.qt_ui.dialogs.dtc_manager_dialog import DtcManagerDialog
     from nulz.qt_ui.dialogs.ecu_tools_dialog import EcuToolsDialog
@@ -38,6 +39,37 @@ if TYPE_CHECKING:
     _DiagTransportDialog = DtcManagerDialog | EcuToolsDialog
 
 _T = TypeVar("_T")
+_BUS_LEASE_SEQ = itertools.count(1)
+
+
+def acquire_bus_lease(controller: object, prefix: str) -> str | None:
+    """Acquire a uniquely keyed exclusive bus lease on ``controller`` when supported."""
+    acquire_fn = getattr(controller, "acquire_bus_exclusive", None)
+    if not callable(acquire_fn):
+        return None
+    owner = f"{prefix}:{next(_BUS_LEASE_SEQ)}"
+    acquire_fn(owner)
+    return owner
+
+
+def release_bus_lease(controller: object, owner: str | None) -> None:
+    """Release an exclusive bus lease previously returned by ``acquire_bus_lease``."""
+    if owner is None or not owner:
+        return
+    release_fn = getattr(controller, "release_bus_exclusive", None)
+    if callable(release_fn):
+        with contextlib.suppress(Exception):
+            release_fn(owner)
+
+
+@contextlib.contextmanager
+def bus_exclusive_lease(controller: object, prefix: str) -> Generator[None, None, None]:
+    """Hold an exclusive bus lease on ``controller`` for the duration of an on-demand bus op."""
+    owner = acquire_bus_lease(controller, prefix)
+    try:
+        yield
+    finally:
+        release_bus_lease(controller, owner)
 
 
 def available_targets(dlg: _DiagTransportDialog) -> list[DiagnosticTargetSpec]:
@@ -213,21 +245,22 @@ def run_on_target(
     catalog: DtcDescriptionCatalog,
     fn: Callable[[DiagnosticsProvider], _T],
 ) -> _T:
-    conn, owns = open_target_connection(dlg, tgt, adapter)
-    try:
-        sess = create_target_session(dlg, tgt, conn)
-        with sess:
-            dprov = DiagnosticsProvider.for_session(
-                sess,
-                catalog=catalog,
-                target_id=tgt.target_id,
-                diagnostics_registry=dlg._diagnostics_registry,  # noqa: SLF001
-            )
-            return fn(dprov)
-    finally:
-        if owns:
-            with contextlib.suppress(Exception):
-                conn.close()
+    with bus_exclusive_lease(dlg.controller, "dtc_manager"):
+        conn, owns = open_target_connection(dlg, tgt, adapter)
+        try:
+            sess = create_target_session(dlg, tgt, conn)
+            with sess:
+                dprov = DiagnosticsProvider.for_session(
+                    sess,
+                    catalog=catalog,
+                    target_id=tgt.target_id,
+                    diagnostics_registry=dlg._diagnostics_registry,  # noqa: SLF001
+                )
+                return fn(dprov)
+        finally:
+            if owns:
+                with contextlib.suppress(Exception):
+                    conn.close()
 
 
 def run_read_single_target(  # noqa: PLR0913
@@ -443,20 +476,21 @@ def run_scan_all_targets_detailed(  # noqa: PLR0913
     groups = [g for g in (can_targets, other_targets) if g]
     state = _ScanAllState(total_targets=len(targets), multi_bus=len(groups) > 1)
 
-    for group in groups:
-        _scan_target_group(
-            dlg,
-            group,
-            adapter,
-            catalog,
-            state,
-            include_pending=include_pending,
-            include_permanent=include_permanent,
-            cancel_event=cancel_event,
-            on_progress=on_progress,
-        )
-        if state.cancelled:
-            break
+    with bus_exclusive_lease(dlg.controller, "dtc_manager"):
+        for group in groups:
+            _scan_target_group(
+                dlg,
+                group,
+                adapter,
+                catalog,
+                state,
+                include_pending=include_pending,
+                include_permanent=include_permanent,
+                cancel_event=cancel_event,
+                on_progress=on_progress,
+            )
+            if state.cancelled:
+                break
 
     if not state.cancelled and not state.opened_any and state.first_open_error is not None:
         raise state.first_open_error

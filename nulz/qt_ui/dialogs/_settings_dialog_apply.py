@@ -60,6 +60,29 @@ class GeneralSettingsValues:
     telemetry_enabled: bool = True
     logger_xml_path: str = ""
     logger_xml_def: object | None = None
+    changed_fields: frozenset[str] | None = None
+
+
+_UPDATE_PREF_FIELDS = frozenset({"auto_check_updates", "update_channel", "skipped_version"})
+_COMPARED_GENERAL_FIELDS: tuple[str, ...] = (
+    "theme",
+    "ui_scale",
+    "toolbar_button_style",
+    "unit_system",
+    "sound_effects",
+    "sound_scheme",
+    "sound_overrides",
+    "show_fps_overlay",
+    "dock_hover_open",
+    "logs_dir",
+    "record_trc",
+    "auto_check_updates",
+    "update_channel",
+    "skipped_version",
+    "log_level",
+    "telemetry_enabled",
+    "logger_xml_path",
+)
 
 
 @dataclass(frozen=True)
@@ -104,6 +127,7 @@ def general_settings_from_result(res: SettingsDialogResult) -> GeneralSettingsVa
         telemetry_enabled=bool(res.telemetry_enabled),
         logger_xml_path=normalize_path_str(res.logger_xml_path),
         logger_xml_def=res.logger_xml_def,
+        changed_fields=res.changed_general_fields,
     )
 
 
@@ -242,34 +266,64 @@ def validate_connection_inputs_quiet(
     return (provider_id, interface, channel, channel_label, bitrate), "", None
 
 
+def changed_general_fields(
+    dlg: SettingsDialog,
+    general: GeneralSettingsValues,
+) -> frozenset[str]:
+    """Return the subset of GeneralSettingsValues fields edited since dialog open/last persist."""
+    init = dlg._initial_general_values  # noqa: SLF001
+    changed = {
+        name for name in _COMPARED_GENERAL_FIELDS if getattr(general, name) != getattr(init, name)
+    }
+    if dlg._logger_xml_touched:  # noqa: SLF001
+        changed.add("logger_xml_path")
+    return frozenset(changed)
+
+
+def _update_prefs_blocker_reason(dlg: SettingsDialog) -> str:
+    blocker_fn = getattr(dlg, "_update_prefs_blocker_provider", None)
+    if not callable(blocker_fn):
+        return ""
+    return str(blocker_fn() or "").strip()
+
+
+def _sync_initial_logger_xml_state(
+    dlg: SettingsDialog,
+    general: GeneralSettingsValues,
+) -> None:
+    dlg._initial_logger_xml_path = general.logger_xml_path  # noqa: SLF001
+    dlg._initial_logger_xml_error = ""  # noqa: SLF001
+    if isinstance(general.logger_xml_def, LoggerXmlDefinition):
+        dlg._initial_logger_xml_summary = format_logger_xml_summary(general.logger_xml_def)  # noqa: SLF001
+    elif not general.logger_xml_path:
+        dlg._initial_logger_xml_summary = ""  # noqa: SLF001
+    dlg._logger_xml_touched = False  # noqa: SLF001
+    dlg._validated_logger_xml_def = None  # noqa: SLF001
+    sync_logger_xml_ui(dlg)
+
+
 def _persist_dirty_general_settings(
     dlg: SettingsDialog,
     general: GeneralSettingsValues,
 ) -> None:
-    if general == dlg._initial_general_values:  # noqa: SLF001
-        return
+    changed = changed_general_fields(dlg, general)
+    if (changed & _UPDATE_PREF_FIELDS) and _update_prefs_blocker_reason(dlg):
+        changed -= _UPDATE_PREF_FIELDS
     cb = dlg._on_persist_general_settings  # noqa: SLF001
-    if cb is None:
+    if not changed or cb is None:
         return
-    logger_changed = (
-        general.logger_xml_path != dlg._initial_logger_xml_path  # noqa: SLF001
-        or dlg._logger_xml_touched  # noqa: SLF001
-    )
-    cb(general)
-    dlg._initial_general_values = replace(general, logger_xml_def=None)  # noqa: SLF001
-    dlg._initial_theme = general.theme  # noqa: SLF001
-    dlg._initial_scale = general.ui_scale  # noqa: SLF001
-    dlg._last_previewed = (general.theme, general.ui_scale)  # noqa: SLF001
-    if logger_changed:
-        dlg._initial_logger_xml_path = general.logger_xml_path  # noqa: SLF001
-        dlg._initial_logger_xml_error = ""  # noqa: SLF001
-        if isinstance(general.logger_xml_def, LoggerXmlDefinition):
-            dlg._initial_logger_xml_summary = format_logger_xml_summary(general.logger_xml_def)  # noqa: SLF001
-        elif not general.logger_xml_path:
-            dlg._initial_logger_xml_summary = ""  # noqa: SLF001
-        dlg._logger_xml_touched = False  # noqa: SLF001
-        dlg._validated_logger_xml_def = None  # noqa: SLF001
-        sync_logger_xml_ui(dlg)
+    cb(replace(general, changed_fields=changed))
+    init_updates: dict[str, Any] = {name: getattr(general, name) for name in changed}
+    init_updates["logger_xml_def"] = None
+    dlg._initial_general_values = replace(dlg._initial_general_values, **init_updates)  # noqa: SLF001
+    if "theme" in changed or "ui_scale" in changed:
+        if "theme" in changed:
+            dlg._initial_theme = general.theme  # noqa: SLF001
+        if "ui_scale" in changed:
+            dlg._initial_scale = general.ui_scale  # noqa: SLF001
+        dlg._last_previewed = (dlg._initial_theme, dlg._initial_scale)  # noqa: SLF001
+    if "logger_xml_path" in changed:
+        _sync_initial_logger_xml_state(dlg, general)
 
 
 def _persist_dirty_connection_settings(
@@ -284,8 +338,42 @@ def _persist_dirty_connection_settings(
     dlg._initial_conn_ui_snapshot = snapshot_connection_ui(dlg)  # noqa: SLF001
 
 
-def apply_settings_dialog(dlg: SettingsDialog) -> None:
-    """Apply Settings sections cleanly without unrelated Connection failures blocking saves."""
+def run_plugin_section_phase(
+    dlg: SettingsDialog,
+    section_attr: str,
+    widget_attr: str,
+    *,
+    show_error: bool,
+) -> bool:
+    for section, widget, tab_idx in dlg._plugin_sections_bound:  # noqa: SLF001
+        section_cb = getattr(section, section_attr, None)
+        widget_cb = getattr(widget, widget_attr, None)
+        try:
+            if callable(section_cb):
+                section_cb(widget)
+            elif callable(widget_cb):
+                widget_cb()
+        except Exception as error:  # noqa: BLE001
+            if show_error:
+                dlg._show_section_error(tab_idx, str(error))  # noqa: SLF001
+            return False
+    return True
+
+
+def _check_apply_blockers(dlg: SettingsDialog) -> bool:
+    blocker_fn = getattr(dlg, "_apply_blocker_provider", None)
+    if callable(blocker_fn):
+        blocker_reason = str(blocker_fn() or "").strip()
+        if blocker_reason:
+            dlg.error_label.setText(blocker_reason)
+            dlg.error_label.show()
+            return False
+    return True
+
+
+def _validate_general_before_apply(
+    dlg: SettingsDialog,
+) -> tuple[GeneralSettingsValues, frozenset[str]] | None:
     validated_logger_path, parsed_logger_def, logger_err = validate_logger_xml_input(dlg)
     if validated_logger_path is None:
         dlg._show_section_error(  # noqa: SLF001
@@ -293,11 +381,28 @@ def apply_settings_dialog(dlg: SettingsDialog) -> None:
             logger_err,
             dlg.logger_xml_path_edit,
         )
-        return
+        return None
     if validated_logger_path != dlg.logger_xml_path_edit.text():
         dlg.logger_xml_path_edit.setText(validated_logger_path)
     dlg._validated_logger_xml_def = parsed_logger_def  # noqa: SLF001
     general = collect_general_settings(dlg)
+    dirty_general = changed_general_fields(dlg, general)
+    if dirty_general & _UPDATE_PREF_FIELDS:
+        upd_blocker = _update_prefs_blocker_reason(dlg)
+        if upd_blocker:
+            dlg._show_section_error(dlg._updates_tab_index, upd_blocker)  # noqa: SLF001
+            return None
+    return general, dirty_general
+
+
+def apply_settings_dialog(dlg: SettingsDialog) -> None:
+    """Apply Settings sections cleanly without unrelated Connection failures blocking saves."""
+    if not _check_apply_blockers(dlg):
+        return
+    validated = _validate_general_before_apply(dlg)
+    if validated is None:
+        return
+    general, dirty_general = validated
     conn, conn_err, conn_focus = validate_connection_inputs_quiet(dlg)
     conn_modified = snapshot_connection_ui(dlg) != dlg._initial_conn_ui_snapshot  # noqa: SLF001
     conn_tab_active = dlg.nav_list.currentRow() == dlg._conn_tab_index  # noqa: SLF001
@@ -373,6 +478,8 @@ def apply_settings_dialog(dlg: SettingsDialog) -> None:
         connect_mode=conn_values.connect_mode,
         connect_target_id=conn_values.connect_target_id,
         connection_updated=connection_updated,
+        connection_modified=bool(conn_modified),
+        changed_general_fields=dirty_general,
         logger_xml_path=general.logger_xml_path,
         logger_xml_def=general.logger_xml_def,
     )
@@ -385,10 +492,12 @@ __all__ = [
     "GeneralSettingsValues",
     "InitialConnectionState",
     "apply_settings_dialog",
+    "changed_general_fields",
     "collect_general_settings",
     "connection_settings_from_result",
     "default_channel_for",
     "general_settings_from_result",
+    "run_plugin_section_phase",
     "snapshot_connection_ui",
     "validate_connection_inputs_quiet",
 ]

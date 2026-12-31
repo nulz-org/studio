@@ -34,7 +34,6 @@ from nulz.protocols.base import EcuInfo, ProtocolSession
 from nulz.qt_ui.dialogs._dtc_dialog_transport import (
     available_targets,
     target_bus_mismatch_tag,
-    target_compatibility_reason,
 )
 from nulz.qt_ui.dialogs._dtc_dialog_ui import _AdapterSnapshot
 from nulz.qt_ui.dialogs._ecu_tools_ops import (
@@ -44,6 +43,7 @@ from nulz.qt_ui.dialogs._ecu_tools_ops import (
     _sync_exec_probe,
     _sync_exec_reset,
     emit_ecu_reset_lifecycle,
+    ensure_ecu_tools_bus_available,
     format_ecu_info_clipboard,
     start_probe_capabilities_worker,
     start_read_info_worker,
@@ -57,6 +57,7 @@ from nulz.qt_ui.dialogs._ecu_tools_ui import (
     populate_ecu_tools_extra_table,
     populate_ltv_knock_grid,
     populate_ltv_trims_table,
+    sync_ecu_tools_controls,
     update_ecu_tools_adapter_label,
 )
 from nulz.qt_ui.ui_ids import set_ui_ids
@@ -260,6 +261,16 @@ class EcuToolsDialog(QDialog):
                 self.session_combo.setCurrentIndex(idx)
                 return
 
+    def _adapter_config_key(self) -> tuple[object, ...]:
+        opts = tuple(sorted((str(k), repr(v)) for k, v in self._transport_options.items()))
+        return (
+            self._transport_provider,
+            self._transport_interface,
+            self._channel,
+            self._bitrate,
+            opts,
+        )
+
     def sync_connection_settings(  # noqa: PLR0913
         self,
         *,
@@ -271,7 +282,7 @@ class EcuToolsDialog(QDialog):
         transport_options: Mapping[str, object] | None = None,
     ) -> None:
         """Refresh adapter settings after the user edits Settings -> Connection."""
-        prev_key = self._current_selection_key()
+        prev_cfg = self._adapter_config_key()
         self._transport_provider = (provider_id or "").strip().lower()
         self._transport_interface = (interface or "").strip().lower()
         self._channel = (channel or "").strip()
@@ -280,10 +291,32 @@ class EcuToolsDialog(QDialog):
         if transport_options is not None:
             self._transport_options = dict(transport_options)
         self._update_adapter_label()
+        if self._closed or self._worker_busy or self._adapter_config_key() == prev_cfg:
+            return
+        prev_key = self._current_selection_key()
         with QSignalBlocker(self.session_combo):
             self._populate_sessions()
             self._restore_selection_key(prev_key)
         self._sync_controls()
+
+    def refresh_sessions(self) -> None:
+        """Refresh active sessions and plugin targets while idle."""
+        if self._closed or self._worker_busy:
+            return
+        prev_key = self._current_selection_key()
+        prev_enabled = (
+            self.info_btn.isEnabled(),
+            self.probe_btn.isEnabled(),
+            self.ltv_btn.isEnabled(),
+            self.reset_btn.isEnabled(),
+        )
+        with QSignalBlocker(self.session_combo):
+            self._populate_sessions()
+            self._restore_selection_key(prev_key)
+        same_selection = self._current_selection_key() == prev_key
+        if not same_selection:
+            self._reset_ecu_view()
+        self._sync_controls(preserve_status=same_selection, prev_enabled=prev_enabled)
 
     def _open_connection_settings(self) -> None:
         if not self._worker_busy and callable(self._on_open_connection_settings):
@@ -414,45 +447,9 @@ class EcuToolsDialog(QDialog):
         super().closeEvent(event)
 
     def _ensure_bus_available(self) -> bool:
-        reason = (
-            (self._live_bus_conflict_provider() or "").strip()
-            if callable(self._live_bus_conflict_provider)
-            else ""
-        )
-        if not reason:
-            return True
-        if not callable(self._on_disconnect_live_bus):
-            self._set_status(f"Adapter is busy ({reason}). Stop live capture first.")
-            return False
-        ok = self._ask_confirmation(
-            "Disconnect Live Stream",
-            f"The adapter is currently in use ({reason}).\n\n"
-            "Disconnect the live telemetry stream so ECU Tools can query the vehicle?",
-        )
-        if not ok:
-            self._set_status("Operation cancelled while live telemetry stream is active.")
-            return False
-        prev_key = self._current_selection_key()
-        try:
-            self._on_disconnect_live_bus()
-        except Exception as exc:  # noqa: BLE001
-            self._set_status(f"Could not disconnect live stream: {exc}")
-            return False
-        with QSignalBlocker(self.session_combo):
-            self._populate_sessions()
-            self._restore_selection_key(prev_key)
-        self._sync_controls()
-        remaining = (
-            (self._live_bus_conflict_provider() or "").strip()
-            if callable(self._live_bus_conflict_provider)
-            else ""
-        )
-        if remaining:
-            self._set_status(f"Adapter is still busy ({remaining}).")
-            return False
-        return True
+        return ensure_ecu_tools_bus_available(self)
 
-    def _on_session_changed(self) -> None:
+    def _reset_ecu_view(self) -> None:
         self.vin_label.setText("--")
         self.cal_label.setText("--")
         self.ecu_id_label.setText("--")
@@ -463,6 +460,9 @@ class EcuToolsDialog(QDialog):
         self.trims_table.setRowCount(0)
         self.grid_table.setRowCount(0)
         self.grid_table.setColumnCount(0)
+
+    def _on_session_changed(self) -> None:
+        self._reset_ecu_view()
         self._sync_controls()
 
     def _desired_reset_modes(
@@ -500,52 +500,13 @@ class EcuToolsDialog(QDialog):
                 idx = self.reset_mode_combo.findData(prev_mode)
                 self.reset_mode_combo.setCurrentIndex(max(idx, 0))
 
-    def _sync_controls(self) -> None:
-        sess = self.current_session()
-        tgt = self.current_target()
-        has_model = getattr(self.controller, "model", None) is not None
-        self._sync_reset_mode_combo(self._desired_reset_modes(sess, tgt))
-
-        if sess is not None:
-            conn = getattr(sess, "connection", None)
-            cfg = getattr(conn, "config", None) if conn is not None else None
-            listen_only = bool(getattr(cfg, "listen_only", True))
-            is_open = bool(getattr(sess, "is_open", False) and getattr(conn, "is_open", False))
-            can_tx = is_open and not listen_only
-            self.info_btn.setEnabled(can_tx)
-            self.probe_btn.setEnabled(can_tx)
-            self.reset_btn.setEnabled(can_tx)
-            self.reset_mode_combo.setEnabled(can_tx)
-            self.ltv_btn.setEnabled(can_tx)
-            if not is_open:
-                self._set_status(
-                    "Selected diagnostic session is closed; active ECU Info / Reset disabled."
-                )
-            elif listen_only:
-                self._set_status(
-                    "Session is in listen-only mode; active ECU Info / Reset disabled."
-                )
-            else:
-                self._set_status(f"Ready ({sess.protocol_id}).")
-            return
-
-        if tgt is not None:
-            incompat = target_compatibility_reason(self, tgt)
-            can_run = not incompat
-            self.info_btn.setEnabled(can_run)
-            self.probe_btn.setEnabled(can_run)
-            self.ltv_btn.setEnabled(can_run)
-            self.reset_btn.setEnabled(can_run and tgt.supports_clear)
-            self.reset_mode_combo.setEnabled(can_run and tgt.supports_clear)
-            self._set_status(incompat or f"Ready ({tgt.name}).")
-            return
-
-        self.info_btn.setEnabled(False)
-        self.probe_btn.setEnabled(False)
-        self.reset_btn.setEnabled(False)
-        self.reset_mode_combo.setEnabled(False)
-        self.ltv_btn.setEnabled(has_model)
-        self._set_status("Ready (telemetry model read-only LTV).")
+    def _sync_controls(
+        self,
+        *,
+        preserve_status: bool = False,
+        prev_enabled: tuple[bool, bool, bool, bool] | None = None,
+    ) -> None:
+        sync_ecu_tools_controls(self, preserve_status=preserve_status, prev_enabled=prev_enabled)
 
     def _ask_confirmation(self, title: str, message: str) -> bool:
         if self._confirm_fn is not None:

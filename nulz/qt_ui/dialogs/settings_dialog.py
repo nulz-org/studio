@@ -32,6 +32,7 @@ from nulz.qt_ui.dialogs._settings_dialog_apply import (
     apply_settings_dialog,
     collect_general_settings,
     default_channel_for,
+    run_plugin_section_phase,
     snapshot_connection_ui,
     validate_connection_inputs_quiet,
 )
@@ -241,6 +242,8 @@ class SettingsDialog(QDialog):
         on_persist_sound_settings: Callable[[bool, str, dict[str, str]], None] | None = None,
         on_persist_general_settings: Callable[[GeneralSettingsValues], None] | None = None,
         on_persist_connection_settings: Callable[[ConnectionSettingsValues], None] | None = None,
+        apply_blocker_provider: Callable[[], str] | None = None,
+        update_prefs_blocker_provider: Callable[[], str] | None = None,
         plugin_sections: Sequence[object] = (),
         initial_section: str | int | None = None,
         dialogs: DialogService | None = None,
@@ -261,6 +264,8 @@ class SettingsDialog(QDialog):
         self._on_persist_sound_settings = on_persist_sound_settings
         self._on_persist_general_settings = on_persist_general_settings
         self._on_persist_connection_settings = on_persist_connection_settings
+        self._apply_blocker_provider = apply_blocker_provider
+        self._update_prefs_blocker_provider = update_prefs_blocker_provider
         self._audio_player = audio_player
         self._sound_overrides: dict[str, str] = normalize_sound_overrides(sound_overrides or {})
         self._skipped_version: str = normalize_skipped_version(skipped_version)
@@ -338,7 +343,7 @@ class SettingsDialog(QDialog):
             "Recording",
             "recording",
         )
-        self._add_page(
+        self._updates_tab_index = self._add_page(
             build_updates_page(
                 self,
                 update_channel=update_channel,
@@ -518,14 +523,27 @@ class SettingsDialog(QDialog):
         update_channel: str,
         skipped_version: str,
     ) -> None:
-        """Refresh update controls if changed via the nested Check for Updates dialog."""
-        self.auto_update_check.setChecked(bool(auto_check_updates))
+        """Refresh untouched update controls when changed via Software Updates."""
+        init = self._initial_general_values
+        new_auto = bool(auto_check_updates)
         norm_ch = normalize_update_channel(update_channel)
-        idx = self.update_channel_combo.findData(norm_ch)
-        if idx >= 0:
-            self.update_channel_combo.setCurrentIndex(idx)
-        self._skipped_version = normalize_skipped_version(skipped_version)
-        self._sync_skipped_version_ui()
+        norm_skip = normalize_skipped_version(skipped_version)
+        cur_auto, cur_ch, cur_skip = self.current_update_preferences()
+        updated: dict[str, Any] = {}
+        if cur_auto == init.auto_check_updates:
+            self.auto_update_check.setChecked(new_auto)
+            updated["auto_check_updates"] = new_auto
+        if cur_ch == init.update_channel:
+            idx = self.update_channel_combo.findData(norm_ch)
+            if idx >= 0:
+                self.update_channel_combo.setCurrentIndex(idx)
+            updated["update_channel"] = norm_ch
+        if cur_skip == init.skipped_version:
+            self._skipped_version = norm_skip
+            self._sync_skipped_version_ui()
+            updated["skipped_version"] = norm_skip
+        if updated:
+            self._initial_general_values = replace(init, **updated)
 
     def _open_sound_overrides(self) -> None:
         scheme = normalize_sound_scheme(self.sound_scheme_combo.currentData())
@@ -756,31 +774,10 @@ class SettingsDialog(QDialog):
             self._show_section_error(self._conn_tab_index, err, focus_w)
         return conn
 
-    def _run_plugin_section_phase(
-        self,
-        section_attr: str,
-        widget_attr: str,
-        *,
-        show_error: bool,
-    ) -> bool:
-        for section, widget, tab_idx in self._plugin_sections_bound:
-            section_cb = getattr(section, section_attr, None)
-            widget_cb = getattr(widget, widget_attr, None)
-            try:
-                if callable(section_cb):
-                    section_cb(widget)
-                elif callable(widget_cb):
-                    widget_cb()
-            except Exception as error:  # noqa: BLE001
-                if show_error:
-                    self._show_section_error(tab_idx, str(error))
-                return False
-        return True
-
     def _apply_plugin_sections(self, *, show_error: bool = True) -> bool:
-        return self._run_plugin_section_phase(
-            "validate", "validate_settings", show_error=show_error
-        ) and self._run_plugin_section_phase("on_apply", "apply_settings", show_error=show_error)
+        return run_plugin_section_phase(
+            self, "validate", "validate_settings", show_error=show_error
+        ) and run_plugin_section_phase(self, "on_apply", "apply_settings", show_error=show_error)
 
     def _on_apply(self) -> None:
         apply_settings_dialog(self)

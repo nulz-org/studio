@@ -12,6 +12,7 @@ from nulz import logfile as dashboard_log
 from nulz.channels import assign_workspace_colors
 from nulz.controller import PumpBudget, PumpResult, RunSummary, ViewSnapshot
 from nulz.controller_types import pump_continuation_delay_ms
+from nulz.qt_ui._shell_modeless import sync_open_diagnostic_sessions
 from nulz.qt_ui._shell_theme import _ShellThemeMixin
 from nulz.qt_ui.grid import WidgetRenderContext
 from nulz.qt_ui.icons import render_icon
@@ -610,6 +611,7 @@ class _ShellRuntimeMixin(_ShellThemeMixin):
             now_mono=now,
         )
         self._refresh_top_icons()
+        sync_open_diagnostic_sessions(self)
         self._sync_menu_states(now_mono=now)
 
     def _sync_menu_states(
