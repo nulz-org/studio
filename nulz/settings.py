@@ -52,6 +52,7 @@ from nulz._settings_normalize import (
     HeroSelection,
     Settings,
     _sanitize_plugin_setting_value,
+    default_update_channel,
     normalize_agent,
     normalize_connection,
     normalize_connection_options,
@@ -71,10 +72,8 @@ from nulz._settings_normalize import (
     normalize_sound_overrides,
     normalize_sound_scheme,
     normalize_theme,
-    normalize_toolbar_button_style,
     normalize_ui_rate,
     normalize_ui_scale,
-    normalize_update_channel,
     normalize_workspace,
 )
 from nulz.extensions import (
@@ -319,6 +318,57 @@ def normalize_telemetry_id(raw: object) -> str:
     return ""
 
 
+def normalize_toolbar_button_style(raw: object) -> str:
+    """Normalize toolbar button style to 'icon_text' or 'icon_only'."""
+    if isinstance(raw, str):
+        cleaned = raw.strip().lower()
+        if cleaned in TOOLBAR_BUTTON_STYLES:
+            return cleaned
+    return DEFAULT_TOOLBAR_BUTTON_STYLE
+
+
+def normalize_update_channel(raw: object, *, default: str | None = None) -> str:
+    """Normalize update channel to 'stable' or 'prerelease'."""
+    if isinstance(raw, str):
+        cleaned = raw.strip().lower()
+        if cleaned in UPDATE_CHANNELS:
+            return cleaned
+    if isinstance(default, str) and default in UPDATE_CHANNELS:
+        return default
+    return default_update_channel()
+
+
+def resolve_update_channel_setting(
+    raw_channel: object,
+    raw_explicit: object,
+    *,
+    app_version: str | None = None,
+) -> tuple[str, bool]:
+    """Resolve ``(update_channel, update_channel_explicit)`` for the running build.
+
+    Prerelease builds automatically default to ``"prerelease"`` for both fresh configs
+    and legacy configs with auto-written ``"stable"`` (lacking ``update_channel_explicit``),
+    while explicit user choices (``update_channel_explicit=True`` or a legacy
+    ``"prerelease"`` opt-in) are preserved.
+    """
+    default_ch = default_update_channel(app_version)
+    valid_ch: str | None = None
+    if isinstance(raw_channel, str):
+        cleaned = raw_channel.strip().lower()
+        if cleaned in UPDATE_CHANNELS:
+            valid_ch = cleaned
+
+    if raw_explicit is True:
+        if valid_ch is not None:
+            return valid_ch, True
+        return default_ch, False
+    if raw_explicit is False:
+        return default_ch, False
+    if valid_ch == "prerelease":
+        return "prerelease", True
+    return default_ch, False
+
+
 def normalize(  # noqa: PLR0913
     document: object,
     *,
@@ -327,6 +377,7 @@ def normalize(  # noqa: PLR0913
     limit: int = HERO_LIMIT,
     registry: WidgetRegistry | None = None,
     dock_registry: DockRegistry | None = None,
+    app_version: str | None = None,
 ) -> Settings:
     """Build settings from a decoded JSON document of any shape."""
     doc: dict[str, Any] = document if isinstance(document, dict) else {}
@@ -335,6 +386,11 @@ def normalize(  # noqa: PLR0913
     hero_input: Iterable[object] = raw_hero if isinstance(raw_hero, list) else default_hero
     reg = registry or default_widget_registry()
     parsed_def_sources = normalize_definition_sources(doc.get("definition_sources"))
+    update_channel, update_channel_explicit = resolve_update_channel_setting(
+        doc.get("update_channel"),
+        doc.get("update_channel_explicit"),
+        app_version=app_version,
+    )
     return Settings(
         theme=theme,
         hero=normalize_hero(hero_input, catalog, limit=limit),
@@ -367,7 +423,8 @@ def normalize(  # noqa: PLR0913
         connection=normalize_connection(doc.get("connection")),
         auto_connect=doc.get("auto_connect") is True,
         auto_check_updates=doc.get("auto_check_updates") is not False,
-        update_channel=normalize_update_channel(doc.get("update_channel")),
+        update_channel=update_channel,
+        update_channel_explicit=update_channel_explicit,
         skipped_version=normalize_skipped_version(doc.get("skipped_version")),
         skipped_plugin_releases=normalize_skipped_plugin_releases(
             doc.get("skipped_plugin_releases")
@@ -411,6 +468,7 @@ def load(  # noqa: PLR0913
     limit: int = HERO_LIMIT,
     registry: WidgetRegistry | None = None,
     dock_registry: DockRegistry | None = None,
+    app_version: str | None = None,
 ) -> Settings:
     """Read the settings file; a missing or damaged file gives the defaults."""
     document: object = None
@@ -426,11 +484,16 @@ def load(  # noqa: PLR0913
         limit=limit,
         registry=registry,
         dock_registry=dock_registry,
+        app_version=app_version,
     )
 
 
 def to_document(settings: Settings) -> dict[str, Any]:
     """Serialize Settings to a v2 JSON dictionary (never writing Vprog or demo flags)."""
+    norm_update_channel = normalize_update_channel(settings.update_channel)
+    explicit_update_channel = bool(
+        settings.update_channel_explicit or norm_update_channel != default_update_channel()
+    )
     return {
         "version": SETTINGS_VERSION,
         "theme": normalize_theme(settings.theme),
@@ -510,7 +573,8 @@ def to_document(settings: Settings) -> dict[str, Any]:
         },
         "auto_connect": bool(settings.auto_connect),
         "auto_check_updates": bool(settings.auto_check_updates),
-        "update_channel": normalize_update_channel(settings.update_channel),
+        "update_channel": norm_update_channel,
+        "update_channel_explicit": explicit_update_channel,
         "skipped_version": normalize_skipped_version(settings.skipped_version),
         "skipped_plugin_releases": normalize_skipped_plugin_releases(
             settings.skipped_plugin_releases
@@ -597,6 +661,7 @@ __all__ = [
     "default_logs_dir",
     "default_path",
     "default_plugins_dir",
+    "default_update_channel",
     "default_widget_registry",
     "effective_workspace",
     "load",
@@ -628,6 +693,7 @@ __all__ = [
     "normalize_update_channel",
     "normalize_workspace",
     "read_log_level",
+    "resolve_update_channel_setting",
     "save",
     "to_document",
 ]

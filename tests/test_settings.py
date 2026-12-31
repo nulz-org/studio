@@ -565,7 +565,7 @@ class FileTest(unittest.TestCase):
         self.assertEqual(loaded.update_channel, "prerelease")
         self.assertEqual(loaded.skipped_version, "15.2.0-rc.1")
 
-        # Invalid values fall back safely to defaults.
+        # Invalid values fall back safely to the active build's default channel.
         bad = settings.normalize(
             {
                 "auto_check_updates": "yes",
@@ -574,8 +574,74 @@ class FileTest(unittest.TestCase):
             }
         )
         self.assertTrue(bad.auto_check_updates)
-        self.assertEqual(bad.update_channel, "stable")
+        self.assertEqual(bad.update_channel, settings.default_update_channel())
+        self.assertFalse(bad.update_channel_explicit)
         self.assertEqual(bad.skipped_version, "")
+
+    def test_prerelease_update_channel_policy_fresh_legacy_and_explicit_override(self):
+        path = self.directory / "settings.json"
+
+        # 1. Fresh configs follow build type (SemVer -rc.N and PEP 440 prereleases -> prerelease).
+        for pre_ver in ("1.0.0-rc.1", "1.0.0-rc.27+dev.5", "1.0.0rc2", "1.2.0a1", "1.2.0.dev3"):
+            with self.subTest(fresh_pre=pre_ver):
+                fresh = settings.normalize({}, app_version=pre_ver)
+                self.assertEqual(fresh.update_channel, "prerelease")
+                self.assertFalse(fresh.update_channel_explicit)
+
+        for stable_ver in ("1.0.0", "1.0.0+dev.5", "0.0.0", "1.0.0.post1"):
+            with self.subTest(fresh_stable=stable_ver):
+                fresh = settings.normalize({}, app_version=stable_ver)
+                self.assertEqual(fresh.update_channel, "stable")
+                self.assertFalse(fresh.update_channel_explicit)
+
+        # 2. Legacy config with auto-written "stable" (no explicit flag) switches cleanly
+        #    to "prerelease" on prerelease builds and stays "stable" on stable builds.
+        path.write_text(json.dumps({"version": 2, "update_channel": "stable"}), encoding="utf-8")
+        pre_from_legacy = settings.load(path, app_version="1.0.0-rc.28")
+        self.assertEqual(pre_from_legacy.update_channel, "prerelease")
+        self.assertFalse(pre_from_legacy.update_channel_explicit)
+        stable_from_legacy = settings.load(path, app_version="1.0.0")
+        self.assertEqual(stable_from_legacy.update_channel, "stable")
+        self.assertFalse(stable_from_legacy.update_channel_explicit)
+
+        # 3. Legacy config with manually opted-in "prerelease" preserves prerelease even on stable.
+        path.write_text(
+            json.dumps({"version": 2, "update_channel": "prerelease"}), encoding="utf-8"
+        )
+        legacy_opt_in = settings.load(path, app_version="1.0.0")
+        self.assertEqual(legacy_opt_in.update_channel, "prerelease")
+        self.assertTrue(legacy_opt_in.update_channel_explicit)
+
+        # 4. Explicit user switch to "stable" on a prerelease build is persisted and respected.
+        with mock.patch("nulz.__version__", "1.0.0-rc.28"):
+            default_pre = settings.Settings()
+            self.assertEqual(default_pre.update_channel, "prerelease")
+            self.assertFalse(default_pre.update_channel_explicit)
+            settings.save(path, default_pre)
+            raw_auto = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(raw_auto["update_channel"], "prerelease")
+            self.assertIs(raw_auto["update_channel_explicit"], False)
+            # Auto-written prerelease returns cleanly to stable upon upgrading to a stable build.
+            upgraded = settings.load(path, app_version="1.0.0")
+            self.assertEqual(upgraded.update_channel, "stable")
+            self.assertFalse(upgraded.update_channel_explicit)
+
+            opted_stable = settings.Settings(update_channel="stable", update_channel_explicit=True)
+            settings.save(path, opted_stable)
+            raw_explicit = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(raw_explicit["update_channel"], "stable")
+            self.assertIs(raw_explicit["update_channel_explicit"], True)
+            reloaded_pre = settings.load(path, app_version="1.0.0-rc.29")
+            self.assertEqual(reloaded_pre.update_channel, "stable")
+            self.assertTrue(reloaded_pre.update_channel_explicit)
+
+        # 5. Invalid channel with explicit=True fails closed to the build default.
+        corrupt = settings.normalize(
+            {"update_channel": "nightly", "update_channel_explicit": True},
+            app_version="1.0.0-rc.28",
+        )
+        self.assertEqual(corrupt.update_channel, "prerelease")
+        self.assertFalse(corrupt.update_channel_explicit)
 
     def test_auto_connect_defaults_false_and_round_trips(self):
         path = self.directory / "settings.json"

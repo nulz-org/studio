@@ -86,6 +86,38 @@ class RuntimeVersionResolutionTest(unittest.TestCase):
         )
         self.assertIsNone(nulz_version.parse_git_describe("bad-output"))
 
+    def test_is_prerelease_version_semver_and_pep440(self) -> None:
+        for pre in (
+            "1.0.0-rc.1",
+            "v1.0.0-rc.27",
+            "1.0.0-rc.27+dev.5",
+            "1.2.0-alpha.1",
+            "1.2.0-beta.2",
+            "1.0.0rc1",
+            "v1.0.0rc2",
+            "1.0.0a1",
+            "1.0.0b2",
+            "1.0.0.pre1",
+            "1.0.0.dev3",
+            "2!1.2.3rc4+local.1",
+        ):
+            with self.subTest(prerelease=pre):
+                self.assertTrue(nulz_version.is_prerelease_version(pre))
+
+        for stable in (
+            "",
+            "0.0.0",
+            "1.0.0",
+            "v1.0.0",
+            "1.0.0+dev.5",
+            "1.0.0.post1",
+            "2!1.2.3+local.1",
+            "not-a-version",
+            "1.0.0-rc.",
+        ):
+            with self.subTest(stable=stable):
+                self.assertFalse(nulz_version.is_prerelease_version(stable))
+
     def test_baked_env_git_and_fallback_precedence(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

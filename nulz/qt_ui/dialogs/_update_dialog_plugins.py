@@ -20,7 +20,11 @@ from nulz.plugins.catalog import (
     download_and_verify_plugin,
     resolve_installed_plugin_entry,
 )
-from nulz.qt_ui.dialogs._update_dialog_ui import _format_bytes, _safe_emit
+from nulz.qt_ui.dialogs._update_dialog_ui import (
+    _format_bytes,
+    _safe_emit,
+    suspend_dialog_layout_resize,
+)
 from nulz.updater import (
     ReleaseInfo,
     UpdateError,
@@ -422,13 +426,14 @@ def start_plugin_updates_flow(
     dlg._plugin_batch_deferred = []  # noqa: SLF001
     dlg._plugin_batch_errors = []  # noqa: SLF001
     dlg._plugin_downloading = True  # noqa: SLF001
-    dlg.cancel_dl_btn.setEnabled(True)
-    dlg.progress_bar.setRange(0, 100)
-    dlg.progress_bar.setValue(0)
-    dlg.progress_bar.show()
-    dlg.progress_detail.show()
-    dlg._sync_ui_state()  # noqa: SLF001
-    dlg._sync_dialog_size()  # noqa: SLF001
+    with suspend_dialog_layout_resize(dlg):
+        dlg.cancel_dl_btn.setEnabled(True)
+        dlg.progress_bar.setRange(0, 100)
+        dlg.progress_bar.setValue(0)
+        dlg.progress_bar.show()
+        dlg.progress_detail.show()
+        dlg._sync_ui_state()  # noqa: SLF001
+        dlg._sync_dialog_size()  # noqa: SLF001
     advance_plugin_update_queue(dlg)
     return True
 
@@ -439,27 +444,28 @@ def _finish_plugin_update_batch(dlg: UpdateDialog, *, cancelled: bool = False) -
     dlg._plugin_downloading = False  # noqa: SLF001
     dlg._plugin_applying = False  # noqa: SLF001
     dlg._plugin_update_queue = []  # noqa: SLF001
-    dlg.progress_bar.setRange(0, 100)
-    dlg.progress_bar.hide()
+    with suspend_dialog_layout_resize(dlg):
+        dlg.progress_bar.setRange(0, 100)
+        dlg.progress_bar.hide()
 
-    applied = dlg._plugin_batch_applied  # noqa: SLF001
-    deferred = dlg._plugin_batch_deferred  # noqa: SLF001
-    errors = dlg._plugin_batch_errors  # noqa: SLF001
-    parts: list[str] = []
-    if applied:
-        parts.append("Updated: " + ", ".join(applied))
-    if deferred:
-        parts.append("Ready to apply once sessions stop: " + ", ".join(deferred))
-    if errors:
-        parts.append("Failed: " + "; ".join(errors))
-    if cancelled:
-        parts.append("Remaining downloads cancelled.")
-    dlg.progress_detail.setText(" ".join(parts) if parts else "Plugin update finished.")
-    dlg.progress_detail.show()
-    dlg._notify_plugin_updates_changed()  # noqa: SLF001
-    refresh_updates_table(dlg)
-    dlg._sync_ui_state()  # noqa: SLF001
-    dlg._sync_dialog_size()  # noqa: SLF001
+        applied = dlg._plugin_batch_applied  # noqa: SLF001
+        deferred = dlg._plugin_batch_deferred  # noqa: SLF001
+        errors = dlg._plugin_batch_errors  # noqa: SLF001
+        parts: list[str] = []
+        if applied:
+            parts.append("Updated: " + ", ".join(applied))
+        if deferred:
+            parts.append("Ready to apply once sessions stop: " + ", ".join(deferred))
+        if errors:
+            parts.append("Failed: " + "; ".join(errors))
+        if cancelled:
+            parts.append("Remaining downloads cancelled.")
+        dlg.progress_detail.setText(" ".join(parts) if parts else "Plugin update finished.")
+        dlg.progress_detail.show()
+        dlg._notify_plugin_updates_changed()  # noqa: SLF001
+        refresh_updates_table(dlg)
+        dlg._sync_ui_state()  # noqa: SLF001
+        dlg._sync_dialog_size()  # noqa: SLF001
 
     if continue_app and not cancelled and not errors and not deferred and not dlg._closed:  # noqa: SLF001
         select_table_item(dlg, APP_ROW_KEY)

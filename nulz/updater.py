@@ -23,12 +23,12 @@ import subprocess
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import nulz
 from nulz import (
     BUNDLE_IDENTIFIER,
     GITHUB_REPO,
     PRODUCT_NAME,
     PRODUCT_SLUG,
-    __version__,
 )
 from nulz import logfile as dashboard_log
 from nulz._github_releases import (
@@ -276,7 +276,7 @@ class UpdateClient:
         self,
         *,
         repo: str | None = None,
-        current_version: str = __version__,
+        current_version: str | None = None,
         product_slug: str = PRODUCT_SLUG,
         platform_target: PlatformTarget | None = None,
         is_packaged: bool | None = None,
@@ -286,8 +286,10 @@ class UpdateClient:
     ) -> None:
         self.is_packaged = is_packaged_app() if is_packaged is None else bool(is_packaged)
         self.repo = resolve_update_repo(repo, packaged=self.is_packaged)
-        self.current_version = parse_semver(current_version).canonical
-        self.current_semver = parse_semver(current_version)
+        resolved_version = nulz.__version__ if current_version is None else current_version
+        parsed_semver = parse_semver(resolved_version)
+        self.current_version = parsed_semver.canonical
+        self.current_semver = parsed_semver
         self.product_slug = product_slug
         self.platform_target = (
             detect_platform_target() if platform_target is None else platform_target

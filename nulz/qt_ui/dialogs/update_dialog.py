@@ -52,6 +52,8 @@ from nulz.qt_ui.dialogs._update_dialog_plugins import (
     start_plugin_updates_flow,
 )
 from nulz.qt_ui.dialogs._update_dialog_ui import (
+    UPDATE_DIALOG_MIN_WIDTH,
+    UpdateDialogGeometryState,
     UpdateDialogWidgets,
     _format_bytes,
     _safe_emit,
@@ -59,10 +61,15 @@ from nulz.qt_ui.dialogs._update_dialog_ui import (
     _UpdateWorkerSignals,
     action_button_tooltip,
     callable_accepts_second_arg,
+    handle_update_dialog_show,
     install_button_label,
+    record_update_dialog_move,
+    record_update_dialog_resize,
+    suspend_dialog_layout_resize,
+    sync_update_dialog_geometry,
 )
 from nulz.settings import (
-    DEFAULT_UPDATE_CHANNEL,
+    default_update_channel,
     normalize_skipped_plugin_releases,
     normalize_skipped_version,
     normalize_update_channel,
@@ -83,7 +90,7 @@ from nulz.updater import (
 )
 
 if TYPE_CHECKING:
-    from PySide6.QtGui import QCloseEvent
+    from PySide6.QtGui import QCloseEvent, QMoveEvent, QResizeEvent, QShowEvent
 
 __all__ = [
     "UpdateDialog",
@@ -111,7 +118,7 @@ class UpdateDialog(QDialog):
         self,
         *,
         auto_check_updates: bool = True,
-        update_channel: str = DEFAULT_UPDATE_CHANNEL,
+        update_channel: str | None = None,
         skipped_version: str = "",
         initial_result: UpdateCheckResult | None = None,
         auto_start_check: bool = True,
@@ -143,7 +150,8 @@ class UpdateDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle(f"Software Updates \u00b7 {PRODUCT_NAME}")
-        self.setMinimumWidth(520)
+        self.setMinimumWidth(UPDATE_DIALOG_MIN_WIDTH)
+        self._geom = UpdateDialogGeometryState()
 
         self._client = client if client is not None else UpdateClient()
         self._safety_provider = (
@@ -243,12 +251,17 @@ class UpdateDialog(QDialog):
         self,
         *,
         auto_check_updates: bool,
-        update_channel: str,
+        update_channel: str | None,
         skipped_version: str,
         initial_result: UpdateCheckResult | None,
     ) -> None:
         self._auto_check_updates = bool(auto_check_updates)
-        self._channel = normalize_update_channel(update_channel)
+        fallback_channel = default_update_channel(self._client.current_version)
+        self._channel = (
+            fallback_channel
+            if update_channel is None
+            else normalize_update_channel(update_channel, default=fallback_channel)
+        )
         self._skipped_version = normalize_skipped_version(skipped_version)
         self._result: UpdateCheckResult | None = initial_result
         self._app_check_error = ""
@@ -384,13 +397,14 @@ class UpdateDialog(QDialog):
         self._verified_plugin_packages.clear()
         self._update_all_include_app = False
         self._auto_install_on_finish = False
-        refresh_updates_table(self)
-        self.notes_browser.clear()
-        self.notes_browser.hide()
-        self.details_bar.hide()
-        self.asset_label.hide()
-        self._persist_preferences()
-        self.start_check()
+        with suspend_dialog_layout_resize(self):
+            refresh_updates_table(self)
+            self.notes_browser.clear()
+            self.notes_browser.hide()
+            self.details_bar.hide()
+            self.asset_label.hide()
+            self._persist_preferences()
+            self.start_check()
 
     def _on_anchor_clicked(self, url: QUrl) -> None:
         raw = url.toString()
@@ -474,16 +488,17 @@ class UpdateDialog(QDialog):
         self._verified_plugin_packages.clear()
         self._update_all_include_app = False
         self._auto_install_on_finish = False
-        self.notes_browser.clear()
-        self.notes_browser.hide()
-        self.details_bar.hide()
-        self.asset_label.hide()
-        self.status_label.setText("Checking for updates...")
-        self.progress_detail.hide()
-        self.progress_bar.setRange(0, 0)
-        self.progress_bar.show()
-        self._sync_ui_state()
-        self._sync_dialog_size()
+        with suspend_dialog_layout_resize(self):
+            self.notes_browser.clear()
+            self.notes_browser.hide()
+            self.details_bar.hide()
+            self.asset_label.hide()
+            self.status_label.setText("Checking for updates...")
+            self.progress_detail.hide()
+            self.progress_bar.setRange(0, 0)
+            self.progress_bar.show()
+            self._sync_ui_state()
+            self._sync_dialog_size()
 
         channel = self._channel
         skipped = self._skipped_version
@@ -522,6 +537,12 @@ class UpdateDialog(QDialog):
 
         threading.Thread(target=_worker, name="nulz-update-check", daemon=True).start()
 
+    def _refresh_table_and_sync(self) -> None:
+        with suspend_dialog_layout_resize(self):
+            refresh_updates_table(self)
+            self._sync_ui_state()
+            self._sync_dialog_size()
+
     def _on_plugin_check_finished(
         self,
         seq: int,
@@ -533,14 +554,15 @@ class UpdateDialog(QDialog):
             return
         norm_channel = normalize_update_channel(checked_channel)
         if err_text:
-            if self._plugin_updates_channel and self._plugin_updates_channel != norm_channel:
-                self._plugin_updates = {}
-                self._plugin_updates_channel = ""
-                refresh_updates_table(self)
-                self._sync_ui_state()
+            with suspend_dialog_layout_resize(self):
+                if self._plugin_updates_channel and self._plugin_updates_channel != norm_channel:
+                    self._plugin_updates = {}
+                    self._plugin_updates_channel = ""
+                    refresh_updates_table(self)
+                    self._sync_ui_state()
+                self.progress_detail.setText(f"Plugin update check error: {err_text}")
+                self.progress_detail.show()
                 self._sync_dialog_size()
-            self.progress_detail.setText(f"Plugin update check error: {err_text}")
-            self.progress_detail.show()
             return
         infos = [
             x
@@ -550,61 +572,55 @@ class UpdateDialog(QDialog):
         self._plugin_updates = {info.plugin_id.strip().lower(): info for info in infos}
         self._plugin_updates_channel = norm_channel
         self._notify_plugin_updates_changed()
-        refresh_updates_table(self)
-        self._sync_ui_state()
-        self._sync_dialog_size()
+        self._refresh_table_and_sync()
 
     def _on_check_finished(self, seq: int, result: object) -> None:
         if self._closed or seq != self._op_seq:
             return
         self._checking = False
-        self.progress_bar.hide()
-        self.progress_bar.setRange(0, 100)
-        if isinstance(result, UpdateCheckResult):
-            dashboard_analytics.track(
-                "update_check_completed",
-                {
-                    "trigger": "manual",
-                    "channel": result.channel,
-                    "app_update_available": bool(result.should_notify),
-                    "plugin_updates_count": sum(
-                        1 for info in self._plugin_updates.values() if info.should_notify
-                    ),
-                },
-            )
-            self._render_result(result)
-        else:
-            refresh_updates_table(self)
-            self._sync_ui_state()
-            self._sync_dialog_size()
+        with suspend_dialog_layout_resize(self):
+            self.progress_bar.hide()
+            self.progress_bar.setRange(0, 100)
+            if isinstance(result, UpdateCheckResult):
+                dashboard_analytics.track(
+                    "update_check_completed",
+                    {
+                        "trigger": "manual",
+                        "channel": result.channel,
+                        "app_update_available": bool(result.should_notify),
+                        "plugin_updates_count": sum(
+                            1 for info in self._plugin_updates.values() if info.should_notify
+                        ),
+                    },
+                )
+                self._render_result(result)
+            else:
+                self._refresh_table_and_sync()
 
     def _on_check_failed(self, seq: int, error_text: str) -> None:
         if self._closed or seq != self._op_seq:
             return
         self._checking = False
         self._app_check_error = error_text
-        self.progress_bar.hide()
-        self.progress_bar.setRange(0, 100)
-        refresh_updates_table(self)
-        self._sync_ui_state()
-        self._sync_dialog_size()
+        with suspend_dialog_layout_resize(self):
+            self.progress_bar.hide()
+            self.progress_bar.setRange(0, 100)
+            self._refresh_table_and_sync()
 
-    def _sync_dialog_size(self) -> None:
-        layout = self.layout()
-        if layout is not None:
-            layout.activate()
-        if self.notes_browser.isHidden() and self.updates_section.isHidden():
-            self.adjustSize()
-        else:
-            hint = self.sizeHint()
-            min_h = 460 if not self.updates_section.isHidden() else 340
-            if self.isVisible():
-                target_w = max(self.width(), hint.width())
-                target_h = max(self.height(), hint.height(), min_h)
-            else:
-                target_w = max(self.minimumWidth(), hint.width())
-                target_h = max(hint.height(), min_h)
-            self.resize(target_w, target_h)
+    def _sync_dialog_size(self, *, recenter: bool = False) -> None:
+        sync_update_dialog_geometry(self, recenter=recenter)
+
+    def showEvent(self, event: QShowEvent) -> None:
+        super().showEvent(event)
+        handle_update_dialog_show(self)
+
+    def moveEvent(self, event: QMoveEvent) -> None:
+        super().moveEvent(event)
+        record_update_dialog_move(self, event)
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        record_update_dialog_resize(self, event)
 
     def _render_result(self, result: UpdateCheckResult) -> None:
         render_app_update_result(self, result)

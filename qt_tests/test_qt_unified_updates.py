@@ -419,6 +419,7 @@ class QtUnifiedUpdatesTest(unittest.TestCase):
             win = DashboardMainWindow(make_plan(settings_path))
             try:
                 self.app.processEvents()
+                win.controller.store_settings(update_channel="stable")
                 # ETag cache is cleared on configure_services / override_services.
                 win._release_etag_cache.put("https://api.github.com/test", etag='"x"', body=b"[]")
                 self.assertIsNotNone(win._release_etag_cache.get("https://api.github.com/test"))
@@ -934,6 +935,7 @@ class QtUnifiedUpdatesTest(unittest.TestCase):
             win = DashboardMainWindow(make_plan(settings_path))
             try:
                 self.app.processEvents()
+                win.controller.store_settings(update_channel="stable")
                 win_target = PlatformTarget("windows", "x64", True, "Windows (x64)")
                 app_rel = ReleaseInfo(
                     tag_name="v15.0.0",
@@ -1264,6 +1266,7 @@ class QtUnifiedUpdatesTest(unittest.TestCase):
             win = DashboardMainWindow(make_plan(settings_path))
             try:
                 self.app.processEvents()
+                win.controller.store_settings(update_channel="stable")
                 # 1. Legacy PluginCatalogService without include_prereleases kwarg works safely.
                 legacy_entry = CatalogEntry(
                     plugin_id="acme.legacy_svc",

@@ -23,9 +23,45 @@ from PySide6.QtWidgets import (
 )
 
 from nulz import PRODUCT_NAME
+from nulz.qt_ui.dialogs._update_dialog_geometry import (
+    UPDATE_DIALOG_DEFAULT_WIDTH,
+    UPDATE_DIALOG_EXPANDED_HEIGHT,
+    UPDATE_DIALOG_MIN_WIDTH,
+    UpdateDialogGeometryState,
+    _rect_center,
+    compute_clamped_dialog_geometry,
+    handle_update_dialog_show,
+    record_update_dialog_move,
+    record_update_dialog_resize,
+    suspend_dialog_layout_resize,
+    sync_update_dialog_geometry,
+)
 
 if TYPE_CHECKING:
     from nulz.updater import ReleaseInfo, VerifiedDownload
+
+__all__ = [
+    "UPDATE_DIALOG_DEFAULT_WIDTH",
+    "UPDATE_DIALOG_EXPANDED_HEIGHT",
+    "UPDATE_DIALOG_MIN_WIDTH",
+    "UpdateDialogGeometryState",
+    "UpdateDialogWidgets",
+    "_SafeNotesBrowser",
+    "_UpdateWorkerSignals",
+    "_format_bytes",
+    "_rect_center",
+    "_safe_emit",
+    "action_button_tooltip",
+    "callable_accepts_second_arg",
+    "compute_clamped_dialog_geometry",
+    "handle_update_dialog_show",
+    "install_button_label",
+    "record_update_dialog_move",
+    "record_update_dialog_resize",
+    "set_button_accent",
+    "suspend_dialog_layout_resize",
+    "sync_update_dialog_geometry",
+]
 
 
 class _SignalEmitter(Protocol):
@@ -328,6 +364,7 @@ class UpdateDialogWidgets:
         self.updates_table.setMinimumHeight(105)
         self.updates_table.setMaximumHeight(175)
         hdr = self.updates_table.horizontalHeader()
+        hdr.setMinimumSectionSize(56)
         hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         for col in (1, 2, 3, 4):
             hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
