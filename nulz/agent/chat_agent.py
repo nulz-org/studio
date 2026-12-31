@@ -1,4 +1,4 @@
-"""ChatAgent orchestrator: sessions, queue, slash commands, grants, and streaming events."""
+"""ChatAgent orchestrator: per-session runtimes, parallel turns, queues, grants, and events."""
 
 from __future__ import annotations
 
@@ -15,7 +15,6 @@ from nulz.agent.chat_config import (
 from nulz.agent.chat_permissions import (
     AgreementPatch,
     ToolPermissionGate,
-    build_question_resolved_part,
     create_session_agreement,
     delete_session_agreement,
     update_session_agreement,
@@ -48,20 +47,29 @@ from nulz.agent.engine import (
     ToolPermissionDecision,
     ToolPermissionRequest,
 )
+from nulz.agent.session_runtime import (
+    BUSY_STATUSES,
+    SessionRuntime,
+    SessionRuntimeHub,
+    SessionStatusSummary,
+    SessionViewSnapshot,
+)
 from nulz.agent.session_store import SessionStore
 from nulz.agent.types import (
-    AgentEvent,
     AgentEventKind,
     AgentTurnStatus,
     ChatMessage,
     ModelCatalog,
-    QuestionRequest,
-    QuestionResponse,
     QueuedMessage,
     SessionAgreement,
     SessionMetadata,
     UiAttachment,
     new_agent_id,
+)
+from nulz.mcp.bridge import (
+    CanTxApprovalDecision,
+    CanTxConfirmationRequest,
+    bus_exclusive_block_reason,
 )
 from nulz.mcp.tools_chat import ChatToolsBroker, register_chat_tools
 
@@ -83,7 +91,7 @@ def _safe_call(label: str, fn: Callable[[], object]) -> None:
 
 
 class ChatAgent:
-    """Toolkit-free coordinator for the embedded dashboard chat agent."""
+    """Toolkit-free coordinator supporting concurrent isolated agent chat sessions."""
 
     def __init__(
         self,
@@ -100,31 +108,28 @@ class ChatAgent:
 
         self._engine_factory: EngineFactory = engine_factory or create_engine
         self._lock = threading.Lock()
-        self._listeners: list[EventListener] = []
         self._active_session_id: str | None = None
-        self._status: AgentTurnStatus = "idle"
-        self._status_before_question: AgentTurnStatus = "idle"
-        self._engine_name: str = ""
-        self._engine: AgentEngine | None = None
-        self._grants_by_session: dict[str, ConnectionGrant] = {}
-        self._grant: ConnectionGrant | None = None
-        self._worker: threading.Thread | None = None
-        self._closing_threads: list[threading.Thread] = []
-        self._cancel_requested = threading.Event()
-        self._queue = ChatQueue()
         self._model_catalog_cache: dict[tuple[str, str], ModelCatalog] = {}
+        self._hub = SessionRuntimeHub(
+            store=self.store,
+            grants=self.server.grants,
+            engine_factory=self._engine_factory,
+            is_waiting_permission=self.is_waiting_for_permission,
+            pending_permissions=self._pending_permission_requests,
+        )
+        self._permissions = ToolPermissionGate(
+            emit=self._hub.emit,
+            begin_wait=self._hub.begin_permission_wait,
+            on_wait_ended=self._hub.on_permission_wait_ended,
+        )
         self._auto_title = AutoTitleScheduler(
             store=self.store,
             engine_factory=self._engine_factory,
-            emit=self._emit,
+            emit=self._hub.emit,
         )
-        self._pending_question_requests: dict[str, QuestionRequest] = {}
-        self._active_turn_qa_recorder: Callable[[dict[str, Any]], None] | None = None
-        self._permissions = ToolPermissionGate(
-            emit=self._emit,
-            get_status=lambda: self.status,
-            set_status=self._set_status,
-        )
+        set_session_can_tx = getattr(self.bridge, "set_session_can_tx_confirmer", None)
+        if callable(set_session_can_tx):
+            set_session_can_tx(self._confirm_can_tx_if_interactive)
 
         existing = self.store.list_sessions()
         if existing:
@@ -139,57 +144,105 @@ class ChatAgent:
             )
             self.select_session(created.id)
 
-    # --- Subscription & state ---
+    # --- Runtime lookup, subscription & state ---
+
+    def _resolve_session_id(self, session_id: str | None = None) -> str:
+        return session_id if (session_id is not None and session_id) else self.active_session_id
+
+    def is_session_deleted(self, session_id: str) -> bool:
+        return self._hub.is_deleted(session_id)
 
     def subscribe(self, listener: EventListener) -> Callable[[], None]:
-        with self._lock:
-            if listener not in self._listeners:
-                self._listeners.append(listener)
+        return self._hub.subscribe(listener)
 
-        def _unsubscribe() -> None:
-            with self._lock:
-                if listener in self._listeners:
-                    self._listeners.remove(listener)
+    def emit_event(
+        self,
+        kind: AgentEventKind,
+        payload: dict[str, Any] | None = None,
+        *,
+        session_id: str | None = None,
+    ) -> None:
+        sid = session_id if session_id is not None else (self._active_session_id or "")
+        self._hub.emit(sid, kind, payload)
 
-        return _unsubscribe
+    def set_status(
+        self,
+        status: AgentTurnStatus,
+        detail: str = "",
+        *,
+        session_id: str | None = None,
+    ) -> None:
+        self._hub.set_status(self._resolve_session_id(session_id), status, detail)
 
-    def emit_event(self, kind: AgentEventKind, payload: dict[str, Any] | None = None) -> None:
-        self._emit(kind, payload)
+    def session_status(self, session_id: str) -> AgentTurnStatus:
+        return self._hub.session_status(session_id)
 
-    def _emit(self, kind: AgentEventKind, payload: dict[str, Any] | None = None) -> None:
-        sid = self._active_session_id or ""
-        event = AgentEvent(kind=kind, session_id=sid, payload=dict(payload or {}))
-        with self._lock:
-            listeners = tuple(self._listeners)
-        for fn in listeners:
-            try:
-                fn(event)
-            except Exception:
-                _logger.debug("Ignoring agent event listener error", exc_info=True)
+    def is_session_busy(self, session_id: str) -> bool:
+        return self._hub.session_status(session_id) in BUSY_STATUSES
 
-    def set_status(self, status: AgentTurnStatus, detail: str = "") -> None:
-        self._set_status(status, detail)
+    def is_cancel_requested_for(self, session_id: str) -> bool:
+        rt = self._hub.get(session_id)
+        return True if rt is None else rt.cancel_requested.is_set()
 
-    def _set_status(self, status: AgentTurnStatus, detail: str = "") -> None:
-        with self._lock:
-            self._status = status
-        self._emit("status", {"status": status, "detail": detail})
+    def is_waiting_for_user(self, session_id: str | None = None) -> bool:
+        sid = self._resolve_session_id(session_id)
+        rt = self._hub.get(sid)
+        has_can_tx = False
+        if rt is not None:
+            with rt.lock:
+                has_can_tx = bool(rt.pending_can_tx)
+        return bool(
+            has_can_tx
+            or self.broker.is_waiting_for_question(sid)
+            or self._permissions.is_waiting(sid)
+        )
+
+    def session_statuses(self) -> dict[str, SessionStatusSummary]:
+        return self._hub.session_statuses()
+
+    def session_view_snapshot(self, session_id: str | None = None) -> SessionViewSnapshot:
+        return self._hub.view_snapshot(self._resolve_session_id(session_id))
 
     @property
     def status(self) -> AgentTurnStatus:
-        with self._lock:
-            return self._status
+        return self.session_status(self.active_session_id)
 
     @property
     def is_busy(self) -> bool:
-        return self.status not in {"idle", "error"}
+        return self.status in BUSY_STATUSES
 
     @property
     def active_session_id(self) -> str:
-        sid = self._active_session_id
+        with self._lock:
+            sid = self._active_session_id
         if sid is None:
             raise RuntimeError("ChatAgent has no active session")
         return sid
+
+    @property
+    def _grant(self) -> ConnectionGrant | None:
+        with self._lock:
+            sid = self._active_session_id
+        rt = self._hub.get(sid) if sid is not None else None
+        return None if rt is None else rt.grant
+
+    @property
+    def _engine(self) -> AgentEngine | None:
+        with self._lock:
+            sid = self._active_session_id
+        rt = self._hub.get(sid) if sid is not None else None
+        if rt is None:
+            return None
+        with rt.lock:
+            return rt.engine
+
+    @property
+    def _queue(self) -> ChatQueue:
+        return self._hub.ensure(self.active_session_id).queue
+
+    @property
+    def _cancel_requested(self) -> threading.Event:
+        return self._hub.ensure(self.active_session_id).cancel_requested
 
     def active_metadata(self) -> SessionMetadata:
         return self.store.load_metadata(self.active_session_id)
@@ -197,43 +250,57 @@ class ChatAgent:
     def active_messages(self) -> list[ChatMessage]:
         return self.store.load_messages(self.active_session_id)
 
-    def queue_snapshot(self) -> tuple[list[QueuedMessage], bool]:
-        return self._queue.snapshot()
+    def queue_snapshot(self, *, session_id: str | None = None) -> tuple[list[QueuedMessage], bool]:
+        return self._hub.ensure(self._resolve_session_id(session_id)).queue.snapshot()
 
     @property
     def is_cancel_requested(self) -> bool:
-        return self._cancel_requested.is_set()
+        return self.is_cancel_requested_for(self.active_session_id)
 
-    def clear_cancel_flag(self) -> None:
-        self._cancel_requested.clear()
+    def clear_cancel_flag(self, *, session_id: str | None = None) -> None:
+        self._hub.ensure(self._resolve_session_id(session_id)).cancel_requested.clear()
 
-    def set_status_if_not_cancelled(self, status: AgentTurnStatus, detail: str = "") -> bool:
-        with self._lock:
-            if self._cancel_requested.is_set():
-                return False
-            self._status = status
-        self._emit("status", {"status": status, "detail": detail})
-        return True
+    def set_status_if_not_cancelled(
+        self, status: AgentTurnStatus, detail: str = "", *, session_id: str | None = None
+    ) -> bool:
+        return self._hub.set_status_if_not_cancelled(
+            self._resolve_session_id(session_id), status, detail
+        )
 
-    def try_begin_turn(self, status: AgentTurnStatus = "running", detail: str = "") -> bool:
-        with self._lock:
-            if self._status not in {"idle", "error"}:
-                return False
-            self.clear_cancel_flag()
-            self._status = status
-        self._emit("status", {"status": status, "detail": detail})
-        return True
+    def try_begin_turn(
+        self,
+        status: AgentTurnStatus = "running",
+        detail: str = "",
+        *,
+        session_id: str | None = None,
+    ) -> bool:
+        return self._hub.try_begin_turn(self._resolve_session_id(session_id), status, detail)
 
-    def set_active_qa_recorder(self, recorder: Callable[[dict[str, Any]], None] | None) -> None:
-        with self._lock:
-            self._active_turn_qa_recorder = recorder
+    def set_active_qa_recorder(
+        self,
+        recorder: Callable[[dict[str, Any]], None] | None,
+        *,
+        session_id: str | None = None,
+    ) -> None:
+        rt = self._hub.get(self._resolve_session_id(session_id))
+        if rt is not None:
+            with rt.lock:
+                rt.qa_recorder = recorder
+
+    def require_session_grant(self, session_id: str) -> ConnectionGrant:
+        rt = self._hub.get(session_id)
+        if rt is None:
+            raise EngineError(f"No active MCP grant for session {session_id!r}.")
+        return rt.grant
 
     def require_active_grant(self) -> ConnectionGrant:
-        with self._lock:
-            grant = self._grant
-        if grant is None:
-            raise EngineError("No active MCP session grant.")
-        return grant
+        return self.require_session_grant(self.active_session_id)
+
+    # --- Live-turn & persistence hub access for chat_turn.py ---
+
+    @property
+    def runtime_hub(self) -> SessionRuntimeHub:
+        return self._hub
 
     # --- Session management ---
 
@@ -241,8 +308,6 @@ class ChatAgent:
         return self.store.list_sessions()
 
     def create_session(self, *, title: str = "New Session") -> SessionMetadata:
-        if self.is_busy:
-            self.stop()
         agent_cfg = self.bridge.controller().settings.agent
         meta = self.store.create_session(
             title=title,
@@ -255,52 +320,37 @@ class ChatAgent:
 
     def select_session(self, session_id: str) -> SessionMetadata:
         meta = self.store.load_metadata(session_id)
+        self._hub.ensure(meta.id)
         with self._lock:
             self._active_session_id = meta.id
-            grant = self._grants_by_session.get(meta.id)
-            if grant is None:
-                grant = self.server.grants.issue_connection(meta.id)
-                self._grants_by_session[meta.id] = grant
-            self._grant = grant
         self.broker.bind_session(
             meta.id,
-            on_question_asked=self._on_question_asked,
-            on_question_resolved=self._on_question_resolved,
+            on_question_asked=self._hub.on_question_asked,
+            on_question_resolved=self._hub.on_question_resolved,
             on_agreements_changed=self._on_agreements_changed,
             on_title_changed=self._on_title_changed,
         )
-        self._emit("context_usage", meta.context_usage.to_dict())
-        self._emit("agreements_changed", {"agreements": [a.to_dict() for a in meta.agreements]})
+        self._hub.emit(meta.id, "context_usage", meta.context_usage.to_dict())
+        self._hub.emit(
+            meta.id,
+            "agreements_changed",
+            {"agreements": [a.to_dict() for a in meta.agreements]},
+        )
         return meta
 
-    def _close_engine_background(self, engine: AgentEngine) -> None:
-        t = threading.Thread(
-            target=_safe_call,
-            args=("engine close on session delete", engine.close),
-            daemon=True,
-            name="agent-engine-close",
-        )
-        with self._lock:
-            self._closing_threads = [th for th in self._closing_threads if th.is_alive()]
-            self._closing_threads.append(t)
-        t.start()
-
     def delete_session(self, session_id: str) -> bool:
+        rt = self._hub.get(session_id)
+        if rt is not None:
+            with rt.lock:
+                rt.deleted = True
+            self.stop(session_id=session_id)
         with self._lock:
             deleting_active = session_id == self._active_session_id
-        if deleting_active and self.is_busy:
-            self.stop()
-        closing_engine: AgentEngine | None = None
-        with self._lock:
-            deleting_active = session_id == self._active_session_id
-            revoked_grant = self._grants_by_session.pop(session_id, None)
-            if self._grant is revoked_grant:
-                self._grant = None
-            if deleting_active and self._engine is not None:
-                closing_engine, self._engine, self._engine_name = self._engine, None, ""
+        revoked_grant, closing_engine = self._hub.remove_session(session_id)
         if closing_engine is not None:
-            self._close_engine_background(closing_engine)
+            self._hub.close_engine_background(closing_engine)
         self._permissions.revoke_session_grants(session_id)
+        self.bridge.can_tx_gate().revoke_session_grants(session_id=session_id)
         if revoked_grant is not None:
             _safe_call("grant revoke", revoked_grant.revoke)
         self._auto_title.cancel_pending(session_id)
@@ -313,33 +363,35 @@ class ChatAgent:
                 self.create_session()
         return deleted
 
-    def _on_question_asked(self, req: QuestionRequest) -> None:
-        with self._lock:
-            self._status_before_question = self._status
-            self._pending_question_requests[req.request_id] = req
-        self._set_status("waiting_question", req.title or "Waiting for operator answer")
-        self._emit("question_asked", req.to_dict())
+    # --- Interactive approvals, agreements, titling ---
 
-    def _on_question_resolved(self, resp: QuestionResponse) -> None:
-        with self._lock:
-            req = self._pending_question_requests.pop(resp.request_id, None)
-            qa_recorder = self._active_turn_qa_recorder
-        qa_part = build_question_resolved_part(req, resp)
-        if qa_recorder is not None:
-            _safe_call("QA recorder callback", lambda: qa_recorder(qa_part))
-        payload = resp.to_dict()
-        payload["qa"] = qa_part
-        self._emit("question_resolved", payload)
-        if self.status == "waiting_question":
-            with self._lock:
-                prev = self._status_before_question
-            self._set_status(prev, "Resumed after operator answer" if prev == "running" else "")
+    def _confirm_can_tx_if_interactive(
+        self, session_id: str, request: CanTxConfirmationRequest
+    ) -> CanTxApprovalDecision | None:
+        if not self._permissions.is_interactive:
+            return None
+        block_reason = self.bridge.invoke(lambda: bus_exclusive_block_reason(self.bridge))
+        if block_reason is not None:
+            return CanTxApprovalDecision("deny", block_reason)
+        return self.request_can_tx_confirmation(session_id, request, timeout_s=300.0)
+
+    def request_can_tx_confirmation(
+        self,
+        session_id: str,
+        request: CanTxConfirmationRequest,
+        *,
+        timeout_s: float | None = 300.0,
+    ) -> CanTxApprovalDecision:
+        """Block the calling MCP thread for an inline per-session CAN TX approval card."""
+        return self._hub.await_can_tx_confirmation(session_id, request, timeout_s=timeout_s)
+
+    def submit_can_tx_decision(self, request_id: str, decision: CanTxApprovalDecision) -> bool:
+        return self._hub.submit_can_tx_decision(request_id, decision)
 
     def _on_agreements_changed(self, session_id: str, agreements: list[SessionAgreement]) -> None:
-        if session_id == self._active_session_id:
-            self._emit("agreements_changed", {"agreements": [a.to_dict() for a in agreements]})
-
-    # --- UI Agreements CRUD ---
+        self._hub.emit(
+            session_id, "agreements_changed", {"agreements": [a.to_dict() for a in agreements]}
+        )
 
     def list_agreements(self, *, include_revoked: bool = True) -> list[SessionAgreement]:
         meta = self.active_metadata()
@@ -363,10 +415,7 @@ class ChatAgent:
     ) -> SessionAgreement | None:
         sid = self.active_session_id
         updated, agreements = update_session_agreement(
-            self.store,
-            sid,
-            agreement_id,
-            AgreementPatch(title=title, detail=detail, status=status),
+            self.store, sid, agreement_id, AgreementPatch(title=title, detail=detail, status=status)
         )
         if updated is not None:
             self._on_agreements_changed(sid, agreements)
@@ -380,19 +429,17 @@ class ChatAgent:
         return deleted
 
     def _on_title_changed(self, session_id: str, title: str) -> None:
-        self._emit("session_updated", {"session_id": session_id, "title": title})
+        self._hub.emit(session_id, "session_updated", {"session_id": session_id, "title": title})
 
     def rename_session(
-        self,
-        session_id: str,
-        title: str,
-        *,
-        source: str = "user",
+        self, session_id: str, title: str, *, source: str = "user"
     ) -> SessionMetadata:
         cleaned = _clean_session_title(title, max_len=64)
         meta = self._auto_title.guard.rename(self.store, session_id, cleaned, source=source)
         if cleaned:
-            self._emit("session_updated", {"session_id": session_id, "title": cleaned})
+            self._hub.emit(
+                session_id, "session_updated", {"session_id": session_id, "title": cleaned}
+            )
         return meta
 
     def schedule_auto_title(
@@ -404,82 +451,45 @@ class ChatAgent:
         force: bool = False,
         target_turns: int = 0,
     ) -> None:
-        self._schedule_auto_title(
-            session_id,
-            cfg,
-            allow_refine=allow_refine,
-            force=force,
-            target_turns=target_turns,
-        )
-
-    def _schedule_auto_title(
-        self,
-        session_id: str,
-        cfg: EngineConfig,
-        *,
-        allow_refine: bool = False,
-        force: bool = False,
-        target_turns: int = 0,
-    ) -> None:
-        """Ask the configured engine in an isolated one-shot worker to name/refine the title."""
         self._auto_title.schedule(
-            session_id,
-            cfg,
-            allow_refine=allow_refine,
-            force=force,
-            target_turns=target_turns,
+            session_id, cfg, allow_refine=allow_refine, force=force, target_turns=target_turns
         )
 
     def request_auto_title(self, session_id: str | None = None) -> bool:
-        """Manually trigger a model-backed auto-title refresh for a session."""
-        sid = session_id or self.active_session_id
+        sid = self._resolve_session_id(session_id)
         try:
-            cfg = self._build_engine_config()
+            cfg = self.build_engine_config(session_id=sid)
         except Exception:  # noqa: BLE001
             return False
-        self._schedule_auto_title(sid, cfg, allow_refine=True, force=True)
+        self.schedule_auto_title(sid, cfg, allow_refine=True, force=True)
         return True
 
     def submit_question_answer(
-        self,
-        request_id: str,
-        answers: dict[str, Any],
-        *,
-        cancelled: bool = False,
+        self, request_id: str, answers: dict[str, Any], *, cancelled: bool = False
     ) -> bool:
         return self.broker.submit_question_answer(request_id, answers, cancelled=cancelled)
 
-    # --- Interactive tool permissions ---
+    def is_waiting_for_permission(self, session_id: str | None = None) -> bool:
+        return self._permissions.is_waiting(session_id)
 
-    def is_waiting_for_permission(self) -> bool:
-        return self._permissions.is_waiting()
+    def _pending_permission_requests(self, session_id: str) -> list[dict[str, Any]]:
+        return self._permissions.pending_requests(session_id)
 
     def set_interactive_permissions(self, enabled: bool) -> None:  # noqa: FBT001
         self._permissions.set_interactive(enabled)
 
     def revoke_tool_permission_grants(self, session_id: str | None = None) -> None:
-        self._permissions.revoke_session_grants(session_id or self.active_session_id)
+        self._permissions.revoke_session_grants(self._resolve_session_id(session_id))
 
-    def submit_tool_permission(
-        self,
-        request_id: str,
-        decision: str,
-        *,
-        note: str = "",
-    ) -> bool:
+    def submit_tool_permission(self, request_id: str, decision: str, *, note: str = "") -> bool:
         return self._permissions.submit_decision(request_id, decision, note=note)
 
     def cancel_all_permissions(self) -> None:
         self._permissions.cancel_all()
 
     def request_tool_permission(
-        self,
-        session_id: str,
-        req: ToolPermissionRequest,
-        *,
-        timeout_s: float | None = None,
+        self, session_id: str, req: ToolPermissionRequest, *, timeout_s: float | None = None
     ) -> ToolPermissionDecision:
-        """Evaluate session tool grants or block for interactive UI approval."""
         return self._permissions.request_permission(session_id, req, timeout_s=timeout_s)
 
     # --- Engine configuration & model discovery ---
@@ -489,29 +499,16 @@ class ChatAgent:
         engine_override: str | None = None,
         *,
         binary_override: str | None = None,
+        session_id: str | None = None,
     ) -> EngineConfig:
-        return self._build_engine_config(engine_override, binary_override=binary_override)
+        return build_agent_engine_config(
+            self, engine_override, binary_override=binary_override, session_id=session_id
+        )
 
-    def _build_engine_config(
-        self,
-        engine_override: str | None = None,
-        *,
-        binary_override: str | None = None,
-    ) -> EngineConfig:
-        return build_agent_engine_config(self, engine_override, binary_override=binary_override)
+    _build_engine_config = build_engine_config
 
-    def get_engine(self, engine_name: str) -> AgentEngine:
-        return self._get_engine(engine_name)
-
-    def _get_engine(self, engine_name: str) -> AgentEngine:
-        with self._lock:
-            if self._engine is not None and self._engine_name == engine_name:
-                return self._engine
-            if self._engine is not None:
-                _safe_call("previous engine close", self._engine.close)
-            self._engine = self._engine_factory(engine_name)
-            self._engine_name = engine_name
-            return self._engine
+    def get_engine(self, engine_name: str, *, session_id: str | None = None) -> AgentEngine:
+        return self._hub.get_engine(self._resolve_session_id(session_id), engine_name)
 
     def load_models(
         self,
@@ -520,10 +517,7 @@ class ChatAgent:
         binary_override: str | None = None,
         force: bool = False,
     ) -> ModelCatalog:
-        cfg = self._build_engine_config(
-            engine_override=engine_name,
-            binary_override=binary_override,
-        )
+        cfg = self.build_engine_config(engine_override=engine_name, binary_override=binary_override)
         cache_key = (cfg.engine, cfg.binary_override)
         if not force:
             with self._lock:
@@ -540,32 +534,14 @@ class ChatAgent:
         return catalog
 
     def build_mcp_endpoints(
-        self,
-        token: str,
-        *,
-        read_only: bool = False,
-    ) -> tuple[McpServerEndpoint, ...]:
-        return self._build_mcp_endpoints(token, read_only=read_only)
-
-    def _build_mcp_endpoints(
-        self,
-        token: str,
-        *,
-        read_only: bool = False,
+        self, token: str, *, read_only: bool = False
     ) -> tuple[McpServerEndpoint, ...]:
         return build_agent_mcp_endpoints(self, token, read_only=read_only)
 
-    def resolve_images(
-        self,
-        session_id: str,
-        attachments: Sequence[UiAttachment],
-    ) -> tuple[ImageInput, ...]:
-        return self._resolve_images(session_id, attachments)
+    _build_mcp_endpoints = build_mcp_endpoints
 
-    def _resolve_images(
-        self,
-        session_id: str,
-        attachments: Sequence[UiAttachment],
+    def resolve_images(
+        self, session_id: str, attachments: Sequence[UiAttachment]
     ) -> tuple[ImageInput, ...]:
         return resolve_attachment_images(self, session_id, attachments)
 
@@ -578,76 +554,93 @@ class ChatAgent:
         attachments: Sequence[UiAttachment] = (),
         client_message_id: str | None = None,
         blocking: bool = False,
+        session_id: str | None = None,
     ) -> dict[str, Any]:
-        """Submit a user message or slash command to the active session."""
+        """Submit a user message or slash command to the target session."""
         cleaned = text.strip()
         if not cleaned and not attachments:
             return {"accepted": False, "error": "Message is empty."}
 
+        sid = self._resolve_session_id(session_id)
         slash = parse_slash_command(cleaned)
         if slash is not None:
-            return dispatch_slash_command(self, slash[0], slash[1], attachments, blocking=blocking)
+            return dispatch_slash_command(
+                self, slash[0], slash[1], attachments, blocking=blocking, session_id=sid
+            )
 
+        rt = self._hub.ensure(sid)
         msg_id = client_message_id or new_agent_id("cmsg")
-        item = QueuedMessage(
-            client_message_id=msg_id,
-            text=cleaned,
-            attachments=tuple(attachments),
-        )
-        if not self.try_begin_turn("running", "Starting agent turn"):
-            added = self._queue.enqueue(item)
-            if self.status != "stopping":
-                self._queue.set_paused(False)
-            self._emit_queue()
-            still_busy = self.status not in {"idle", "error"}
-            if added and not still_busy:
-                self.resume_queue(blocking=blocking)
+        item = QueuedMessage(client_message_id=msg_id, text=cleaned, attachments=tuple(attachments))
+        if not self.try_begin_turn("running", "Starting agent turn", session_id=sid):
+            added = rt.queue.enqueue(item)
+            if self.session_status(sid) != "stopping":
+                rt.queue.set_paused(False)
+            self._emit_queue(sid)
+            if added and not self.is_session_busy(sid):
+                self.resume_queue(blocking=blocking, session_id=sid)
                 return {"accepted": True, "queued": False, "client_message_id": msg_id}
             return {"accepted": added, "queued": True, "client_message_id": msg_id}
 
-        if not self._queue.mark_seen(msg_id):
-            self._set_status("idle")
+        if not rt.queue.mark_seen(msg_id):
+            self.set_status("idle", session_id=sid)
             return {"accepted": False, "duplicate": True, "client_message_id": msg_id}
 
-        return self._launch_background(
-            lambda: self._run_turn_and_drain(item, allow_auto_title=not blocking),
+        return self.launch_background(
+            lambda: self._run_turn_and_drain(sid, item, allow_auto_title=not blocking),
             blocking=blocking,
+            session_id=sid,
         )
 
-    def resume_queue(self, *, blocking: bool = False) -> bool:
-        self._queue.set_paused(False)
-        self._emit_queue()
-        if not self.try_begin_turn("running", "Starting agent turn"):
+    def resume_queue(self, *, blocking: bool = False, session_id: str | None = None) -> bool:
+        sid = self._resolve_session_id(session_id)
+        rt = self._hub.ensure(sid)
+        rt.queue.set_paused(False)
+        self._emit_queue(sid)
+        if not self.try_begin_turn("running", "Starting agent turn", session_id=sid):
             return False
-        nxt = self._queue.pop_next()
+        nxt = rt.queue.pop_next()
         if nxt is None:
-            self._set_status("idle")
+            self.set_status("idle", session_id=sid)
             return False
-        self._emit_queue()
-        self._launch_background(
-            lambda: self._run_turn_and_drain(nxt, allow_auto_title=not blocking),
+        self._emit_queue(sid)
+        self.launch_background(
+            lambda: self._run_turn_and_drain(sid, nxt, allow_auto_title=not blocking),
             blocking=blocking,
+            session_id=sid,
         )
         return True
 
-    def remove_queued(self, client_message_id: str) -> bool:
-        removed = self._queue.remove(client_message_id)
+    def remove_queued(self, client_message_id: str, *, session_id: str | None = None) -> bool:
+        sid = self._resolve_session_id(session_id)
+        removed = self._hub.ensure(sid).queue.remove(client_message_id)
         if removed:
-            self._emit_queue()
+            self._emit_queue(sid)
         return removed
 
-    def clear_queue(self) -> int:
-        count = self._queue.clear()
-        self._emit_queue()
+    def clear_queue(self, *, session_id: str | None = None) -> int:
+        sid = self._resolve_session_id(session_id)
+        count = self._hub.ensure(sid).queue.clear()
+        self._emit_queue(sid)
         return count
 
-    def pause_queue_if_non_empty(self) -> None:
-        self._queue.pause_if_non_empty()
-        self._emit_queue()
+    def pause_queue_if_non_empty(self, *, session_id: str | None = None) -> None:
+        sid = self._resolve_session_id(session_id)
+        rt = self._hub.get(sid)
+        if rt is None:
+            return
+        rt.queue.pause_if_non_empty()
+        self._emit_queue(sid)
 
-    def _emit_queue(self) -> None:
-        items, paused = self._queue.snapshot()
-        self._emit("queue_changed", {"items": [i.to_dict() for i in items], "paused": paused})
+    def _emit_queue(self, session_id: str) -> None:
+        rt = self._hub.get(session_id)
+        if rt is None:
+            return
+        items, paused = rt.queue.snapshot()
+        self._hub.emit(
+            session_id,
+            "queue_changed",
+            {"items": [i.to_dict() for i in items], "paused": paused},
+        )
 
     def launch_background(
         self,
@@ -655,75 +648,67 @@ class ChatAgent:
         *,
         blocking: bool = False,
         preserve_draft: bool = False,
-    ) -> dict[str, Any]:
-        return self._launch_background(fn, blocking=blocking, preserve_draft=preserve_draft)
-
-    def _launch_background(
-        self,
-        fn: Callable[[], None],
-        *,
-        blocking: bool = False,
-        preserve_draft: bool = False,
+        session_id: str | None = None,
     ) -> dict[str, Any]:
         if blocking:
             fn()
             return {"accepted": True, "preserve_draft": preserve_draft}
-        worker = threading.Thread(target=fn, daemon=True, name="dashboard-chat-agent")
-        with self._lock:
-            self._worker = worker
+        sid = self._resolve_session_id(session_id)
+        rt = self._hub.ensure(sid)
+        worker = threading.Thread(target=fn, daemon=True, name=f"dashboard-chat-agent-{sid[-6:]}")
+        with rt.lock:
+            rt.worker = worker
         worker.start()
         return {"accepted": True, "preserve_draft": preserve_draft}
 
-    def drain_queue_from_worker(self, *, allow_auto_title: bool = True) -> None:
-        self._drain_queue_from_worker(allow_auto_title=allow_auto_title)
-
-    def _drain_queue_from_worker(self, *, allow_auto_title: bool = True) -> None:
-        """Drain remaining queued messages sequentially on the active worker thread."""
+    def drain_queue_from_worker(
+        self, *, allow_auto_title: bool = True, session_id: str | None = None
+    ) -> None:
+        sid = self._resolve_session_id(session_id)
+        rt = self._hub.get(sid)
+        if rt is None:
+            return
         while True:
-            if self.is_cancel_requested:
-                self.pause_queue_if_non_empty()
+            if self.is_cancel_requested_for(sid) or self.is_session_deleted(sid):
+                self.pause_queue_if_non_empty(session_id=sid)
                 return
-            nxt = self._queue.pop_next()
+            nxt = rt.queue.pop_next()
             if nxt is None:
                 return
-            self._emit_queue()
+            self._emit_queue(sid)
             ok = self._execute_turn(
+                sid,
                 nxt.text,
                 attachments=nxt.attachments,
                 client_message_id=nxt.client_message_id,
-                read_only=False,
-                isolated_thread=False,
                 allow_auto_title=allow_auto_title,
                 emit_idle_on_finish=False,
             )
             if not ok:
-                self.pause_queue_if_non_empty()
+                self.pause_queue_if_non_empty(session_id=sid)
                 return
 
     def _run_turn_and_drain(
-        self,
-        first: QueuedMessage,
-        *,
-        allow_auto_title: bool = True,
+        self, session_id: str, first: QueuedMessage, *, allow_auto_title: bool = True
     ) -> None:
         ok = self._execute_turn(
+            session_id,
             first.text,
             attachments=first.attachments,
             client_message_id=first.client_message_id,
-            read_only=False,
-            isolated_thread=False,
             allow_auto_title=allow_auto_title,
             emit_idle_on_finish=False,
         )
         if ok:
-            self._drain_queue_from_worker(allow_auto_title=allow_auto_title)
+            self.drain_queue_from_worker(allow_auto_title=allow_auto_title, session_id=session_id)
         else:
-            self.pause_queue_if_non_empty()
-        if self.status != "error":
-            self._set_status("idle")
+            self.pause_queue_if_non_empty(session_id=session_id)
+        if not self.is_session_deleted(session_id) and self.session_status(session_id) != "error":
+            self.set_status("idle", session_id=session_id)
 
     def _execute_turn(  # noqa: PLR0913
         self,
+        session_id: str,
         text: str,
         *,
         attachments: tuple[UiAttachment, ...] = (),
@@ -737,6 +722,7 @@ class ChatAgent:
             self,
             text,
             TurnOptions(
+                session_id=session_id,
                 attachments=attachments,
                 client_message_id=client_message_id,
                 read_only=read_only,
@@ -746,47 +732,39 @@ class ChatAgent:
             ),
         )
 
-    def _run_compact(self, *, emit_idle_after: bool = True) -> CompactionResult:
-        return run_compact_turn(self, emit_idle_after=emit_idle_after)
+    def _run_compact(
+        self, *, emit_idle_after: bool = True, session_id: str | None = None
+    ) -> CompactionResult:
+        return run_compact_turn(self, emit_idle_after=emit_idle_after, session_id=session_id)
 
     def _run_selfcheck(
-        self,
-        *,
-        full: bool = False,
-        emit_idle_after: bool = True,
+        self, *, full: bool = False, emit_idle_after: bool = True, session_id: str | None = None
     ) -> SelfCheckReport:
-        return run_selfcheck_turn(self, full=full, emit_idle_after=emit_idle_after)
+        return run_selfcheck_turn(
+            self, full=full, emit_idle_after=emit_idle_after, session_id=session_id
+        )
 
-    def stop(self) -> None:
-        with self._lock:
-            was_busy = self._status not in {"idle", "error"}
-            self._cancel_requested.set()
-            if was_busy:
-                self._status = "stopping"
-        if was_busy:
-            self._emit("status", {"status": "stopping", "detail": "Stopping active turn"})
-        self.broker.cancel_all_questions()
-        self.cancel_all_permissions()
-        self.pause_queue_if_non_empty()
-        with self._lock:
-            engine = self._engine
+    def stop(self, session_id: str | None = None) -> None:
+        sid = self._resolve_session_id(session_id)
+        rt, engine = self._hub.mark_stopping(sid)
+        if rt is None:
+            return
+        self.broker.cancel_questions_for_session(sid)
+        self._permissions.cancel_session(sid)
+        self.pause_queue_if_non_empty(session_id=sid)
         if engine is not None:
             _safe_call("engine cancel", engine.cancel)
 
     def close(self) -> None:
         self._auto_title.close()
-        self.stop()
-        with self._lock:
-            engine, self._engine, self._grant = self._engine, None, None
-            grants = list(self._grants_by_session.values())
-            self._grants_by_session.clear()
-            closing, self._closing_threads = self._closing_threads, []
-        if engine is not None:
-            _safe_call("engine close", engine.close)
-        for th in closing:
-            th.join(timeout=3.0)
-        for grant in grants:
-            _safe_call("grant revoke on close", grant.revoke)
+        set_session_can_tx = getattr(self.bridge, "set_session_can_tx_confirmer", None)
+        if callable(set_session_can_tx):
+            set_session_can_tx(None)
+        for sid in self._hub.all_session_ids():
+            self.stop(session_id=sid)
+        self.broker.cancel_all_questions()
+        self.cancel_all_permissions()
+        self._hub.close_all()
 
 
 __all__ = [
@@ -795,5 +773,8 @@ __all__ = [
     "ChatQueue",
     "EngineFactory",
     "EventListener",
+    "SessionRuntime",
+    "SessionStatusSummary",
+    "SessionViewSnapshot",
     "parse_slash_command",
 ]

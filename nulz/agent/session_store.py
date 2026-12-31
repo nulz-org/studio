@@ -248,6 +248,9 @@ class SessionStore:
     def append_message(self, session_id: str, message: ChatMessage) -> list[ChatMessage]:
         with self._lock:
             sdir = self.session_dir(session_id)
+            meta_file = sdir / "session.json"
+            if not meta_file.is_file():
+                raise FileNotFoundError(f"Session not found: {session_id}")
             chat_file = sdir / "chat.json"
             messages: list[ChatMessage] = []
             if chat_file.is_file():
@@ -265,14 +268,10 @@ class SessionStore:
                 chat_file,
                 {"version": 1, "messages": [m.to_dict() for m in messages]},
             )
-            meta_file = sdir / "session.json"
-            if meta_file.is_file():
-                with suppress(OSError, ValueError):
-                    meta = SessionMetadata.from_dict(
-                        json.loads(meta_file.read_text(encoding="utf-8"))
-                    )
-                    meta.updated_at = time.time()
-                    _atomic_write_json(meta_file, meta.to_dict())
+            with suppress(OSError, ValueError):
+                meta = SessionMetadata.from_dict(json.loads(meta_file.read_text(encoding="utf-8")))
+                meta.updated_at = time.time()
+                _atomic_write_json(meta_file, meta.to_dict())
             return messages
 
     def delete_session(self, session_id: str) -> bool:

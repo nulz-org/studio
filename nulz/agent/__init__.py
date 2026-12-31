@@ -5,6 +5,9 @@ from nulz.agent.chat_agent import (
     KNOWN_SLASH_COMMANDS,
     ChatAgent,
     ChatQueue,
+    SessionRuntime,
+    SessionStatusSummary,
+    SessionViewSnapshot,
     parse_slash_command,
 )
 from nulz.agent.claude_engine import ClaudeEngine
@@ -101,7 +104,10 @@ __all__ = [
     "SelfCheckStep",
     "SessionAgreement",
     "SessionMetadata",
+    "SessionRuntime",
+    "SessionStatusSummary",
     "SessionStore",
+    "SessionViewSnapshot",
     "ToolActivityRecord",
     "UiAttachment",
     "augmented_path",

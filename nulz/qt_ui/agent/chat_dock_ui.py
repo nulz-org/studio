@@ -83,7 +83,13 @@ class _DockChromeRefs:
 
 def build_dock_chrome(parent: QWidget, *, on_configure: Callable[[], None]) -> _DockChromeRefs:
     """Build all static chrome widgets for AgentChatDock and return structured references."""
-    head_bar, session_combo, new_session_btn, session_menu_btn, close_btn = build_header_bar(parent)
+    (
+        head_bar,
+        session_combo,
+        new_session_btn,
+        session_menu_btn,
+        close_btn,
+    ) = build_header_bar(parent)
     sub_bar, engine_badge_btn, mcp_btn = build_sub_bar(parent)
     onboarding_card = build_onboarding_card(parent, on_configure)
     feed_frame, scroll_area, feed_host, feed_layout, scroll_latest_btn = build_feed_frame(parent)
@@ -657,10 +663,19 @@ def append_assistant_parts(
                 insert_widget(make_bubble(txt))
 
 
-def latest_assistant_preview(agent: ChatAgent, active_bubble: _MessageBubble | None) -> str:
+def latest_assistant_preview(
+    agent: ChatAgent,
+    active_bubble: _MessageBubble | None,
+    *,
+    session_id: str | None = None,
+) -> str:
     msgs: tuple[ChatMessage, ...] | list[ChatMessage]
     try:
-        msgs = agent.active_messages()
+        msgs = (
+            agent.store.load_messages(session_id)
+            if (session_id is not None and session_id)
+            else agent.active_messages()
+        )
     except Exception:  # noqa: BLE001
         msgs = ()
     for msg in reversed(msgs):

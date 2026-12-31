@@ -21,8 +21,9 @@ def build_agent_engine_config(
     engine_override: str | None = None,
     *,
     binary_override: str | None = None,
+    session_id: str | None = None,
 ) -> EngineConfig:
-    """Build an ``EngineConfig`` for the active session from current agent settings."""
+    """Build an ``EngineConfig`` for the target session from current agent settings."""
     agent_cfg = agent.bridge.controller().settings.agent
     eng_name = (engine_override or agent_cfg.engine).strip().lower()
     if not eng_name:
@@ -34,7 +35,8 @@ def build_agent_engine_config(
     )
     if repo_root is not None and not repo_root.is_dir():
         repo_root = None
-    sdir = agent.store.session_dir(agent.active_session_id)
+    sid = session_id or agent.active_session_id
+    sdir = agent.store.session_dir(sid)
     resolved_binary = (
         binary_override.strip()
         if binary_override is not None

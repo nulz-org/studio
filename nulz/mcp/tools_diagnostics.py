@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 from nulz.diagnostics import BUILTIN_OBD2_TARGET, DiagnosticTargetSpec
 from nulz.mcp.bridge import bus_exclusive_block_reason
+from nulz.mcp.bus_arbiter import acquire_bus_access
 from nulz.mcp.errors import McpToolError
 from nulz.mcp.protocol import ToolRegistry, ToolSpec
 from nulz.mcp.tools_diagnostics_runtime import (
@@ -23,6 +24,7 @@ from nulz.mcp.tools_diagnostics_runtime import (
     _parse_frame_number,
     _parse_timeout,
     _preflight_target,
+    _recheck_bus_ready_after_acquire,
     _resolve_clear_target,
     _resolved_session_module_name,
     _resolved_session_target_id,
@@ -218,8 +220,10 @@ def _run_scan_loop(
     other_targets = [t for t in compat if (t.transport_hint or "").strip().lower() != "can"]
     groups = [g for g in (can_targets, other_targets) if g]
     state = _McpScanState(dtcs_out=[], responded=[], no_response=[], multi_bus=len(groups) > 1)
-    for group in groups:
-        _scan_mcp_group(group, snap, params, state)
+    with acquire_bus_access(snap.controller or snap, "diagnostics:scan_all"):
+        _recheck_bus_ready_after_acquire(snap)
+        for group in groups:
+            _scan_mcp_group(group, snap, params, state)
     if not state.opened_any and state.first_open_error is not None:
         raise state.first_open_error
     return state.dtcs_out, state.responded, state.no_response

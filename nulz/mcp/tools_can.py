@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from nulz.mcp.bridge import CanTxConfirmationRequest, bus_exclusive_block_reason
+from nulz.mcp.bus_arbiter import acquire_bus_access, current_mcp_session_id
 from nulz.mcp.errors import McpToolError
 from nulz.mcp.protocol import ToolRegistry, ToolSpec
 from nulz.mcp.tools_can_tx import (
@@ -62,8 +63,9 @@ def _discover_adapters_payload(bridge: WorkbenchBridge) -> dict[str, Any]:
             raise McpToolError(block_reason)
         return bridge.controller().transport_registry
 
-    reg = bridge.invoke(_get_reg)
-    devices = reg.discover_all()
+    with acquire_bus_access(bridge, "discover_can_adapters"):
+        reg = bridge.invoke(_get_reg)
+        devices = reg.discover_all()
     return {
         "action": "discover_adapters",
         "providers": reg.describe_providers(),
@@ -81,7 +83,11 @@ def _discover_adapters_payload(bridge: WorkbenchBridge) -> dict[str, Any]:
     }
 
 
-def _can_connection_status(bridge: WorkbenchBridge) -> dict[str, Any]:
+def _can_connection_status(
+    bridge: WorkbenchBridge,
+    *,
+    session_id: str | None = None,
+) -> dict[str, Any]:
     ctrl = bridge.controller()
     if hasattr(ctrl, "connection_mode"):
         mode: str = ctrl.connection_mode()
@@ -121,7 +127,9 @@ def _can_connection_status(bridge: WorkbenchBridge) -> dict[str, Any]:
         "control_active": bool(ctrl.control_active),
         "source_state": ctrl.source_state,
         "source_detail": ctrl.source_detail,
-        "granted_tx_ids": [f"0x{cid:X}" for cid in bridge.can_tx_gate().granted_tx_ids()],
+        "granted_tx_ids": [
+            f"0x{cid:X}" for cid in bridge.can_tx_gate().granted_tx_ids(session_id=session_id)
+        ],
     }
 
 
@@ -290,9 +298,11 @@ def _handle_control_can_connection(bridge: WorkbenchBridge, args: dict[str, Any]
         raise McpToolError(f"Unsupported CAN connection action: {action!r}")
 
     if action == "status":
-        return bridge.invoke(lambda: _can_connection_status(bridge))
+        sid = current_mcp_session_id()
+        return bridge.invoke(lambda: _can_connection_status(bridge, session_id=sid))
     if action == "disconnect":
-        return bridge.invoke(lambda: _can_connection_disconnect(bridge))
+        with acquire_bus_access(bridge, "control_can_connection:disconnect"):
+            return bridge.invoke(lambda: _can_connection_disconnect(bridge))
 
     is_reconnect = action == "reconnect"
     raw_bitrate = args.get("bitrate")
@@ -334,8 +344,9 @@ def _handle_control_can_connection(bridge: WorkbenchBridge, args: dict[str, Any]
 
     # Always revoke prior session TX grants when opening/switching a CAN transport
     # so approvals granted on e.g. virtual:vcan0 cannot carry over to a live vehicle bus.
-    revoked = bridge.can_tx_gate().revoke_session_grants()
-    return bridge.invoke(lambda: _execute_can_connect(bridge, params, revoked))
+    with acquire_bus_access(bridge, f"control_can_connection:{action}"):
+        revoked = bridge.can_tx_gate().revoke_session_grants()
+        return bridge.invoke(lambda: _execute_can_connect(bridge, params, revoked))
 
 
 def register_can_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> None:

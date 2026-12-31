@@ -18,6 +18,7 @@ from nulz.agent.types import (
     SessionAgreement,
     new_agent_id,
 )
+from nulz.mcp.bus_arbiter import current_mcp_session_id
 from nulz.mcp.errors import McpToolError, ValidationError
 from nulz.mcp.protocol import ToolRegistry, ToolSpec
 
@@ -33,24 +34,30 @@ MAX_ATTACHMENT_CHUNK_CHARS = 16_000
 
 
 class ChatToolsBroker:
-    """Thread-safe broker connecting chat-interaction MCP tools to the active ChatAgent session."""
+    """Thread-safe broker connecting chat-interaction MCP tools to ChatAgent sessions."""
 
     def __init__(self, store: SessionStore) -> None:
         self.store = store
         self._lock = threading.Lock()
         self._active_session_id: str | None = None
-        self._on_question_asked: Callable[[QuestionRequest], None] | None = None
-        self._on_question_resolved: Callable[[QuestionResponse], None] | None = None
+        self._on_question_asked: (
+            Callable[[str, QuestionRequest, Callable[[], None]], bool] | None
+        ) = None
+        self._on_question_resolved: Callable[[str, QuestionResponse], None] | None = None
         self._on_agreements_changed: Callable[[str, list[SessionAgreement]], None] | None = None
         self._on_title_changed: Callable[[str, str], None] | None = None
-        self._pending_questions: dict[str, tuple[threading.Event, list[QuestionResponse]]] = {}
+        self._pending_questions: dict[
+            str, tuple[str, threading.Event, list[QuestionResponse], QuestionRequest]
+        ] = {}
 
     def bind_session(
         self,
         session_id: str | None,
         *,
-        on_question_asked: Callable[[QuestionRequest], None] | None = None,
-        on_question_resolved: Callable[[QuestionResponse], None] | None = None,
+        on_question_asked: (
+            Callable[[str, QuestionRequest, Callable[[], None]], bool] | None
+        ) = None,
+        on_question_resolved: Callable[[str, QuestionResponse], None] | None = None,
         on_agreements_changed: Callable[[str, list[SessionAgreement]], None] | None = None,
         on_title_changed: Callable[[str, str], None] | None = None,
     ) -> None:
@@ -65,9 +72,19 @@ class ChatToolsBroker:
             if on_title_changed is not None:
                 self._on_title_changed = on_title_changed
 
-    def is_waiting_for_question(self) -> bool:
+    def is_waiting_for_question(self, session_id: str | None = None) -> bool:
         with self._lock:
-            return bool(self._pending_questions)
+            if session_id is None:
+                return bool(self._pending_questions)
+            return any(
+                sid == session_id for sid, _ev, _box, _req in self._pending_questions.values()
+            )
+
+    def pending_questions(self, session_id: str) -> list[QuestionRequest]:
+        with self._lock:
+            return [
+                req for sid, _ev, _box, req in self._pending_questions.values() if sid == session_id
+            ]
 
     def submit_question_answer(
         self,
@@ -80,7 +97,9 @@ class ChatToolsBroker:
             entry = self._pending_questions.get(request_id)
             if entry is None:
                 return False
-            ev, box = entry
+            sid, ev, box, _req = entry
+            if box:
+                return False
             resp = QuestionResponse(
                 request_id=request_id,
                 answers=dict(answers),
@@ -91,10 +110,23 @@ class ChatToolsBroker:
             cb = self._on_question_resolved
         if cb is not None:
             try:
-                cb(resp)
+                cb(sid, resp)
             except Exception:
                 _LOGGER.debug("Question resolved callback failed", exc_info=True)
         return True
+
+    def cancel_questions_for_session(self, session_id: str) -> int:
+        with self._lock:
+            ids = [
+                rid
+                for rid, (sid, _ev, _box, _req) in self._pending_questions.items()
+                if sid == session_id
+            ]
+        count = 0
+        for rid in ids:
+            if self.submit_question_answer(rid, {}, cancelled=True):
+                count += 1
+        return count
 
     def cancel_all_questions(self) -> int:
         with self._lock:
@@ -109,32 +141,73 @@ class ChatToolsBroker:
         self,
         request: QuestionRequest,
         *,
+        session_id: str | None = None,
         timeout_s: float | None = None,
     ) -> QuestionResponse:
         ev = threading.Event()
         box: list[QuestionResponse] = []
+        resolved_sid = self.resolve_session_id(session_id or "")
         with self._lock:
             cb = self._on_question_asked
-            if cb is None:
-                return QuestionResponse(
-                    request_id=request.request_id,
-                    answers={},
-                    cancelled=True,
-                )
-            self._pending_questions[request.request_id] = (ev, box)
+        if cb is None:
+            return QuestionResponse(
+                request_id=request.request_id,
+                answers={},
+                cancelled=True,
+            )
+
+        def _register_pending() -> None:
+            with self._lock:
+                self._pending_questions[request.request_id] = (resolved_sid, ev, box, request)
+
         try:
-            cb(request)
-            waited = ev.wait() if timeout_s is None else ev.wait(timeout=timeout_s)
-            if not waited or not box:
+            accepted = cb(resolved_sid, request, _register_pending)
+            if not accepted:
+                with self._lock:
+                    self._pending_questions.pop(request.request_id, None)
                 return QuestionResponse(
                     request_id=request.request_id,
                     answers={},
                     cancelled=True,
                 )
-            return box[0]
+            waited = ev.wait() if timeout_s is None else ev.wait(timeout=timeout_s)
+            if waited and box:
+                return box[0]
+            timeout_resp = QuestionResponse(
+                request_id=request.request_id,
+                answers={},
+                cancelled=True,
+            )
+            resolved_cb: Callable[[str, QuestionResponse], None] | None = None
+            with self._lock:
+                self._pending_questions.pop(request.request_id, None)
+                if not box:
+                    box.append(timeout_resp)
+                    resolved_cb = self._on_question_resolved
+                else:
+                    return box[0]
+            if resolved_cb is not None:
+                try:
+                    resolved_cb(resolved_sid, timeout_resp)
+                except Exception:
+                    _LOGGER.debug("Question timeout resolved callback failed", exc_info=True)
+            return timeout_resp
         finally:
             with self._lock:
                 self._pending_questions.pop(request.request_id, None)
+
+    def resolve_session_id(self, explicit_session_id: str = "") -> str:
+        explicit = explicit_session_id.strip()
+        ctx_sid = current_mcp_session_id()
+        if ctx_sid is not None and ctx_sid:
+            if explicit and explicit != ctx_sid:
+                raise ValidationError(
+                    f"session_id {explicit!r} does not match the authenticated agent session."
+                )
+            return ctx_sid
+        if explicit:
+            return explicit
+        return self.active_session_id()
 
     def active_session_id(self) -> str:
         with self._lock:
@@ -202,14 +275,15 @@ def _handle_ask_user_question(broker: ChatToolsBroker, args: dict[str, Any]) -> 
         title=str(args.get("title", "")).strip(),
         questions=tuple(parsed_qs),
     )
-    return broker.ask_user_question(req).to_dict()
+    explicit_sid = str(args.get("session_id", "")).strip()
+    return broker.ask_user_question(req, session_id=explicit_sid).to_dict()
 
 
 def _handle_read_chat_attachment(broker: ChatToolsBroker, args: dict[str, Any]) -> dict[str, Any]:
     att_id = str(args.get("attachment_id", "")).strip()
     if not att_id:
         raise ValidationError("attachment_id is required.")
-    session_id = str(args.get("session_id", "")).strip() or broker.active_session_id()
+    session_id = broker.resolve_session_id(str(args.get("session_id", "")))
     offset = max(0, int(args.get("offset", 0)))
     raw_limit = int(args.get("limit", MAX_ATTACHMENT_CHUNK_CHARS))
     limit = max(256, min(MAX_ATTACHMENT_CHUNK_CHARS, raw_limit))
@@ -281,7 +355,7 @@ def _handle_manage_session_agreements(
     action = str(args.get("action", "list")).strip()
     if action not in {"list", "create", "update", "revoke"}:
         raise ValidationError("action must be 'list', 'create', 'update', or 'revoke'.")
-    session_id = str(args.get("session_id", "")).strip() or broker.active_session_id()
+    session_id = broker.resolve_session_id(str(args.get("session_id", "")))
 
     if action == "list":
         meta = broker.store.load_metadata(session_id)
@@ -348,7 +422,7 @@ def _handle_set_session_title(broker: ChatToolsBroker, args: dict[str, Any]) -> 
         raise ValidationError("title must be a non-empty string.")
     if len(cleaned) > 64:
         cleaned = cleaned[:64].rsplit(" ", 1)[0].strip() or cleaned[:64].strip()
-    session_id = str(args.get("session_id", "")).strip() or broker.active_session_id()
+    session_id = broker.resolve_session_id(str(args.get("session_id", "")))
     msgs = broker.store.load_messages(session_id)
     substantive_count = sum(
         1

@@ -142,17 +142,18 @@ def test_settings_persistence_provider_model_isolation_rom_autoload_and_smart_sc
 
         # 2. Smart scroll & no empty text bubble during thinking
         dock = agent_plugin.chat_dock
+        dock_sid = dock.agent.active_session_id
         dock._handle_agent_event(
             AgentEvent(
                 kind="status",
-                session_id="s1",
+                session_id=dock_sid,
                 payload={"status": "running", "detail": "Thinking"},
             )
         )
         dock._handle_agent_event(
             AgentEvent(
                 kind="thinking_delta",
-                session_id="s1",
+                session_id=dock_sid,
                 payload={"delta": "Inspecting telemetry"},
             )
         )
@@ -386,12 +387,13 @@ def test_settings_persistence_provider_model_isolation_rom_autoload_and_smart_sc
         # 1. status='running' before message_added(role='user') keeps user bubble ABOVE work group.
         dock_p.reload_active_session_view()
         qt_app.processEvents()
+        dock_p_sid = dock_p.agent.active_session_id
         dock_p._handle_agent_event(
-            AgentEvent(kind="status", session_id="s1", payload={"status": "running"})
+            AgentEvent(kind="status", session_id=dock_p_sid, payload={"status": "running"})
         )
         user_m = ChatMessage(id="msg-u-order", role="user", text="Какие mcp доступны?")
         dock_p._handle_agent_event(
-            AgentEvent(kind="message_added", session_id="s1", payload=user_m.to_dict())
+            AgentEvent(kind="message_added", session_id=dock_p_sid, payload=user_m.to_dict())
         )
         qt_app.processEvents()
         widgets_now = [
@@ -426,7 +428,7 @@ def test_settings_persistence_provider_model_isolation_rom_autoload_and_smart_sc
         )
         long_msg = ChatMessage(id="msg-a-long", role="assistant", text=long_md)
         dock_p._handle_agent_event(
-            AgentEvent(kind="message_added", session_id="s1", payload=long_msg.to_dict())
+            AgentEvent(kind="message_added", session_id=dock_p_sid, payload=long_msg.to_dict())
         )
         for _ in range(4):
             qt_app.processEvents()
@@ -463,7 +465,7 @@ def test_settings_persistence_provider_model_isolation_rom_autoload_and_smart_sc
         dock_p._handle_agent_event(
             AgentEvent(
                 kind="permission_asked",
-                session_id="s1",
+                session_id=dock_p_sid,
                 payload={
                     "request_id": "perm-ui-1",
                     "tool_name": "ecal_bootstrap",
@@ -481,7 +483,7 @@ def test_settings_persistence_provider_model_isolation_rom_autoload_and_smart_sc
         dock_p._handle_agent_event(
             AgentEvent(
                 kind="permission_resolved",
-                session_id="s1",
+                session_id=dock_p_sid,
                 payload={"request_id": "perm-ui-1"},
             )
         )
@@ -566,7 +568,9 @@ def test_settings_persistence_provider_model_isolation_rom_autoload_and_smart_sc
             ),
         )
         dock_p._handle_agent_event(
-            AgentEvent(kind="message_added", session_id="s1", payload=short_user_msg.to_dict())
+            AgentEvent(
+                kind="message_added", session_id=dock_p_sid, payload=short_user_msg.to_dict()
+            )
         )
         wide_tbl_md = (
             "Таблица [Map 1](rom://0x09A1A):\n\n"
@@ -582,7 +586,7 @@ def test_settings_persistence_provider_model_isolation_rom_autoload_and_smart_sc
         dock_p._handle_agent_event(
             AgentEvent(
                 kind="message_added",
-                session_id="s1",
+                session_id=dock_p_sid,
                 payload=ChatMessage(
                     id="msg-a-wide-tbl", role="assistant", text=wide_tbl_md
                 ).to_dict(),

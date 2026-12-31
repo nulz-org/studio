@@ -116,6 +116,9 @@ class QtWorkbenchBridge(QObject):
         self._can_tx_confirmer_override: (
             Callable[[CanTxConfirmationRequest], CanTxApprovalDecision] | None
         ) = None
+        self._session_can_tx_confirmer: (
+            Callable[[str, CanTxConfirmationRequest], CanTxApprovalDecision | None] | None
+        ) = None
         self._rom_edit_confirmer_override: Callable[[RomEditConfirmationRequest], bool] | None = (
             None
         )
@@ -135,6 +138,24 @@ class QtWorkbenchBridge(QObject):
     ) -> None:
         """Install an optional custom confirmer (e.g. inline chat CanTxConfirmCard)."""
         self._can_tx_confirmer_override = confirmer
+
+    def set_session_can_tx_confirmer(
+        self,
+        confirmer: Callable[[str, CanTxConfirmationRequest], CanTxApprovalDecision | None] | None,
+    ) -> None:
+        """Install an off-GUI-thread confirmer for embedded agent sessions."""
+        self._session_can_tx_confirmer = confirmer
+
+    def confirm_can_tx_for_session(
+        self,
+        session_id: str,
+        request: CanTxConfirmationRequest,
+    ) -> CanTxApprovalDecision | None:
+        """Route embedded agent CAN TX confirmation off the Qt main thread."""
+        confirmer = self._session_can_tx_confirmer
+        if confirmer is None:
+            return None
+        return confirmer(session_id, request)
 
     def set_rom_edit_confirmer(
         self,

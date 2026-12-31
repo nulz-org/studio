@@ -247,7 +247,7 @@ class AutoTitleContext:
     cfg: EngineConfig
     store: SessionStore
     engine_factory: EngineFactory
-    emit: Callable[[AgentEventKind, dict[str, Any] | None], None]
+    emit: Callable[[str, AgentEventKind, dict[str, Any] | None], None]
     allow_refine: bool = False
     force: bool = False
     target_turns: int = 0
@@ -263,7 +263,7 @@ class AutoTitleScheduler:
         *,
         store: SessionStore,
         engine_factory: EngineFactory,
-        emit: Callable[[AgentEventKind, dict[str, Any] | None], None],
+        emit: Callable[[str, AgentEventKind, dict[str, Any] | None], None],
     ) -> None:
         self.guard = SessionTitleGuard()
         self._store = store
@@ -501,7 +501,9 @@ def _apply_auto_title_candidate(
         return True
 
     if _apply_ctx_metadata_update(ctx, _apply_candidate):
-        ctx.emit("session_updated", {"session_id": ctx.session_id, "title": candidate})
+        ctx.emit(
+            ctx.session_id, "session_updated", {"session_id": ctx.session_id, "title": candidate}
+        )
 
 
 def _apply_heuristic_fallback_title(ctx: AutoTitleContext, first_substantive: str) -> None:
@@ -518,7 +520,11 @@ def _apply_heuristic_fallback_title(ctx: AutoTitleContext, first_substantive: st
             return True
 
         if _apply_ctx_metadata_update(ctx, _apply_fallback):
-            ctx.emit("session_updated", {"session_id": ctx.session_id, "title": fallback})
+            ctx.emit(
+                ctx.session_id,
+                "session_updated",
+                {"session_id": ctx.session_id, "title": fallback},
+            )
     except Exception:
         _logger.debug("Ignoring heuristic title fallback error", exc_info=True)
 

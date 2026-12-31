@@ -10,7 +10,6 @@ from typing import TYPE_CHECKING, Any
 from nulz.agent.engine import ToolPermissionDecision, ToolPermissionRequest
 from nulz.agent.types import (
     AgentEventKind,
-    AgentTurnStatus,
     AgreementStatus,
     QuestionRequest,
     QuestionResponse,
@@ -25,30 +24,52 @@ if TYPE_CHECKING:
     from nulz.agent.types import SessionMetadata
 
 
+@dataclass
+class _PendingPermission:
+    session_id: str
+    event: threading.Event
+    decision_box: list[ToolPermissionDecision]
+    request: ToolPermissionRequest
+    resolved_emitted: bool = False
+
+
 class ToolPermissionGate:
     """Evaluates session tool grants and coordinates blocking interactive UI approval."""
 
     def __init__(
         self,
         *,
-        emit: Callable[[AgentEventKind, dict[str, Any] | None], None],
-        get_status: Callable[[], AgentTurnStatus],
-        set_status: Callable[[AgentTurnStatus, str], None],
+        emit: Callable[[str, AgentEventKind, dict[str, Any] | None], None],
+        begin_wait: Callable[[str, ToolPermissionRequest, Callable[[], None]], bool],
+        on_wait_ended: Callable[[str], None],
     ) -> None:
         self._emit = emit
-        self._get_status = get_status
-        self._set_status = set_status
+        self._begin_wait = begin_wait
+        self._on_wait_ended = on_wait_ended
         self._lock = threading.Lock()
         self._session_allow_all: set[str] = set()
         self._session_allowed_scopes: dict[str, set[str]] = {}
         self._interactive_permissions: bool = False
-        self._pending: dict[
-            str, tuple[threading.Event, list[ToolPermissionDecision], ToolPermissionRequest]
-        ] = {}
+        self._pending: dict[str, _PendingPermission] = {}
 
-    def is_waiting(self) -> bool:
+    @property
+    def is_interactive(self) -> bool:
         with self._lock:
-            return bool(self._pending)
+            return self._interactive_permissions
+
+    def is_waiting(self, session_id: str | None = None) -> bool:
+        with self._lock:
+            if session_id is None:
+                return bool(self._pending)
+            return any(entry.session_id == session_id for entry in self._pending.values())
+
+    def pending_requests(self, session_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            return [
+                entry.request.to_dict()
+                for entry in self._pending.values()
+                if entry.session_id == session_id
+            ]
 
     def set_interactive(self, enabled: bool) -> None:  # noqa: FBT001
         with self._lock:
@@ -58,6 +79,22 @@ class ToolPermissionGate:
         with self._lock:
             self._session_allow_all.discard(session_id)
             self._session_allowed_scopes.pop(session_id, None)
+
+    def _emit_resolved_once(self, rid: str, entry: _PendingPermission) -> None:
+        with self._lock:
+            if entry.resolved_emitted:
+                return
+            entry.resolved_emitted = True
+            decision = entry.decision_box[0].decision if entry.decision_box else "deny"
+        self._emit(
+            entry.session_id,
+            "permission_resolved",
+            {
+                "request_id": rid,
+                "decision": decision,
+                "display_label": entry.request.display_label,
+            },
+        )
 
     def submit_decision(self, request_id: str, decision: str, *, note: str = "") -> bool:
         norm = (
@@ -69,20 +106,38 @@ class ToolPermissionGate:
             entry = self._pending.get(request_id)
             if entry is None:
                 return False
-            ev, box, _req = entry
-            if not box:
-                box.append(ToolPermissionDecision(decision=norm, note=note))
-            ev.set()
+            if not entry.decision_box:
+                entry.decision_box.append(ToolPermissionDecision(decision=norm, note=note))
+            entry.event.set()
             return True
+
+    def cancel_session(self, session_id: str) -> None:
+        with self._lock:
+            entries = [
+                (rid, entry)
+                for rid, entry in self._pending.items()
+                if entry.session_id == session_id
+            ]
+        for rid, entry in entries:
+            with self._lock:
+                if not entry.decision_box:
+                    entry.decision_box.append(
+                        ToolPermissionDecision(decision="deny", note="Cancelled")
+                    )
+            entry.event.set()
+            self._emit_resolved_once(rid, entry)
 
     def cancel_all(self) -> None:
         with self._lock:
             entries = list(self._pending.items())
-        for rid, (ev, box, _req) in entries:
-            if not box:
-                box.append(ToolPermissionDecision(decision="deny", note="Cancelled"))
-            ev.set()
-            self._emit("permission_resolved", {"request_id": rid, "decision": "deny"})
+        for rid, entry in entries:
+            with self._lock:
+                if not entry.decision_box:
+                    entry.decision_box.append(
+                        ToolPermissionDecision(decision="deny", note="Cancelled")
+                    )
+            entry.event.set()
+            self._emit_resolved_once(rid, entry)
 
     def request_permission(
         self,
@@ -111,22 +166,29 @@ class ToolPermissionGate:
 
         rid = req.request_id or new_agent_id("perm")
         full_req = replace(req, request_id=rid)
-        ev = threading.Event()
-        box: list[ToolPermissionDecision] = []
-        prev_status = self._get_status()
-        with self._lock:
-            self._pending[rid] = (ev, box, full_req)
+        entry = _PendingPermission(
+            session_id=session_id,
+            event=threading.Event(),
+            decision_box=[],
+            request=full_req,
+        )
 
-        self._set_status("waiting_question", f"Approve tool: {full_req.display_label}")
-        self._emit("permission_asked", full_req.to_dict())
+        def _register_pending() -> None:
+            with self._lock:
+                self._pending[rid] = entry
+
+        if not self._begin_wait(session_id, full_req, _register_pending):
+            with self._lock:
+                self._pending.pop(rid, None)
+            return ToolPermissionDecision("deny", "Cancelled")
         try:
             if timeout_s is None:
-                ev.wait()
+                entry.event.wait()
             else:
-                ev.wait(timeout=max(0.05, float(timeout_s)))
+                entry.event.wait(timeout=max(0.05, float(timeout_s)))
             dec = (
-                box[0]
-                if box
+                entry.decision_box[0]
+                if entry.decision_box
                 else ToolPermissionDecision("deny", "Tool permission request timed out.")
             )
             if dec.decision == "allow_scope_session":
@@ -141,19 +203,8 @@ class ToolPermissionGate:
         finally:
             with self._lock:
                 self._pending.pop(rid, None)
-            self._emit(
-                "permission_resolved",
-                {
-                    "request_id": rid,
-                    "decision": box[0].decision if box else "deny",
-                    "display_label": full_req.display_label,
-                },
-            )
-            if self._get_status() == "waiting_question":
-                restore: AgentTurnStatus = (
-                    prev_status if prev_status not in {"idle", "error"} else "running"
-                )
-                self._set_status(restore, "")
+            self._emit_resolved_once(rid, entry)
+            self._on_wait_ended(session_id)
 
 
 def build_question_resolved_part(

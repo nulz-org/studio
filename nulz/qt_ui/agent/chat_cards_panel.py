@@ -11,6 +11,7 @@ from nulz.agent.types import (
     ChatQuestionOption,
     QuestionRequest,
 )
+from nulz.mcp.bus_arbiter import can_tx_request_from_dict
 from nulz.qt_ui.agent.can_confirm_card import CanTxConfirmCard
 from nulz.qt_ui.agent.chat_widgets import plain_notification_preview
 from nulz.qt_ui.agent.question_card import QuestionCard
@@ -56,6 +57,8 @@ class _InlineCardsPanel:
         self._permission_queue: list[dict[str, Any]] = []
 
         self.active_can_tx_card: CanTxConfirmCard | None = None
+        self._active_can_tx_id: str | None = None
+        self._can_tx_queue: list[dict[str, Any]] = []
 
     def set_theme(self, theme: ThemeTokens) -> None:
         self._theme = theme
@@ -78,38 +81,93 @@ class _InlineCardsPanel:
         self,
         request: CanTxConfirmationRequest,
         on_decided: Callable[[CanTxApprovalDecision], None],
+        *,
+        request_id: str | None = None,
+        notify: bool = True,
     ) -> CanTxConfirmCard:
-        self.clear_can_tx_card()
+        self.clear_can_tx_card(advance_queue=False)
         card = CanTxConfirmCard(request, theme=self._theme, parent=self.host)
 
         def _done(decision: CanTxApprovalDecision) -> None:
-            self.clear_can_tx_card()
+            self.clear_can_tx_card(request_id=request_id)
             on_decided(decision)
 
         card.decided.connect(_done)
         self.active_can_tx_card = card
+        self._active_can_tx_id = request_id
         self._layout.addWidget(card)
         self.host.show()
         self._on_show_latest()
-        self._on_notify("AI Agent: CAN TX approval required", "CAN TX confirmation requested.")
+        if notify:
+            self._on_notify(
+                "AI Agent: CAN TX approval required",
+                plain_notification_preview(request.rationale or request.action, 150)
+                or "CAN TX confirmation requested.",
+            )
         return card
 
-    def clear_can_tx_card(self) -> None:
+    def show_can_tx_confirm_payload(
+        self,
+        payload: dict[str, Any],
+        *,
+        notify: bool = True,
+    ) -> CanTxConfirmCard | None:
+        rid = str(payload.get("request_id", ""))
+        if self.active_can_tx_card is not None and self._active_can_tx_id != rid:
+            if not any(str(item.get("request_id", "")) == rid for item in self._can_tx_queue):
+                self._can_tx_queue.append(dict(payload))
+            if notify:
+                self._on_notify(
+                    "AI Agent: CAN TX approval required",
+                    str(payload.get("rationale") or payload.get("action") or "CAN TX waiting"),
+                )
+            return None
+        req = can_tx_request_from_dict(payload)
+
+        def _submit(decision: CanTxApprovalDecision, req_id: str = rid) -> None:
+            self._agent.submit_can_tx_decision(req_id, decision)
+
+        return self.show_can_tx_confirm(
+            req,
+            _submit,
+            request_id=rid or None,
+            notify=notify,
+        )
+
+    def clear_can_tx_card(
+        self,
+        *,
+        request_id: str | None = None,
+        advance_queue: bool = True,
+    ) -> None:
+        if request_id is not None and request_id != "":
+            self._can_tx_queue = [
+                item for item in self._can_tx_queue if str(item.get("request_id", "")) != request_id
+            ]
+            if self._active_can_tx_id is not None and self._active_can_tx_id != request_id:
+                return
         if self.active_can_tx_card is not None:
             self.active_can_tx_card.hide()
             self.active_can_tx_card.setParent(None)
             self.active_can_tx_card.deleteLater()
             self.active_can_tx_card = None
+            self._active_can_tx_id = None
+        if advance_queue and self._can_tx_queue:
+            next_payload = self._can_tx_queue.pop(0)
+            self.show_can_tx_confirm_payload(next_payload, notify=False)
+            return
         self._sync_visibility()
 
-    def show_question_card(self, payload: dict[str, Any]) -> None:
+    def show_question_card(self, payload: dict[str, Any], *, notify: bool = True) -> None:
         rid = str(payload.get("request_id", ""))
         if self.active_question_card is not None and self._active_question_id != rid:
-            self._question_queue.append(dict(payload))
-            self._on_notify(
-                "AI Agent needs your input",
-                str(payload.get("title") or "Question waiting"),
-            )
+            if not any(str(item.get("request_id", "")) == rid for item in self._question_queue):
+                self._question_queue.append(dict(payload))
+            if notify:
+                self._on_notify(
+                    "AI Agent needs your input",
+                    str(payload.get("title") or "Question waiting"),
+                )
             return
         self.clear_question_card(advance_queue=False)
         qs = []
@@ -147,10 +205,13 @@ class _InlineCardsPanel:
         self._layout.addWidget(card)
         self.host.show()
         self._on_show_latest()
-        q_preview = (
-            req.title or (req.questions[0].question if req.questions else "") or "Question waiting"
-        )
-        self._on_notify("AI Agent needs your input", plain_notification_preview(q_preview, 150))
+        if notify:
+            q_preview = (
+                req.title
+                or (req.questions[0].question if req.questions else "")
+                or "Question waiting"
+            )
+            self._on_notify("AI Agent needs your input", plain_notification_preview(q_preview, 150))
 
     def clear_question_card(
         self, *, request_id: str | None = None, advance_queue: bool = True
@@ -171,16 +232,18 @@ class _InlineCardsPanel:
             self._active_question_id = None
         if advance_queue and self._question_queue:
             next_payload = self._question_queue.pop(0)
-            self.show_question_card(next_payload)
+            self.show_question_card(next_payload, notify=False)
             return
         self._sync_visibility()
 
-    def show_permission_card(self, payload: dict[str, Any]) -> None:
+    def show_permission_card(self, payload: dict[str, Any], *, notify: bool = True) -> None:
         rid = str(payload.get("request_id", ""))
         label = str(payload.get("display_label") or payload.get("tool_name") or "Tool")
         if self.active_permission_card is not None and self._active_permission_id != rid:
-            self._permission_queue.append(dict(payload))
-            self._on_notify("AI Agent: Tool approval needed", f"Approve {label}")
+            if not any(str(item.get("request_id", "")) == rid for item in self._permission_queue):
+                self._permission_queue.append(dict(payload))
+            if notify:
+                self._on_notify("AI Agent: Tool approval needed", f"Approve {label}")
             return
         self.clear_permission_card(advance_queue=False)
         card = ToolPermissionCard(payload, theme=self._theme, parent=self.host)
@@ -190,7 +253,8 @@ class _InlineCardsPanel:
         self._layout.addWidget(card)
         self.host.show()
         self._on_show_latest()
-        self._on_notify("AI Agent: Tool approval needed", f"Approve {label}")
+        if notify:
+            self._on_notify("AI Agent: Tool approval needed", f"Approve {label}")
 
     def clear_permission_card(
         self, *, request_id: str | None = None, advance_queue: bool = True
@@ -211,13 +275,18 @@ class _InlineCardsPanel:
             self._active_permission_id = None
         if advance_queue and self._permission_queue:
             next_payload = self._permission_queue.pop(0)
-            self.show_permission_card(next_payload)
+            self.show_permission_card(next_payload, notify=False)
             return
         self._sync_visibility()
 
-    def shutdown(self) -> None:
+    def clear_all(self) -> None:
+        """Clear displayed inline cards and UI queues without cancelling backend requests."""
         self._question_queue.clear()
         self._permission_queue.clear()
+        self._can_tx_queue.clear()
         self.clear_question_card(advance_queue=False)
         self.clear_permission_card(advance_queue=False)
-        self.clear_can_tx_card()
+        self.clear_can_tx_card(advance_queue=False)
+
+    def shutdown(self) -> None:
+        self.clear_all()
