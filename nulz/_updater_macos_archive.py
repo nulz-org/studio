@@ -36,35 +36,69 @@ def _norm_zip_parts(parts: Sequence[str]) -> tuple[str, ...]:
     return tuple(_norm_zip_segment(part) for part in parts)
 
 
-def _unlock_tree_permissions(root: Path) -> None:
+_FILE_ATTRIBUTE_REPARSE_POINT = int(getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400))
+_IO_REPARSE_TAG_MOUNT_POINT = int(getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003))
+
+
+def _is_symlink_or_junction(path_or_entry: Path | os.DirEntry[str]) -> bool:
+    """Return True for POSIX/Windows symlinks and Windows NTFS directory junctions."""
+    try:
+        if path_or_entry.is_symlink():
+            return True
+        st = (
+            path_or_entry.lstat()
+            if isinstance(path_or_entry, Path)
+            else path_or_entry.stat(follow_symlinks=False)
+        )
+    except OSError:
+        return False
+    file_attrs = int(getattr(st, "st_file_attributes", 0) or 0)
+    reparse_tag = int(getattr(st, "st_reparse_tag", 0) or 0)
+    return bool(
+        (file_attrs & _FILE_ATTRIBUTE_REPARSE_POINT) and reparse_tag == _IO_REPARSE_TAG_MOUNT_POINT
+    )
+
+
+def _unlock_tree_permissions(root: Path, *, is_windows: bool | None = None) -> None:
+    win = (os.name == "nt") if is_windows is None else bool(is_windows)
+    dir_mode = stat.S_IWRITE if win else 0o700
+    file_mode = stat.S_IWRITE if win else 0o600
     stack: list[Path] = [root]
     while stack:
         cur = stack.pop()
-        if cur.is_symlink():
+        if _is_symlink_or_junction(cur):
             continue
-        if os.name != "nt":
-            with contextlib.suppress(OSError):
-                cur.chmod(0o700)
+        with contextlib.suppress(OSError):
+            cur.chmod(dir_mode)
         try:
             with os.scandir(cur) as entries:
                 for entry in entries:
                     with contextlib.suppress(OSError):
-                        if entry.is_symlink():
+                        if _is_symlink_or_junction(entry):
                             continue
                         if entry.is_dir(follow_symlinks=False):
                             stack.append(Path(entry.path))
-                        elif os.name != "nt":
-                            Path(entry.path).chmod(0o600)
+                        else:
+                            Path(entry.path).chmod(file_mode)
         except OSError:
             pass
 
 
 def _rmtree_force(path: Path) -> None:
     """Remove a directory tree strictly inside ``path``, unlocking restrictive modes first."""
-    if not path.exists() and not path.is_symlink():
+    is_link = _is_symlink_or_junction(path)
+    if not path.exists() and not is_link:
         return
-    if path.is_symlink() or path.is_file():
+    if is_link:
         with contextlib.suppress(OSError):
+            if path.is_symlink():
+                path.unlink()
+            else:
+                path.rmdir()
+        return
+    if path.is_file():
+        with contextlib.suppress(OSError):
+            path.chmod(stat.S_IWRITE if os.name == "nt" else 0o600)
             path.unlink()
         return
     _unlock_tree_permissions(path)
