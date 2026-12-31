@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 )
 
 from nulz.agent.types import ChatMessage, ContextUsage, ToolActivityRecord
+from nulz.qt_ui.agent._card_layout import ElidedPushButton
 from nulz.qt_ui.agent.chat_feed_items import (
     _MessageBubble,
     _QuestionSummaryCard,
@@ -345,7 +346,7 @@ def build_quick_attach_bar(
     )
     buttons: list[QPushButton] = []
     for label, tooltip in specs:
-        btn = QPushButton(label, quick_bar)
+        btn = ElidedPushButton(label, quick_bar, compact=True)
         btn.setObjectName("AgentMiniBtn")
         btn.setIconSize(QSize(11, 11))
         btn.setToolTip(tooltip)

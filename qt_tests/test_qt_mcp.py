@@ -792,18 +792,19 @@ def test_can_tx_confirm_card_separates_deny_and_approvals_across_widths_and_them
         for theme in (DARK_THEME, DAY_THEME):
             apply_theme(qt_app, theme.name, ui_scale=1.0)
             card.set_theme(theme)
-            for width, min_gap in ((380, 12), (520, 120)):
-                card.resize(width, card.sizeHint().height())
+            for width in (380, 520):
+                card.resize(width, card.heightForWidth(width))
                 qt_app.processEvents()
                 deny_geo = card.deny_btn.geometry()
                 once_geo = card.approve_once_btn.geometry()
                 sess_geo = card.approve_session_btn.geometry()
 
-                # Single-row layout: Deny on the left, stretch gap, both approvals on the right.
-                assert once_geo.left() - deny_geo.right() >= min_gap
-                assert sess_geo.left() > once_geo.right()
+                # Unified full-width paired grid: Deny + Approve Once on row 1, session on row 2.
+                assert once_geo.left() > deny_geo.right()
                 assert abs(deny_geo.center().y() - once_geo.center().y()) <= 1
-                assert abs(once_geo.center().y() - sess_geo.center().y()) <= 1
+                assert sess_geo.top() > deny_geo.bottom()
+                assert sess_geo.left() == deny_geo.left()
+                assert sess_geo.right() == once_geo.right()
 
         apply_theme(qt_app, "dark", ui_scale=1.0)
         card.set_theme(DARK_THEME)
