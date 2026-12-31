@@ -356,6 +356,157 @@ def demo_source_id_for_preset_id(plugin_host: PluginHost, preset_id: str) -> str
     return None
 
 
+def demo_provider_result(
+    prov: DemoSourceProvider | None,
+) -> tuple[DemoSourceProvider | None, str, str]:
+    """Normalize a ``DemoSourceProvider`` (or None) into ``(provider, id, display_name)``."""
+    if prov is None:
+        return None, "universal", "Universal Semantic Demo"
+    sid = str(getattr(prov, "source_id", "") or "").strip().lower()
+    name = str(getattr(prov, "display_name", sid) or sid).strip()
+    return prov, sid, name
+
+
+def normalize_clean_boot_settings(
+    settings: dashboard_settings.Settings,
+) -> dashboard_settings.Settings:
+    """Populate built-in Demo Preset identity in memory on clean boot."""
+    if (
+        settings.workspace is None
+        and not settings.active_preset_id
+        and settings.catalog_source in {"", "builtin_demo"}
+    ):
+        return replace(
+            settings,
+            active_preset_id=dashboard_presets.BUILTIN_PRESET_ID,
+            active_preset_name=dashboard_presets.BUILTIN_PRESET_NAME,
+        )
+    return settings
+
+
+def preset_owner_cache_sig(plugin_host: PluginHost) -> tuple[object, ...]:
+    """Return an invalidation signature covering preset providers and plugin demo ownership."""
+    return (
+        plugin_host,
+        tuple(id(prov) for prov in plugin_host.presets.providers()),
+        tuple(
+            (
+                rec.plugin_id,
+                rec.state,
+                tuple(rec.owned_capabilities.get("preset", ())),
+                tuple(rec.owned_capabilities.get("demo_source", ())),
+            )
+            for rec in plugin_host.statuses()
+        ),
+    )
+
+
+def build_preset_owner_map(plugin_host: PluginHost) -> dict[str, str]:
+    """Map every plugin-provided preset ID to its loaded owning plugin ID."""
+    owner_by_provider: dict[str, str] = {}
+    for rec in plugin_host.statuses():
+        if rec.state != "loaded":
+            continue
+        for raw_pid in rec.owned_capabilities.get("preset", ()):
+            norm_pid = str(raw_pid).strip().lower()
+            if norm_pid and norm_pid not in owner_by_provider:
+                owner_by_provider[norm_pid] = rec.plugin_id
+    owners: dict[str, str] = {}
+    for provider in plugin_host.presets.providers():
+        prov_id = str(getattr(provider, "provider_id", "") or "").strip().lower()
+        owner_pid = owner_by_provider.get(prov_id)
+        if owner_pid is None or not owner_pid:
+            continue
+        for preset in provider.presets():
+            if preset.id and preset.id not in owners:
+                owners[preset.id] = owner_pid
+    return owners
+
+
+def cached_preset_owner_map(
+    plugin_host: PluginHost,
+    cached: tuple[tuple[object, ...], dict[str, str]] | None,
+) -> tuple[tuple[object, ...], dict[str, str]]:
+    """Return an up-to-date ``(sig, preset_id -> owner_plugin_id)`` cache entry."""
+    sig = preset_owner_cache_sig(plugin_host)
+    if cached is not None and cached[0] == sig:
+        return cached
+    return sig, build_preset_owner_map(plugin_host)
+
+
+def _demo_source_for_plugin_id(
+    plugin_host: PluginHost,
+    plugin_id: str,
+) -> DemoSourceProvider | None:
+    if not plugin_id:
+        return None
+    rec = plugin_host.status(plugin_id)
+    if rec is None or rec.state != "loaded":
+        return None
+    for raw_sid in rec.owned_capabilities.get("demo_source", ()):
+        sid = str(raw_sid).strip().lower()
+        prov = plugin_host.demo_sources.get(sid) if sid else None
+        if prov is not None:
+            return prov
+    return None
+
+
+def _demo_source_for_decoder_id(
+    plugin_host: PluginHost,
+    decoder_id: str,
+) -> DemoSourceProvider | None:
+    target = decoder_id.strip().lower()
+    if not target:
+        return None
+    for prov in plugin_host.demo_sources.providers():
+        raw_did = getattr(prov, "decoder_id", None)
+        if isinstance(raw_did, str) and raw_did.strip().lower() == target:
+            return prov
+    for rec in plugin_host.statuses():
+        if rec.state != "loaded":
+            continue
+        owned_dids = {
+            d.strip().lower() for d in rec.owned_capabilities.get("can_decoder", ()) if d.strip()
+        }
+        if target in owned_dids:
+            return _demo_source_for_plugin_id(plugin_host, rec.plugin_id)
+    return None
+
+
+def resolve_auto_demo_source(
+    plugin_host: PluginHost,
+    settings: dashboard_settings.Settings,
+    primary: PrimarySource,
+    *,
+    preset_owners: Mapping[str, str] | None = None,
+) -> tuple[DemoSourceProvider | None, str, str]:
+    """Resolve ``demo_source="auto"`` respecting built-in Demo Preset and active primary source."""
+    active_pid = str(getattr(settings, "active_preset_id", "") or "").strip()
+    if active_pid == dashboard_presets.BUILTIN_PRESET_ID:
+        return demo_provider_result(None)
+    if active_pid:
+        owner_pid = (
+            preset_owners.get(active_pid)
+            if preset_owners is not None
+            else owner_plugin_for_preset_id(plugin_host, active_pid)
+        )
+        if owner_pid is not None:
+            return demo_provider_result(_demo_source_for_plugin_id(plugin_host, owner_pid))
+
+    if primary.kind != "can_decoder":
+        return demo_provider_result(None)
+    ident = primary.identity.strip().lower()
+    if ident.startswith("plugin:"):
+        return demo_provider_result(
+            _demo_source_for_plugin_id(plugin_host, ident.removeprefix("plugin:").strip())
+        )
+    if ident.startswith("decoder:"):
+        return demo_provider_result(
+            _demo_source_for_decoder_id(plugin_host, ident.removeprefix("decoder:").strip())
+        )
+    return demo_provider_result(plugin_host.demo_sources.default_provider())
+
+
 def infer_primary_source_for_plugin_preset_id(
     plugin_host: PluginHost,
     preset_id: str,

@@ -716,7 +716,7 @@ def _dynamics_tab() -> TabSpec:
             "G-Force & Slip Balance",
             ("lateral_g", "longitudinal_g", "fx:rear_slip_pct"),
             (17, 9, 11, 5),
-            {"orientation": "horizontal", "scaleMode": "fixed", "min": -3.5, "max": 3.5},
+            {"orientation": "horizontal", "scaleMode": "per-channel"},
         ),
         _plot(
             "dyn-wheels-plot",

@@ -97,6 +97,13 @@ class BuiltinPresetTest(unittest.TestCase):
         self.assertEqual(dyno_widget.type, "road_dyno")
         self.assertEqual(dyno_widget.options.get("preset"), "generic_coupe")
 
+        # Dynamics G-Force & Slip Balance mixes G and % channels, so it uses per-channel scaling.
+        g_bars = widgets_by_id["dyn-g-bars"]
+        self.assertEqual(g_bars.ids, ("lateral_g", "longitudinal_g", "fx:rear_slip_pct"))
+        self.assertEqual(g_bars.options.get("scaleMode"), "per-channel")
+        self.assertNotIn("min", g_bars.options)
+        self.assertNotIn("max", g_bars.options)
+
     def test_every_channel_in_preset_validates_against_demo_catalog_and_virtuals(self):
         for param in self.ws.virtuals:
             self.assertIsNone(

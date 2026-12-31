@@ -90,14 +90,19 @@ def _sync_demo_source_actions(
     window: DashboardMainWindow,
     actions: dict[str, QAction],
     *,
+    demo_sources: tuple[tuple[str, str, str], ...],
     flashing: bool,
 ) -> None:
     selected = str(getattr(window, "demo_source_selection", "auto") or "auto").strip().lower()
     prefix = "conn.demo_source."
+    labels_by_id = {sid: label for sid, label, _mode in demo_sources}
     for key, act in actions.items():
         if not key.startswith(prefix):
             continue
         sid = key[len(prefix) :]
+        label = labels_by_id.get(sid)
+        if label is not None and act.text() != label:
+            act.setText(label)
         if act.isChecked() != (sid == selected):
             act.setChecked(sid == selected)
         if act.isEnabled() != (not flashing):
@@ -150,6 +155,7 @@ def _apply_menu_action_states(  # noqa: PLR0913
     ch_vis: bool,
     avail_ver: str,
     plugin_update_count: int,
+    demo_sources: tuple[tuple[str, str, str], ...],
     flashing: bool,
 ) -> None:
     actions = window.menu_actions
@@ -203,7 +209,12 @@ def _apply_menu_action_states(  # noqa: PLR0913
     )
     _set_action_checked(actions, "conn.demo", val=window.demo_enabled)
     _set_action_enabled(actions, "conn.demo", val=not flashing)
-    _sync_demo_source_actions(window, actions, flashing=flashing)
+    _sync_demo_source_actions(
+        window,
+        actions,
+        demo_sources=demo_sources,
+        flashing=flashing,
+    )
 
     _set_action_text(actions, "rec.toggle", "Stop Recording" if recording else "Start Recording")
     _set_action_enabled(
@@ -334,6 +345,7 @@ def sync_menu_states(
         ch_vis=ch_vis,
         avail_ver=avail_ver,
         plugin_update_count=plugin_update_count,
+        demo_sources=demo_sources,
         flashing=flashing,
     )
 

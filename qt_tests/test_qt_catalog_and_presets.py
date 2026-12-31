@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -415,7 +416,8 @@ def test_open_plugins_dialog_one_time_default_preset_prompt_flows(qt_app, tmp_pa
         assert prompts == [("Acme Platform", "acme-default")]
         assert win1._active_preset_id == presets.BUILTIN_PRESET_ID
         assert [t.name for t in win1.workspace.tabs] == _DEMO_PRESET_TAB_NAMES
-        assert win1.demo_source_selection == "universal"
+        assert win1.demo_source_selection == "auto"
+        assert win1.controller.resolve_demo_source("auto")[1] == "universal"
         assert win1.controller.active_demo_provider is None
         assert win1.controller.active_demo_source_id == "universal"
         # Stopping and restarting Demo after declining keeps built-in Demo intact.
@@ -936,9 +938,13 @@ def test_idle_plugin_reload_declining_preset_pins_builtin_demo_source(
         monkeypatch.setattr(win, "_prompt_load_plugin_preset", lambda _name, _preset: False)
         win._reload_plugins_live(disabled_ids=(), enabled_ids=("acme.platform",))
 
-        assert win._demo_source == "universal"
-        assert win.controller.demo_source_selection == "universal"
+        assert win._demo_source == "auto"
+        assert win.controller.demo_source_selection == "auto"
+        assert win.controller.resolve_demo_source("auto")[1] == "universal"
         assert win.controller.primary_source(include_replay=False).kind == "builtin_demo"
+        win._start_demo_checked()
+        assert win.controller.active_demo_provider is None
+        assert win.controller.active_demo_source_id == "universal"
     finally:
         win.shutdown()
 
@@ -1041,3 +1047,64 @@ def test_accel_timers_card_resolves_secondary_semantic_speed_candidate(
         assert "mph" in speed_text
     finally:
         win.shutdown()
+
+
+def test_clean_boot_tab_switch_and_restart_preserves_demo_preset_identity(
+    qt_app,
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """Clean boot persists demo-preset identity across tab switch, restart, and auto demo."""
+    settings_path = tmp_path / "env_clean_restart" / "settings.json"
+    _write_synthetic_platform_plugin(
+        settings_path.parent / "plugins" / "acme_platform",
+        default_enabled=True,
+    )
+
+    win1 = DashboardMainWindow(make_plan(settings_path, demo=False))
+    try:
+        assert win1._active_preset_id == presets.BUILTIN_PRESET_ID
+        assert win1._active_preset_name == presets.BUILTIN_PRESET_NAME
+        assert win1.controller.settings.active_preset_id == presets.BUILTIN_PRESET_ID
+        assert win1.controller.settings.active_preset_name == presets.BUILTIN_PRESET_NAME
+        assert presets.BUILTIN_PRESET_NAME in win1.windowTitle()
+
+        target_tab_id = win1.workspace.tabs[3].id
+        win1.select_tab(target_tab_id)
+        assert win1.controller.flush_settings(timeout=2.0) is True
+        saved_doc = json.loads(settings_path.read_text(encoding="utf-8"))
+        assert saved_doc["active_preset_id"] == presets.BUILTIN_PRESET_ID
+        assert saved_doc["active_preset_name"] == presets.BUILTIN_PRESET_NAME
+    finally:
+        win1.shutdown()
+
+    # Restart with --demo while a plugin default demo provider is enabled: Demo Preset identity
+    # remains active in window title and Sessions dialog, and auto demo still runs universal.
+    win2 = DashboardMainWindow(make_plan(settings_path, demo=True))
+    try:
+        assert win2._active_preset_id == presets.BUILTIN_PRESET_ID
+        assert win2._active_preset_name == presets.BUILTIN_PRESET_NAME
+        assert presets.BUILTIN_PRESET_NAME in win2.windowTitle()
+        assert win2.is_workspace_dirty() is False
+        assert win2.workspace.active_tab_id == target_tab_id
+        assert win2.controller.active_demo_source_id == "universal"
+        assert win2.controller.primary_source() == PrimarySource("builtin_demo", "builtin_demo")
+        assert win2.controller.virtual_engine is not None
+        for vp in presets.default_virtuals():
+            assert win2.controller.virtual_engine.error_for(vp.key) is None
+
+        captured_active: dict[str, str] = {}
+
+        def _inspect_sessions(dlg: PresetsDialog) -> int:
+            captured_active["active_id"] = dlg._active_preset_id
+            cur = dlg.list_widget.currentItem()
+            captured_active["selected_text"] = cur.text() if cur else ""
+            return int(QDialog.DialogCode.Rejected)
+
+        monkeypatch.setattr(PresetsDialog, "exec", _inspect_sessions)
+        win2.open_presets_dialog()
+        assert captured_active["active_id"] == presets.BUILTIN_PRESET_ID
+        assert presets.BUILTIN_PRESET_NAME in captured_active["selected_text"]
+        qt_app.processEvents()
+    finally:
+        win2.shutdown()

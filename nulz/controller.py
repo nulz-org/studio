@@ -47,9 +47,12 @@ from nulz.controller_types import (
     ViewSnapshot,
     _PendingSeek,
     default_recording_name,
+    demo_provider_result,
     format_metric,
     format_replay_time,
     hero_catalog,
+    normalize_clean_boot_settings,
+    resolve_auto_demo_source,
     schema_status,
 )
 from nulz.events import (
@@ -252,6 +255,7 @@ class DashboardController(
         self.hero_catalog, self.hero_choices = hero_catalog(self.presentation)
         if not self.settings.hero:
             self.settings = replace(self.settings, hero=self.presentation.default_hero)
+        self.settings = normalize_clean_boot_settings(self.settings)
 
         self._init_runtime_state(
             inbox=inbox,
@@ -633,15 +637,13 @@ class DashboardController(
 
     def available_demo_sources(self) -> tuple[tuple[str, str, str], ...]:
         """Return ``(source_id, display_name, mode)`` choices for Auto, Universal, and plugins."""
-        default_prov = self.plugin_host.demo_sources.default_provider()
-        if default_prov is not None:
-            auto_label = f"Auto ({default_prov.display_name})"
-            auto_mode = (
-                str(getattr(default_prov, "mode", "snapshots") or "snapshots").strip().lower()
-            )
-        else:
-            auto_label = "Auto (Universal Semantic Demo)"
-            auto_mode = "snapshots"
+        auto_prov, _auto_id, auto_name = self.resolve_demo_source("auto")
+        auto_label = f"Auto ({auto_name})"
+        auto_mode = (
+            str(getattr(auto_prov, "mode", "snapshots") or "snapshots").strip().lower()
+            if auto_prov is not None
+            else "snapshots"
+        )
         choices: list[tuple[str, str, str]] = [
             ("auto", auto_label, auto_mode),
             ("universal", "Universal Semantic Demo", "snapshots"),
@@ -670,24 +672,22 @@ class DashboardController(
             else str(source_id or "").strip().lower()
         ) or "auto"
         if requested == "universal":
-            return None, "universal", "Universal Semantic Demo"
+            return demo_provider_result(None)
         if requested == "auto":
-            prov = self.plugin_host.demo_sources.default_provider()
-            if prov is not None:
-                sid = str(getattr(prov, "source_id", "") or "").strip().lower()
-                name = str(getattr(prov, "display_name", sid) or sid).strip()
-                return prov, sid, name
-            return None, "universal", "Universal Semantic Demo"
+            return resolve_auto_demo_source(
+                self.plugin_host,
+                self.settings,
+                self.primary_source(include_replay=False),
+                preset_owners=self._preset_owner_map(),
+            )
         prov = self.plugin_host.demo_sources.get(requested)
         if prov is not None:
-            sid = str(getattr(prov, "source_id", "") or "").strip().lower()
-            name = str(getattr(prov, "display_name", sid) or sid).strip()
-            return prov, sid, name
+            return demo_provider_result(prov)
         self.log.warning(
             "demo source %r is not registered; falling back to Universal Semantic Demo",
             requested,
         )
-        return None, "universal", "Universal Semantic Demo"
+        return demo_provider_result(None)
 
     def start_demo(
         self,

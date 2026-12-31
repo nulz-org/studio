@@ -480,9 +480,10 @@ class DashboardMainWindow(
         )
         self._active_preset_id: str = self.controller.settings.active_preset_id
         self._active_preset_name: str = self.controller.settings.active_preset_name
-        if self.controller.settings.workspace is None and not self._active_preset_id:
-            self._active_preset_id = dashboard_presets.BUILTIN_PRESET_ID
-            self._active_preset_name = dashboard_presets.BUILTIN_PRESET_NAME
+        if (
+            self.controller.settings.workspace is None
+            and self._active_preset_id == dashboard_presets.BUILTIN_PRESET_ID
+        ):
             self._saved_workspace: Workspace = self._workspace
         else:
             matched_preset = self._find_preset_by_id(self._active_preset_id)

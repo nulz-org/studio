@@ -842,7 +842,10 @@ class ControllerDemoIntegrationTest(unittest.TestCase):
             settings_path = Path(tmp) / "settings.json"
             ctrl = DashboardController(
                 plugin_host=host,
-                settings=settings.Settings(workspace=ws),
+                settings=settings.Settings(
+                    workspace=ws,
+                    catalog_source="can_decoder:plugin:acme.demo_test",
+                ),
                 settings_path=settings_path,
             )
             tracker = RomLiveTracker(self._build_rom_session())
@@ -984,7 +987,10 @@ class ControllerDemoIntegrationTest(unittest.TestCase):
         host = PluginHost()
         host.can_decoders.register(decoder)
         host.demo_sources.register(_FramesDemoProvider())
-        ctrl = DashboardController(plugin_host=host)
+        ctrl = DashboardController(
+            plugin_host=host,
+            settings=settings.Settings(catalog_source="can_decoder"),
+        )
         try:
             self.assertTrue(ctrl.start_demo())
             deadline = time.monotonic() + 2.0
@@ -1036,6 +1042,212 @@ class ControllerDemoIntegrationTest(unittest.TestCase):
                 self.assertEqual(ctrl.events()[0].kind, "Knock")
             finally:
                 ctrl.close()
+
+    def test_auto_demo_source_respects_builtin_demo_and_active_presets(self) -> None:
+        from nulz.plugins.api import PresetProvider
+        from nulz.workspace import SessionPreset
+
+        class _PluginWithPresetAndDemo:
+            manifest = PluginManifest(
+                plugin_id="acme.platform_demo",
+                name="Acme Platform Demo",
+                version="1.0.0",
+                api_version=PLUGIN_API_VERSION,
+                capabilities=("can_decoder", "demo_source", "preset"),
+            )
+
+            def register_core(self, ctx: PluginContext) -> None:
+                ctx.register_can_decoder(_SyntheticCanDecoder())
+                ctx.register_demo_source(_FramesDemoProvider())
+
+                class _Prov(PresetProvider):
+                    provider_id = "acme.platform_demo.presets"
+                    display_name = "Acme Platform Presets"
+                    default_preset_id = "acme-default"
+
+                    def presets(self) -> tuple[SessionPreset, ...]:
+                        ws = Workspace(
+                            version=1,
+                            active_tab_id="acme-tab",
+                            tabs=(TabSpec(id="acme-tab", name="Acme", widgets=()),),
+                        )
+                        return (
+                            SessionPreset(
+                                id="acme-default",
+                                name="Acme Default",
+                                workspace=ws,
+                                builtin=True,
+                            ),
+                        )
+
+                ctx.register_preset(_Prov())
+
+        class _NoDemoPresetPlugin:
+            manifest = PluginManifest(
+                plugin_id="acme.nodemo",
+                name="Acme NoDemo",
+                version="1.0.0",
+                api_version=PLUGIN_API_VERSION,
+                capabilities=("can_decoder", "preset"),
+            )
+
+            def register_core(self, ctx: PluginContext) -> None:
+                class _OtherDecoder(_SyntheticCanDecoder):
+                    decoder_id = "acme.nodemo.can"
+                    display_name = "Acme NoDemo CAN"
+
+                class _NoDemoProv(PresetProvider):
+                    provider_id = "acme.nodemo.presets"
+                    display_name = "Acme NoDemo Presets"
+
+                    def presets(self) -> tuple[SessionPreset, ...]:
+                        ws = Workspace(
+                            version=1,
+                            active_tab_id="nd-tab",
+                            tabs=(TabSpec(id="nd-tab", name="NoDemo", widgets=()),),
+                        )
+                        return (
+                            SessionPreset(
+                                id="acme-nodemo",
+                                name="Acme NoDemo Preset",
+                                workspace=ws,
+                                builtin=True,
+                            ),
+                        )
+
+                ctx.register_can_decoder(_OtherDecoder())
+                ctx.register_preset(_NoDemoProv())
+
+        preset_calls = 0
+
+        class _CountingPlatformPlugin(_PluginWithPresetAndDemo):
+            def register_core(self, ctx: PluginContext) -> None:
+                ctx.register_can_decoder(_SyntheticCanDecoder())
+                ctx.register_demo_source(_FramesDemoProvider())
+
+                class _CountingProv(PresetProvider):
+                    provider_id = "acme.platform_demo.presets"
+                    display_name = "Acme Platform Presets"
+                    default_preset_id = "acme-default"
+
+                    def presets(self) -> tuple[SessionPreset, ...]:
+                        nonlocal preset_calls
+                        preset_calls += 1
+                        ws = Workspace(
+                            version=1,
+                            active_tab_id="acme-tab",
+                            tabs=(TabSpec(id="acme-tab", name="Acme", widgets=()),),
+                        )
+                        return (
+                            SessionPreset(
+                                id="acme-default",
+                                name="Acme Default",
+                                workspace=ws,
+                                builtin=True,
+                            ),
+                        )
+
+                ctx.register_preset(_CountingProv())
+
+        host = PluginHost()
+        host.register_builtin(_CountingPlatformPlugin())
+        host.register_builtin(_NoDemoPresetPlugin())
+        host.load_core(include_entry_points=False)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_path = Path(tmp) / "settings.json"
+            # 1) Clean boot normalizes active_preset_id="demo-preset" in core and resolves "auto"
+            # to "universal" even when a plugin default demo provider is registered.
+            ctrl = DashboardController(plugin_host=host, settings_path=settings_path)
+            try:
+                self.assertEqual(ctrl.settings.active_preset_id, presets.BUILTIN_PRESET_ID)
+                self.assertEqual(ctrl.settings.active_preset_name, presets.BUILTIN_PRESET_NAME)
+                self.assertEqual(ctrl.primary_source().kind, "builtin_demo")
+                prov, sid, name = ctrl.resolve_demo_source("auto")
+                self.assertIsNone(prov)
+                self.assertEqual(sid, "universal")
+                self.assertEqual(name, "Universal Semantic Demo")
+                self.assertEqual(
+                    ctrl.available_demo_sources()[0],
+                    ("auto", "Auto (Universal Semantic Demo)", "snapshots"),
+                )
+                self.assertTrue(ctrl.start_demo())
+                self.assertEqual(ctrl.active_demo_source_id, "universal")
+                self.assertEqual(ctrl.primary_source().kind, "builtin_demo")
+                assert ctrl.virtual_engine is not None
+                for vp in presets.default_virtuals():
+                    err = ctrl.virtual_engine.error_for(vp.key)
+                    self.assertIsNone(err, f"virtual {vp.key} failed on auto demo: {err}")
+
+                # 2) Explicitly previewing a plugin demo on Demo Preset does NOT persist a foreign
+                # catalog_source to settings.json, and switching back to "auto" returns universal.
+                self.assertTrue(ctrl.start_demo(source_id="test.synthetic_frames"))
+                self.assertEqual(ctrl.primary_source().kind, "can_decoder")
+                ctrl.flush_settings(timeout=2.0)
+                saved = json.loads(settings_path.read_text(encoding="utf-8"))
+                self.assertEqual(saved["active_preset_id"], presets.BUILTIN_PRESET_ID)
+                self.assertNotIn("can_decoder", saved.get("catalog_source", ""))
+                self.assertEqual(ctrl.resolve_demo_source("auto")[1], "universal")
+                self.assertTrue(ctrl.start_demo(source_id="auto"))
+                self.assertEqual(ctrl.active_demo_source_id, "universal")
+
+                # 3) Active plugin preset resolves to its paired demo provider; repeated calls to
+                # available_demo_sources() reuse the cached preset owner map (1 presets() call).
+                ctrl.store_settings(
+                    active_preset_id="acme-default",
+                    active_preset_name="Acme Default",
+                )
+                self.assertEqual(ctrl.primary_source().kind, "builtin_demo")
+                calls_before = preset_calls
+                for _ in range(30):
+                    self.assertEqual(
+                        ctrl.available_demo_sources()[0],
+                        ("auto", "Auto (Test Synthetic Frames)", "frames"),
+                    )
+                self.assertLessEqual(preset_calls - calls_before, 1)
+                self.assertTrue(ctrl.start_demo(source_id="auto"))
+                self.assertEqual(ctrl.active_demo_source_id, "test.synthetic_frames")
+
+                # 4) Unrelated plugins without demo_source, primary="none", and scoped identities
+                # without a matching demo source fall back to universal instead of another plugin.
+                ctrl.store_settings(
+                    active_preset_id="acme-nodemo",
+                    active_preset_name="Acme NoDemo Preset",
+                )
+                self.assertEqual(ctrl.resolve_demo_source("auto")[1], "universal")
+
+                ctrl.store_settings(
+                    active_preset_id="user-custom",
+                    active_preset_name="Custom",
+                    catalog_source="can_decoder:plugin:acme.platform_demo",
+                )
+                self.assertEqual(ctrl.resolve_demo_source("auto")[1], "test.synthetic_frames")
+                ctrl.store_settings(catalog_source="can_decoder:plugin:acme.nodemo")
+                self.assertEqual(ctrl.resolve_demo_source("auto")[1], "universal")
+                ctrl.store_settings(catalog_source="can_decoder:decoder:acme.nodemo.can")
+                self.assertEqual(ctrl.resolve_demo_source("auto")[1], "universal")
+                ctrl.store_settings(catalog_source="none")
+                self.assertEqual(ctrl.resolve_demo_source("auto")[1], "universal")
+                ctrl.store_settings(catalog_source="builtin_demo")
+                self.assertEqual(ctrl.resolve_demo_source("auto")[1], "universal")
+            finally:
+                ctrl.close()
+
+            # 5) Restarting headless controller after persisting workspace on clean boot preserves
+            # Demo Preset identity and builtin_demo primary source without --demo.
+            cfg_headless = Path(tmp) / "headless.json"
+            ctrl_h1 = DashboardController(plugin_host=host, settings_path=cfg_headless)
+            try:
+                ctrl_h1.store_settings(workspace=presets.default_workspace())
+                ctrl_h1.flush_settings(timeout=2.0)
+            finally:
+                ctrl_h1.close()
+            ctrl_h2 = DashboardController(plugin_host=host, settings_path=cfg_headless)
+            try:
+                self.assertEqual(ctrl_h2.settings.active_preset_id, presets.BUILTIN_PRESET_ID)
+                self.assertEqual(ctrl_h2.primary_source().kind, "builtin_demo")
+            finally:
+                ctrl_h2.close()
 
     def test_empty_or_failed_recording_restores_live_event_detection(self) -> None:
         host = PluginHost()
