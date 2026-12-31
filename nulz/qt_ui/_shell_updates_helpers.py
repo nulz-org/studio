@@ -13,6 +13,7 @@ from nulz import PRODUCT_NAME
 from nulz import logfile as dashboard_log
 from nulz.plugins.catalog import (
     CatalogEntry,
+    PluginCatalogCancelledError,
     PluginUpdateInfo,
     check_plugin_updates,
     has_installed_external_plugins,
@@ -118,6 +119,13 @@ def _run_background_plugin_check(  # noqa: PLR0913
             etag_cache=etag_cache,
             skipped_releases=skipped_plugins,
         )
+    except PluginCatalogCancelledError as exc:
+        detail = " ".join(str(exc).splitlines()).strip()
+        if detail:
+            LOG.debug("background plugin update check cancelled: %s", detail)
+        else:
+            LOG.debug("background plugin update check cancelled")
+        return None
     except Exception:
         LOG.debug("background plugin update check failed", exc_info=True)
         return None

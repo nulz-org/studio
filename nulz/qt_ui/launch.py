@@ -8,6 +8,7 @@ import importlib
 import signal
 import sys
 import threading
+import time
 import uuid
 from typing import TYPE_CHECKING
 
@@ -23,6 +24,11 @@ from nulz.qt_ui.agent import install_agent_plugin
 from nulz.qt_ui.icons import render_app_icon
 from nulz.qt_ui.rom import install_rom_plugin
 from nulz.qt_ui.shell import DashboardMainWindow
+from nulz.updater import (
+    find_stale_update_cache_dirs,
+    prune_stale_update_cache,
+    should_prune_update_cache,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -30,6 +36,9 @@ if TYPE_CHECKING:
 
 LOG = dashboard_log.logger()
 CLOSE_SIGNALS = (signal.SIGINT, signal.SIGTERM)
+POST_UPDATE_CACHE_PRUNE_DELAY_MS = 2500
+POST_UPDATE_CACHE_PRUNE_RETRY_COUNT = 2
+POST_UPDATE_CACHE_PRUNE_RETRY_DELAY_S = 5.0
 _MACOS_AX_FIX_QT_VERSION: tuple[int, int, int] = (6, 12, 1)
 _MACOS_AX_GUARD_STATE: dict[str, object] = {"installed": False, "imp": None}
 
@@ -110,6 +119,100 @@ def _install_macos_qt_accessibility_guard(
         _MACOS_AX_GUARD_STATE["installed"] = True
         LOG.debug("installed macOS Qt %s accessibilitySelectedChildren guard", ver_str)
     return installed
+
+
+def _sleep_until_prune_retry(window: DashboardMainWindow, delay_s: float) -> bool:
+    """Sleep up to ``delay_s`` seconds in short slices; return False if ``window`` closes."""
+    deadline = time.monotonic() + max(0.0, float(delay_s))
+    while not window.closed:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            return True
+        time.sleep(min(0.2, remaining))
+    return False
+
+
+def _run_post_update_cache_prune_loop(
+    window: DashboardMainWindow,
+    *,
+    runner: Callable[[], object],
+    check_remaining: Callable[[], bool],
+    max_attempts: int,
+    retry_delay_s: float,
+) -> None:
+    for attempt in range(max_attempts):
+        if window.closed:
+            return
+        try:
+            runner()
+        except Exception:
+            LOG.debug("post-update cache prune failed", exc_info=True)
+            return
+        if attempt + 1 >= max_attempts or not check_remaining():
+            return
+        if not _sleep_until_prune_retry(window, retry_delay_s):
+            return
+
+
+def _has_remaining_stale_cache() -> bool:
+    return bool(find_stale_update_cache_dirs(current_version=__version__))
+
+
+def _no_remaining_stale_cache() -> bool:
+    return False
+
+
+def _schedule_post_update_cache_prune(  # noqa: PLR0913
+    window: DashboardMainWindow,
+    *,
+    smoke_test: bool,
+    platform_name: str,
+    delay_ms: int = POST_UPDATE_CACHE_PRUNE_DELAY_MS,
+    prune_fn: Callable[[], object] | None = None,
+    has_remaining_fn: Callable[[], bool] | None = None,
+    retry_count: int = POST_UPDATE_CACHE_PRUNE_RETRY_COUNT,
+    retry_delay_s: float = POST_UPDATE_CACHE_PRUNE_RETRY_DELAY_S,
+) -> QTimer | None:
+    """Schedule a one-shot background prune of stale ``Updates/v*`` dirs for packaged apps."""
+    if not should_prune_update_cache(smoke_test=smoke_test, qpa_platform=platform_name):
+        return None
+    runner = (
+        (lambda: prune_stale_update_cache(current_version=__version__))
+        if prune_fn is None
+        else prune_fn
+    )
+    check_remaining = (
+        has_remaining_fn
+        if has_remaining_fn is not None
+        else (_has_remaining_stale_cache if prune_fn is None else _no_remaining_stale_cache)
+    )
+    max_attempts = 1 + max(0, int(retry_count))
+    timer = QTimer(window)
+    timer.setSingleShot(True)
+    timer.setInterval(max(0, int(delay_ms)))
+
+    def _start_thread() -> None:
+        if window.closed:
+            return
+        try:
+            threading.Thread(
+                target=_run_post_update_cache_prune_loop,
+                args=(window,),
+                kwargs={
+                    "runner": runner,
+                    "check_remaining": check_remaining,
+                    "max_attempts": max_attempts,
+                    "retry_delay_s": retry_delay_s,
+                },
+                name="nulz-update-cache-prune",
+                daemon=True,
+            ).start()
+        except RuntimeError:
+            LOG.debug("could not start post-update cache prune thread", exc_info=True)
+
+    timer.timeout.connect(_start_thread)
+    timer.start()
+    return timer
 
 
 def _install_close_signals(app: QApplication, window: DashboardMainWindow) -> QTimer:
@@ -430,6 +533,7 @@ def launch_qt(plan: dashboard_cli.LaunchDashboard) -> int:
         window.restore_saved_dock_layout()
         guard.connect_about_to_quit(app)
         signal_poll = _install_close_signals(app, window)
+        prune_timer: QTimer | None = None
         try:
             _record_app_started(
                 window,
@@ -440,11 +544,18 @@ def launch_qt(plan: dashboard_cli.LaunchDashboard) -> int:
             )
             if plan.smoke_test:
                 return _run_smoke_test(app, window, unhandled_failed)
+            prune_timer = _schedule_post_update_cache_prune(
+                window,
+                smoke_test=bool(plan.smoke_test),
+                platform_name=platform_name,
+            )
             window.show()
             code = app.exec()
             window.shutdown()
             return int(code)
         finally:
+            if prune_timer is not None:
+                prune_timer.stop()
             signal_poll.stop()
     finally:
         guard.finalize(app, owns_app=owns_app, restore_hooks=restore_hooks)
