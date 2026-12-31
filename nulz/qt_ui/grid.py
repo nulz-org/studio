@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from nulz.qt_ui._card_scroll import WorkspaceScrollCoordinator
 from nulz.qt_ui._grid_canvas import WorkspaceGridCanvas
 from nulz.qt_ui.card_base import (
     COMPACT_WIDGET_TYPES,
@@ -98,6 +99,8 @@ class WorkspaceArea(QWidget):
         self.canvas = WorkspaceGridCanvas(factory_registry, self._scroll_area, self)
         self.canvas.setObjectName("WorkspaceCanvas")
         self._scroll_area.setWidget(self.canvas)
+        self._scroll_coordinator = WorkspaceScrollCoordinator(self)
+        self._scroll_coordinator.attach_workspace(self, self._scroll_area)
         self._scroll_area.viewport().installEventFilter(self)
         self._scroll_area.verticalScrollBar().installEventFilter(self)
         self._layout.addWidget(self._scroll_area, 1)

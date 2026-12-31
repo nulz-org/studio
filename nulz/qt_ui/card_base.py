@@ -14,15 +14,16 @@ from PySide6.QtGui import (
     QDropEvent,
     QEnterEvent,
     QFont,
+    QHideEvent,
     QMouseEvent,
     QPainter,
     QPaintEvent,
     QPen,
     QResizeEvent,
+    QShowEvent,
     QWheelEvent,
 )
 from PySide6.QtWidgets import (
-    QAbstractScrollArea,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -35,6 +36,11 @@ from PySide6.QtWidgets import (
 
 from nulz.channels import ChannelCatalog, evaluate_alert_rules
 from nulz.extensions import WidgetRegistry, default_widget_registry
+from nulz.qt_ui._card_scroll import (
+    CardScrollWatcher,
+    WorkspaceScrollCoordinator,
+    resolve_scroll_coordinator,
+)
 from nulz.qt_ui.docks import CHANNEL_MIME_TYPE
 from nulz.qt_ui.icons import render_icon
 from nulz.qt_ui.theme import (
@@ -208,6 +214,7 @@ class WidgetCardBase(QFrame):
         self._card_collapsed = bool(spec.options.get("collapsed", False))
         self._title_accent: str | None = None
         self._nulz_factory_ref: WidgetFactory | None = None
+        self._standalone_scroll_coordinator = WorkspaceScrollCoordinator(self)
 
         self.setObjectName("WidgetCard")
         self.setProperty("compact", "true" if self._is_compact else "false")
@@ -224,6 +231,7 @@ class WidgetCardBase(QFrame):
 
         self.body = QWidget(self)
         self._root.addWidget(self.body, 1)
+        self._scroll_watcher = CardScrollWatcher(self, self.body, self._resolve_scroll_coordinator)
 
         # All-edge + all-corner resize handles overlaid along the card perimeter.
         self._resize_handles: dict[str, _EdgeResizeHandle] = {
@@ -522,27 +530,34 @@ class WidgetCardBase(QFrame):
             elif not handle.is_active and handle.isVisible():
                 handle.hide()
 
+    def _resolve_scroll_coordinator(self) -> WorkspaceScrollCoordinator:
+        return resolve_scroll_coordinator(self, self._standalone_scroll_coordinator)
+
+    def showEvent(self, event: QShowEvent) -> None:
+        super().showEvent(event)
+        self._scroll_watcher.sync_descendants()
+
     def enterEvent(self, event: QEnterEvent) -> None:
         super().enterEvent(event)
+        self._scroll_watcher.sync_descendants()
         self._set_resize_handles_visible(visible=True)
 
     def leaveEvent(self, event: QEvent) -> None:
         super().leaveEvent(event)
+        self._standalone_scroll_coordinator.reset()
         if not any(h.is_active for h in self._resize_handles.values()):
             self._set_resize_handles_visible(visible=False)
 
+    def hideEvent(self, event: QHideEvent) -> None:
+        self._standalone_scroll_coordinator.reset()
+        super().hideEvent(event)
+
     def wheelEvent(self, event: QWheelEvent) -> None:
-        """Keep wheel scroll isolated inside cards that own scrollable content."""
-        pos = event.position().toPoint()
-        child = self.childAt(pos)
-        while child is not None and child is not self:
-            if isinstance(child, QAbstractScrollArea):
-                vbar = child.verticalScrollBar()
-                hbar = child.horizontalScrollBar()
-                if vbar.maximum() > vbar.minimum() or hbar.maximum() > hbar.minimum():
-                    event.accept()
-                    return
-            child = child.parentWidget()
+        """Keep active inner scroll isolated; hand off fresh boundary scrolls to parent."""
+        self._scroll_watcher.watch_at(event.position().toPoint())
+        if self._resolve_scroll_coordinator().should_accept_card_wheel(self, event):
+            event.accept()
+            return
         super().wheelEvent(event)
 
     def paintEvent(self, event: QPaintEvent) -> None:
