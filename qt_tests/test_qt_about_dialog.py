@@ -10,10 +10,12 @@ from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtWidgets import QApplication, QDialog, QLabel
+from PySide6.QtWidgets import QApplication, QDialog, QFrame, QLabel, QMenu
 
 from nulz import DOCS_URL, GITHUB_URL, LICENSE_URL, PRODUCT_NAME, SUPPORT_URL, WEBSITE_URL
+from nulz.extensions import MenuContribution, MenuItemSpec
 from nulz.qt_ui.dialogs.about_dialog import AboutDialog, format_plugins_inline, open_external_url
+from nulz.qt_ui.menubar import build_menubar
 from nulz.qt_ui.shell import DashboardMainWindow
 from nulz.qt_ui.theme import DARK_THEME, DAY_THEME, apply_theme
 from qt_tests._qt_workbench_helpers import ensure_qt_app, make_plan
@@ -203,6 +205,146 @@ class TestAboutDialogAndHelpMenu(unittest.TestCase):
                     win._menu_actions["help.github"].trigger()
                     win._menu_actions["help.donate"].trigger()
                 self.assertEqual(opened, [DOCS_URL, GITHUB_URL, SUPPORT_URL])
+            finally:
+                win.close()
+                win.deleteLater()
+                self.app.processEvents()
+
+    def test_about_dialog_scales_qss_and_keeps_rule_1px(self) -> None:
+        heights: dict[float, tuple[int, int, int, int]] = {}
+        try:
+            for scale in (1.0, 1.25, 1.5):
+                apply_theme(self.app, "dark", ui_scale=scale)
+                dlg = AboutDialog(
+                    theme=DARK_THEME,
+                    version="1.2.3",
+                    plugin_api_version="1.6",
+                    loaded_plugins=("dbc_can v1.0.0",),
+                    url_opener=lambda _url: True,
+                )
+                try:
+                    dlg.ensurePolished()
+                    dlg.adjustSize()
+                    dlg.show()
+                    self.app.processEvents()
+                    rule = dlg.findChild(QFrame, "AboutRule")
+                    self.assertIsNotNone(rule)
+                    assert rule is not None
+                    heights[scale] = (
+                        dlg.donate_btn.height(),
+                        dlg.check_updates_btn.height(),
+                        dlg.close_btn.height(),
+                        rule.height(),
+                    )
+                finally:
+                    dlg.close()
+                    dlg.deleteLater()
+        finally:
+            apply_theme(self.app, "dark", ui_scale=1.0)
+
+        donate_10, _upd_10, _close_10, rule_10 = heights[1.0]
+        donate_125, upd_125, close_125, rule_125 = heights[1.25]
+        donate_150, upd_150, close_150, rule_150 = heights[1.5]
+        self.assertGreater(donate_125, donate_10)
+        self.assertGreater(donate_150, donate_125)
+        self.assertLessEqual(abs(donate_125 - upd_125), 3)
+        self.assertLessEqual(abs(donate_125 - close_125), 3)
+        self.assertLessEqual(abs(donate_150 - upd_150), 3)
+        self.assertLessEqual(abs(donate_150 - close_150), 3)
+        self.assertEqual((rule_10, rule_125, rule_150), (1, 1, 1))
+
+    def test_support_analytics_tracks_only_when_url_opens(self) -> None:
+        with mock.patch("nulz.qt_ui.dialogs.about_dialog.dashboard_analytics.track") as track_mock:
+            dlg_fail = AboutDialog(
+                theme=DARK_THEME,
+                version="1.2.3",
+                url_opener=lambda _url: False,
+            )
+            dlg_ok = AboutDialog(
+                theme=DARK_THEME,
+                version="1.2.3",
+                url_opener=lambda _url: True,
+            )
+            try:
+                dlg_fail.donate_btn.click()
+                track_mock.assert_not_called()
+                dlg_ok.donate_btn.click()
+                track_mock.assert_called_once_with("support_link_opened", {"source": "about"})
+            finally:
+                dlg_fail.close()
+                dlg_fail.deleteLater()
+                dlg_ok.close()
+                dlg_ok.deleteLater()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            win = DashboardMainWindow(make_plan(Path(tmp) / "settings.json"))
+            try:
+                with (
+                    mock.patch("nulz.qt_ui._shell_updates.dashboard_analytics.track") as track_mock,
+                    mock.patch.object(win, "open_external_url", return_value=False),
+                ):
+                    win.open_support_url()
+                    track_mock.assert_not_called()
+                with (
+                    mock.patch("nulz.qt_ui._shell_updates.dashboard_analytics.track") as track_mock,
+                    mock.patch.object(win, "open_external_url", return_value=True),
+                ):
+                    win.open_support_url()
+                    track_mock.assert_called_once_with(
+                        "support_link_opened", {"source": "help_menu"}
+                    )
+            finally:
+                win.close()
+                win.deleteLater()
+                self.app.processEvents()
+
+    def test_help_menu_mounts_plugin_contributions_without_duplicate_top_menu(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            win = DashboardMainWindow(make_plan(Path(tmp) / "settings.json"))
+            try:
+                win.menu_registry.register(
+                    MenuContribution(
+                        menu_id="help",
+                        title="Help",
+                        items=(
+                            MenuItemSpec(
+                                item_id="plugin_help_inline",
+                                action_id="help.plugin_inline",
+                                label="Plugin Guide",
+                            ),
+                        ),
+                    )
+                )
+                win.menu_registry.register(
+                    MenuContribution(
+                        menu_id="plugin_help_sub",
+                        title="Plugin Docs",
+                        parent_menu="help",
+                        items=(
+                            MenuItemSpec(
+                                item_id="plugin_help_nested",
+                                action_id="help.plugin_nested",
+                                label="ECU Reference",
+                            ),
+                        ),
+                    )
+                )
+                build_menubar(win)
+                top_titles = [
+                    act.text().replace("&", "") for act in win.menuBar().actions() if act.menu()
+                ]
+                self.assertEqual(top_titles, ["File", "ECU", "View", "Tools", "Help"])
+                help_menu = next(
+                    act.menu()
+                    for act in win.menuBar().actions()
+                    if isinstance(act.menu(), QMenu) and act.text().replace("&", "") == "Help"
+                )
+                assert isinstance(help_menu, QMenu)
+                help_texts = [act.text() for act in help_menu.actions() if not act.isSeparator()]
+                self.assertIn("Plugin Guide", help_texts)
+                self.assertIn("Plugin Docs", help_texts)
+                self.assertIn("help.plugin_inline", win._menu_actions)
+                self.assertIn("help.plugin_nested", win._menu_actions)
             finally:
                 win.close()
                 win.deleteLater()

@@ -71,8 +71,8 @@ class _ShellUpdatesMixin:
 
     def open_support_url(self: DashboardMainWindow) -> None:
         """Open the nulz project support page in the default browser."""
-        dashboard_analytics.track("support_link_opened", {"source": "help_menu"})
-        self.open_external_url(SUPPORT_URL)
+        if self.open_external_url(SUPPORT_URL):
+            dashboard_analytics.track("support_link_opened", {"source": "help_menu"})
 
     def open_about_dialog(self: DashboardMainWindow) -> None:
         """Show the themed About dialog with runtime metadata, links, and Donate CTA."""

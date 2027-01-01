@@ -18,7 +18,7 @@ if TYPE_CHECKING:
     from nulz.extensions import MenuContribution
     from nulz.qt_ui.shell import DashboardMainWindow
 
-_CORE_MENU_IDS = frozenset({"file", "ecu", "view", "tools"})
+_CORE_MENU_IDS = frozenset({"file", "ecu", "view", "tools", "help"})
 
 
 def _populate_contribution_menu(
@@ -530,6 +530,67 @@ def _build_tools_menu(
     return tools_menu
 
 
+def _build_help_menu(
+    window: DashboardMainWindow,
+    inline_help: list[MenuContribution],
+    nested_help: list[MenuContribution],
+) -> QMenu:
+    help_menu = window.menuBar().addMenu("&Help")
+    _add_action(
+        window,
+        help_menu,
+        "help.docs",
+        "Documentation",
+        lambda: window.open_external_url(DOCS_URL),
+        menu_role=QAction.MenuRole.NoRole,
+    )
+    _add_action(
+        window,
+        help_menu,
+        "help.github",
+        "GitHub Repository",
+        lambda: window.open_external_url(GITHUB_URL),
+        menu_role=QAction.MenuRole.NoRole,
+    )
+    help_menu.addSeparator()
+    _add_action(
+        window,
+        help_menu,
+        "help.donate",
+        "Donate",
+        window.open_support_url,
+        menu_role=QAction.MenuRole.NoRole,
+    )
+    if inline_help:
+        help_menu.addSeparator()
+        for contrib in inline_help:
+            _populate_contribution_menu(window, help_menu, contrib)
+    if nested_help:
+        help_menu.addSeparator()
+        for contrib in nested_help:
+            mount_menu_contribution(window, contrib, parent=help_menu)
+    if sys.platform != "darwin":
+        help_menu.addSeparator()
+        _add_action(
+            window,
+            help_menu,
+            "app.check_updates",
+            "Check for Updates...",
+            window.open_update_dialog,
+            menu_role=QAction.MenuRole.NoRole,
+        )
+        help_menu.addSeparator()
+        _add_action(
+            window,
+            help_menu,
+            "app.about",
+            f"About {PRODUCT_NAME}",
+            window.open_about_dialog,
+            menu_role=QAction.MenuRole.AboutRole,
+        )
+    return help_menu
+
+
 def _mount_extra_core_contributions(
     window: DashboardMainWindow,
     core_menus: dict[str, QMenu],
@@ -582,6 +643,8 @@ def build_menubar(window: DashboardMainWindow) -> None:
         inline_core_contribs.pop("tools", []),
         nested_by_parent.pop("tools", []),
     )
+    inline_help = inline_core_contribs.pop("help", [])
+    nested_help = nested_by_parent.pop("help", [])
     _mount_extra_core_contributions(
         window,
         {"file": file_menu, "ecu": ecu_menu, "view": view_menu, "tools": tools_menu},
@@ -589,51 +652,7 @@ def build_menubar(window: DashboardMainWindow) -> None:
         nested_by_parent,
     )
 
-    help_menu = window.menuBar().addMenu("&Help")
-    _add_action(
-        window,
-        help_menu,
-        "help.docs",
-        "Documentation",
-        lambda: window.open_external_url(DOCS_URL),
-        menu_role=QAction.MenuRole.NoRole,
-    )
-    _add_action(
-        window,
-        help_menu,
-        "help.github",
-        "GitHub Repository",
-        lambda: window.open_external_url(GITHUB_URL),
-        menu_role=QAction.MenuRole.NoRole,
-    )
-    help_menu.addSeparator()
-    _add_action(
-        window,
-        help_menu,
-        "help.donate",
-        "Donate",
-        window.open_support_url,
-        menu_role=QAction.MenuRole.NoRole,
-    )
-    if sys.platform != "darwin":
-        help_menu.addSeparator()
-        _add_action(
-            window,
-            help_menu,
-            "app.check_updates",
-            "Check for Updates...",
-            window.open_update_dialog,
-            menu_role=QAction.MenuRole.NoRole,
-        )
-        help_menu.addSeparator()
-        _add_action(
-            window,
-            help_menu,
-            "app.about",
-            f"About {PRODUCT_NAME}",
-            window.open_about_dialog,
-            menu_role=QAction.MenuRole.AboutRole,
-        )
+    _build_help_menu(window, inline_help, nested_help)
     window.last_menu_sync_sig = None
 
 
