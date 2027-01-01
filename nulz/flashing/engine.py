@@ -187,7 +187,7 @@ class FlashStateMachine:
                 image_sha256=img_sha,
             )
         try:
-            report = self._preflight_write_unlocked(
+            return self._preflight_write_unlocked(
                 provider,
                 connection,
                 image,
@@ -203,14 +203,6 @@ class FlashStateMachine:
                 supersessions=supersessions,
                 write_mode=write_mode,
             )
-            blockers = [c.code for c in report.checks if not c.passed]
-            dashboard_analytics.track_flash_preflight(
-                operation=operation,
-                provider_id=provider.provider_id,
-                passed=report.passed,
-                blocker_codes=blockers,
-            )
-            return report
         finally:
             self._op_lock.release()
 
@@ -232,7 +224,7 @@ class FlashStateMachine:
         supersessions: Mapping[str, RomSupersession] | None = None,
         write_mode: FlashWriteMode = "block",
     ) -> FlashPreflightReport:
-        return evaluate_preflight(
+        report = evaluate_preflight(
             provider,
             connection,
             image,
@@ -249,6 +241,14 @@ class FlashStateMachine:
             supersessions=supersessions,
             write_mode=write_mode,
         )
+        blockers = [c.code for c in report.blocking_failures]
+        dashboard_analytics.track_flash_preflight(
+            operation=operation,
+            provider_id=provider.provider_id,
+            passed=report.passed,
+            blocker_codes=blockers,
+        )
+        return report
 
     def read_rom(
         self,

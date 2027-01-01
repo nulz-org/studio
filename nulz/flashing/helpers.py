@@ -6,8 +6,8 @@ import contextlib
 import inspect
 import math
 import time
-from dataclasses import replace
-from typing import TYPE_CHECKING, Any
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Any, Literal
 
 from nulz.flashing.rom_ops import (
     _atomic_write_bytes,
@@ -342,24 +342,46 @@ def _eval_checksum_report(
     )
 
 
+ChecksumAuditSource = Literal[
+    "verifier",
+    "definition",
+    "provider_fallback",
+    "missing",
+    "error",
+]
+
+
+@dataclass(frozen=True)
+class WritableChecksumAudit:
+    """Unified fail-closed checksum audit result shared by preflight and FlashDialog."""
+
+    ok: bool
+    report: ChecksumReport | None
+    detail: str
+    source: ChecksumAuditSource
+
+
 def _interpret_verifier_result(
     vres: object,
     eff_prot: int,
-) -> tuple[bool, ChecksumReport | None, str]:
+) -> WritableChecksumAudit:
     if isinstance(vres, ChecksumReport):
-        return _eval_checksum_report(vres, eff_prot, mismatch_prefix="Checksum mismatch: ")
+        ok, rep, detail = _eval_checksum_report(
+            vres, eff_prot, mismatch_prefix="Checksum mismatch: "
+        )
+        return WritableChecksumAudit(ok=ok, report=rep, detail=detail, source="verifier")
     if isinstance(vres, bool):
         msg = (
             "Custom checksum verifier passed."
             if vres
             else "Custom checksum verifier rejected the image."
         )
-        return vres, None, msg
+        return WritableChecksumAudit(ok=vres, report=None, detail=msg, source="verifier")
     msg = (
         f"Custom checksum verifier returned unexpected type {type(vres).__name__} "
         "(expected ChecksumReport or bool; fail-closed)."
     )
-    return False, None, msg
+    return WritableChecksumAudit(ok=False, report=None, detail=msg, source="error")
 
 
 def _verify_definition_checksums(
@@ -367,7 +389,7 @@ def _verify_definition_checksums(
     rom_definition: RomDefinition,
     checksum_registry: ChecksumRegistry | None,
     eff_prot: int,
-) -> tuple[bool, ChecksumReport | None, str]:
+) -> WritableChecksumAudit:
     reg = checksum_registry or default_checksum_registry()
     eff_def = _strip_protected_stock_prefix(rom_definition, eff_prot) or rom_definition
     try:
@@ -375,14 +397,76 @@ def _verify_definition_checksums(
         if report is None and rom_definition.checksum_layout is not None:
             report = verify_checksums(image, rom_definition.checksum_layout)
     except Exception as exc:  # noqa: BLE001
-        return False, None, f"Checksum verification failed: {exc}"
+        return WritableChecksumAudit(
+            ok=False,
+            report=None,
+            detail=f"Checksum verification failed: {exc}",
+            source="error",
+        )
     if report is None:
         msg = (
             f"No ChecksumProvider handles ROM definition "
             f"{rom_definition.rom_id.xmlid!r} (fail-closed)."
         )
-        return False, None, msg
-    return _eval_checksum_report(report, eff_prot)
+        return WritableChecksumAudit(ok=False, report=None, detail=msg, source="missing")
+    ok, rep, detail = _eval_checksum_report(report, eff_prot)
+    return WritableChecksumAudit(ok=ok, report=rep, detail=detail, source="definition")
+
+
+def audit_writable_image_checksums(  # noqa: PLR0913
+    image: bytes,
+    *,
+    rom_definition: RomDefinition | None,
+    checksum_verifier: Callable[[bytes], ChecksumReport | bool] | None,
+    checksum_registry: ChecksumRegistry | None,
+    provider: Any,  # noqa: ANN401
+    prot_end: int,
+) -> WritableChecksumAudit:
+    """Audit writable checksum domains (``field >= prot_end``) with strict fail-closed rules.
+
+    When ``rom_definition`` is present, provider fallback verification is never used:
+    definitions without a matching ``ChecksumProvider`` or explicit ``checksum_layout``
+    fail closed with ``source="missing"``.
+    """
+    eff_prot = max(0, int(prot_end))
+
+    if checksum_verifier is not None:
+        try:
+            vres: object = checksum_verifier(image)
+        except Exception as exc:  # noqa: BLE001
+            return WritableChecksumAudit(
+                ok=False,
+                report=None,
+                detail=f"Checksum verification error: {exc}",
+                source="error",
+            )
+        return _interpret_verifier_result(vres, eff_prot)
+
+    if rom_definition is not None:
+        return _verify_definition_checksums(image, rom_definition, checksum_registry, eff_prot)
+
+    prov_cs_fn = getattr(provider, "verify_image_checksums", None)
+    if callable(prov_cs_fn):
+        try:
+            maybe_rep = prov_cs_fn(image)
+        except Exception as exc:  # noqa: BLE001
+            return WritableChecksumAudit(
+                ok=False,
+                report=None,
+                detail=f"Provider checksum verification failed: {exc}",
+                source="error",
+            )
+        if isinstance(maybe_rep, ChecksumReport) and maybe_rep.domains:
+            ok, rep, detail = _eval_checksum_report(maybe_rep, eff_prot)
+            return WritableChecksumAudit(
+                ok=ok, report=rep, detail=detail, source="provider_fallback"
+            )
+
+    msg = (
+        "Checksum verification required, but neither RomDefinition nor "
+        "checksum_verifier was supplied (fail-closed)."
+    )
+    return WritableChecksumAudit(ok=False, report=None, detail=msg, source="missing")
 
 
 def _verify_writable_image_checksums(  # noqa: PLR0913
@@ -395,35 +479,20 @@ def _verify_writable_image_checksums(  # noqa: PLR0913
     prot_end: int,
 ) -> tuple[bool, ChecksumReport | None, str]:
     """Verify checksums on writable domains (``field >= prot_end``)."""
-    eff_prot = max(0, int(prot_end))
-
-    if checksum_verifier is not None:
-        try:
-            vres: object = checksum_verifier(image)
-        except Exception as exc:  # noqa: BLE001
-            return False, None, f"Checksum verification error: {exc}"
-        return _interpret_verifier_result(vres, eff_prot)
-
-    if rom_definition is not None:
-        return _verify_definition_checksums(image, rom_definition, checksum_registry, eff_prot)
-
-    prov_cs_fn = getattr(provider, "verify_image_checksums", None)
-    if callable(prov_cs_fn):
-        try:
-            maybe_rep = prov_cs_fn(image)
-        except Exception as exc:  # noqa: BLE001
-            return False, None, f"Provider checksum verification failed: {exc}"
-        if isinstance(maybe_rep, ChecksumReport) and maybe_rep.domains:
-            return _eval_checksum_report(maybe_rep, eff_prot)
-
-    msg = (
-        "Checksum verification required, but neither RomDefinition nor "
-        "checksum_verifier was supplied (fail-closed)."
+    audit = audit_writable_image_checksums(
+        image,
+        rom_definition=rom_definition,
+        checksum_verifier=checksum_verifier,
+        checksum_registry=checksum_registry,
+        provider=provider,
+        prot_end=prot_end,
     )
-    return False, None, msg
+    return audit.ok, audit.report, audit.detail
 
 
 __all__ = [
+    "ChecksumAuditSource",
+    "WritableChecksumAudit",
     "_as_flash_result",
     "_atomic_write_bytes",
     "_block_index_for_offset",
@@ -443,6 +512,7 @@ __all__ = [
     "_total_blocks_for_image",
     "_validate_erase_blocks",
     "_verify_writable_image_checksums",
+    "audit_writable_image_checksums",
     "compare_rom_images",
     "format_advisory_supersession",
     "format_compare_summary",

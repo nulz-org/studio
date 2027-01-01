@@ -19,6 +19,7 @@ from nulz.flashing.engine import (
     _ids_compatible,
     _strip_protected_stock_prefix,
 )
+from nulz.flashing.helpers import audit_writable_image_checksums
 from nulz.model import DEFAULT_BITRATE, is_valid_live_can_bitrate
 from nulz.qt_ui.dialogs._flash_dialog_builder import (
     evaluate_dialog_write_constraints,
@@ -30,13 +31,9 @@ from nulz.rom.checksums import (
     ChecksumReport,
     recalculate_rom_definition_checksums,
     resolve_checksum_provider,
-    verify_rom_definition_checksums,
 )
 from nulz.rom.checksums import (
     recalculate_checksums as recalc_rom_checksums,
-)
-from nulz.rom.checksums import (
-    verify_checksums as verify_rom_checksums,
 )
 from nulz.transport.base import TransportConfig
 
@@ -235,12 +232,14 @@ def close_flash_connection(conn: object, *, owns_conn: bool) -> None:
 def can_recalculate_checksums(dlg: FlashDialog) -> bool:
     if not dlg._target_image:  # noqa: SLF001
         return False
+    if dlg._last_checksum_source == "missing":  # noqa: SLF001
+        return False
     rom_def = dlg._rom_definition  # noqa: SLF001
-    if rom_def is not None and (
-        resolve_checksum_provider(rom_def, registry=dlg._checksum_registry) is not None  # noqa: SLF001
-        or rom_def.checksum_layout is not None
-    ):
-        return True
+    if rom_def is not None:
+        return (
+            resolve_checksum_provider(rom_def, registry=dlg._checksum_registry) is not None  # noqa: SLF001
+            or rom_def.checksum_layout is not None
+        )
     prov = dlg.selected_provider()
     return prov is not None and callable(getattr(prov, "recalculate_image_checksums", None))
 
@@ -284,6 +283,8 @@ def _recalc_bytes(
                 if isinstance(raw_up, (bytes, bytearray)):
                     updated = recalc_rom_checksums(bytes(raw_up), rom_def.checksum_layout)
         return bytes(updated)
+    if rom_def is not None:
+        return None
     if callable(prov_recalc):
         raw_up = prov_recalc(img)
         if isinstance(raw_up, (bytes, bytearray)):
@@ -458,55 +459,6 @@ def _audit_rom_id(
     dlg.check_id_badge.setVisible(True)
 
 
-def _verify_provider_fallback(
-    prov: FlashProvider | None,
-    img: bytes,
-) -> tuple[ChecksumReport | None, bool]:
-    verify_prov_fn = getattr(prov, "verify_image_checksums", None) if prov is not None else None
-    if callable(verify_prov_fn):
-        maybe_rep = verify_prov_fn(img)
-        if isinstance(maybe_rep, ChecksumReport):
-            return maybe_rep, True
-    return None, False
-
-
-def _evaluate_checksums(
-    dlg: FlashDialog,
-    img: bytes,
-    rom_def: RomDefinition | None,
-    prov: FlashProvider | None,
-    *,
-    prot_end: int,
-) -> tuple[ChecksumReport | None, bool, bool | None, str]:
-    try:
-        verifier = dlg._checksum_verifier  # noqa: SLF001
-        if verifier is not None:
-            vres = verifier(img)
-            if isinstance(vres, ChecksumReport):
-                return vres, False, None, ""
-            return None, False, bool(vres), ""
-        if rom_def is not None:
-            eff_def = _strip_protected_stock_prefix(rom_def, prot_end)
-            cs_report = (
-                verify_rom_definition_checksums(
-                    img,
-                    eff_def,
-                    registry=dlg._checksum_registry,  # noqa: SLF001
-                )
-                if eff_def is not None
-                else None
-            )
-            if cs_report is None and rom_def.checksum_layout is not None:
-                cs_report = verify_rom_checksums(img, rom_def.checksum_layout)
-            if cs_report is not None:
-                return cs_report, False, None, ""
-        fb_report, from_fb = _verify_provider_fallback(prov, img)
-    except Exception as exc:  # noqa: BLE001
-        return None, False, None, str(exc)
-    else:
-        return fb_report, from_fb, None, ""
-
-
 def _apply_checksum_report_badges(
     dlg: FlashDialog,
     cs_report: ChecksumReport,
@@ -569,6 +521,7 @@ def run_local_image_audit(dlg: FlashDialog) -> None:
     dlg._detected_supersession = None  # noqa: SLF001
     dlg._supersession_detail = ""  # noqa: SLF001
     dlg._last_checksum_valid = True  # noqa: SLF001
+    dlg._last_checksum_source = ""  # noqa: SLF001
     dlg._last_checksum_text = "Checksums: --"  # noqa: SLF001
 
     if not img:
@@ -587,30 +540,35 @@ def run_local_image_audit(dlg: FlashDialog) -> None:
     refresh_image_match_status(dlg)
 
     prot_end = max(0, int(caps.protected_prefix_bytes) if caps is not None else 0)
-    cs_report, cs_from_fallback, cs_bool, cs_err = _evaluate_checksums(
-        dlg,
+    audit = audit_writable_image_checksums(
         img,
-        dlg._rom_definition,  # noqa: SLF001
-        prov,
+        rom_definition=dlg._rom_definition,  # noqa: SLF001
+        checksum_verifier=dlg._checksum_verifier,  # noqa: SLF001
+        checksum_registry=dlg._checksum_registry,  # noqa: SLF001
+        provider=prov,
         prot_end=prot_end,
     )
+    dlg._last_checksum_source = audit.source  # noqa: SLF001
 
-    if cs_err:
+    if audit.source == "error":
         dlg._last_checksum_valid = False  # noqa: SLF001
-        dlg._last_checksum_text = f"Checksums: error ({cs_err})"  # noqa: SLF001
-        set_badge(dlg.check_checksum_badge, "Checksums: error", "bad", cs_err)
-    elif cs_report is not None:
+        dlg._last_checksum_text = f"Checksums: error ({audit.detail})"  # noqa: SLF001
+        set_badge(dlg.check_checksum_badge, "Checksums: error", "bad", audit.detail)
+    elif audit.report is not None:
         _apply_checksum_report_badges(
-            dlg, cs_report, prot_end=prot_end, from_fallback=cs_from_fallback
+            dlg,
+            audit.report,
+            prot_end=prot_end,
+            from_fallback=(audit.source == "provider_fallback"),
         )
-    elif cs_bool is True:
-        dlg._last_checksum_valid = True  # noqa: SLF001
-        dlg._last_checksum_text = "Checksums: OK"  # noqa: SLF001
-        set_badge(dlg.check_checksum_badge, dlg._last_checksum_text, "normal")  # noqa: SLF001
-    elif cs_bool is False:
-        dlg._last_checksum_valid = False  # noqa: SLF001
-        dlg._last_checksum_text = "Checksums: invalid"  # noqa: SLF001
-        set_badge(dlg.check_checksum_badge, dlg._last_checksum_text, "bad")  # noqa: SLF001
+    elif audit.source == "verifier":
+        dlg._last_checksum_valid = audit.ok  # noqa: SLF001
+        dlg._last_checksum_text = "Checksums: OK" if audit.ok else "Checksums: invalid"  # noqa: SLF001
+        set_badge(
+            dlg.check_checksum_badge,
+            dlg._last_checksum_text,  # noqa: SLF001
+            "normal" if audit.ok else "bad",
+        )
     else:
         dlg._last_checksum_valid = False  # noqa: SLF001
         dlg._last_checksum_text = "Checksums: no definition"  # noqa: SLF001
