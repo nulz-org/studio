@@ -24,6 +24,7 @@ from nulz.qt_ui._shell_plugins_reload import (
     evaluate_plugin_safety_blockers,
     reset_stale_transport_on_plugin_reload,
 )
+from nulz.qt_ui._shell_rom_builder import sync_rom_builder_ui_on_plugins_reloaded
 from nulz.qt_ui.theme import scaled_px
 from nulz.qt_ui.ui_ids import set_ui_id
 
@@ -652,6 +653,7 @@ class _ShellPluginsMixin:
             on_agent_reloaded()
         self._sync_workspace_ui()
         self._sync_menu_states(force=True)
+        sync_rom_builder_ui_on_plugins_reloaded(self)
         self._enabled_plugins_cache = effective_enabled
 
     def _prompt_load_plugin_preset(

@@ -278,11 +278,13 @@ def sync_menu_states(
     has_last, last_rec_key = _cached_last_rec_exists(window, now_mono=now_mono)
     ch_vis = window.dock_host.is_dock_visible("channels")
     rom_session = window.rom_plugin.session if window.rom_plugin is not None else None
+    rom_builder_ids = tuple(p.provider_id for p in window.plugin_host.rom_builders.providers())
     rom_sig = (
         id(rom_session) if rom_session is not None else 0,
         rom_session.revision if rom_session is not None else -1,
         getattr(window.rom_plugin, "_compare_view", ""),
         window.dock_host.is_dock_visible("rom_tree"),
+        rom_builder_ids,
     )
     avail_ver = _available_update_version(window)
     plugin_update_count = _available_plugin_update_count(window)

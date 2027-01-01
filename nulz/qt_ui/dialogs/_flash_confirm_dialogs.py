@@ -28,10 +28,20 @@ from nulz.flashing import (
     crc16_ccitt_reflected,
     provider_capabilities,
 )
+from nulz.flashing.constraints import evaluate_planned_blocks_constraints
 from nulz.flashing.engine import _format_size
 from nulz.qt_ui.dialogs._dialog_ids import (
     attach_eeprom_confirm_ui_ids,
     attach_flash_confirm_ui_ids,
+)
+from nulz.qt_ui.dialogs._flash_dialog_builder import (
+    ConfirmRefreshState,
+    apply_confirm_refresh_state,
+    build_confirm_constraint_lock,
+    build_confirm_cross_flash_detail,
+)
+from nulz.qt_ui.dialogs._flash_dialog_builder import (
+    collect_confirm_warnings_and_blockers as _collect_confirm_warnings_and_blockers,
 )
 from nulz.qt_ui.services import resolve_dialog_service
 from nulz.qt_ui.theme import MONO_CSS, configure_form_layout
@@ -94,8 +104,10 @@ class FlashConfirmDialog(QDialog):
         checksum_valid: bool,
         can_recalculate_checksums: bool,
         on_recalculate_checksums: Callable[[], tuple[bool, str, str]] | None,
+        on_refresh_state: Callable[[], ConfirmRefreshState] | None = None,
         write_mode_options: list[tuple[str, str]] | None,
         write_mode_note: str,
+        lock_write_mode: bool = False,
         warnings: list[str],
         blockers: list[str],
         cross_flash_detail: str = "",
@@ -105,7 +117,9 @@ class FlashConfirmDialog(QDialog):
         super().__init__(parent)
         self._operation = operation
         self._on_recalculate = on_recalculate_checksums
-        self._non_checksum_blockers = [b for b in blockers if "checksum" not in b.lower()]
+        self._on_refresh_state = on_refresh_state
+        self._can_recalculate_checksums = bool(can_recalculate_checksums)
+        self._blockers = list(blockers)
         self._checksum_valid = bool(checksum_valid)
 
         is_recovery = operation == "recovery"
@@ -132,6 +146,7 @@ class FlashConfirmDialog(QDialog):
                 can_recalculate_checksums=can_recalculate_checksums,
                 write_mode_options=write_mode_options,
                 write_mode_note=write_mode_note,
+                lock_write_mode=lock_write_mode,
                 cross_flash_detail=cross_flash_detail,
                 cross_flash_known=cross_flash_known,
             )
@@ -153,6 +168,7 @@ class FlashConfirmDialog(QDialog):
         can_recalculate_checksums: bool,
         write_mode_options: list[tuple[str, str]] | None,
         write_mode_note: str,
+        lock_write_mode: bool = False,
         cross_flash_detail: str,
         cross_flash_known: bool,
     ) -> QFormLayout:
@@ -205,21 +221,43 @@ class FlashConfirmDialog(QDialog):
             self.cross_flash_label.setStyleSheet(cf_style)
             form.addRow("Cross-Flash:", self.cross_flash_label)
 
-        self.mode_combo: QComboBox | None = None
-        if write_mode_options is not None and write_mode_options:
-            mode_box = QVBoxLayout()
-            mode_box.setSpacing(4)
-            self.mode_combo = QComboBox(self)
-            for title, data in write_mode_options:
-                self.mode_combo.addItem(title, data)
-            mode_box.addWidget(self.mode_combo)
-            if write_mode_note:
-                note_lbl = QLabel(write_mode_note, self)
-                note_lbl.setProperty("role", "muted")
-                note_lbl.setWordWrap(True)
-                mode_box.addWidget(note_lbl)
-            form.addRow("Write Mode:", mode_box)
+        self._add_write_mode_row(
+            form,
+            write_mode_options=write_mode_options,
+            write_mode_note=write_mode_note,
+            lock_write_mode=lock_write_mode,
+        )
         return form
+
+    def _add_write_mode_row(
+        self,
+        form: QFormLayout,
+        *,
+        write_mode_options: list[tuple[str, str]] | None,
+        write_mode_note: str,
+        lock_write_mode: bool,
+    ) -> None:
+        self.mode_combo = None
+        self.write_mode_note_label = None
+        if write_mode_options is None or not write_mode_options:
+            return
+        mode_box = QVBoxLayout()
+        mode_box.setSpacing(4)
+        self.mode_combo = QComboBox(self)
+        for title, data in write_mode_options:
+            self.mode_combo.addItem(title, data)
+        if lock_write_mode:
+            self.mode_combo.setEnabled(False)
+            if write_mode_note:
+                self.mode_combo.setToolTip(write_mode_note)
+        mode_box.addWidget(self.mode_combo)
+        note_lbl = QLabel(write_mode_note, self)
+        note_lbl.setProperty("role", "warn" if lock_write_mode else "muted")
+        note_lbl.setWordWrap(True)
+        note_lbl.setVisible(bool(write_mode_note))
+        self.write_mode_note_label = note_lbl
+        mode_box.addWidget(note_lbl)
+        form.addRow("Write Mode:", mode_box)
 
     def _build_notices_and_buttons(
         self,
@@ -233,9 +271,8 @@ class FlashConfirmDialog(QDialog):
         self.warnings_label.setStyleSheet("color: #FBBF24;")
         if warnings:
             self.warnings_label.setText("\n".join(f"Warning: {w}" for w in warnings))
-            root.addWidget(self.warnings_label)
-        else:
-            self.warnings_label.setVisible(False)
+        self.warnings_label.setVisible(bool(warnings))
+        root.addWidget(self.warnings_label)
 
         self.blockers_label = QLabel("", self)
         self.blockers_label.setWordWrap(True)
@@ -294,9 +331,11 @@ class FlashConfirmDialog(QDialog):
             if "SHA-256:" in cur:
                 head = cur.split("SHA-256:")[0]
                 self.rom_label.setText(f"{head}SHA-256: {new_sha8})")
-        if self._checksum_valid:
-            self.recalc_btn.setVisible(False)
-            self._refresh_blocker_state(self._non_checksum_blockers)
+        self.recalc_btn.setVisible((not self._checksum_valid) and self._can_recalculate_checksums)
+        if self._on_refresh_state is not None:
+            apply_confirm_refresh_state(self, self._on_refresh_state())
+        elif not self._checksum_valid:
+            self._refresh_blocker_state(self._blockers)
 
 
 class EepromWriteConfirmDialog(QDialog):
@@ -515,38 +554,6 @@ def _format_ecu_summary(dlg: FlashDialog, *, include_size: bool) -> str:
     return f"{ident.display_id}{mcu_p}{size_p}"
 
 
-def _collect_confirm_warnings_and_blockers(
-    dlg: FlashDialog,
-    operation: FlashOperation,
-) -> tuple[list[str], list[str]]:
-    warnings: list[str] = []
-    blockers: list[str] = []
-    ident = dlg._last_identity  # noqa: SLF001
-
-    if operation == "write" and ident is not None and ident.in_bootloader:
-        blockers.append("ECU is in bootloader mode; use Recover ECU instead of normal write.")
-    if not dlg._last_size_ok and dlg._last_size_blocker:  # noqa: SLF001
-        blockers.append(dlg._last_size_blocker)  # noqa: SLF001
-    if not dlg._last_checksum_valid:  # noqa: SLF001
-        blockers.append(
-            f"{dlg._last_checksum_text}. Recalculate checksums before flashing."  # noqa: SLF001
-        )
-    if dlg._last_rom_id_warning and operation == "write":  # noqa: SLF001
-        warnings.append(dlg._last_rom_id_warning)  # noqa: SLF001
-    if dlg._last_voltage is not None and dlg._last_voltage < _VBAT_WARN_THRESHOLD_V:  # noqa: SLF001
-        warnings.append(
-            f"Battery voltage is {dlg._last_voltage:.2f} V (below {_VBAT_WARN_THRESHOLD_V:.1f} V). "  # noqa: SLF001
-            "Ensure a stable power supply."
-        )
-    if dlg._target_dirty and operation == "write":  # noqa: SLF001
-        warnings.append("Target ROM has unsaved edits in ROM Editor.")
-    if dlg._target_mirror_mismatches > 0 and operation == "write":  # noqa: SLF001
-        warnings.append(
-            f"Target ROM has {dlg._target_mirror_mismatches} mirrored map mismatch(es)."  # noqa: SLF001
-        )
-    return warnings, blockers
-
-
 def _compute_diff_write_mode_options(
     dlg: FlashDialog,
     payload: bytes,
@@ -571,6 +578,20 @@ def _compute_diff_write_mode_options(
         erase_blocks=erase_blocks,
         ignore_prefix_bytes=prot_prefix,
     )
+    wc = dlg._target_write_constraints  # noqa: SLF001
+    if wc is not None and wc.cal_only_blocked_windows and cmp.differing_blocks:
+        prov = dlg.selected_provider()
+        eff_caps = provider_capabilities(prov) if prov is not None else None
+        if eff_caps is not None:
+            blocked = evaluate_planned_blocks_constraints(
+                eff_caps,
+                len(payload),
+                cmp.differing_blocks,
+                wc,
+                preflight=None,
+            )
+            if blocked is not None:
+                return ([(full_label, "full")], blocked[0])
     if cal_range is not None and cal_range[1] > cal_range[0]:
         cal_start, cal_end = cal_range
         cal_str = f"0x{cal_start:X}..0x{cal_end - 1:X}"
@@ -615,42 +636,33 @@ def _build_write_mode_options(
     dlg: FlashDialog,
     payload: bytes,
 ) -> tuple[list[tuple[str, str]], str]:
+    opts, note, _locked = _build_write_mode_options_with_lock(dlg, payload)
+    return opts, note
+
+
+def _build_write_mode_options_with_lock(
+    dlg: FlashDialog,
+    payload: bytes,
+) -> tuple[list[tuple[str, str]], str, bool]:
     prov = dlg.selected_provider()
     caps = provider_capabilities(prov) if prov is not None else None
     prot_prefix = max(0, int(caps.protected_prefix_bytes)) if caps is not None else 0
     prot_label = (caps.protected_region_label or "").strip() if caps is not None else ""
     cal_range = caps.cal_region_range if caps is not None else None
     full_label = f"Full flash (0x{prot_prefix:X}..end)" if prot_prefix > 0 else "Full flash"
+    locked = build_confirm_constraint_lock(dlg, full_label=full_label)
+    if locked is not None:
+        return locked
     ref = dlg._best_reference_for_target()  # noqa: SLF001
-    if dlg._last_rom_id_mismatch:  # noqa: SLF001
-        cf_note = (
-            "ECU ROM ID differs from target image; calibration-only write is "
-            "disallowed and full flash write is required."
-            if dlg._last_ecu_rom_id  # noqa: SLF001
-            else (
-                "ECU did not report a ROM ID; calibration-only write is "
-                "disallowed and full flash write is required."
-            )
-        )
-        return ([(full_label, "full")], cf_note)
-    is_superseded = (
-        dlg._rom_definition is not None and dlg._rom_definition.match_kind == "superseded"  # noqa: SLF001
-    ) or (
-        dlg._target_resolution is not None and dlg._target_resolution.match_kind == "superseded"  # noqa: SLF001
-    )
-    if is_superseded:
-        return (
-            [(full_label, "full")],
-            "Superseded ROM image requires full flash write; calibration-only write is disallowed.",
-        )
     if ref is not None and caps is not None and caps.supports_block_write:
-        return _compute_diff_write_mode_options(
+        opts, note = _compute_diff_write_mode_options(
             dlg,
             payload,
             ref,
             full_label=full_label,
             caps=caps,
         )
+        return opts, note, len(opts) == 1 and opts[0][1] == "full"
     if prot_prefix > 0:
         prot_note = f" ({prot_label} protected)" if prot_label else ""
         if cal_range is not None:
@@ -662,7 +674,7 @@ def _build_write_mode_options(
             note = f"Writes full flash (0x{prot_prefix:X}..end{prot_note})."
     else:
         note = "Writes full flash image."
-    return [(full_label, "full")], note
+    return [(full_label, "full")], note, False
 
 
 def build_confirm_dialog(
@@ -679,23 +691,34 @@ def build_confirm_dialog(
     warnings, blockers = _collect_confirm_warnings_and_blockers(dlg, operation)
     write_mode_options: list[tuple[str, str]] | None = None
     write_mode_note = ""
+    lock_write_mode = False
     if operation == "write":
-        write_mode_options, write_mode_note = _build_write_mode_options(dlg, payload)
+        write_mode_options, write_mode_note, lock_write_mode = _build_write_mode_options_with_lock(
+            dlg, payload
+        )
 
     cross_flash_detail = ""
     cross_flash_known = False
-    if operation == "write" and dlg._last_rom_id_mismatch:  # noqa: SLF001
-        ecu_tag = dlg._last_ecu_rom_id  # noqa: SLF001
-        target_tag = dlg._last_target_rom_id  # noqa: SLF001
-        if not ecu_tag:
-            cross_flash_detail = (
-                f"unknown ECU -> {target_tag} (ECU did not report a ROM/ECU identifier)"
+    if operation == "write":
+        cross_flash_detail, cross_flash_known = build_confirm_cross_flash_detail(dlg)
+
+    def _refresh_confirm_state() -> ConfirmRefreshState:
+        refreshed_warnings, refreshed_blockers = _collect_confirm_warnings_and_blockers(
+            dlg, operation
+        )
+        if operation == "write":
+            refreshed_opts, refreshed_note, refreshed_lock = _build_write_mode_options_with_lock(
+                dlg,
+                dlg._target_image,  # noqa: SLF001
             )
-        elif dlg._detected_supersession is not None:  # noqa: SLF001
-            cross_flash_detail = f"{ecu_tag} -> {target_tag}\n{dlg._supersession_detail}"  # noqa: SLF001
-            cross_flash_known = True
-        else:
-            cross_flash_detail = f"{ecu_tag} -> {target_tag} (not listed in compatibility catalog)"
+            return ConfirmRefreshState(
+                warnings=refreshed_warnings,
+                blockers=refreshed_blockers,
+                write_mode_options=refreshed_opts,
+                write_mode_note=refreshed_note,
+                lock_write_mode=refreshed_lock,
+            )
+        return ConfirmRefreshState(warnings=refreshed_warnings, blockers=refreshed_blockers)
 
     return FlashConfirmDialog(
         operation=operation,
@@ -708,8 +731,10 @@ def build_confirm_dialog(
         checksum_valid=dlg._last_checksum_valid,  # noqa: SLF001
         can_recalculate_checksums=dlg._can_recalculate_checksums(),  # noqa: SLF001
         on_recalculate_checksums=dlg.recalculate_target_checksums,
+        on_refresh_state=_refresh_confirm_state,
         write_mode_options=write_mode_options,
         write_mode_note=write_mode_note,
+        lock_write_mode=lock_write_mode,
         warnings=warnings,
         blockers=blockers,
         cross_flash_detail=cross_flash_detail,

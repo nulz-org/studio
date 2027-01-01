@@ -659,7 +659,13 @@ class RomWorkbenchPlugin(_RomPluginSessionsBase):
         self, session: RomSession, max_pill_w: int
     ) -> tuple[str, list[str]]:
         rid = session.definition.rom_id.xmlid
-        fname = session.source_path.name if session.source_path is not None else ""
+        fname = (
+            session.source_path.name
+            if session.source_path is not None
+            else (
+                session.suggested_save_path.name if session.suggested_save_path is not None else ""
+            )
+        )
         short_fname = (fname[:22] + "...") if len(fname) > 25 else fname
         mod_n = session.total_modified_cells()
         mod_bytes = session.modified_byte_count()
@@ -673,6 +679,8 @@ class RomWorkbenchPlugin(_RomPluginSessionsBase):
             suffix_parts.append(f"*{mod_n}")
         elif mod_bytes > 0:
             suffix_parts.append(f"*{mod_bytes}B")
+        elif session.never_saved:
+            suffix_parts.append("*unsaved")
         if session.has_compare:
             suffix_parts.append("CMP")
         if session.warnings:
@@ -736,7 +744,11 @@ class RomWorkbenchPlugin(_RomPluginSessionsBase):
 
         mod_n = self.session.total_modified_cells()
         mod_bytes = self.session.modified_byte_count()
-        dock_label = f"ROM *{mod_n}" if mod_n > 0 else ("ROM *" if mod_bytes > 0 else "ROM")
+        dock_label = (
+            f"ROM *{mod_n}"
+            if mod_n > 0
+            else ("ROM *" if (mod_bytes > 0 or self.session.never_saved) else "ROM")
+        )
         self.rom_toggle_btn.setText(dock_label)
         self.window.dock_host.set_dock_title(ROM_DOCK_ID, dock_label)
         pill_text, tip_lines = self._format_status_pill_text(self.session, max_pill_w)

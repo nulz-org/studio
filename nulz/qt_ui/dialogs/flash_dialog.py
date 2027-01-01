@@ -59,6 +59,16 @@ from nulz.qt_ui.dialogs._flash_dialog_audit import (
     run_local_image_audit,
     transport_compatibility_error,
 )
+from nulz.qt_ui.dialogs._flash_dialog_builder import (
+    FlashDialogBuilderFields,
+    PendingEditorOpen,
+    init_flash_callbacks,
+    on_customize_rom_clicked,
+    on_flash_disconnect_bus_clicked,
+    on_flash_kline_baud_changed,
+    select_dialog_provider,
+    sync_dialog_connection_settings,
+)
 from nulz.qt_ui.dialogs._flash_dialog_eeprom import (
     handle_eeprom_finished,
     handle_eeprom_write_finished,
@@ -85,7 +95,6 @@ from nulz.qt_ui.dialogs._flash_dialog_ops import (
 )
 from nulz.qt_ui.dialogs._flash_dialog_ui import (
     build_flash_dialog_ui,
-    canonical_transport_options,
     handle_progress,
     log_compare_report,
     refresh_connection_summary,
@@ -103,9 +112,11 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
     from pathlib import Path
 
+    from nulz_studio_sdk.flashing import FlashWriteConstraints
     from PySide6.QtGui import QCloseEvent
     from PySide6.QtWidgets import QLabel
 
+    from nulz.qt_ui.rom_builder.dialog import RomBuilderDialogOutcome
     from nulz.qt_ui.services import DialogService
     from nulz.rom.checksums import ChecksumRegistry, ChecksumReport
     from nulz.rom.defs import RomDefinition, RomImageResolution, RomSupersession
@@ -118,7 +129,7 @@ class _SignalEmitter(Protocol):
     def emit(self, *args: object) -> object: ...
 
 
-class FlashDialog(FlashDialogFields, QDialog):
+class FlashDialog(FlashDialogFields, FlashDialogBuilderFields, QDialog):
     """Compact PCMflash-style Read / Verify / Compare / Write / Recovery dialog."""
 
     def __init__(  # noqa: PLR0913
@@ -139,12 +150,15 @@ class FlashDialog(FlashDialogFields, QDialog):
         active_rom_original_bytes: bytes | None = None,
         active_rom_definition: RomDefinition | None = None,
         active_rom_resolution: RomImageResolution | None = None,
+        active_rom_write_constraints: FlashWriteConstraints | None = None,
+        active_rom_path: Path | None = None,
         active_rom_session: RomSession | None = None,
         active_rom_label: str = "",
         active_rom_dirty: bool = False,
         active_rom_mirror_mismatches: int = 0,
         on_active_rom_changed: Callable[[], None] | None = None,
         rom_definition_resolver: Callable[[bytes], RomDefinition | None] | None = None,
+        rom_definition_by_id: Callable[[str], RomDefinition | None] | None = None,
         rom_image_resolver: (
             Callable[[bytes], tuple[RomDefinition | None, RomImageResolution | None]] | None
         ) = None,
@@ -157,6 +171,8 @@ class FlashDialog(FlashDialogFields, QDialog):
         on_notify: Callable[[str, str, str], None] | None = None,
         get_dir: Callable[[str], str] | None = None,
         remember_dir: Callable[[str, str | Path], None] | None = None,
+        has_rom_builders: Callable[[], bool] | None = None,
+        on_open_rom_builder: Callable[..., RomBuilderDialogOutcome | None] | None = None,
         dialogs: DialogService | None = None,
         parent: QWidget | None = None,
     ) -> None:
@@ -174,27 +190,34 @@ class FlashDialog(FlashDialogFields, QDialog):
         self._reset_channel: bool = bool(default_reset_channel)
         self._channel_label: str = default_channel_label.strip() if self._channel else ""
         self._rom_definition_resolver = rom_definition_resolver
+        self._rom_definition_by_id = rom_definition_by_id
         self._rom_image_resolver = rom_image_resolver
         self._supersessions: dict[str, RomSupersession] = (
             dict(supersessions) if supersessions is not None else {}
         )
         self._active_rom_session: RomSession | None = active_rom_session
-        self._on_active_rom_changed = on_active_rom_changed
-        self._live_bus_conflict_provider = live_bus_conflict_provider
-        self._on_disconnect_live_bus = on_disconnect_live_bus
-        self._on_open_connection_settings = on_open_connection_settings
-        self._on_flashing_active_changed = on_flashing_active_changed
-        self._on_rom_read = on_rom_read
-        self._on_notify = on_notify
-        self._get_dir = get_dir
-        self._remember_dir = remember_dir
-
+        init_flash_callbacks(
+            self,
+            on_active_rom_changed=on_active_rom_changed,
+            live_bus_conflict_provider=live_bus_conflict_provider,
+            on_disconnect_live_bus=on_disconnect_live_bus,
+            on_open_connection_settings=on_open_connection_settings,
+            on_flashing_active_changed=on_flashing_active_changed,
+            on_rom_read=on_rom_read,
+            on_notify=on_notify,
+            get_dir=get_dir,
+            remember_dir=remember_dir,
+            has_rom_builders=has_rom_builders,
+            on_open_rom_builder=on_open_rom_builder,
+        )
         init_flash_rom_state(
             self,
             active_rom_bytes=active_rom_bytes,
             active_rom_original_bytes=active_rom_original_bytes,
             active_rom_definition=active_rom_definition,
             active_rom_resolution=active_rom_resolution,
+            active_rom_write_constraints=active_rom_write_constraints,
+            active_rom_path=active_rom_path,
             active_rom_session=active_rom_session,
             active_rom_label=active_rom_label,
             active_rom_dirty=active_rom_dirty,
@@ -251,32 +274,15 @@ class FlashDialog(FlashDialogFields, QDialog):
         transport_options: Mapping[str, object] | None = None,
     ) -> None:
         """Apply updated adapter settings from the unified Settings -> Connection dialog."""
-        prev_conn = (
-            self._transport_provider.lower(),
-            self._transport_interface.lower(),
-            self._channel,
-            canonical_transport_options(self._transport_options),
+        sync_dialog_connection_settings(
+            self,
+            provider_id=provider_id,
+            interface=interface,
+            channel=channel,
+            bitrate=bitrate,
+            channel_label=channel_label,
+            transport_options=transport_options,
         )
-        self._transport_provider = provider_id.strip()
-        self._transport_interface = interface.strip()
-        self._channel = channel.strip()
-        if bitrate is not None and int(bitrate) > 0:
-            self._bitrate = int(bitrate)
-        self._channel_label = channel_label.strip() if self._channel else ""
-        if transport_options is not None:
-            self._transport_options = dict(transport_options)
-        new_conn = (
-            self._transport_provider.lower(),
-            self._transport_interface.lower(),
-            self._channel,
-            canonical_transport_options(self._transport_options),
-        )
-        if new_conn != prev_conn:
-            reset_ecu_session_state(self)
-        self._refresh_bus_conflict_banner()
-        self._refresh_connection_summary()
-        self._run_local_image_audit()
-        self._sync_controls()
 
     def open_settings_dialog(self) -> None:
         open_flash_settings_dialog(self)
@@ -288,15 +294,7 @@ class FlashDialog(FlashDialogFields, QDialog):
         refresh_kline_baud_controls(self, prov)
 
     def _on_kline_baud_changed(self, *_args: object) -> None:
-        prov = self.selected_provider()
-        set_fn = getattr(prov, "set_read_baudrate", None) if prov is not None else None
-        val = self.kline_baud_combo.currentData()
-        if callable(set_fn) and val is not None:
-            try:
-                set_fn(int(val))
-            except Exception as exc:  # noqa: BLE001
-                self._append_log(f"Failed to set K-Line read baud: {exc}")
-        self._refresh_connection_summary()
+        on_flash_kline_baud_changed(self)
 
     def _refresh_connection_summary(self) -> None:
         refresh_connection_summary(self)
@@ -336,13 +334,7 @@ class FlashDialog(FlashDialogFields, QDialog):
         refresh_bus_conflict_banner(self, reason=reason)
 
     def _on_disconnect_bus_clicked(self) -> None:
-        if self._on_disconnect_live_bus is not None:
-            try:
-                self._on_disconnect_live_bus()
-            except Exception as exc:  # noqa: BLE001
-                self._append_log(f"Failed to disconnect live telemetry: {exc}")
-        self._refresh_bus_conflict_banner()
-        self._sync_controls()
+        on_flash_disconnect_bus_clicked(self)
 
     def _best_matching_provider_id(self) -> str:
         return best_matching_provider_id(self)
@@ -351,15 +343,7 @@ class FlashDialog(FlashDialogFields, QDialog):
         refresh_dialog_providers(self)
 
     def select_provider(self, provider_id: str) -> bool:
-        target = provider_id.strip().lower()
-        for idx in range(self.provider_combo.count()):
-            if str(self.provider_combo.itemData(idx) or "").strip().lower() == target:
-                prev_idx = self.provider_combo.currentIndex()
-                self.provider_combo.setCurrentIndex(idx)
-                if prev_idx == idx or self.provider_combo.signalsBlocked():
-                    self._on_provider_changed()
-                return True
-        return False
+        return select_dialog_provider(self, provider_id)
 
     def selected_provider(self) -> FlashProvider | None:
         pid = self.provider_combo.currentData()
@@ -387,6 +371,8 @@ class FlashDialog(FlashDialogFields, QDialog):
         *,
         rom_definition: object = _UNSET,
         rom_resolution: object = _UNSET,
+        write_constraints: object = _UNSET,
+        target_path: object = _UNSET,
         reference_image: object = _UNSET,
         active_rom_session: object = _UNSET,
         label: str = "",
@@ -398,12 +384,25 @@ class FlashDialog(FlashDialogFields, QDialog):
             image,
             rom_definition=rom_definition,
             rom_resolution=rom_resolution,
+            write_constraints=write_constraints,
+            target_path=target_path,
             reference_image=reference_image,
             active_rom_session=active_rom_session,
             label=label,
             dirty=dirty,
             mirror_mismatches=mirror_mismatches,
         )
+
+    def refresh_rom_builder_availability(self) -> None:
+        self._sync_controls()
+
+    def take_pending_open_in_editor(self) -> PendingEditorOpen | None:
+        pending = self._pending_open_in_editor
+        self._pending_open_in_editor = None
+        return pending
+
+    def _on_customize_rom_clicked(self) -> None:
+        on_customize_rom_clicked(self)
 
     def _can_view_diff(self) -> bool:
         sess = self._active_rom_session

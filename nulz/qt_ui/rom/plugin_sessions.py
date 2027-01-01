@@ -251,6 +251,49 @@ class _RomPluginSessionsBase(_RomPluginCompareBase):
                 self._prompt_mirror_parity_warning(sess, mismatches)
         return sess
 
+    def open_rom_bytes(  # noqa: PLR0913
+        self,
+        image_bytes: bytes | bytearray,
+        *,
+        label: str | None = None,
+        suggested_save_path: Path | str | None = None,
+        never_saved: bool = True,
+        reveal_dock: bool = True,
+        interactive: bool = True,
+    ) -> RomSession:
+        prev_active = self.session
+        _sid, sess = self.session_manager.open_bytes(
+            bytes(image_bytes),
+            self.pack,
+            label=label,
+            suggested_save_path=suggested_save_path,
+            never_saved=never_saved,
+            activate=True,
+        )
+        self._sync_active_session_ui(
+            active_changed=True,
+            prev_session=prev_active,
+            tree_mode="rebuild",
+        )
+        if reveal_dock:
+            self.window.dock_host.set_dock_visible(ROM_DOCK_ID, visible=True)
+        cs_note = (
+            "" if sess.has_checksum_provider else " \u00b7 no checksum module (manual override)"
+        )
+        self.window.toasts.push(
+            f"Opened built ROM {sess.definition.rom_id.xmlid} \u00b7 "
+            f"{len(sess.definition.tables)} tables{cs_note}"
+        )
+        mismatches = sess.check_mirror_parity(source="current")
+        if mismatches:
+            self.window.toasts.push(
+                f"Warning: {len(mismatches)} mirrored copy mismatch(es) in "
+                f"{sess.definition.rom_id.xmlid}"
+            )
+            if interactive and reveal_dock:
+                self._prompt_mirror_parity_warning(sess, mismatches)
+        return sess
+
     def switch_active_rom(self, session_id: str) -> RomSession:
         prev_active = self.session
         sess = self.session_manager.set_active(session_id)
@@ -319,11 +362,12 @@ class _RomPluginSessionsBase(_RomPluginCompareBase):
         box = QMessageBox(self.window)
         box.setIcon(QMessageBox.Icon.Warning)
         box.setWindowTitle("Unsaved ROM Changes")
-        box.setText(
-            f"{len(dirty)} open ROM image(s) have unsaved changes."
-            if len(dirty) > 1
-            else f"ROM {dirty[0].display_title()} has unsaved changes."
-        )
+        if len(dirty) > 1:
+            box.setText(f"{len(dirty)} open ROM image(s) have unsaved changes.")
+        elif dirty[0].session.never_saved:
+            box.setText(f"Unsaved built ROM image: {dirty[0].display_title()}.")
+        else:
+            box.setText(f"ROM {dirty[0].display_title()} has unsaved changes.")
         box.setInformativeText("Save changes before closing?\n\n" + "\n".join(lines))
         save_btn = box.addButton(QMessageBox.StandardButton.Save)
         discard_btn = box.addButton(QMessageBox.StandardButton.Discard)
@@ -567,22 +611,24 @@ class _RomPluginSessionsBase(_RomPluginCompareBase):
             error_title="Save ROM Failed",
         )
 
+    def _default_save_location(self, target: RomSession) -> tuple[str, str]:
+        fallback_dir = self.window.dialog_dir("export_rom") or self.window.dialog_dir("rom")
+        if target.source_path is not None:
+            return target.source_path.name, str(target.source_path.parent)
+        sugg = target.suggested_save_path
+        if sugg is not None:
+            parent_str = str(sugg.parent)
+            start_dir = parent_str if parent_str not in {"", "."} else fallback_dir
+            return sugg.name, start_dir
+        return f"{target.definition.rom_id.xmlid}-modified.bin", fallback_dir
+
     def prompt_save_rom_as(self, session_id: str | None = None) -> Path | None:
         sid = session_id or self.session_manager.active_session_id
         if sid is None:
             return None
         entry = self.session_manager.entry(sid)
         target = entry.session
-        default_name = (
-            target.source_path.name
-            if target.source_path is not None
-            else f"{target.definition.rom_id.xmlid}-modified.bin"
-        )
-        start_dir = (
-            str(target.source_path.parent)
-            if target.source_path is not None
-            else (self.window.dialog_dir("export_rom") or self.window.dialog_dir("rom"))
-        )
+        default_name, start_dir = self._default_save_location(target)
         initial = str(Path(start_dir) / default_name) if start_dir else default_name
         chosen, _ = self.window.services.dialogs.save_file(
             self.window,
@@ -681,8 +727,7 @@ class _RomPluginSessionsBase(_RomPluginCompareBase):
     def prompt_export_rom(self) -> None:
         if self.session is None:
             return
-        default_name = f"{self.session.definition.rom_id.xmlid}-modified.bin"
-        start_dir = self.window.dialog_dir("export_rom") or self.window.dialog_dir("rom")
+        default_name, start_dir = self._default_save_location(self.session)
         initial = str(Path(start_dir) / default_name) if start_dir else default_name
         chosen, _ = self.window.services.dialogs.save_file(
             self.window,

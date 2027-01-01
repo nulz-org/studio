@@ -20,6 +20,7 @@ from nulz.plugins.catalog import (
     is_plugin_release_skipped,
 )
 from nulz.qt_ui.dialogs import SettingsDialog
+from nulz.updater import InstallSafetyState
 
 if TYPE_CHECKING:
     import threading
@@ -30,6 +31,42 @@ if TYPE_CHECKING:
     from nulz.qt_ui.shell import DashboardMainWindow
 
 LOG = dashboard_log.logger()
+
+
+def build_install_safety_state(window: DashboardMainWindow) -> InstallSafetyState:
+    """Return active session/dialog safety flags for update and plugin-reload gating."""
+    pending = tuple(getattr(window.controller, "_pending_resources", ()))
+    pending_recording_io = any(
+        getattr(origin, "resource", "") in {"mlg", "trc", "excerpt"} for origin in pending
+    )
+    bus_rec = getattr(window.controller, "bus_recording", None)
+    bus_writer_active = bool(bus_rec.is_active()) if bus_rec is not None else False
+    recording = (
+        (window.controller.recorder is not None) or bus_writer_active or pending_recording_io
+    )
+    flashing = bool(window._flashing_active)  # noqa: SLF001
+    service_action_active = bool(getattr(window, "_service_action_active", False))
+    other_bus_exclusive = bool(
+        getattr(window.controller, "bus_exclusive_active", False)
+        and not flashing
+        and not service_action_active
+    )
+    rom_plugin = getattr(window, "rom_plugin", None)
+    lt_mgr = getattr(rom_plugin, "live_tuning", None) if rom_plugin is not None else None
+    rom_builder_active = bool(
+        getattr(window, "_active_rom_builder_dialog", None) is not None
+        or getattr(window, "_rom_builder_worker_active", False)
+        or getattr(window, "_rom_builder_active_workers", ())
+    )
+    return InstallSafetyState(
+        recording=recording,
+        flashing=flashing,
+        live_connected=_has_active_live_bus(window) or other_bus_exclusive,
+        live_tuning_armed=bool(getattr(lt_mgr, "armed", False)),
+        service_action_active=service_action_active,
+        plugin_settings_dialog_open=_has_open_plugin_settings_dialog(window),
+        rom_builder_active=rom_builder_active,
+    )
 
 
 def _call_catalog_loader(

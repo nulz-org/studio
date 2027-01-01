@@ -8,7 +8,7 @@ import time
 from typing import TYPE_CHECKING, cast
 
 from PySide6.QtCore import QSize, QTimer
-from PySide6.QtWidgets import QMessageBox
+from PySide6.QtWidgets import QMessageBox, QWidget
 
 from nulz import analytics as dashboard_analytics
 from nulz.qt_ui.icons import render_icon
@@ -573,13 +573,15 @@ class _RomPluginLiveBase(_RomPluginCore):
         """Alias for ``disarm_live_tuning`` using Enable/Disable terminology."""
         return self.disarm_live_tuning(revert=revert, interactive=interactive)
 
-    def prompt_disable_live_tuning(self) -> LiveTuningStatus | None:
+    def prompt_disable_live_tuning(
+        self, *, parent: QWidget | None = None
+    ) -> LiveTuningStatus | None:
         """Ask the user whether to keep live RAM overlays active or revert back to Flash."""
         mgr = self._live_tuning
         if mgr is None or not mgr.armed:
             _win_sync_menu_states(self.window, force=True)
             return None
-        box = QMessageBox(self.window)
+        box = QMessageBox(parent if parent is not None else self.window)
         box.setIcon(QMessageBox.Icon.Question)
         box.setWindowTitle("Disable Live Edit")
         box.setText("Disable Live Edit?")
