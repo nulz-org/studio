@@ -8,6 +8,7 @@ import threading
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from nulz_studio_sdk.flashing import FlashWriteConstraints
 from nulz_studio_sdk.rom_overlays import RomImageResolution
 from PySide6.QtCore import QSignalBlocker, Qt
 from PySide6.QtWidgets import QDialog, QFileDialog, QMessageBox
@@ -25,6 +26,10 @@ from nulz.qt_ui.dialogs._flash_confirm_dialogs import (
     _UNSET,
     _VBAT_HARD_FLOOR_V,
     _FlashWorkerSignals,
+)
+from nulz.qt_ui.dialogs._flash_dialog_builder import (
+    execute_confirmed_write,
+    reconcile_dialog_rom_target,
 )
 from nulz.qt_ui.dialogs.settings_dialog import SettingsDialog
 from nulz.qt_ui.services import QtDialogService, resolve_dialog_service
@@ -108,6 +113,7 @@ class FlashDialogFields:
     _reference_image: bytes | None
     _rom_definition: RomDefinition | None
     _target_resolution: RomImageResolution | None
+    _rom_definition_by_id: Callable[[str], RomDefinition | None] | None
     _rom_image_resolver: (
         Callable[[bytes], tuple[RomDefinition | None, RomImageResolution | None]] | None
     )
@@ -198,6 +204,8 @@ def init_flash_rom_state(  # noqa: PLR0913
     active_rom_original_bytes: bytes | None,
     active_rom_definition: RomDefinition | None,
     active_rom_resolution: RomImageResolution | None = None,
+    active_rom_write_constraints: FlashWriteConstraints | None = None,
+    active_rom_path: Path | None = None,
     active_rom_session: RomSession | None,
     active_rom_label: str,
     active_rom_dirty: bool,
@@ -208,6 +216,21 @@ def init_flash_rom_state(  # noqa: PLR0913
     dlg._last_rom_id_mismatch = False  # noqa: SLF001
     dlg._last_ecu_rom_id = ""  # noqa: SLF001
     dlg._last_target_rom_id = ""  # noqa: SLF001
+    dlg._target_write_constraints = active_rom_write_constraints  # noqa: SLF001
+    dlg._builder_write_constraints = active_rom_write_constraints  # noqa: SLF001
+    dlg._effective_requires_full_write = bool(  # noqa: SLF001
+        active_rom_write_constraints is not None
+        and active_rom_write_constraints.requires_full_write
+    )
+    dlg._effective_full_write_reason = (  # noqa: SLF001
+        active_rom_write_constraints.full_write_reason
+        if active_rom_write_constraints is not None
+        else ""
+    )
+    dlg._last_write_constraints_error = ""  # noqa: SLF001
+    dlg._target_path = active_rom_path  # noqa: SLF001
+    dlg._prefer_readback_for_builder = False  # noqa: SLF001
+    dlg._pending_open_in_editor = None  # noqa: SLF001
     if active_rom_bytes is None and active_rom_session is not None:
         active_rom_bytes = bytes(active_rom_session.working)
     if active_rom_original_bytes is None and active_rom_session is not None:
@@ -229,9 +252,12 @@ def init_flash_rom_state(  # noqa: PLR0913
     dlg._target_mirror_mismatches = int(active_rom_mirror_mismatches)  # noqa: SLF001
     if dlg._target_image and dlg._rom_definition is None:  # noqa: SLF001
         resolved_def, resolved_res = _resolve_dialog_rom_target(dlg, dlg._target_image)  # noqa: SLF001
-        dlg._rom_definition = resolved_def  # noqa: SLF001
-        if dlg._target_resolution is None:  # noqa: SLF001
-            dlg._target_resolution = resolved_res  # noqa: SLF001
+        dlg._rom_definition, dlg._target_resolution = reconcile_dialog_rom_target(  # noqa: SLF001
+            resolved_def,
+            resolved_res,
+            dlg._target_resolution,  # noqa: SLF001
+            definition_lookup=dlg._rom_definition_by_id,  # noqa: SLF001
+        )
 
     dlg._last_read_bytes = None  # noqa: SLF001
     dlg._last_read_path = None  # noqa: SLF001
@@ -374,12 +400,26 @@ def open_flash_settings_dialog(dlg: FlashDialog) -> None:
         )
 
 
+def _apply_target_constraints_and_path(
+    dlg: FlashDialog,
+    *,
+    write_constraints: object,
+    target_path: object,
+) -> None:
+    wc = write_constraints if isinstance(write_constraints, FlashWriteConstraints) else None
+    dlg._builder_write_constraints = wc  # noqa: SLF001
+    dlg._target_write_constraints = wc  # noqa: SLF001
+    dlg._target_path = target_path if isinstance(target_path, Path) else None  # noqa: SLF001
+
+
 def set_dialog_target_image(  # noqa: PLR0913
     dlg: FlashDialog,
     image: bytes | bytearray,
     *,
     rom_definition: object = _UNSET,
     rom_resolution: object = _UNSET,
+    write_constraints: object = _UNSET,
+    target_path: object = _UNSET,
     reference_image: object = _UNSET,
     active_rom_session: object = _UNSET,
     label: str = "",
@@ -387,6 +427,7 @@ def set_dialog_target_image(  # noqa: PLR0913
     mirror_mismatches: int = 0,
 ) -> None:
     dlg._target_image = bytes(image)  # noqa: SLF001
+    dlg._prefer_readback_for_builder = False  # noqa: SLF001
     if reference_image is not _UNSET:
         dlg._reference_image = (  # noqa: SLF001
             bytes(reference_image) if isinstance(reference_image, (bytes, bytearray)) else None
@@ -395,15 +436,18 @@ def set_dialog_target_image(  # noqa: PLR0913
         dlg._active_rom_session = (  # noqa: SLF001
             active_rom_session if isinstance(active_rom_session, RomSession) else None
         )
+    _apply_target_constraints_and_path(
+        dlg, write_constraints=write_constraints, target_path=target_path
+    )
+    explicit_res = rom_resolution if isinstance(rom_resolution, RomImageResolution) else None
     if rom_definition is _UNSET or rom_definition is None:
         resolved_def, resolved_res = _resolve_dialog_rom_target(dlg, dlg._target_image)  # noqa: SLF001
-        dlg._rom_definition = resolved_def  # noqa: SLF001
-        if rom_resolution is _UNSET:
-            dlg._target_resolution = resolved_res  # noqa: SLF001
-        else:
-            dlg._target_resolution = (  # noqa: SLF001
-                rom_resolution if isinstance(rom_resolution, RomImageResolution) else None
-            )
+        dlg._rom_definition, dlg._target_resolution = reconcile_dialog_rom_target(  # noqa: SLF001
+            resolved_def,
+            resolved_res,
+            explicit_res,
+            definition_lookup=dlg._rom_definition_by_id,  # noqa: SLF001
+        )
     elif isinstance(rom_definition, RomDefinition):
         dlg._rom_definition = rom_definition  # noqa: SLF001
         if rom_resolution is _UNSET:
@@ -412,9 +456,7 @@ def set_dialog_target_image(  # noqa: PLR0913
                 sess.resolution if sess is not None and sess.definition == rom_definition else None
             )
         else:
-            dlg._target_resolution = (  # noqa: SLF001
-                rom_resolution if isinstance(rom_resolution, RomImageResolution) else None
-            )
+            dlg._target_resolution = explicit_res  # noqa: SLF001
     dlg._target_label = label or f"ROM ({_format_size(len(dlg._target_image))})"  # noqa: SLF001
     dlg._target_dirty = bool(dirty)  # noqa: SLF001
     dlg._target_mirror_mismatches = int(mirror_mismatches)  # noqa: SLF001
@@ -631,23 +673,7 @@ def on_write_clicked(dlg: FlashDialog) -> None:
     confirm_dlg = dlg.build_confirm_dialog("write")
     if confirm_dlg.exec() != QDialog.DialogCode.Accepted:
         return
-    is_cross_flash = bool(dlg._last_rom_id_mismatch)  # noqa: SLF001
-    choice = confirm_dlg.selected_write_choice()
-    if choice == "block_ref" and not is_cross_flash:
-        dlg.start_write(
-            confirmed=True,
-            mode="block",
-            reference_image=dlg._best_reference_for_target(),  # noqa: SLF001
-            allow_rom_id_mismatch=False,
-        )
-    else:
-        dlg.start_write(
-            confirmed=True,
-            mode="full",
-            reference_image=None,
-            allow_rom_id_mismatch=is_cross_flash,
-            expected_ecu_rom_id=dlg._last_ecu_rom_id if is_cross_flash else "",  # noqa: SLF001
-        )
+    execute_confirmed_write(dlg, confirm_dlg)
 
 
 def on_recover_clicked(dlg: FlashDialog) -> None:
@@ -698,6 +724,7 @@ def on_browse_image(dlg: FlashDialog, file_dialog_cls: type[QFileDialog] = QFile
         data,
         rom_definition=None,
         reference_image=None,
+        target_path=path,
         active_rom_session=None,
         label=str(path),
     )

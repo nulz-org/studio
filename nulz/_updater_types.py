@@ -305,6 +305,7 @@ class InstallSafetyState:
     live_tuning_armed: bool = False
     service_action_active: bool = False
     plugin_settings_dialog_open: bool = False
+    rom_builder_active: bool = False
 
 
 def check_install_safety(state: InstallSafetyState) -> tuple[str, ...]:
@@ -327,6 +328,10 @@ def check_install_safety(state: InstallSafetyState) -> tuple[str, ...]:
         reasons.append(
             "An active diagnostic service function is running. "
             "Stop all active service functions before installing an update."
+        )
+    if state.rom_builder_active:
+        reasons.append(
+            "Custom ROM Builder is active. Close Custom ROM Builder before installing an update."
         )
     return tuple(reasons)
 

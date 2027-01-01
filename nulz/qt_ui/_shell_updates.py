@@ -34,9 +34,9 @@ from nulz.qt_ui._shell_updates_helpers import (
     _call_catalog_refresher,
     _format_unified_update_notice,
     _has_active_live_bus,
-    _has_open_plugin_settings_dialog,
     _reconcile_plugin_info_skipped,
     _run_background_plugin_check,
+    build_install_safety_state,
 )
 from nulz.qt_ui.dialogs import SettingsDialog, UpdateDialog
 from nulz.updater import (
@@ -96,33 +96,8 @@ class _ShellUpdatesMixin:
         return _has_active_live_bus(self)
 
     def install_safety_state(self: DashboardMainWindow) -> InstallSafetyState:
-        """Return active recording/flashing/live/live-tuning/settings flags for safety gating."""
-        pending = tuple(getattr(self.controller, "_pending_resources", ()))
-        pending_recording_io = any(
-            getattr(origin, "resource", "") in {"mlg", "trc", "excerpt"} for origin in pending
-        )
-        bus_rec = getattr(self.controller, "bus_recording", None)
-        bus_writer_active = bool(bus_rec.is_active()) if bus_rec is not None else False
-        recording = (
-            (self.controller.recorder is not None) or bus_writer_active or pending_recording_io
-        )
-        flashing = bool(self._flashing_active)
-        service_action_active = bool(getattr(self, "_service_action_active", False))
-        other_bus_exclusive = bool(
-            getattr(self.controller, "bus_exclusive_active", False)
-            and not flashing
-            and not service_action_active
-        )
-        rom_plugin = getattr(self, "rom_plugin", None)
-        lt_mgr = getattr(rom_plugin, "live_tuning", None) if rom_plugin is not None else None
-        return InstallSafetyState(
-            recording=recording,
-            flashing=flashing,
-            live_connected=self._has_active_live_bus() or other_bus_exclusive,
-            live_tuning_armed=bool(getattr(lt_mgr, "armed", False)),
-            service_action_active=service_action_active,
-            plugin_settings_dialog_open=_has_open_plugin_settings_dialog(self),
-        )
+        """Return active recording/flashing/live/builder/settings flags for safety gating."""
+        return build_install_safety_state(self)
 
     def _effective_qpa_platform(
         self: DashboardMainWindow, override: str | None = None

@@ -10,14 +10,22 @@ from typing import TYPE_CHECKING
 from nulz import analytics as dashboard_analytics
 from nulz import logfile as dashboard_log
 from nulz.qt_ui._shell_modeless import is_update_mutation_active
+from nulz.qt_ui._shell_rom_builder import (
+    has_rom_builders,
+    open_built_rom_in_editor_safe,
+    open_rom_builder_from_menu,
+    run_rom_builder_dialog,
+)
 from nulz.rom.overlays import materialize_rom_overlay, resolve_rom_image
 
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from nulz_studio_sdk.flashing import FlashWriteConstraints
     from nulz_studio_sdk.rom_overlays import RomImageResolution
 
     from nulz.qt_ui.dialogs.flash_dialog import FlashDialog
+    from nulz.qt_ui.rom_builder.dialog import RomBuilderDialogOutcome
     from nulz.qt_ui.shell import DashboardMainWindow
     from nulz.rom.engine import RomSession
     from nulz.rom.models import RomDefinition
@@ -291,7 +299,21 @@ class _ShellFlashMixin:
             )
         self.play_cue(cue)
 
-    def open_flash_dialog(self: DashboardMainWindow) -> None:
+    def open_rom_builder_dialog(
+        self: DashboardMainWindow,
+    ) -> RomBuilderDialogOutcome | None:
+        """Open the modal Custom ROM Builder dialog from the ``&ROM`` workbench menu."""
+        return open_rom_builder_from_menu(self)
+
+    def open_flash_dialog(
+        self: DashboardMainWindow,
+        *,
+        override_target_bytes: bytes | None = None,
+        override_target_path: Path | None = None,
+        override_target_resolution: RomImageResolution | None = None,
+        override_target_write_constraints: FlashWriteConstraints | None = None,
+        override_target_label: str = "",
+    ) -> None:
         existing = self._active_flash_dialog
         if existing is not None:
             try:
@@ -311,13 +333,40 @@ class _ShellFlashMixin:
         from nulz.qt_ui.dialogs.flash_dialog import FlashDialog  # noqa: PLC0415
 
         rom_plugin = self.rom_plugin
-        rom_ctx = self._collect_active_rom_flash_context()
+        rom_ctx = (
+            _ActiveRomFlashContext(
+                active_bytes=bytes(override_target_bytes),
+                active_resolution=override_target_resolution,
+                active_label=override_target_label,
+            )
+            if override_target_bytes is not None
+            else self._collect_active_rom_flash_context()
+        )
         rom_pack = rom_plugin.pack if rom_plugin is not None else None
         flash_dlg_ref: list[FlashDialog] = []
 
         def _open_conn_settings() -> None:
             self.open_settings_dialog(
                 section="connection",
+                parent=flash_dlg_ref[0] if flash_dlg_ref else self,
+            )
+
+        def _open_rom_builder_from_flash(
+            *,
+            initial_source_path: Path | None = None,
+            initial_source_bytes: bytes | None = None,
+            initial_source_label: str = "",
+            dirty_source_notice: str = "",
+            readback_dir: Path | None = None,
+        ) -> RomBuilderDialogOutcome | None:
+            return run_rom_builder_dialog(
+                self,
+                initial_source_path=initial_source_path,
+                initial_source_bytes=initial_source_bytes,
+                initial_source_label=initial_source_label,
+                dirty_source_notice=dirty_source_notice,
+                readback_dir=readback_dir,
+                launched_from_flasher=True,
                 parent=flash_dlg_ref[0] if flash_dlg_ref else self,
             )
 
@@ -336,12 +385,15 @@ class _ShellFlashMixin:
             active_rom_original_bytes=rom_ctx.active_original_bytes,
             active_rom_definition=rom_ctx.active_def,
             active_rom_resolution=rom_ctx.active_resolution,
+            active_rom_write_constraints=override_target_write_constraints,
+            active_rom_path=override_target_path,
             active_rom_session=rom_ctx.active_session,
             active_rom_label=rom_ctx.active_label,
             active_rom_dirty=rom_ctx.active_dirty,
             active_rom_mirror_mismatches=rom_ctx.active_mirror_mismatches,
             on_active_rom_changed=getattr(rom_plugin, "_on_rom_edited", None),
             rom_definition_resolver=self._resolve_flash_rom_definition,
+            rom_definition_by_id=rom_pack.by_id if rom_pack is not None else None,
             rom_image_resolver=self._resolve_flash_rom_image,
             supersessions=rom_pack.supersessions if rom_pack is not None else None,
             live_bus_conflict_provider=self._flash_bus_conflict_reason,
@@ -352,16 +404,27 @@ class _ShellFlashMixin:
             on_notify=self._notify_flash_dialog,
             get_dir=self.dialog_dir,
             remember_dir=self.remember_dialog_dir,
+            has_rom_builders=lambda: has_rom_builders(self),
+            on_open_rom_builder=_open_rom_builder_from_flash,
             dialogs=self.services.dialogs,
             parent=self,
         )
         flash_dlg_ref.append(dlg)
         self._active_flash_dialog = dlg
+        pending_editor_open = None
         try:
             dlg.exec()
+            pending_editor_open = dlg.take_pending_open_in_editor()
         finally:
             self._active_flash_dialog = None
             dlg.cleanup_signals()
             if not dlg.has_deferred_worker_cleanup:
                 self._set_flashing_active(active=False)
             dlg.deleteLater()
+
+        if pending_editor_open is not None and rom_plugin is not None:
+            open_built_rom_in_editor_safe(
+                self,
+                pending_editor_open.rom_bytes,
+                suggested_save_path=pending_editor_open.suggested_save_path,
+            )

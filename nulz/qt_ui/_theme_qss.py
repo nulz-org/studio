@@ -525,7 +525,7 @@ QToolButton#DockCloseBtn:hover, QPushButton#DockCloseBtn:hover {{
 QLabel[role="chip"] {{
     border: 1px solid {t.line};
     border-radius: 3px;
-    padding: 1px 6px;
+    padding: 3px 7px 1px 7px;
     font-family: {mono_css};
     font-size: 11px;
     font-weight: 600;
@@ -558,7 +558,7 @@ QLabel[role="warn-pill"] {{
     color: {t.amber};
     border: 1px solid {t.amber};
     border-radius: 3px;
-    padding: 1px 6px;
+    padding: 3px 7px 1px 7px;
     font-family: {mono_css};
     font-size: 10px;
     font-weight: 600;

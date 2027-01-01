@@ -89,6 +89,8 @@ def attach_flash_ui_ids(dlg: FlashDialog) -> None:
             (dlg.provider_combo, "dialog.flash.provider"),
             (dlg.kline_baud_combo, "dialog.flash.kline_baud"),
             (dlg.image_path_edit, "dialog.flash.image_path"),
+            (dlg.image_match_label, "dialog.flash.image_match"),
+            (dlg.image_match_constraint_chip, "dialog.flash.image_match.constraint_chip"),
             (dlg.browse_image_btn, "dialog.flash.browse_image_btn"),
             (dlg.view_diff_btn, "dialog.flash.view_diff_btn"),
             (dlg.fix_checksums_btn, "dialog.flash.fix_checksums_btn"),
@@ -102,6 +104,7 @@ def attach_flash_ui_ids(dlg: FlashDialog) -> None:
             (dlg.verify_btn, "dialog.flash.verify_btn"),
             (dlg.compare_btn, "dialog.flash.compare_btn"),
             (dlg.open_readback_btn, "dialog.flash.open_readback_btn"),
+            (dlg.customize_rom_btn, "dialog.flash.btn.builder"),
             (dlg.progress_bar, "dialog.flash.progress"),
             (dlg.abort_btn, "dialog.flash.abort_btn"),
             (dlg.clear_log_btn, "dialog.flash.clear_log_btn"),
@@ -117,7 +120,9 @@ def attach_flash_confirm_ui_ids(dlg: FlashConfirmDialog) -> None:
         [
             (dlg, "dialog.flash_confirm"),
             (dlg.recalc_btn, "dialog.flash_confirm.recalc_btn"),
+            (dlg.cross_flash_label, "dialog.flash_confirm.cross_flash"),
             (dlg.mode_combo, "dialog.flash_confirm.mode"),
+            (dlg.write_mode_note_label, "dialog.flash_confirm.mode_note"),
             (dlg.cancel_btn, "dialog.flash_confirm.cancel_btn"),
             (dlg.confirm_btn, "dialog.flash_confirm.confirm_btn"),
         ]

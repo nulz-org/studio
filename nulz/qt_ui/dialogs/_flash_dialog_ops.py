@@ -16,8 +16,10 @@ from nulz.flashing import (
     FlashProgress,
     FlashSessionOutcome,
     FlashWriteMode,
+    compare_rom_images,
     provider_capabilities,
 )
+from nulz.flashing.constraints import evaluate_planned_blocks_constraints
 from nulz.qt_ui.dialogs._flash_confirm_dialogs import _UNSET
 from nulz.rom.defs import RomDefinition
 
@@ -273,6 +275,49 @@ def start_compare_op(dlg: FlashDialog) -> bool:
     return True
 
 
+def _check_block_write_constraints(
+    dlg: FlashDialog,
+    prov: FlashProvider,
+    payload: bytes,
+    *,
+    mode: FlashWriteMode,
+    reference_image: bytes | None,
+) -> str | None:
+    if mode == "full":
+        return None
+    if dlg._effective_requires_full_write:  # noqa: SLF001
+        reason = (
+            dlg._effective_full_write_reason  # noqa: SLF001
+            or "Full flash write is required; calibration-only block write is blocked."
+        )
+        return f"WRITE blocked: {reason}"
+    wc = dlg._target_write_constraints  # noqa: SLF001
+    if (
+        reference_image is not None
+        and len(reference_image) == len(payload)
+        and wc is not None
+        and wc.cal_only_blocked_windows
+    ):
+        caps = provider_capabilities(prov)
+        cmp = compare_rom_images(
+            reference_image,
+            payload,
+            block_size=caps.block_size or 0x1000,
+            erase_blocks=caps.erase_blocks,
+            ignore_prefix_bytes=max(0, int(caps.protected_prefix_bytes)),
+        )
+        blocked = evaluate_planned_blocks_constraints(
+            caps,
+            len(payload),
+            cmp.differing_blocks,
+            wc,
+            preflight=None,
+        )
+        if blocked is not None:
+            return f"WRITE blocked: {blocked[0]}"
+    return None
+
+
 def start_write_op(  # noqa: PLR0913
     dlg: FlashDialog,
     *,
@@ -292,6 +337,13 @@ def start_write_op(  # noqa: PLR0913
         dlg._append_log(msg)  # noqa: SLF001
         return False
     payload = dlg._target_image  # noqa: SLF001
+    block_err = _check_block_write_constraints(
+        dlg, prov, payload, mode=mode, reference_image=reference_image
+    )
+    if block_err is not None:
+        dlg._last_start_error = block_err  # noqa: SLF001
+        dlg._append_log(block_err)  # noqa: SLF001
+        return False
     defn = dlg._rom_definition  # noqa: SLF001
     resolution = dlg._target_resolution  # noqa: SLF001
     eff_policy = (
@@ -506,6 +558,7 @@ def _apply_op_outcome_state(dlg: FlashDialog, outcome: FlashSessionOutcome) -> N
     if outcome.operation == "read" and outcome.ok and outcome.rom_bytes is not None:
         dlg._last_read_bytes = outcome.rom_bytes  # noqa: SLF001
         dlg._last_read_path = outcome.backup_path  # noqa: SLF001
+        dlg._prefer_readback_for_builder = True  # noqa: SLF001
         dlg._reference_image = outcome.rom_bytes  # noqa: SLF001
         dlg._ecu_baseline_bytes = outcome.rom_bytes  # noqa: SLF001
     if outcome.operation == "compare" and outcome.compare_report is not None:

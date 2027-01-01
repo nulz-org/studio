@@ -488,11 +488,25 @@ class RomCalibrationTreeDock(QFrame):
             return
         rid = self._session.definition.rom_id
         self.rom_id_badge.setText(rid.xmlid)
-        src_tip = str(self._session.source_path) if self._session.source_path is not None else ""
+        src_tip = (
+            str(self._session.source_path)
+            if self._session.source_path is not None
+            else (
+                str(self._session.suggested_save_path)
+                if self._session.suggested_save_path is not None
+                else "Unsaved in-memory ROM image"
+            )
+        )
         self.rom_id_badge.setToolTip(src_tip)
         info_lines: list[str] = []
         if self._session.source_path is not None:
             info_lines.append(self._session.source_path.name)
+        elif self._session.suggested_save_path is not None:
+            info_lines.append(f"Unsaved built ROM \u00b7 {self._session.suggested_save_path.name}")
+        elif self._session.never_saved:
+            info_lines.append("Unsaved built ROM image")
+        else:
+            info_lines.append("(in-memory ROM)")
         if self._session.has_compare:
             cmp_lbl = self._session.compare_label or (
                 self._session.compare_path.name if self._session.compare_path else "Compare ROM"

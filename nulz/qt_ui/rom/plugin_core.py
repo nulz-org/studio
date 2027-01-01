@@ -226,6 +226,9 @@ class _RomPluginCore:
                         interactive=False,
                     )
 
+    def open_rom_builder(self) -> None:
+        self.window.open_rom_builder_dialog()
+
     def _build_menu_contribution(self) -> MenuContribution:
         return build_rom_menu_contribution(self)
 
@@ -296,9 +299,15 @@ class _RomPluginCore:
     @staticmethod
     def _dirty_summary_text(session: RomSession) -> str:
         mod_cells = session.total_modified_cells()
+        mod_bytes = session.modified_byte_count()
+        if session.never_saved:
+            if mod_cells > 0:
+                return f"Unsaved built ROM image, {mod_cells} modified cell(s)"
+            if mod_bytes > 0:
+                return f"Unsaved built ROM image, {mod_bytes} modified byte(s)"
+            return "Unsaved built ROM image"
         if mod_cells > 0:
             return f"{mod_cells} modified cell(s)"
-        mod_bytes = session.modified_byte_count()
         if mod_bytes > 0:
             return f"{mod_bytes} modified byte(s)"
         return "unsaved byte edits"
@@ -404,6 +413,14 @@ class _RomPluginCore:
             if key in actions:
                 actions[key].setChecked(self._compare_view == mode)
                 actions[key].setEnabled(has_rom and (mode == "current" or allow_cmp))
+        if "rom.builder" in actions:
+            host = getattr(self.window, "plugin_host", None)
+            reg = getattr(host, "rom_builders", None) if host is not None else None
+            has_builders = bool(reg.providers()) if reg is not None else False
+            builder_act = actions["rom.builder"]
+            _set_menu_separator_visible(builder_act, visible=has_builders)
+            builder_act.setVisible(has_builders)
+            builder_act.setEnabled(has_builders and not self.window.bus_exclusive_active)
         self._sync_live_menu_states(actions, has_rom=has_rom)
 
     def set_compare_view(self, mode: TableViewMode) -> None:

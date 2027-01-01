@@ -7,7 +7,7 @@ import json
 import time
 from typing import TYPE_CHECKING, cast
 
-from PySide6.QtCore import QSignalBlocker
+from PySide6.QtCore import QSignalBlocker, Qt
 from PySide6.QtWidgets import (
     QComboBox,
     QDialogButtonBox,
@@ -34,6 +34,7 @@ from nulz.flashing import (
 from nulz.flashing.rom_ops import _format_size, format_compare_summary
 from nulz.qt_ui.dialogs._dialog_ids import attach_flash_ui_ids
 from nulz.qt_ui.theme import MONO_CSS
+from nulz.qt_ui.widgets.pill_badge import PillBadge
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -177,6 +178,19 @@ def _build_rom_image_box(dlg: FlashDialog) -> QGroupBox:
     dlg.rom_status_label.setProperty("role", "muted")
     dlg.rom_status_label.setWordWrap(True)
     rom_layout.addWidget(dlg.rom_status_label)
+
+    match_row = QHBoxLayout()
+    match_row.setSpacing(8)
+    dlg.image_match_label = QLabel("Image Match: --", rom_box)
+    dlg.image_match_label.setProperty("role", "muted")
+    dlg.image_match_label.setStyleSheet(f"font-family: {MONO_CSS}; font-size: 11px;")
+    dlg.image_match_label.setWordWrap(True)
+    dlg.image_match_constraint_chip = PillBadge("Full Write Only", variant="warn", parent=rom_box)
+    dlg.image_match_constraint_chip.setVisible(False)
+    match_row.addWidget(dlg.image_match_label, 1)
+    match_row.addWidget(dlg.image_match_constraint_chip, 0, Qt.AlignmentFlag.AlignVCenter)
+    rom_layout.addLayout(match_row)
+
     _build_rom_audit_and_supersession(dlg, rom_box, rom_layout)
     return rom_box
 
@@ -216,6 +230,11 @@ def _build_action_rows(dlg: FlashDialog, root: QVBoxLayout) -> None:
     dlg.compare_btn = QPushButton("Compare ECU", dlg)
     dlg.open_readback_btn = QPushButton("Open Readback...", dlg)
     dlg.open_readback_btn.setEnabled(False)
+    dlg.customize_rom_btn = QPushButton("Customize ROM...", dlg)
+    dlg.customize_rom_btn.setToolTip(
+        "Build, update, or revert modular custom ROM features from a clean readback or .bin image."
+    )
+    dlg.customize_rom_btn.setVisible(False)
     for btn in (
         dlg.read_eeprom_btn,
         dlg.write_eeprom_btn,
@@ -223,6 +242,7 @@ def _build_action_rows(dlg: FlashDialog, root: QVBoxLayout) -> None:
         dlg.verify_btn,
         dlg.compare_btn,
         dlg.open_readback_btn,
+        dlg.customize_rom_btn,
     ):
         tools_row.addWidget(btn)
     tools_row.addStretch(1)
@@ -246,6 +266,7 @@ def _wire_action_buttons(dlg: FlashDialog) -> None:
         dlg.write_btn,
         dlg.recover_btn,
         dlg.open_readback_btn,
+        dlg.customize_rom_btn,
         dlg.abort_btn,
         dlg.clear_log_btn,
         dlg.close_btn,
@@ -254,6 +275,7 @@ def _wire_action_buttons(dlg: FlashDialog) -> None:
         btn.setDefault(False)
 
     dlg.identify_btn.clicked.connect(dlg._on_identify_clicked)  # noqa: SLF001
+    dlg.customize_rom_btn.clicked.connect(dlg._on_customize_rom_clicked)  # noqa: SLF001
     dlg.read_btn.clicked.connect(dlg._on_read_clicked)  # noqa: SLF001
     dlg.read_eeprom_btn.clicked.connect(dlg._on_read_eeprom_clicked)  # noqa: SLF001
     dlg.write_eeprom_btn.clicked.connect(dlg._on_write_eeprom_clicked)  # noqa: SLF001
@@ -576,6 +598,13 @@ def sync_flash_controls(dlg: FlashDialog) -> None:
         and (dlg._last_read_path is not None)  # noqa: SLF001
         and (dlg._last_read_bytes is not None)  # noqa: SLF001
     )
+    has_builders = bool(
+        dlg._has_rom_builders is not None  # noqa: SLF001
+        and dlg._has_rom_builders()  # noqa: SLF001
+        and dlg._on_open_rom_builder is not None  # noqa: SLF001
+    )
+    dlg.customize_rom_btn.setVisible(has_builders)
+    dlg.customize_rom_btn.setEnabled((not active) and has_builders)
     dlg.abort_btn.setEnabled(active and not ponr)
     dlg.abort_btn.setToolTip(
         "Abort locked during active flash erase/write to prevent corrupting the ECU."

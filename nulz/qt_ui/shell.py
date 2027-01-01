@@ -63,6 +63,7 @@ if TYPE_CHECKING:
     from nulz.qt_ui.dialogs.flash_dialog import FlashDialog
     from nulz.qt_ui.dialogs.plugins_dialog import PluginManagerDialog
     from nulz.qt_ui.rom.plugin import RomWorkbenchPlugin
+    from nulz.qt_ui.rom_builder.dialog import RomBuilderDialog
     from nulz.qt_ui.services import DialogService, PluginCatalogService, UpdateService
     from nulz.updater import UpdateCheckResult
     from nulz.workspace import WidgetSpec, Workspace
@@ -134,14 +135,7 @@ class DashboardMainWindow(
         self._record_started_mono: float | None = None
         self.rom_plugin: RomWorkbenchPlugin | None = None
         self.agent_plugin: AgentWorkbenchPlugin | None = None
-        self._active_flash_dialog: FlashDialog | None = None
-        self._active_settings_dialog: SettingsDialog | None = None
-        self._active_dtc_dialog: DtcManagerDialog | None = None
-        self._active_ecu_tools_dialog: EcuToolsDialog | None = None
-        self._active_service_functions_dialog: ServiceFunctionsDialog | None = None
-        self._last_diag_dialog_session_sig: tuple[object, ...] | None = None
-        self._last_ecu_identity_sig: tuple[int, int] | None = None
-        self._last_dock_catalog_sig: tuple[object, ...] | None = None
+        self._init_active_dialog_slots()
 
         self._init_connection_and_controller(
             plan,
@@ -178,6 +172,19 @@ class DashboardMainWindow(
         )
         self._sync_workspace_ui()
         self._start_timers_and_source()
+
+    def _init_active_dialog_slots(self) -> None:
+        self._active_flash_dialog: FlashDialog | None = None
+        self._active_rom_builder_dialog: RomBuilderDialog | None = None
+        self._rom_builder_worker_active: bool = False
+        self._rom_builder_active_workers: set[int] = set()
+        self._active_settings_dialog: SettingsDialog | None = None
+        self._active_dtc_dialog: DtcManagerDialog | None = None
+        self._active_ecu_tools_dialog: EcuToolsDialog | None = None
+        self._active_service_functions_dialog: ServiceFunctionsDialog | None = None
+        self._last_diag_dialog_session_sig: tuple[object, ...] | None = None
+        self._last_ecu_identity_sig: tuple[int, int] | None = None
+        self._last_dock_catalog_sig: tuple[object, ...] | None = None
 
     def _rebuild_services(self) -> None:
         eff = self._base_services
@@ -741,18 +748,29 @@ class DashboardMainWindow(
         self.controller.drain_until_idle(timeout=2.0)
 
     def _close_block_reason(self) -> str:
-        if self._flashing_active:
-            return "Cannot close while ECU flashing is active."
-        if self._service_action_active:
-            return "Cannot close while a diagnostic service function is active."
-        if bool(getattr(self.controller, "bus_exclusive_active", False)):
-            return "Cannot close while a diagnostic bus operation is active."
-        if self._plugin_apply_in_flight:
-            return "Cannot close while a plugin update is being applied."
-        if self._active_update_dialog is not None and bool(
+        update_installing = self._active_update_dialog is not None and bool(
             getattr(self._active_update_dialog, "_installing", False)
-        ):
-            return "Cannot close while an application update is being installed."
+        )
+        checks: tuple[tuple[bool, str], ...] = (
+            (self._flashing_active, "Cannot close while ECU flashing is active."),
+            (
+                self._rom_builder_worker_active or bool(self._rom_builder_active_workers),
+                "Cannot close while a Custom ROM build is active.",
+            ),
+            (
+                self._service_action_active,
+                "Cannot close while a diagnostic service function is active.",
+            ),
+            (
+                bool(getattr(self.controller, "bus_exclusive_active", False)),
+                "Cannot close while a diagnostic bus operation is active.",
+            ),
+            (self._plugin_apply_in_flight, "Cannot close while a plugin update is being applied."),
+            (update_installing, "Cannot close while an application update is being installed."),
+        )
+        for active, reason in checks:
+            if active:
+                return reason
         return ""
 
     def closeEvent(self, event: QCloseEvent) -> None:

@@ -20,6 +20,10 @@ from nulz.flashing.engine import (
     _strip_protected_stock_prefix,
 )
 from nulz.model import DEFAULT_BITRATE, is_valid_live_can_bitrate
+from nulz.qt_ui.dialogs._flash_dialog_builder import (
+    evaluate_dialog_write_constraints,
+    refresh_image_match_status,
+)
 from nulz.qt_ui.dialogs._flash_dialog_ui import set_badge
 from nulz.qt_ui.theme import MONO_CSS
 from nulz.rom.checksums import (
@@ -568,6 +572,8 @@ def run_local_image_audit(dlg: FlashDialog) -> None:
     dlg._last_checksum_text = "Checksums: --"  # noqa: SLF001
 
     if not img:
+        evaluate_dialog_write_constraints(dlg, img, prov, caps)
+        refresh_image_match_status(dlg)
         set_badge(dlg.check_size_badge, "Size: --", "normal")
         set_badge(dlg.check_checksum_badge, "Checksums: --", "normal")
         dlg.check_id_badge.setVisible(False)
@@ -577,6 +583,8 @@ def run_local_image_audit(dlg: FlashDialog) -> None:
 
     _audit_size(dlg, img, caps)
     _audit_rom_id(dlg, img, caps)
+    evaluate_dialog_write_constraints(dlg, img, prov, caps)
+    refresh_image_match_status(dlg)
 
     prot_end = max(0, int(caps.protected_prefix_bytes) if caps is not None else 0)
     cs_report, cs_from_fallback, cs_bool, cs_err = _evaluate_checksums(
