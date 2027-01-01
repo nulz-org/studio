@@ -32,7 +32,14 @@ from nulz import (
 )
 from nulz import analytics as dashboard_analytics
 from nulz.qt_ui.icons import render_app_icon_pixmap
-from nulz.qt_ui.theme import DARK_THEME, MONO_CSS, ThemeTokens, scaled_px
+from nulz.qt_ui.theme import (
+    DARK_THEME,
+    MONO_CSS,
+    ThemeTokens,
+    current_ui_scale,
+    scale_stylesheet,
+    scaled_px,
+)
 from nulz.qt_ui.ui_ids import set_ui_ids
 
 if TYPE_CHECKING:
@@ -191,7 +198,7 @@ QPushButton#AboutDonateBtn {{
     background-color: {donate_bg};
     border: 1px solid {donate_border};
     border-radius: 4px;
-    padding: 4px 16px;
+    padding: 0px 16px;
     font-size: 12px;
     font-weight: 600;
     color: #ffffff;
@@ -205,8 +212,6 @@ QPushButton#AboutDonateBtn:pressed {{
 QFrame#AboutRule {{
     background-color: {sep_color};
     border: none;
-    max-height: 1px;
-    min-height: 1px;
 }}
 """
 
@@ -241,7 +246,7 @@ class AboutDialog(QDialog):
         self.setWindowTitle(f"About {PRODUCT_NAME}")
         self.setModal(True)
         self.setMinimumWidth(scaled_px(476))
-        self.setStyleSheet(_build_about_qss(theme))
+        self.setStyleSheet(scale_stylesheet(_build_about_qss(theme), current_ui_scale()))
 
         root = QVBoxLayout(self)
         margin = scaled_px(20)
@@ -256,6 +261,7 @@ class AboutDialog(QDialog):
         rule = QFrame(self)
         rule.setObjectName("AboutRule")
         rule.setFrameShape(QFrame.Shape.HLine)
+        rule.setFixedHeight(1)
         root.addWidget(rule)
 
         root.addLayout(self._build_footer())
@@ -454,11 +460,16 @@ class AboutDialog(QDialog):
         row.addStretch(1)
         row.addWidget(self.check_updates_btn)
         row.addWidget(self.close_btn)
+        footer_h = max(
+            self.check_updates_btn.sizeHint().height(),
+            self.close_btn.sizeHint().height(),
+        )
+        self.donate_btn.setFixedHeight(footer_h)
         return row
 
     def _on_donate_clicked(self) -> None:
-        dashboard_analytics.track("support_link_opened", {"source": "about"})
-        self._url_opener(SUPPORT_URL)
+        if self._url_opener(SUPPORT_URL):
+            dashboard_analytics.track("support_link_opened", {"source": "about"})
 
     def _on_check_updates_clicked(self) -> None:
         if not self._check_updates_enabled:

@@ -43,6 +43,7 @@ __all__ = [
     "ensure_fusion_style",
     "format_axis_value",
     "install_app_polish",
+    "scale_stylesheet",
     "scaled_px",
     "theme_tokens",
 ]
