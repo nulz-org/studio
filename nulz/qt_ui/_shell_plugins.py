@@ -567,14 +567,19 @@ class _ShellPluginsMixin:
         """Phase B (GUI thread): gate safety, swap verified package, reload, commit or rollback."""
         if self._plugin_apply_in_flight:
             return False, None, "Another plugin apply operation is already in progress."
+
+        pid = verified.plugin_id.strip().lower()
+        was_installed = self.plugin_host.status(pid) is not None
+        action = "update" if (overwrite and was_installed) else "install"
+        source = "catalog" if verified.source_kind == "catalog" else "local"
+
         blockers = self._plugin_update_safety_check(
             plugin_id=verified.plugin_id,
-            action="update" if overwrite else "install",
+            action=action,
         )
         if blockers:
             return False, None, "; ".join(blockers)
 
-        pid = verified.plugin_id.strip().lower()
         if pid == "core.workbench" or self.plugin_host.is_builtin_plugin(pid):
             return False, None, f"plugin ID {pid!r} is reserved by a built-in plugin"
 
@@ -592,8 +597,8 @@ class _ShellPluginsMixin:
             dashboard_analytics.track(
                 "plugin_action",
                 {
-                    "action": "update" if overwrite else "install",
-                    "source": "catalog",
+                    "action": action,
+                    "source": source,
                     "plugin_id": dashboard_analytics.sanitize_plugin_id(pid),
                     "outcome": "ok" if ok else "failed",
                 },

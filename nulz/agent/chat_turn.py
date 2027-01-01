@@ -410,9 +410,10 @@ def _report_turn_error(
         return
     err_text = str(error) or type(error).__name__
     dashboard_analytics.track_agent_turn_finished(
-        engine=engine_name,
+        engine=engine_name or "none",
         outcome="error",
         duration_sec=round(time.monotonic() - started_at),
+        error_kind=dashboard_analytics.classify_agent_error(error),
     )
     if not isinstance(error, EngineError):
         dashboard_analytics.capture_exception(error, source="agent_turn", handled=True)
@@ -442,16 +443,14 @@ def _run_configured_engine_turn(  # noqa: PLR0913
     agent: ChatAgent,
     sid: str,
     meta: SessionMetadata,
+    cfg: EngineConfig,
     *,
     text: str,
     opts: TurnOptions,
     flags: _TitleFlags,
     acc: _TurnAccumulator,
-) -> tuple[EngineConfig | None, EngineTurnResult]:
-    if agent.is_cancel_requested_for(sid):
-        return None, EngineTurnResult(text="", stopped=True)
+) -> EngineTurnResult:
     agent_cfg = agent.bridge.controller().settings.agent
-    cfg = agent.build_engine_config(session_id=sid)
     dashboard_analytics.track_agent_turn_sent(
         engine=cfg.engine,
         tool_policy=agent_cfg.cli_tool_policy,
@@ -484,8 +483,8 @@ def _run_configured_engine_turn(  # noqa: PLR0913
             on_tool_note=lambda note: acc.record_tool_note(agent, note),
         )
         if agent.is_cancel_requested_for(sid):
-            return cfg, EngineTurnResult(text="", stopped=True)
-        return cfg, _run_engine_with_thread_recovery(
+            return EngineTurnResult(text="", stopped=True)
+        return _run_engine_with_thread_recovery(
             agent,
             sid,
             engine,
@@ -523,34 +522,32 @@ def execute_chat_turn(agent: ChatAgent, text: str, opts: TurnOptions) -> bool:
     flags = _compute_title_flags(agent, sid, meta)
     acc = _TurnAccumulator(sid=sid, activities=[], turn_parts=[], parts_lock=threading.Lock())
     if not agent.set_status_if_not_cancelled("running", "Starting agent turn", session_id=sid):
-        _persist_turn_result(
-            agent,
-            sid,
-            None,
-            result=EngineTurnResult(text="", stopped=True),
-            acc=acc,
-            opts=opts,
-            flags=flags,
-        )
+        res = EngineTurnResult(text="", stopped=True)
+        _persist_turn_result(agent, sid, None, result=res, acc=acc, opts=opts, flags=flags)
         return False
 
     agent.set_active_qa_recorder(acc.record_qa_part, session_id=sid)
     turn_started_at = time.monotonic()
     cfg: EngineConfig | None = None
     try:
-        cfg, result = _run_configured_engine_turn(
-            agent, sid, meta, text=text, opts=opts, flags=flags, acc=acc
-        )
+        if agent.is_cancel_requested_for(sid):
+            result = EngineTurnResult(text="", stopped=True)
+        else:
+            cfg = agent.build_engine_config(session_id=sid)
+            result = _run_configured_engine_turn(
+                agent, sid, meta, cfg, text=text, opts=opts, flags=flags, acc=acc
+            )
         _persist_turn_result(agent, sid, cfg, result=result, acc=acc, opts=opts, flags=flags)
     except Exception as error:  # noqa: BLE001
         if isinstance(error, FileNotFoundError) and agent.is_session_deleted(sid):
             return False
+        engine_name = (
+            cfg.engine
+            if cfg is not None
+            else agent.bridge.controller().settings.agent.engine.strip().lower()
+        )
         _report_turn_error(
-            agent,
-            sid,
-            engine_name=cfg.engine if cfg is not None else "",
-            started_at=turn_started_at,
-            error=error,
+            agent, sid, engine_name=engine_name, started_at=turn_started_at, error=error
         )
         return False
     else:

@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QSignalBlocker
 
+from nulz import analytics as dashboard_analytics
 from nulz.diagnostics import (
     DiagnosticsProvider,
     DiagnosticTargetSpec,
@@ -117,11 +118,13 @@ def ensure_bus_available(dlg: DtcManagerDialog) -> bool:
 
 
 def _emit_clear_ok(dlg: DtcManagerDialog, op_id: int, status: str) -> None:
-    dlg._signals.clear_finished.emit(op_id, True, status, "", "")  # noqa: FBT003, SLF001
+    dlg._signals.clear_finished.emit(op_id, True, status, "", "", "")  # noqa: FBT003, SLF001
 
 
-def _emit_clear_error(dlg: DtcManagerDialog, op_id: int, err: str, err_tip: str) -> None:
-    dlg._signals.clear_finished.emit(op_id, False, "", err, err_tip)  # noqa: FBT003, SLF001
+def _emit_clear_error(
+    dlg: DtcManagerDialog, op_id: int, err: str, err_tip: str, err_kind: str = ""
+) -> None:
+    dlg._signals.clear_finished.emit(op_id, False, "", err, err_tip, err_kind)  # noqa: FBT003, SLF001
 
 
 def _session_display_label(dlg: DtcManagerDialog, prov: DiagnosticsProvider) -> str:
@@ -162,10 +165,13 @@ def _start_read_session(
                 if entries
                 else f"No DTCs stored in {label}."
             )
-            return lambda: dlg._signals.read_finished.emit(op_id, rows, msg, "", "")  # noqa: SLF001
+            return lambda: dlg._signals.read_finished.emit(op_id, rows, msg, "", "", "")  # noqa: SLF001
         except Exception as exc:  # noqa: BLE001
             u_msg, tech = format_diagnostic_error(exc, action="Read DTCs")
-            return lambda u=u_msg, t=tech: dlg._signals.read_finished.emit(op_id, [], "", u, t)  # noqa: SLF001
+            ek = dashboard_analytics.classify_diagnostic_error(exc)
+            return lambda u=u_msg, t=tech, k=ek: dlg._signals.read_finished.emit(  # noqa: SLF001
+                op_id, [], "", u, t, k
+            )
 
     _start_target_worker(
         dlg,
@@ -201,10 +207,13 @@ def _start_read_scan_all(
                 cancel_event=cancel_ev,
                 on_progress=lambda text: dlg._signals.progress.emit(op_id, text),  # noqa: SLF001
             )
-            return lambda: dlg._signals.scan_all_finished.emit(op_id, payload, "", "")  # noqa: SLF001
+            return lambda: dlg._signals.scan_all_finished.emit(op_id, payload, "", "", "")  # noqa: SLF001
         except Exception as exc:  # noqa: BLE001
             u_msg, tech = format_diagnostic_error(exc, action="Module scan")
-            return lambda u=u_msg, t=tech: dlg._signals.scan_all_finished.emit(op_id, None, u, t)  # noqa: SLF001
+            ek = dashboard_analytics.classify_diagnostic_error(exc)
+            return lambda u=u_msg, t=tech, k=ek: dlg._signals.scan_all_finished.emit(  # noqa: SLF001
+                op_id, None, u, t, k
+            )
 
     _start_target_worker(
         dlg,
@@ -260,10 +269,13 @@ def on_read_clicked(dlg: DtcManagerDialog) -> None:
                 include_pending=include_pending,
                 include_permanent=include_permanent,
             )
-            return lambda: dlg._signals.read_finished.emit(op_id, rows, msg, "", "")  # noqa: SLF001
+            return lambda: dlg._signals.read_finished.emit(op_id, rows, msg, "", "", "")  # noqa: SLF001
         except Exception as exc:  # noqa: BLE001
             u_msg, tech = format_diagnostic_error(exc, action="Read DTCs", target_name=tgt.name)
-            return lambda u=u_msg, t=tech: dlg._signals.read_finished.emit(op_id, [], "", u, t)  # noqa: SLF001
+            ek = dashboard_analytics.classify_diagnostic_error(exc)
+            return lambda u=u_msg, t=tech, k=ek: dlg._signals.read_finished.emit(  # noqa: SLF001
+                op_id, [], "", u, t, k
+            )
 
     _start_target_worker(dlg, _run_tgt, initial_status=f"Reading DTCs from {tgt.name}...")
 
@@ -345,7 +357,8 @@ def _start_clear_session(dlg: DtcManagerDialog, prov: DiagnosticsProvider) -> No
             return lambda: _emit_clear_ok(dlg, op_id, msg)
         except Exception as exc:  # noqa: BLE001
             u_msg, tech = format_diagnostic_error(exc, action="Clear DTCs")
-            return lambda u=u_msg, t=tech: _emit_clear_error(dlg, op_id, u, t)
+            ek = dashboard_analytics.classify_diagnostic_error(exc)
+            return lambda u=u_msg, t=tech, k=ek: _emit_clear_error(dlg, op_id, u, t, k)
 
     _start_target_worker(
         dlg, _run_sess_clr, initial_status=f"Clearing DTCs ({prov.protocol_id})..."
@@ -403,10 +416,13 @@ def _start_clear_all(dlg: DtcManagerDialog) -> None:
                 cancel_event=cancel_ev,
                 on_progress=lambda text: dlg._signals.progress.emit(op_id, text),  # noqa: SLF001
             )
-            return lambda: dlg._signals.clear_all_finished.emit(op_id, report, "", "")  # noqa: SLF001
+            return lambda: dlg._signals.clear_all_finished.emit(op_id, report, "", "", "")  # noqa: SLF001
         except Exception as exc:  # noqa: BLE001
             u_msg, tech = format_diagnostic_error(exc, action="Clear DTCs")
-            return lambda u=u_msg, t=tech: dlg._signals.clear_all_finished.emit(op_id, None, u, t)  # noqa: SLF001
+            ek = dashboard_analytics.classify_diagnostic_error(exc)
+            return lambda u=u_msg, t=tech, k=ek: dlg._signals.clear_all_finished.emit(  # noqa: SLF001
+                op_id, None, u, t, k
+            )
 
     _start_target_worker(
         dlg,
@@ -446,7 +462,8 @@ def on_clear_clicked(dlg: DtcManagerDialog) -> None:
             return lambda: _emit_clear_ok(dlg, op_id, msg)
         except Exception as exc:  # noqa: BLE001
             u_msg, tech = format_diagnostic_error(exc, action="Clear DTCs", target_name=tgt.name)
-            return lambda u=u_msg, t=tech: _emit_clear_error(dlg, op_id, u, t)
+            ek = dashboard_analytics.classify_diagnostic_error(exc)
+            return lambda u=u_msg, t=tech, k=ek: _emit_clear_error(dlg, op_id, u, t, k)
 
     _start_target_worker(dlg, _run_tgt_clr, initial_status=f"Clearing DTCs on {tgt.name}...")
 

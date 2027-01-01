@@ -7,6 +7,7 @@ import itertools
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, TypeVar
 
+from nulz import analytics as dashboard_analytics
 from nulz.diagnostics import (
     BUILTIN_OBD2_TARGET,
     DiagnosticsProvider,
@@ -328,7 +329,19 @@ class _ScanAllState:
     cancelled: bool = False
     opened_any: bool = False
     first_open_error: Exception | None = None
+    first_io_error_kind: str = ""
     progress_index: int = 0
+
+
+def _record_scan_io_error(
+    state: _ScanAllState | None, exc: Exception, *, as_open_error: bool = False
+) -> None:
+    if state is None:
+        return
+    if as_open_error and state.first_open_error is None:
+        state.first_open_error = exc
+    if not state.first_io_error_kind:
+        state.first_io_error_kind = dashboard_analytics.classify_diagnostic_error(exc)
 
 
 def _query_one_scan_target(  # noqa: PLR0913
@@ -350,8 +363,7 @@ def _query_one_scan_target(  # noqa: PLR0913
             conn, owns = open_target_connection(dlg, tgt, adapter)
         except _SCAN_IO_ERRORS as exc:
             if multi_bus and is_unsupported_protocol_error(exc):
-                if state is not None and state.first_open_error is None:
-                    state.first_open_error = exc
+                _record_scan_io_error(state, exc, as_open_error=True)
                 return None, False
             raise
         if state is not None:
@@ -371,9 +383,10 @@ def _query_one_scan_target(  # noqa: PLR0913
                 timeout_s=0.8,
             )
         return [(tgt.name, tgt.protocol_id, entry) for entry in entries], True
-    except _SCAN_IO_ERRORS:
+    except _SCAN_IO_ERRORS as exc:
         if shared_conn is not None and not getattr(shared_conn, "is_open", True):
             raise
+        _record_scan_io_error(state, exc)
         return None, False
     finally:
         if owns:
@@ -388,6 +401,8 @@ def _record_group_no_response(
 ) -> None:
     if state.first_open_error is None:
         state.first_open_error = exc
+    if not state.first_io_error_kind:
+        state.first_io_error_kind = dashboard_analytics.classify_diagnostic_error(exc)
     for tgt in group:
         state.summaries[tgt.target_id.strip().lower()] = TargetScanSummary(
             target_id=tgt.target_id,
@@ -502,11 +517,19 @@ def run_scan_all_targets_detailed(  # noqa: PLR0913
         no_response_count=state.no_response_count,
         cancelled=state.cancelled,
     )
+    err_kind = (
+        ""
+        if state.responded > 0 or state.cancelled
+        else (state.first_io_error_kind or "no_response")
+    )
     return _ScanAllPayload(
         rows=state.rows,
         row_target_ids=state.row_target_ids,
         summaries=state.summaries,
         status=msg,
+        responded_count=state.responded,
+        cancelled=state.cancelled,
+        error_kind=err_kind,
     )
 
 

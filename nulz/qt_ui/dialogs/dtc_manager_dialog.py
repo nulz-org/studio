@@ -22,7 +22,11 @@ from nulz.diagnostics import (
     DtcDescriptionCatalog,
 )
 from nulz.protocols.base import DtcEntry, ProtocolSession
-from nulz.qt_ui.dialogs._dtc_clear_all import ClearAllReport, clear_all_analytics_props
+from nulz.qt_ui.dialogs._dtc_clear_all import (
+    ClearAllReport,
+    clear_all_analytics_props,
+    scan_all_analytics_props,
+)
 from nulz.qt_ui.dialogs._dtc_clear_all_dialog import (
     MultiModuleClearConfirmDialog,
     apply_clear_all_result,
@@ -645,20 +649,16 @@ class DtcManagerDialog(QDialog):
             return
         self._set_status(text)
 
-    def _on_worker_read_finished(
-        self,
-        op_id: int,
-        rows: object,
-        status: str,
-        err: str,
-        err_tip: str,
+    def _on_worker_read_finished(  # noqa: PLR0913, PLR0917
+        self, op_id: int, rows: object, status: str, err: str, err_tip: str, error_kind: str = ""
     ) -> None:
         if not self._finish_worker_op(op_id):
             return
         if err:
+            ek = dashboard_analytics.sanitize_error_kind(error_kind, default="unexpected_error")
             dashboard_analytics.track(
                 "dtc_scan_completed",
-                {"scope": "single", "dtcs_found_count": 0, "outcome": "failed"},
+                {"scope": "single", "dtcs_found_count": 0, "outcome": "failed", "error_kind": ek},
             )
             self._set_status(err, err_tip)
             return
@@ -670,25 +670,19 @@ class DtcManagerDialog(QDialog):
         self._apply_read_result(typed_rows, status)
 
     def _on_worker_scan_all_finished(
-        self,
-        op_id: int,
-        payload: object,
-        err: str,
-        err_tip: str,
+        self, op_id: int, payload: object, err: str, err_tip: str, error_kind: str = ""
     ) -> None:
         if not self._finish_worker_op(op_id):
             return
         if err or not isinstance(payload, _ScanAllPayload):
+            ek = dashboard_analytics.sanitize_error_kind(error_kind, default="unexpected_error")
             dashboard_analytics.track(
                 "dtc_scan_completed",
-                {"scope": "all", "dtcs_found_count": 0, "outcome": "failed"},
+                {"scope": "all", "dtcs_found_count": 0, "outcome": "failed", "error_kind": ek},
             )
             self._set_status(err or "Module scan failed.", err_tip)
             return
-        dashboard_analytics.track(
-            "dtc_scan_completed",
-            {"scope": "all", "dtcs_found_count": len(payload.rows), "outcome": "ok"},
-        )
+        dashboard_analytics.track("dtc_scan_completed", scan_all_analytics_props(payload))
         self._apply_read_result(
             payload.rows,
             payload.status,
@@ -696,13 +690,7 @@ class DtcManagerDialog(QDialog):
             scan_summaries=payload.summaries,
         )
 
-    def _on_worker_freeze_finished(
-        self,
-        op_id: int,
-        snap: object,
-        err: str,
-        err_tip: str,
-    ) -> None:
+    def _on_worker_freeze_finished(self, op_id: int, snap: object, err: str, err_tip: str) -> None:
         if not self._finish_worker_op(op_id):
             return
         if err:
@@ -711,38 +699,40 @@ class DtcManagerDialog(QDialog):
         if snap is not None:
             self._render_freeze_frame(cast("FreezeFrameSnapshot", snap))
 
-    def _on_worker_clear_finished(
+    def _on_worker_clear_finished(  # noqa: PLR0913, PLR0917
         self,
         op_id: int,
         ok: bool,  # noqa: FBT001
         status: str,
         err: str,
         err_tip: str,
+        error_kind: str = "",
     ) -> None:
         if not self._finish_worker_op(op_id):
             return
         if err or not ok:
-            dashboard_analytics.track("dtc_cleared", {"outcome": "failed"})
+            ek = dashboard_analytics.sanitize_error_kind(error_kind, default="declined")
+            dashboard_analytics.track(
+                "dtc_cleared", {"scope": "single", "outcome": "failed", "error_kind": ek}
+            )
             self._set_status(err or status, err_tip)
             return
-        dashboard_analytics.track("dtc_cleared", {"outcome": "ok"})
+        dashboard_analytics.track("dtc_cleared", {"scope": "single", "outcome": "ok"})
         self._apply_clear_result(status)
 
     def _on_worker_clear_all_finished(
-        self,
-        op_id: int,
-        report: object,
-        err: str,
-        err_tip: str,
+        self, op_id: int, report: object, err: str, err_tip: str, error_kind: str = ""
     ) -> None:
         if not self._finish_worker_op(op_id):
             return
         if err or not isinstance(report, ClearAllReport):
+            ek = dashboard_analytics.sanitize_error_kind(error_kind, default="unexpected_error")
             dashboard_analytics.track(
                 "dtc_cleared",
                 {
                     "scope": "all",
                     "outcome": "failed",
+                    "error_kind": ek,
                     "cleared_count": 0,
                     "failed_count": 0,
                     "skipped_count": 0,

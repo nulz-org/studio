@@ -481,7 +481,14 @@ class RomSession(_RomSessionBase):
             if table_id is not None
             else f"Resync {synced_regions} mirrored region(s)"
         )
-        committed = self._commit(edits, label=label, table_id=table_id, capture_short_term=False)
+        committed = self._commit(
+            edits,
+            label=label,
+            table_id=table_id,
+            capture_short_term=False,
+            analytics_op="resync_mirrors",
+            analytics_cells=synced_regions,
+        )
         return synced_regions if committed else 0
 
     def read_cell_raw(
@@ -664,12 +671,20 @@ class RomSession(_RomSessionBase):
             self.active_axis_scaling(table_id, ax_key),
             flipped=self._axis_is_flipped(tbl, ax_key, ax),
         )
-        return self._commit(edits, label=label, table_id=table_id, capture_short_term=False)
+        return self._commit(
+            edits,
+            label=label,
+            table_id=table_id,
+            capture_short_term=False,
+            analytics_op="axis_edit",
+        )
 
     def write_switch_state(self, table_id: str, state_name: str) -> bool:
         tbl = self.table(table_id)
         edits = _build_switch_edits(self.working, tbl, state_name)
-        return self._commit(edits, label=f"Set {tbl.name} = {state_name}", table_id=table_id)
+        return self._commit(
+            edits, label=f"Set {tbl.name} = {state_name}", table_id=table_id, analytics_op="switch"
+        )
 
     def write_table_and_axes(
         self,
@@ -730,7 +745,12 @@ class RomSession(_RomSessionBase):
         edits, changed_count = _build_bitwise_bits_edits(self.working, tbl, bit_updates)
         if not edits:
             return 0
-        committed = self._commit(edits, label=label or f"Update {tbl.name} bits", table_id=table_id)
+        committed = self._commit(
+            edits,
+            label=label or f"Update {tbl.name} bits",
+            table_id=table_id,
+            analytics_op="bitwise" if label is None else None,
+        )
         return changed_count if committed else 0
 
     def write_bitwise_bit(
@@ -741,11 +761,8 @@ class RomSession(_RomSessionBase):
     ) -> bool:
         tbl = self.table(table_id)
         edits, _changed_count = _build_bitwise_bits_edits(self.working, tbl, {bit_name: enabled})
-        return self._commit(
-            edits,
-            label=f"Toggle {bit_name} = {'ON' if enabled else 'OFF'}",
-            table_id=table_id,
-        )
+        lbl = f"Toggle {bit_name} = {'ON' if enabled else 'OFF'}"
+        return self._commit(edits, label=lbl, table_id=table_id, analytics_op="bitwise")
 
 
 __all__ = [

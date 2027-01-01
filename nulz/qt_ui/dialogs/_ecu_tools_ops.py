@@ -36,10 +36,10 @@ _ECU_TOOLS_LEASE_SEQ = itertools.count(1)
 
 
 class _EcuToolsWorkerSignals(QObject):
-    info_finished = Signal(int, object, str, str, str)
-    probe_finished = Signal(int, object, str, str, str)
-    ltv_finished = Signal(int, object, str, str, str)
-    reset_finished = Signal(int, bool, str, str, str)
+    info_finished = Signal(int, object, str, str, str, str)
+    probe_finished = Signal(int, object, str, str, str, str)
+    ltv_finished = Signal(int, object, str, str, str, str)
+    reset_finished = Signal(int, bool, str, str, str, str)
 
 
 def capture_session_id(controller: object, session: ProtocolSession) -> str | None:
@@ -230,11 +230,12 @@ def start_read_info_worker(dlg: EcuToolsDialog) -> None:
                     session_id=sid,
                 )
                 msg = f"ECU identification loaded ({info.protocol_id})."
-                return lambda: dlg._signals.info_finished.emit(op_id, info, msg, "", "")  # noqa: SLF001
+                return lambda: dlg._signals.info_finished.emit(op_id, info, msg, "", "", "")  # noqa: SLF001
             except Exception as exc:  # noqa: BLE001
                 u_msg, tech = format_diagnostic_error(exc, action="Read ECU Info")
-                return lambda u=u_msg, t=tech: dlg._signals.info_finished.emit(  # noqa: SLF001
-                    op_id, None, "", u, t
+                ek = dashboard_analytics.classify_diagnostic_error(exc)
+                return lambda u=u_msg, t=tech, k=ek: dlg._signals.info_finished.emit(  # noqa: SLF001
+                    op_id, None, "", u, t, k
                 )
 
         _start_target_worker(
@@ -254,11 +255,12 @@ def start_read_info_worker(dlg: EcuToolsDialog) -> None:
         try:
             info = run_ecu_tools_on_target(dlg, tgt, adapter, lambda p: p.read_ecu_info())
             msg = f"ECU identification loaded ({tgt.name})."
-            return lambda: dlg._signals.info_finished.emit(op_id, info, msg, "", "")  # noqa: SLF001
+            return lambda: dlg._signals.info_finished.emit(op_id, info, msg, "", "", "")  # noqa: SLF001
         except Exception as exc:  # noqa: BLE001
             u_msg, tech = format_diagnostic_error(exc, action="Read ECU Info", target_name=tgt.name)
-            return lambda u=u_msg, t=tech: dlg._signals.info_finished.emit(  # noqa: SLF001
-                op_id, None, "", u, t
+            ek = dashboard_analytics.classify_diagnostic_error(exc)
+            return lambda u=u_msg, t=tech, k=ek: dlg._signals.info_finished.emit(  # noqa: SLF001
+                op_id, None, "", u, t, k
             )
 
     _start_target_worker(dlg, _run_tgt, initial_status=f"Reading ECU Info from {tgt.name}...")
@@ -284,11 +286,12 @@ def start_probe_capabilities_worker(dlg: EcuToolsDialog) -> None:
                     if caps
                     else f"No capability metadata reported ({sess.protocol_id})."
                 )
-                return lambda: dlg._signals.probe_finished.emit(op_id, caps, msg, "", "")  # noqa: SLF001
+                return lambda: dlg._signals.probe_finished.emit(op_id, caps, msg, "", "", "")  # noqa: SLF001
             except Exception as exc:  # noqa: BLE001
                 u_msg, tech = format_diagnostic_error(exc, action="Probe Capabilities")
-                return lambda u=u_msg, t=tech: dlg._signals.probe_finished.emit(  # noqa: SLF001
-                    op_id, None, "", u, t
+                ek = dashboard_analytics.classify_diagnostic_error(exc)
+                return lambda u=u_msg, t=tech, k=ek: dlg._signals.probe_finished.emit(  # noqa: SLF001
+                    op_id, None, "", u, t, k
                 )
 
         _start_target_worker(
@@ -312,13 +315,14 @@ def start_probe_capabilities_worker(dlg: EcuToolsDialog) -> None:
                 if caps
                 else f"No capability metadata reported by {tgt.name}."
             )
-            return lambda: dlg._signals.probe_finished.emit(op_id, caps, msg, "", "")  # noqa: SLF001
+            return lambda: dlg._signals.probe_finished.emit(op_id, caps, msg, "", "", "")  # noqa: SLF001
         except Exception as exc:  # noqa: BLE001
             u_msg, tech = format_diagnostic_error(
                 exc, action="Probe Capabilities", target_name=tgt.name
             )
-            return lambda u=u_msg, t=tech: dlg._signals.probe_finished.emit(  # noqa: SLF001
-                op_id, None, "", u, t
+            ek = dashboard_analytics.classify_diagnostic_error(exc)
+            return lambda u=u_msg, t=tech, k=ek: dlg._signals.probe_finished.emit(  # noqa: SLF001
+                op_id, None, "", u, t, k
             )
 
     _start_target_worker(dlg, _run_tgt, initial_status=f"Probing capabilities on {tgt.name}...")
@@ -346,11 +350,12 @@ def start_refresh_ltv_worker(dlg: EcuToolsDialog) -> None:
                     session_id=sid,
                 )
                 msg = snap.note or f"LTV updated ({snap.protocol_id})."
-                return lambda: dlg._signals.ltv_finished.emit(op_id, snap, msg, "", "")  # noqa: SLF001
+                return lambda: dlg._signals.ltv_finished.emit(op_id, snap, msg, "", "", "")  # noqa: SLF001
             except Exception as exc:  # noqa: BLE001
                 u_msg, tech = format_diagnostic_error(exc, action="Refresh LTV")
-                return lambda u=u_msg, t=tech: dlg._signals.ltv_finished.emit(  # noqa: SLF001
-                    op_id, None, "", u, t
+                ek = dashboard_analytics.classify_diagnostic_error(exc)
+                return lambda u=u_msg, t=tech, k=ek: dlg._signals.ltv_finished.emit(  # noqa: SLF001
+                    op_id, None, "", u, t, k
                 )
 
         _start_target_worker(dlg, _run_sess, initial_status=f"Reading LTV ({sess.protocol_id})...")
@@ -362,7 +367,12 @@ def start_refresh_ltv_worker(dlg: EcuToolsDialog) -> None:
             snap = EcuToolsProvider(None).read_learning_table_values(model=model)
         except Exception as exc:  # noqa: BLE001
             dashboard_analytics.track(
-                "ecu_tools_action", {"action": "read_ltv", "outcome": "failed"}
+                "ecu_tools_action",
+                {
+                    "action": "read_ltv",
+                    "outcome": "failed",
+                    "error_kind": dashboard_analytics.classify_diagnostic_error(exc),
+                },
             )
             u_msg, tech = format_diagnostic_error(exc, action="Refresh LTV")
             dlg._set_status(u_msg or "Refresh LTV failed.", tech)  # noqa: SLF001
@@ -387,22 +397,25 @@ def start_refresh_ltv_worker(dlg: EcuToolsDialog) -> None:
                 ),
             )
             msg = snap.note or f"LTV updated ({tgt.name})."
-            return lambda: dlg._signals.ltv_finished.emit(op_id, snap, msg, "", "")  # noqa: SLF001
+            return lambda: dlg._signals.ltv_finished.emit(op_id, snap, msg, "", "", "")  # noqa: SLF001
         except Exception as exc:  # noqa: BLE001
             u_msg, tech = format_diagnostic_error(exc, action="Refresh LTV", target_name=tgt.name)
-            return lambda u=u_msg, t=tech: dlg._signals.ltv_finished.emit(  # noqa: SLF001
-                op_id, None, "", u, t
+            ek = dashboard_analytics.classify_diagnostic_error(exc)
+            return lambda u=u_msg, t=tech, k=ek: dlg._signals.ltv_finished.emit(  # noqa: SLF001
+                op_id, None, "", u, t, k
             )
 
     _start_target_worker(dlg, _run_tgt, initial_status=f"Reading LTV from {tgt.name}...")
 
 
 def _emit_reset_ok(dlg: EcuToolsDialog, op_id: int, detail: str) -> Callable[[], None]:
-    return lambda: dlg._signals.reset_finished.emit(op_id, True, detail, "", "")  # noqa: FBT003, SLF001
+    return lambda: dlg._signals.reset_finished.emit(op_id, True, detail, "", "", "")  # noqa: FBT003, SLF001
 
 
-def _emit_reset_error(dlg: EcuToolsDialog, op_id: int, err: str, tech: str) -> Callable[[], None]:
-    return lambda: dlg._signals.reset_finished.emit(op_id, False, "", err, tech)  # noqa: FBT003, SLF001
+def _emit_reset_error(
+    dlg: EcuToolsDialog, op_id: int, err: str, tech: str, error_kind: str = ""
+) -> Callable[[], None]:
+    return lambda: dlg._signals.reset_finished.emit(op_id, False, "", err, tech, error_kind)  # noqa: FBT003, SLF001
 
 
 def _start_reset_session_worker(
@@ -433,7 +446,9 @@ def _start_reset_session_worker(
             return _emit_reset_ok(dlg, op_id, detail)
         except Exception as exc:  # noqa: BLE001
             u_msg, tech = format_diagnostic_error(exc, action="ECU Reset")
-            return _emit_reset_error(dlg, op_id, u_msg, tech)
+            return _emit_reset_error(
+                dlg, op_id, u_msg, tech, dashboard_analytics.classify_diagnostic_error(exc)
+            )
 
     _start_target_worker(dlg, _run_sess, initial_status=f"Executing reset ({sess.protocol_id})...")
 
@@ -463,7 +478,9 @@ def start_reset_worker(dlg: EcuToolsDialog) -> None:
             return _emit_reset_ok(dlg, op_id, detail)
         except Exception as exc:  # noqa: BLE001
             u_msg, tech = format_diagnostic_error(exc, action="ECU Reset", target_name=tgt.name)
-            return _emit_reset_error(dlg, op_id, u_msg, tech)
+            return _emit_reset_error(
+                dlg, op_id, u_msg, tech, dashboard_analytics.classify_diagnostic_error(exc)
+            )
 
     _start_target_worker(dlg, _run_tgt, initial_status=f"Executing reset on {tgt.name}...")
 
