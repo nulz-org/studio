@@ -26,7 +26,7 @@ from PySide6.QtWidgets import (
 )
 
 if TYPE_CHECKING:
-    from PySide6.QtGui import QPaintEvent, QResizeEvent, QWheelEvent
+    from PySide6.QtGui import QIcon, QPaintEvent, QPixmap, QResizeEvent, QWheelEvent
 
 _SOFT_BREAK_DELIMS = frozenset("/\\_-.?:&=,;")
 _SOFT_BREAK_TOKEN_THRESHOLD = 14
@@ -216,16 +216,23 @@ class ElidedPushButton(QPushButton):
         self,
         text: str = "",
         parent: QWidget | None = None,
-        *,
-        compact: bool = False,
     ) -> None:
-        self._compact = compact
         self._base_tooltip = ""
         super().__init__(text, parent)
         self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
 
     def setText(self, text: str) -> None:
         super().setText(text)
+        self._sync_elide_tooltip()
+        self.update()
+
+    def setIcon(self, icon: QIcon | QPixmap) -> None:
+        super().setIcon(icon)
+        self._sync_elide_tooltip()
+        self.update()
+
+    def setIconSize(self, size: QSize) -> None:
+        super().setIconSize(size)
         self._sync_elide_tooltip()
         self.update()
 
@@ -265,21 +272,11 @@ class ElidedPushButton(QPushButton):
         else:
             super().setToolTip(self._base_tooltip)
 
-    def sizeHint(self) -> QSize:
-        sh = super().sizeHint()
-        if not self._compact:
-            return sh
-        fm = self.fontMetrics()
-        icon_w = (self.iconSize().width() + 4) if not self.icon().isNull() else 0
-        content_w = fm.horizontalAdvance(self.text()) + icon_w + 14
-        return QSize(min(sh.width(), content_w), sh.height())
-
     def minimumSizeHint(self) -> QSize:
         sh = self.sizeHint()
         icon_w = (self.iconSize().width() + 4) if not self.icon().isNull() else 0
         ellipsis_w = self.fontMetrics().horizontalAdvance("\u2026")
-        pad = 12 if self._compact else 18
-        min_w = min(sh.width(), icon_w + ellipsis_w + pad)
+        min_w = min(sh.width(), icon_w + ellipsis_w + 18)
         return QSize(max(24, min_w), sh.height())
 
     def resizeEvent(self, e: QResizeEvent) -> None:

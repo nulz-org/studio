@@ -333,6 +333,7 @@ def build_quick_attach_bar(
     parent: QWidget,
 ) -> tuple[QWidget, QPushButton, QPushButton, QPushButton, QPushButton, QPushButton]:
     quick_bar = QWidget(parent)
+    quick_bar.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
     quick_row = QHBoxLayout(quick_bar)
     quick_row.setContentsMargins(6, 3, 6, 3)
     quick_row.setSpacing(3)
@@ -346,13 +347,16 @@ def build_quick_attach_bar(
     )
     buttons: list[QPushButton] = []
     for label, tooltip in specs:
-        btn = ElidedPushButton(label, quick_bar, compact=True)
+        btn = ElidedPushButton(label, quick_bar)
         btn.setObjectName("AgentMiniBtn")
+        # Keep stock QPushButton Minimum horizontal policy so QHBoxLayout matches
+        # native Fusion widths at standard dock width, fills wide docks evenly,
+        # and elides labels cleanly on narrow docks.
+        btn.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
         btn.setIconSize(QSize(11, 11))
         btn.setToolTip(tooltip)
-        quick_row.addWidget(btn)
+        quick_row.addWidget(btn, 1)
         buttons.append(btn)
-    quick_row.addStretch(1)
     return quick_bar, buttons[0], buttons[1], buttons[2], buttons[3], buttons[4]
 
 

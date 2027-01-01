@@ -848,3 +848,223 @@ def test_scope_button_font_metrics_fallback_long_tokens_and_tab_focus(
         window.close()
         window.deleteLater()
         _pump(qt_app)
+
+
+def test_quick_attach_bar_preserves_standard_row_fill_and_narrow_elision(
+    qt_app: QApplication,
+    tmp_path: Path,
+) -> None:
+    """Quick-attach buttons match native Fusion row fill at 380px and elide cleanly at 300px."""
+    from nulz.qt_ui.agent._card_layout import ElidedPushButton
+
+    window, plugin = _make_window_with_chat_dock(qt_app, tmp_path, name="quick_attach_bar")
+    dock = plugin.chat_dock
+    try:
+        buttons = (
+            dock.pick_btn,
+            dock.add_replay_btn,
+            dock.add_rom_btn,
+            dock.add_shot_btn,
+            dock.add_file_btn,
+        )
+        quick_bar = dock.pick_btn.parentWidget()
+        assert quick_bar is not None
+
+        # Quick-attach bar must not inflate AgentChatDock's minimumSizeHint beyond 300px.
+        assert dock.minimumSizeHint().width() <= 300
+
+        # Standard 380px dock (both pinned and overlay, Dark and Daylight @ 1.0x):
+        # buttons evenly fill the row like stock Fusion QPushButton without right dead space.
+        for pinned in (True, False):
+            window.dock_host.set_side_pinned("left", pinned, active_dock_id=AGENT_DOCK_ID)
+            for theme_name in ("dark", "day"):
+                tokens = apply_theme(qt_app, theme_name, ui_scale=1.0)
+                assert tokens.is_dark is (theme_name == "dark")
+                dock.set_theme(tokens)
+                window.dock_host.set_dock_width(AGENT_DOCK_ID, 380)
+                _pump(qt_app)
+
+                widths = [b.width() for b in buttons]
+                quick_layout = quick_bar.layout()
+                assert quick_layout is not None
+                margins = quick_layout.contentsMargins()
+                spacing = quick_layout.spacing()
+                avail = (
+                    quick_bar.width()
+                    - margins.left()
+                    - margins.right()
+                    - spacing * (len(buttons) - 1)
+                )
+                base, rem = divmod(avail, len(buttons))
+                expected_widths = [base + (1 if idx < rem else 0) for idx in range(len(buttons))]
+                assert widths == expected_widths, (
+                    f"pinned={pinned} theme={theme_name}: expected stock QPushButton "
+                    f"widths {expected_widths}, got {widths}"
+                )
+                right_gap = quick_bar.width() - (buttons[-1].geometry().right() + 1)
+                assert right_gap == margins.right(), (
+                    f"pinned={pinned} theme={theme_name}: unexpected empty right gap "
+                    f"({right_gap}px != {margins.right()}px, widths={widths})"
+                )
+                for b in buttons:
+                    assert isinstance(b, ElidedPushButton)
+                    assert not b.is_elided()
+                    assert b.displayed_text() == b.text()
+
+        # Wide 520px dock: buttons stretch evenly across the full row with no right dead space.
+        window.dock_host.set_side_pinned("left", True, active_dock_id=AGENT_DOCK_ID)
+        tokens = apply_theme(qt_app, "dark", ui_scale=1.0)
+        dock.set_theme(tokens)
+        window.dock_host.set_dock_width(AGENT_DOCK_ID, 520)
+        _pump(qt_app)
+        wide_widths = [b.width() for b in buttons]
+        wide_layout = quick_bar.layout()
+        assert wide_layout is not None
+        wide_margins = wide_layout.contentsMargins()
+        assert max(wide_widths) - min(wide_widths) <= 1, (
+            f"wide 520px: uneven button widths {wide_widths}"
+        )
+        assert min(wide_widths) > buttons[0].sizeHint().width(), (
+            f"wide 520px: buttons did not expand beyond sizeHint ({wide_widths})"
+        )
+        assert quick_bar.width() - (buttons[-1].geometry().right() + 1) == wide_margins.right()
+
+        # Narrow 300px dock at 1.0x/1.25x/1.5x: no overflow/overlap, elide with full tooltip,
+        # and restore original tooltip when widened back to 380px or scaled back to 1.0x.
+        orig_replay_tip = dock.add_replay_btn.toolTip()
+        for scale in (1.0, 1.25, 1.5):
+            tokens = apply_theme(qt_app, "dark", ui_scale=scale)
+            dock.set_theme(tokens)
+            window.dock_host.set_dock_width(AGENT_DOCK_ID, 300)
+            _pump(qt_app)
+
+            prev_right = -1
+            for b in buttons:
+                geo = b.geometry()
+                assert geo.left() > prev_right, f"scale={scale}: button overlap on {b.text()!r}"
+                assert geo.right() < quick_bar.width(), (
+                    f"scale={scale}: button {b.text()!r} overflows quick_bar"
+                )
+                prev_right = geo.right()
+                assert isinstance(b, ElidedPushButton)
+                disp = b.displayed_text()
+                assert b.fontMetrics().horizontalAdvance(disp) <= max(1, b._content_text_width())
+                if b.is_elided():
+                    assert disp.endswith("\u2026")
+                    assert b.text() in b.toolTip()
+
+        # At 300px @ 1.5x Replay must elide cleanly with full label in tooltip;
+        # widening back to 380px at 1.5x and restoring 1.0x restores unelided text and tooltip.
+        assert isinstance(dock.add_replay_btn, ElidedPushButton)
+        assert dock.add_replay_btn.is_elided()
+        assert dock.add_replay_btn.displayed_text().endswith("\u2026")
+        assert "Replay" in dock.add_replay_btn.toolTip()
+
+        window.dock_host.set_dock_width(AGENT_DOCK_ID, 380)
+        _pump(qt_app)
+        assert not dock.add_replay_btn.is_elided()
+        assert dock.add_replay_btn.toolTip() == orig_replay_tip
+
+        # Scaling back from 1.5x to 1.0x at 300px keeps tooltip consistent with elision state.
+        window.dock_host.set_dock_width(AGENT_DOCK_ID, 300)
+        _pump(qt_app)
+        assert dock.add_replay_btn.is_elided()
+        tokens = apply_theme(qt_app, "dark", ui_scale=1.0)
+        dock.set_theme(tokens)
+        _pump(qt_app)
+        if dock.add_replay_btn.is_elided():
+            assert "Replay" in dock.add_replay_btn.toolTip()
+        else:
+            assert dock.add_replay_btn.toolTip() == orig_replay_tip
+    finally:
+        apply_theme(qt_app, "dark", ui_scale=1.0)
+        window.close()
+        window.deleteLater()
+        _pump(qt_app)
+
+
+def test_elided_push_button_syncs_tooltip_on_font_and_icon_changes_without_resize(
+    qt_app: QApplication,
+) -> None:
+    """ElidedPushButton syncs elision and tooltip on font, icon, and icon-size changes."""
+    from PySide6.QtCore import QSize, Qt
+    from PySide6.QtGui import QFont, QFontMetrics, QIcon, QPixmap
+
+    from nulz.qt_ui.agent._card_layout import ElidedPushButton
+
+    btn = ElidedPushButton("Replay")
+    btn.setToolTip("Attach replay")
+    try:
+        small_font = QFont(btn.font())
+        small_font.setPixelSize(9)
+        large_font = QFont(btn.font())
+        large_font.setPixelSize(18)
+        adv_small = QFontMetrics(small_font).horizontalAdvance("Replay")
+        adv_large = QFontMetrics(large_font).horizontalAdvance("Replay")
+        assert adv_large > adv_small + 4
+
+        btn.setFont(small_font)
+        btn.setFixedSize(160, 32)
+        btn.show()
+        _pump(qt_app)
+        chrome_w = btn.width() - btn._content_text_width()
+
+        # 1. FontChange crosses available text width on a fixed-size button (no Resize event).
+        mid_w = chrome_w + (adv_small + adv_large) // 2
+        btn.setFixedSize(mid_w, 32)
+        _pump(qt_app)
+        fixed_size = btn.size()
+        assert not btn.is_elided()
+        assert btn.toolTip() == "Attach replay"
+
+        btn.setFont(large_font)
+        _pump(qt_app)
+        assert btn.size() == fixed_size
+        assert btn.is_elided()
+        assert btn.displayed_text().endswith("\u2026")
+        assert btn.toolTip() == "Replay: Attach replay"
+
+        btn.setFont(small_font)
+        _pump(qt_app)
+        assert btn.size() == fixed_size
+        assert not btn.is_elided()
+        assert btn.toolTip() == "Attach replay"
+
+        # 2. setIcon / setIconSize cross available text width without resizing the button.
+        icon_test_w = chrome_w + adv_small + 6
+        btn.setFixedSize(icon_test_w, 32)
+        _pump(qt_app)
+        icon_fixed_size = btn.size()
+        assert not btn.is_elided()
+        assert btn.toolTip() == "Attach replay"
+
+        pm = QPixmap(12, 12)
+        pm.fill(Qt.GlobalColor.white)
+        btn.setIconSize(QSize(12, 12))
+        btn.setIcon(QIcon(pm))
+        _pump(qt_app)
+        assert btn.size() == icon_fixed_size
+        assert btn.is_elided()
+        assert btn.toolTip() == "Replay: Attach replay"
+
+        btn.setIconSize(QSize(1, 1))
+        _pump(qt_app)
+        assert btn.size() == icon_fixed_size
+        assert not btn.is_elided()
+        assert btn.toolTip() == "Attach replay"
+
+        btn.setIconSize(QSize(12, 12))
+        _pump(qt_app)
+        assert btn.size() == icon_fixed_size
+        assert btn.is_elided()
+        assert btn.toolTip() == "Replay: Attach replay"
+
+        btn.setIcon(QIcon())
+        _pump(qt_app)
+        assert btn.size() == icon_fixed_size
+        assert not btn.is_elided()
+        assert btn.toolTip() == "Attach replay"
+    finally:
+        btn.close()
+        btn.deleteLater()
+        _pump(qt_app)
