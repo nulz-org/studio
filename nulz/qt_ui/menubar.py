@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import QMenu
 
-from nulz import PRODUCT_NAME
+from nulz import DOCS_URL, GITHUB_URL, PRODUCT_NAME
 from nulz.qt_ui._menubar_sync import sync_menu_states
 from nulz.qt_ui.ui_ids import set_ui_id
 
@@ -589,8 +589,34 @@ def build_menubar(window: DashboardMainWindow) -> None:
         nested_by_parent,
     )
 
+    help_menu = window.menuBar().addMenu("&Help")
+    _add_action(
+        window,
+        help_menu,
+        "help.docs",
+        "Documentation",
+        lambda: window.open_external_url(DOCS_URL),
+        menu_role=QAction.MenuRole.NoRole,
+    )
+    _add_action(
+        window,
+        help_menu,
+        "help.github",
+        "GitHub Repository",
+        lambda: window.open_external_url(GITHUB_URL),
+        menu_role=QAction.MenuRole.NoRole,
+    )
+    help_menu.addSeparator()
+    _add_action(
+        window,
+        help_menu,
+        "help.donate",
+        "Donate",
+        window.open_support_url,
+        menu_role=QAction.MenuRole.NoRole,
+    )
     if sys.platform != "darwin":
-        help_menu = window.menuBar().addMenu("&Help")
+        help_menu.addSeparator()
         _add_action(
             window,
             help_menu,

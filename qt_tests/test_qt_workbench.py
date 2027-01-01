@@ -683,23 +683,22 @@ class QtWorkbenchShellTest(unittest.TestCase):
             settings_path = root / "settings.json"
             win = DashboardMainWindow(make_plan(settings_path))
             try:
-                # 1. Compact L0 menubar: File, ECU, View, Tools (+ Help only off macOS).
+                # 1. Compact L0 menubar: File, ECU, View, Tools, Help on all platforms.
                 top_titles = [
                     act.text().replace("&", "")
                     for act in win.menuBar().actions()
                     if isinstance(act.menu(), QMenu)
                 ]
-                expected_core = ["File", "ECU", "View", "Tools"]
-                if sys.platform != "darwin":
-                    expected_core.append("Help")
+                expected_core = ["File", "ECU", "View", "Tools", "Help"]
                 self.assertEqual(top_titles, expected_core)
                 self.assertNotIn("tools.feed", win._menu_actions)
+                for help_key in ("help.docs", "help.github", "help.donate"):
+                    self.assertIn(help_key, win._menu_actions)
                 if sys.platform == "darwin":
                     self.assertEqual(
                         win._menu_actions["app.check_updates"].menuRole(),
                         QAction.MenuRole.ApplicationSpecificRole,
                     )
-                    self.assertNotIn("Help", top_titles)
                 else:
                     self.assertEqual(
                         win._menu_actions["app.check_updates"].menuRole(),
