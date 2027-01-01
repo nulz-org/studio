@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from nulz.qt_ui.dialogs.about_dialog import AboutDialog
 from nulz.qt_ui.dialogs.colors_dialog import (
     ColorPickerDialog,
     ColorsDialog,
@@ -22,6 +23,7 @@ from nulz.qt_ui.dialogs.virtuals_dialog import VirtualsDialog
 from nulz.qt_ui.dialogs.widget_editor import WidgetEditorDialog
 
 __all__ = [
+    "AboutDialog",
     "ColorPickerDialog",
     "ColorsDialog",
     "DtcManagerDialog",

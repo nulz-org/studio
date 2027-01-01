@@ -3,16 +3,13 @@
 from __future__ import annotations
 
 import contextlib
-import html
-import sys
 import threading
 from typing import TYPE_CHECKING
 
-import PySide6
 from PySide6.QtCore import QObject, QTimer, Signal
-from PySide6.QtWidgets import QApplication, QDialog, QMessageBox, QWidget
+from PySide6.QtWidgets import QApplication, QDialog, QWidget
 
-from nulz import PRODUCT_NAME, __version__
+from nulz import SUPPORT_URL, __version__
 from nulz import analytics as dashboard_analytics
 from nulz import logfile as dashboard_log
 from nulz import settings as dashboard_settings
@@ -38,7 +35,8 @@ from nulz.qt_ui._shell_updates_helpers import (
     _run_background_plugin_check,
     build_install_safety_state,
 )
-from nulz.qt_ui.dialogs import SettingsDialog, UpdateDialog
+from nulz.qt_ui.dialogs import AboutDialog, SettingsDialog, UpdateDialog
+from nulz.qt_ui.dialogs.about_dialog import open_external_url
 from nulz.updater import (
     InstallSafetyState,
     UpdateCheckResult,
@@ -67,30 +65,33 @@ class _BackgroundUpdateBridge(QObject):
 class _ShellUpdatesMixin:
     """About dialog, install-safety checks, background app + plugin polling, and update dialog."""
 
+    def open_external_url(self: DashboardMainWindow, url: str) -> bool:
+        """Open an external HTTPS URL in the system browser."""
+        return open_external_url(url)
+
+    def open_support_url(self: DashboardMainWindow) -> None:
+        """Open the nulz project support page in the default browser."""
+        dashboard_analytics.track("support_link_opened", {"source": "help_menu"})
+        self.open_external_url(SUPPORT_URL)
+
     def open_about_dialog(self: DashboardMainWindow) -> None:
-        """Show the native About dialog with version and runtime details."""
-        py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
-        qt_ver = getattr(PySide6, "__version__", "")
+        """Show the themed About dialog with runtime metadata, links, and Donate CTA."""
         loaded_plugins = [
-            html.escape(f"{rec.manifest.name} v{rec.manifest.version}")
+            f"{rec.manifest.name} v{rec.manifest.version}"
             for rec in self.plugin_host.statuses()
             if rec.state == "loaded" and rec.manifest is not None
         ]
-        plugins_html = (
-            f"<p style='color:{self._theme.muted};'>Plugins: {', '.join(loaded_plugins)}</p>"
-            if loaded_plugins
-            else ""
+        dlg = AboutDialog(
+            theme=self._theme,
+            version=__version__,
+            plugin_api_version=self.plugin_host.api_version,
+            loaded_plugins=loaded_plugins,
+            url_opener=self.open_external_url,
+            check_updates_enabled=not self.bus_exclusive_active,
+            parent=self,
         )
-        QMessageBox.about(
-            self,
-            f"About {PRODUCT_NAME}",
-            f"<h3>{PRODUCT_NAME}</h3>"
-            f"<p>Version <b>v{__version__}</b></p>"
-            "<p>Real-time CAN bus telemetry, replay analysis, and offline ECU ROM "
-            "calibration workbench.</p>"
-            f"{plugins_html}"
-            f"<p style='color:{self._theme.muted};'>Python {py_ver} \u00b7 PySide6 {qt_ver}</p>",
-        )
+        if dlg.exec() == QDialog.DialogCode.Accepted and dlg.check_updates_requested:
+            self.open_update_dialog()
 
     def _has_active_live_bus(self: DashboardMainWindow) -> bool:
         return _has_active_live_bus(self)
