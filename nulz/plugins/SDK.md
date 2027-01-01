@@ -162,6 +162,7 @@ class MyPlugin:
 | `register_chrome_sync_listener(fn)` | *(listener)* | Window chrome refresh listener |
 | `register_theme_listener(fn)` | *(listener)* | Theme-change listener |
 | `register_menu_state_listener(fn)` | *(listener)* | Menu enable/check state listener |
+| `register_shutdown_listener(fn)` | *(listener)* | Window-shutdown listener invoked before teardown |
 | `register_can_rx_listener(arb_id, fn, *, live_only=True)` | *(listener)* | Scoped GUI-thread CAN RX frame listener auto-unsubscribed on unload and detached before window shutdown (`live_only=True` skips Demo/Replay frames) |
 | `register_bus_lifecycle_listener(fn)` | *(listener)* | Scoped GUI-thread bus lifecycle listener (`disconnected`, `ecu_reset`) marshaled onto the Qt main thread, auto-unsubscribed on unload, and detached before window shutdown |
 | `play_audio_cue(cue_id)` | *(audio)* | Trigger a standard workbench audio cue (for example `stream_start` / `stream_stop`) |
@@ -207,7 +208,8 @@ with `If-None-Match` / HTTP `304` and a source-version-gated disk cache):
   `1.2` (`v1.0.0-rc.23`) hosts to mark that entry `incompatible` fail-closed
   upon refresh instead of downloading an incompatible archive.
 - **Safety gate**: blocks live plugin swaps while a live CAN/ECU connection,
-  recording, flash, armed live tuning session, or Settings dialog with active
+  recording, flash, armed live tuning session, active Service Functions
+  procedure, active Custom ROM Builder session, or Settings dialog with active
   plugin sections is open.
 
 ## 6. Starter Template & Contract Verification
@@ -215,7 +217,7 @@ with `If-None-Match` / HTTP `304` and a source-version-gated disk cache):
 A working minimal plugin template lives in
 [`starter_template/`](starter_template/README.md). Validate any plugin
 directory, `.zip`, or Python instance (including opt-in `default_enabled=False`
-plugins) against Plugin API v1.0 in tests or CI with:
+plugins) against Plugin API v1 in tests or CI with:
 
 ```python
 from nulz_studio_sdk import verify_plugin_contract
@@ -224,7 +226,11 @@ report = verify_plugin_contract("nulz/plugins/starter_template")
 assert report.passed, report.issues
 ```
 
-`verify_plugin_contract()` is reserved for SDK and CI validation and is not
+`verify_plugin_contract()` also enforces minimum declared `api_version`
+thresholds per capability (`CAPABILITY_MIN_API_VERSIONS`: `service_action >= 1.1`,
+`rom_image_resolver` / `rom_overlay_provider >= 1.5`, and `rom_builder >= 1.6`;
+`data_pack()` / `[pack.assets]` was added in API `1.1` without a separate
+capability threshold). It is reserved for SDK and CI validation and is not
 invoked from desktop install workers or UI buttons. In the desktop workbench,
 open **Tools -> Plugins...** to manage installed and catalog plugins, or
 **Check for Updates...** (`Software Updates`) to inspect and apply application

@@ -25,19 +25,20 @@ This guide covers hardware interfaces and drivers, diagnostic/logging protocols,
 
 | Protocol | Location | Capabilities |
 | --- | --- | --- |
-| **OBD-II (SAE J1979)** | `nulz/protocols/obd2.py` | Standard Modes `01` (live PIDs), `03`/`07`/`0A` (stored/pending/permanent DTCs), `04` (clear DTCs), and `09` (VIN / calibration IDs) over ISO-TP CAN. |
-| **UDS (ISO 14229)** | `nulz/protocols/uds.py` | DiagnosticSessionControl (`0x10`), ECUReset (`0x11`), ClearDiagnosticInformation (`0x14`), ReadDTCInformation (`0x19`), ReadDataByIdentifier (`0x22`), SecurityAccess (`0x27`), RoutineControl (`0x31`), RequestDownload (`0x34`), TransferData (`0x36`), RequestTransferExit (`0x37`), TesterPresent (`0x3E`). |
+| **OBD-II (SAE J1979)** | `nulz/protocols/obd2.py` | Standard Modes `01` (live PIDs), `02` (Freeze Frame), `03`/`07`/`0A` (stored/pending/permanent DTCs), `04` (clear DTCs), and `09` (VIN / calibration IDs) over ISO-TP CAN. |
+| **UDS (ISO 14229)** | `nulz/protocols/uds.py`, `nulz/plugins/flashers/uds_flash.py` | DiagnosticSessionControl (`0x10`), ECUReset (`0x11`), ClearDiagnosticInformation (`0x14`), ReadDTCInformation (`0x19`), ReadDataByIdentifier (`0x22`), ReadMemoryByAddress (`0x23`), DynamicallyDefineDataIdentifier (`0x2C`), RoutineControl (`0x31`), TesterPresent (`0x3E`), plus programming services SecurityAccess (`0x27`), RequestDownload (`0x34`), TransferData (`0x36`), and RequestTransferExit (`0x37`) in `uds_flash.py`. |
+| **K-Line Framing (ISO 14230-2 / ISO 9141-2 / Raw)** | `nulz/protocols/kline.py` | Vendor-agnostic K-Line packet framing, checksum validation, fast/5-baud initialization helpers, and raw bus request/monitor support across Serial K-Line, SM2, and J2534 transports. |
 | **DBC CAN Decoding** | `nulz/plugins/dbc_can/` | Standard Vector `.dbc` parser supporting Intel/Motorola byte order, signed/unsigned signals, scale/offset, multiplexed signals, and value tables in both live capture and `.trc`/`candump` replay. |
-| **RomRaider `logger.xml`** | `nulz/protocols/logger_xml.py` | Parses standard RomRaider logger parameter definitions, target ECU address overrides, conversion expressions, and switch bitmasks. |
+| **RomRaider `logger.xml`** | `nulz/protocols/logger_xml.py` | Parses standard RomRaider logger parameter definitions, target ECU address overrides, conversion expressions, and switch bitmasks (loadable via **Tools -> Load RomRaider logger.xml...** or auto-loaded via **Settings -> Telemetry**). |
 | **Declarative Telemetry & Watches** | `nulz/telemetry/` (`nulz-telemetry`) | Schema-driven `TelemetryDef v1` channel definitions and `DynamicWatchProvider` support for plugin-backed custom live ECU memory watches. |
 | **SSM2 (Opt-in Plugin)** | `nulz/plugins/subaru/` | Subaru Select Monitor 2 over CAN or K-Line (`default_enabled = false`; enable in **Tools -> Plugins...**). |
-| **External ECU Plugins** | Plugin Catalog / `.zip` | Vehicle-specific diagnostic, broadcast CAN, checksum, and flashing protocols installed cleanly via Plugin API v1.0. |
+| **External ECU Plugins** | Plugin Catalog / `.zip` | Vehicle-specific diagnostic, broadcast CAN, checksum, and flashing protocols installed cleanly via Plugin API v1. |
 
 ---
 
 ## 3. External MCP Client Setup
 
-When the local MCP server is enabled in **Settings -> MCP Server**, `nulz` starts a localhost Streamable HTTP server (`http://127.0.0.1:47821/mcp`) with a per-session bearer token and offers copy-ready setup snippets in the UI (`nulz/mcp/connect_snippets.py`).
+When the local MCP server is enabled in **Tools -> AI Agent -> Agent & MCP Settings...** (or toggled via **Tools -> AI Agent -> MCP Server Running**), `nulz` starts a localhost Streamable HTTP server (`http://127.0.0.1:47821/mcp`) with a per-session bearer token and offers copy-ready setup snippets in **Tools -> AI Agent -> External Agent (MCP)...** (`nulz/mcp/connect_snippets.py`).
 
 ### Supported External Clients
 
@@ -72,7 +73,7 @@ When the local MCP server is enabled in **Settings -> MCP Server**, `nulz` start
 ### MCP Security Notes
 
 - The server binds exclusively to `127.0.0.1` and rejects requests lacking the active session bearer token.
-- Any CAN transmit request issued via MCP pauses for explicit operator approval in the `nulz` GUI.
+- Any CAN or K-Line bus transmit request (including active K-Line initialization) issued via MCP pauses for explicit operator approval in the `nulz` GUI.
 - ROM edits issued via MCP apply in memory only (never auto-written to disk or ECU flash) and respect the configured ROM edit policy (`direct_in_memory` or `confirm`).
 
 ---
@@ -96,7 +97,7 @@ On Windows, Studio checks standard installation directories and asks Windows for
 
 On macOS, Studio checks `/Applications` and `~/Applications`, including one level of subfolders for known app names. For example, `Codex.app/Contents/Resources/codex` works without a separate CLI installation. The application must include a compatible CLI helper.
 
-Custom binary paths, default engine/model selection, reasoning effort parameters, MCP scope (`inherit_harness` vs `dashboard_only`), and CLI tool permissions (`allow_all`, `read_only`, `ask`, `mcp_only`) are configurable in **Settings -> AI Agent** and inspectable via `nulz/agent/selfcheck.py`.
+Custom binary paths, default engine/model selection, reasoning effort parameters, MCP scope (`inherit_harness` vs `dashboard_only`), and CLI tool permissions (`allow_all`, `read_only`, `ask`, `mcp_only`) are configurable in **Tools -> AI Agent -> Agent & MCP Settings...** and inspectable via `nulz/agent/selfcheck.py`.
 
 ---
 
@@ -129,7 +130,8 @@ make release-complete-macos TAG=vX.Y.Z  # Complete & publish a local-draft relea
 - **`.github/workflows/verify.yml`**: Runs on every push and pull request across parallel jobs:
   1. `checks`: `scripts/check_hygiene.py` (version parity, brand ownership, lock checks, zero vendor tails, toolkit-free and SDK AST boundaries), full static analysis, and standalone `nulz-studio-sdk` wheel/sdist tests outside the repository root.
   2. `tests-unit`: Toolkit-free unit and SDK suite (`pytest -n auto tests packages/nulz-studio-sdk/tests`) on Python 3.11.
-  3. `tests-qt`: Isolated hash-locked Qt venv + local `nulz-studio-sdk` on `ubuntu-24.04`, running `QT_QPA_PLATFORM=offscreen pytest -q qt_tests` and `python -m nulz --smoke-test --expect-qpa offscreen`.
+  3. `tests-qt`: Isolated hash-locked Qt venv + local `nulz-studio-sdk` on `ubuntu-24.04`, running `ty check` across Qt UI/tests, `QT_QPA_PLATFORM=offscreen pytest -q qt_tests`, and `python -m nulz --smoke-test --expect-qpa offscreen`.
+  4. `tests-j2534-bridge-windows`: Builds the 32-bit `nulz-j2534-x86.exe` helper on `windows-2025` and runs J2534 transport and Windows packaging tests.
 - **`.github/workflows/release-sdk.yml`**: Triggered on `sdk-v*` tags (or manual `workflow_dispatch` dry-runs); builds `nulz-studio-sdk`, verifies the standalone wheel against Python 3.11–3.13 outside the repo root, and publishes to PyPI via OIDC Trusted Publishing (no GitHub Release in `nulz-org/studio`).
 - **`.github/workflows/release.yml`**: Triggered on SemVer tags `v*.*.*` or manual `workflow_dispatch` (with `bump` auto-increment `rc`/`patch`/`minor`/`major`, explicit `tag` override, and `macos_runner` selection `macos-26` / `macos-15` / `local-draft`):
   1. `preflight`: Resolves and validates the release SemVer tag fail-fast via `scripts/release_version.py`, then runs hygiene, unit, and offscreen Qt gates.
@@ -146,5 +148,5 @@ make release-complete-macos TAG=vX.Y.Z  # Complete & publish a local-draft relea
 - **MAJOR (`2.0.0`)**: Breaking changes to `PLUGIN_API_VERSION`, workspace/settings formats, CLI flags, or MCP protocol/tool contracts.
 - **MINOR (`1.x.0`)**: New workbench features, widgets, core protocol support, or backward-compatible Plugin API additions.
 - **PATCH (`1.0.x`)**: Bug fixes, performance improvements, and packaging/security updates.
-- **Pre-releases (`1.x.y-rc.1`)**: Published as GitHub Pre-releases and received only by operators opted into the `prerelease` update channel in Settings.
+- **Pre-releases (`1.x.y-rc.1`)**: Published as GitHub Pre-releases. Prerelease builds default to the `prerelease` update channel unless explicitly switched to `stable`; stable builds receive pre-releases only when opted into `prerelease` in **Settings -> Updates**.
 - **Platform plugins**: Versioned independently in their own repositories; ECU protocol or flasher updates never force a core `nulz` MAJOR bump.
