@@ -5,6 +5,11 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from nulz.flashing.constraints import (
+    NON_STOCK_MATCH_KINDS,
+    evaluate_preflight_write_constraints,
+    is_resolution_verified_for_definition,
+)
 from nulz.flashing.helpers import (
     _check_backup_dir_writable,
     _extract_embedded_rom_id,
@@ -37,6 +42,8 @@ from nulz.flashing.types import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
+
+    from nulz_studio_sdk.rom_overlays import RomImageResolution
 
     from nulz.plugins.api import FlashProvider
     from nulz.rom.checksums import ChecksumRegistry, ChecksumReport
@@ -309,6 +316,7 @@ def _evaluate_rom_id_against_definition(  # noqa: PLR0913
     *,
     image_rom_id: str,
     def_matches_image: bool,
+    resolution_verified: bool,
     ecu_rom_id: str,
     caps: FlashCapabilities,
     eff_policy: FlashPolicy,
@@ -320,11 +328,16 @@ def _evaluate_rom_id_against_definition(  # noqa: PLR0913
             image_rom_id, ident, eff_policy=eff_policy, write_mode=write_mode
         )
 
-    if not img or not def_matches_image:
+    if not img or (not def_matches_image and not resolution_verified):
         expected_id = (
             rom_definition.rom_id.internal_id_string
             or rom_definition.rom_id.internal_id_hex
             or rom_definition.rom_id.xmlid
+        )
+        res_note = (
+            " (no matching verified RomImageResolution supplied)"
+            if img and rom_definition.match_kind in NON_STOCK_MATCH_KINDS
+            else ""
         )
         return (
             image_rom_id,
@@ -338,32 +351,66 @@ def _evaluate_rom_id_against_definition(  # noqa: PLR0913
                     detail=(
                         "Target image does not match ROM definition "
                         f"{rom_definition.rom_id.xmlid!r} "
-                        f"(expected embedded ID {expected_id!r}, found {image_rom_id!r})."
+                        f"(expected embedded ID {expected_id!r}, found {image_rom_id!r})"
+                        f"{res_note}."
                     ),
                 )
             ],
         )
 
-    target_label = image_rom_id or rom_definition.rom_id.xmlid
+    if not def_matches_image and not image_rom_id:
+        return (
+            image_rom_id,
+            None,
+            False,
+            [
+                FlashPreflightCheck(
+                    code="rom_id_match",
+                    passed=False,
+                    blocking=True,
+                    detail=(
+                        f"Target {rom_definition.match_kind} image has no readable embedded "
+                        f"ROM ID for definition {rom_definition.rom_id.xmlid!r}."
+                    ),
+                )
+            ],
+        )
+
+    target_label = (
+        image_rom_id if not def_matches_image else (image_rom_id or rom_definition.rom_id.xmlid)
+    )
     if not ecu_rom_id:
         return evaluate_missing_ecu_rom_id_checks(
             image_rom_id, target_label, eff_policy=eff_policy, write_mode=write_mode
         )
 
-    id_compatible = (
-        _ids_compatible(ecu_rom_id, image_rom_id, part_prefixes=caps.ecu_part_prefixes)
-        or _ids_compatible(
-            ecu_rom_id, rom_definition.rom_id.xmlid, part_prefixes=caps.ecu_part_prefixes
-        )
-        or (
-            bool(rom_definition.rom_id.ecu_id)
-            and _ids_compatible(
-                ecu_rom_id, rom_definition.rom_id.ecu_id, part_prefixes=caps.ecu_part_prefixes
+    if def_matches_image:
+        id_compatible = (
+            _ids_compatible(ecu_rom_id, image_rom_id, part_prefixes=caps.ecu_part_prefixes)
+            or _ids_compatible(
+                ecu_rom_id, rom_definition.rom_id.xmlid, part_prefixes=caps.ecu_part_prefixes
+            )
+            or (
+                bool(rom_definition.rom_id.ecu_id)
+                and _ids_compatible(
+                    ecu_rom_id, rom_definition.rom_id.ecu_id, part_prefixes=caps.ecu_part_prefixes
+                )
             )
         )
-    )
+    else:
+        id_compatible = _ids_compatible(
+            ecu_rom_id, image_rom_id, part_prefixes=caps.ecu_part_prefixes
+        )
+
     if id_compatible:
-        label = ecu_rom_id or image_rom_id or rom_definition.rom_id.xmlid
+        if def_matches_image:
+            label = ecu_rom_id or image_rom_id or rom_definition.rom_id.xmlid
+            match_detail = f"ROM ID match verified ({label})."
+        else:
+            match_detail = (
+                f"ROM ID match verified ({ecu_rom_id}; "
+                f"{rom_definition.match_kind} via {rom_definition.rom_id.xmlid})."
+            )
         return (
             image_rom_id,
             None,
@@ -373,7 +420,7 @@ def _evaluate_rom_id_against_definition(  # noqa: PLR0913
                     code="rom_id_match",
                     passed=True,
                     blocking=True,
-                    detail=f"ROM ID match verified ({label}).",
+                    detail=match_detail,
                 )
             ],
         )
@@ -382,7 +429,7 @@ def _evaluate_rom_id_against_definition(  # noqa: PLR0913
         supersessions,
         ecu_rom_id,
         image_rom_id=image_rom_id,
-        rom_definition=rom_definition,
+        rom_definition=rom_definition if def_matches_image else None,
         part_prefixes=caps.ecu_part_prefixes,
     )
     mismatch_checks = evaluate_rom_id_mismatch_checks(
@@ -405,11 +452,14 @@ def _check_rom_id_and_supersession(  # noqa: PLR0913
     is_recovery: bool,
     supersessions: Mapping[str, RomSupersession] | None,
     write_mode: FlashWriteMode,
+    resolution: RomImageResolution | None = None,
 ) -> tuple[str, RomSupersession | None, bool, list[FlashPreflightCheck]]:
     image_rom_id = ""
     def_matches_image = False
+    resolution_verified = False
     if rom_definition is not None and img:
         def_matches_image = bool(rom_definition.match_image(img))
+        resolution_verified = is_resolution_verified_for_definition(img, rom_definition, resolution)
         embedded = _extract_embedded_rom_id(img, rom_definition)
         image_rom_id = (embedded or rom_definition.rom_id.xmlid) if def_matches_image else embedded
 
@@ -437,6 +487,7 @@ def _check_rom_id_and_supersession(  # noqa: PLR0913
         ident,
         image_rom_id=image_rom_id,
         def_matches_image=def_matches_image,
+        resolution_verified=resolution_verified,
         ecu_rom_id=ecu_rom_id,
         caps=caps,
         eff_policy=eff_policy,
@@ -532,12 +583,19 @@ def _check_operator_confirmation(  # noqa: PLR0913
     eff_policy: FlashPolicy,
     confirmed: bool,
     confirm_token: str,
+    advisory_supersession: RomSupersession | None = None,
 ) -> tuple[str, FlashPreflightCheck]:
     token_ecu = ident.display_id if ident is not None else (image_rom_id or "ECU")
+    sup_pair = (
+        advisory_supersession
+        if eff_policy.bind_supersession_in_token and advisory_supersession is not None
+        else None
+    )
     exp_token = expected_confirmation_token(
         token_ecu,
         img_sha,
         operation=operation,
+        supersession_pair=sup_pair,
     )
     if eff_policy.dry_run:
         return exp_token, FlashPreflightCheck(
@@ -578,6 +636,8 @@ def evaluate_preflight(  # noqa: PLR0913
     *,
     checksum_registry: ChecksumRegistry | None = None,
     rom_definition: RomDefinition | None = None,
+    resolution: RomImageResolution | None = None,
+    reference_image: bytes | bytearray | None = None,
     policy: FlashPolicy | None = None,
     confirmed: bool = False,
     confirm_token: str = "",
@@ -626,9 +686,27 @@ def evaluate_preflight(  # noqa: PLR0913
             is_recovery=is_recovery,
             supersessions=supersessions,
             write_mode=write_mode,
+            resolution=resolution,
         )
     )
     checks.extend(rom_id_checks)
+
+    requires_full_write, full_write_reason, write_constraints, constraint_checks = (
+        evaluate_preflight_write_constraints(
+            provider,
+            img,
+            caps=caps,
+            is_recovery=is_recovery,
+            rom_id_mismatch=rom_id_mismatch,
+            rom_definition=rom_definition,
+            resolution=resolution,
+            reference_image=reference_image,
+            advisory_supersession=advisory_supersession,
+            write_mode=write_mode,
+            existing_checks=checks,
+        )
+    )
+    checks.extend(constraint_checks)
 
     checksum_report: ChecksumReport | None = None
     if eff_policy.require_checksum:
@@ -673,6 +751,7 @@ def evaluate_preflight(  # noqa: PLR0913
         eff_policy=eff_policy,
         confirmed=confirmed,
         confirm_token=confirm_token,
+        advisory_supersession=advisory_supersession,
     )
     checks.append(confirm_check)
 
@@ -690,6 +769,9 @@ def evaluate_preflight(  # noqa: PLR0913
         expected_token=exp_token,
         supersession=advisory_supersession,
         rom_id_mismatch=rom_id_mismatch,
+        requires_full_write=requires_full_write,
+        full_write_reason=full_write_reason,
+        write_constraints=write_constraints,
     )
 
 

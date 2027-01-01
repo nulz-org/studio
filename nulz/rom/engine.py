@@ -22,7 +22,6 @@ from nulz.rom.codec import (
     Transaction,
     TransactionListener,
     _eval_eng_safe,
-    _format_id_mismatch_warning,
     _is_raw_scaling,
     _merge_byte_edits,
     _norm_unit,
@@ -37,13 +36,12 @@ from nulz.rom.codec import (
 )
 from nulz.rom.def_sharded import safe_read_file_bytes
 from nulz.rom.overlays import (
+    _resolve_and_materialize_rom_bytes,
     definitions_effectively_equal,
-    materialize_rom_overlay,
     resolve_compare_image_definition,
-    resolve_rom_image,
 )
 from nulz.rom.scaling import ScalingDef
-from nulz.rom.session_history import _RomSessionBase
+from nulz.rom.session_history import _normalize_optional_path, _RomSessionBase
 from nulz.rom.session_rw import (
     _build_bitwise_bits_edits,
     _build_switch_edits,
@@ -53,6 +51,7 @@ from nulz.rom.session_rw import (
     _read_bitwise_state_from_buf,
     _read_matrix_values,
     _read_switch_state_from_buf,
+    _read_table_raw_bytes_from_buf,
     _resolve_scaling_selector,
     _stage_mirror_resync_edits,
 )
@@ -94,6 +93,8 @@ class RomSession(_RomSessionBase):
         resolution: RomImageResolution | None = None,
         resolver_registry: RomImageResolverRegistry | None = None,
         overlay_registry: RomDefinitionOverlayRegistry | None = None,
+        never_saved: bool = False,
+        suggested_save_path: Path | str | None = None,
     ) -> None:
         super().__init__(
             definition,
@@ -105,6 +106,54 @@ class RomSession(_RomSessionBase):
             resolution=resolution,
             resolver_registry=resolver_registry,
             overlay_registry=overlay_registry,
+            never_saved=never_saved,
+            suggested_save_path=suggested_save_path,
+        )
+
+    @classmethod
+    def from_bytes(  # noqa: PLR0913
+        cls,
+        image_bytes: bytes | bytearray,
+        pack: RomDefinitionPack | None = None,
+        *,
+        definition: RomDefinition | None = None,
+        source_path: Path | str | None = None,
+        suggested_save_path: Path | str | None = None,
+        never_saved: bool | None = None,
+        warnings: Iterable[str] = (),
+        checksum_registry: ChecksumRegistry | None = None,
+        resolver_registry: RomImageResolverRegistry | None = None,
+        overlay_registry: RomDefinitionOverlayRegistry | None = None,
+    ) -> RomSession:
+        src_path = _normalize_optional_path(source_path)
+        sugg_path = _normalize_optional_path(suggested_save_path)
+        source_label = (
+            src_path.name
+            if src_path is not None
+            else (sugg_path.name if sugg_path is not None else "in-memory ROM image")
+        )
+        data, base_def, effective_def, resolution, warn_list = _resolve_and_materialize_rom_bytes(
+            image_bytes,
+            pack,
+            definition=definition,
+            source_label=source_label,
+            warnings=list(warnings),
+            resolver_registry=resolver_registry,
+            overlay_registry=overlay_registry,
+        )
+        eff_never_saved = (src_path is None) if never_saved is None else bool(never_saved)
+        return cls(
+            effective_def,
+            data,
+            source_path=src_path,
+            warnings=warn_list,
+            checksum_registry=checksum_registry,
+            base_definition=base_def,
+            resolution=resolution,
+            resolver_registry=resolver_registry,
+            overlay_registry=overlay_registry,
+            never_saved=eff_never_saved,
+            suggested_save_path=sugg_path,
         )
 
     @classmethod
@@ -120,31 +169,13 @@ class RomSession(_RomSessionBase):
     ) -> RomSession:
         path = Path(image_path)
         data = safe_read_file_bytes(path, max_bytes=MAX_ROM_IMAGE_BYTES)
-        warnings: list[str] = []
-        if definition is not None and not definition.match_image(data):
-            warnings.append(_format_id_mismatch_warning(definition, data))
-        base_def, resolution = resolve_rom_image(
+        return cls.from_bytes(
             data,
             pack,
-            base_definition=definition,
-            resolver_registry=resolver_registry,
-            overlay_registry=overlay_registry,
-            warnings=warnings,
-        )
-        if base_def is None:
-            raise ValueError(
-                f"Could not auto-detect ROM identity for {path.name} "
-                f"({len(data)} bytes) in definition pack ({len(pack.roms)} ROMs)"
-            )
-        effective_def = materialize_rom_overlay(base_def, resolution)
-        return cls(
-            effective_def,
-            data,
+            definition=definition,
             source_path=path,
-            warnings=warnings,
+            never_saved=False,
             checksum_registry=checksum_registry,
-            base_definition=base_def,
-            resolution=resolution,
             resolver_registry=resolver_registry,
             overlay_registry=overlay_registry,
         )
@@ -476,35 +507,7 @@ class RomSession(_RomSessionBase):
         return bytes(buf[offset : offset + width])
 
     def read_table_raw_bytes(self, table_id: str, *, source: ImageSource = "current") -> bytes:
-        tbl = self.table(table_id)
-        buf = self._buffer(source)
-        if tbl.is_multi_segment_switch:
-            chunks: list[bytes] = []
-            for addr, seg_len in tbl.switch_regions:
-                if addr < 0 or addr + seg_len > len(buf):
-                    raise IndexError(
-                        f"switch segment range [0x{addr:X}, 0x{addr + seg_len:X}) "
-                        f"out of bounds for buffer of length {len(buf)}"
-                    )
-                chunks.append(bytes(buf[addr : addr + seg_len]))
-            return b"".join(chunks)
-        if tbl.is_multi_address_bitwise:
-            chunks = []
-            for addr, seg_len in tbl.bitwise_regions:
-                if addr < 0 or addr + seg_len > len(buf):
-                    raise IndexError(
-                        f"bitwise range [0x{addr:X}, 0x{addr + seg_len:X}) "
-                        f"out of bounds for buffer of length {len(buf)}"
-                    )
-                chunks.append(bytes(buf[addr : addr + seg_len]))
-            return b"".join(chunks)
-        byte_len = tbl.byte_length
-        if tbl.address < 0 or tbl.address + byte_len > len(buf):
-            raise IndexError(
-                f"table range [0x{tbl.address:X}, 0x{tbl.address + byte_len:X}) "
-                f"out of bounds for buffer of length {len(buf)}"
-            )
-        return bytes(buf[tbl.address : tbl.address + byte_len])
+        return _read_table_raw_bytes_from_buf(self._buffer(source), self.table(table_id))
 
     def read_cell(
         self, table_id: str, row: int, col: int, *, source: ImageSource = "current"

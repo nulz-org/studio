@@ -633,6 +633,16 @@ def _build_write_mode_options(
             )
         )
         return ([(full_label, "full")], cf_note)
+    is_superseded = (
+        dlg._rom_definition is not None and dlg._rom_definition.match_kind == "superseded"  # noqa: SLF001
+    ) or (
+        dlg._target_resolution is not None and dlg._target_resolution.match_kind == "superseded"  # noqa: SLF001
+    )
+    if is_superseded:
+        return (
+            [(full_label, "full")],
+            "Superseded ROM image requires full flash write; calibration-only write is disallowed.",
+        )
     if ref is not None and caps is not None and caps.supports_block_write:
         return _compute_diff_write_mode_options(
             dlg,

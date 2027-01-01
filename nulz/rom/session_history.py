@@ -32,10 +32,14 @@ from nulz.rom.codec import (
     _unpack_array,
     _write_bytes_atomic,
 )
-from nulz.rom.session_rw import _check_mirror_parity_for_tables
+from nulz.rom.session_rw import (
+    _build_revert_cells_edits,
+    _build_revert_switch_or_whole_edits,
+    _check_mirror_parity_for_tables,
+)
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Sequence
+    from collections.abc import Iterable
 
     from nulz_studio_sdk.rom_overlays import (
         RomDefinitionOverlay,
@@ -167,76 +171,12 @@ def _append_stale_checksum_revert(
             edits.setdefault(off, val)
 
 
-def _build_revert_switch_or_whole_edits(
-    working: bytearray, stock_bytes: bytes, tbl: TableDef, eff_mask: int | None
-) -> dict[int, bytes]:
-    edits: dict[int, bytes] = {}
-    if tbl.is_multi_segment_switch:
-        for addr, seg_len in tbl.switch_regions:
-            if addr < 0 or addr + seg_len > len(stock_bytes):
-                raise IndexError(
-                    f"switch segment range [0x{addr:X}, 0x{addr + seg_len:X}) "
-                    "out of bounds for stock image"
-                )
-            edits[addr] = stock_bytes[addr : addr + seg_len]
-        return edits
-    if tbl.is_multi_address_bitwise:
-        width = tbl.element_width
-        for addr, mask in tbl.bitwise_address_masks:
-            if addr < 0 or addr + width > len(stock_bytes):
-                raise IndexError(
-                    f"bitwise range [0x{addr:X}, 0x{addr + width:X}) out of bounds for stock image"
-                )
-            edits[addr] = _pack_masked_from_source(
-                working, addr, stock_bytes, addr, width, tbl.endian, mask
-            )
-        return edits
-    byte_len = tbl.byte_length
-    for addr in tbl.all_addresses:
-        if addr < 0 or addr + byte_len > len(stock_bytes):
-            raise IndexError(
-                f"table range [0x{addr:X}, 0x{addr + byte_len:X}) out of bounds for stock image"
-            )
-        if eff_mask is not None:
-            edits[addr] = _pack_masked_from_source(
-                working, addr, stock_bytes, addr, tbl.element_width, tbl.endian, eff_mask
-            )
-        else:
-            edits[addr] = stock_bytes[addr : addr + byte_len]
-    return edits
-
-
-def _build_revert_cells_edits(
-    working: bytearray,
-    stock_bytes: bytes,
-    tbl: TableDef,
-    cell_list: Sequence[tuple[int, int]],
-    cell_offset_fn: Callable[[TableDef, int, int, int], int],
-) -> dict[int, bytes]:
-    eff_mask = _table_effective_bit_mask(tbl)
-    if (
-        tbl.is_multi_segment_switch
-        or tbl.is_switch
-        or tbl.is_bitwise
-        or tbl.storage_type == "bloblist"
-    ):
-        return _build_revert_switch_or_whole_edits(working, stock_bytes, tbl, eff_mask)
-    edits: dict[int, bytes] = {}
-    width = tbl.element_width
-    for row, col in cell_list:
-        for base_addr in tbl.all_addresses:
-            offset = cell_offset_fn(tbl, row, col, base_addr)
-            if offset < 0 or offset + width > len(stock_bytes):
-                raise IndexError(
-                    f"cell range [0x{offset:X}, 0x{offset + width:X}) out of bounds for stock image"
-                )
-            if eff_mask is not None:
-                edits[offset] = _pack_masked_from_source(
-                    working, offset, stock_bytes, offset, width, tbl.endian, eff_mask
-                )
-            else:
-                edits[offset] = stock_bytes[offset : offset + width]
-    return edits
+def _normalize_optional_path(path: Path | str | None) -> Path | None:
+    if path is None:
+        return None
+    if isinstance(path, str) and not path.strip():
+        return None
+    return Path(path)
 
 
 def _is_multi_segment_or_bitwise_modified(
@@ -332,6 +272,8 @@ class _RomSessionBase:
         resolution: RomImageResolution | None = None,
         resolver_registry: RomImageResolverRegistry | None = None,
         overlay_registry: RomDefinitionOverlayRegistry | None = None,
+        never_saved: bool = False,
+        suggested_save_path: Path | str | None = None,
     ) -> None:
         self.definition = definition
         self.base_definition: RomDefinition = (
@@ -343,8 +285,10 @@ class _RomSessionBase:
         self._overlay_registry = overlay_registry
         self.stock_bytes = bytes(image_bytes)
         self._saved_bytes = bytes(image_bytes)
+        self._never_saved: bool = bool(never_saved)
         self.working = bytearray(image_bytes)
         self.source_path = Path(source_path) if source_path is not None else None
+        self.suggested_save_path: Path | None = _normalize_optional_path(suggested_save_path)
         self.compare_bytes: bytes | None = None
         self.compare_path: Path | None = None
         self.compare_session: RomSession | None = None
@@ -392,9 +336,14 @@ class _RomSessionBase:
         return self._revision
 
     @property
+    def never_saved(self) -> bool:
+        """True when this session represents an in-memory image not yet saved to disk."""
+        return self._never_saved
+
+    @property
     def is_dirty(self) -> bool:
-        """True when working image bytes differ from the last opened or saved snapshot."""
-        return bytes(self.working) != self._saved_bytes
+        """True when working image bytes differ from saved snapshot or session was never saved."""
+        return self._never_saved or bytes(self.working) != self._saved_bytes
 
     @property
     def has_compare(self) -> bool:
@@ -688,6 +637,7 @@ class _RomSessionBase:
     def mark_saved(self) -> None:
         """Record the current working buffer as saved so ``is_dirty`` resets to ``False``."""
         self._saved_bytes = bytes(self.working)
+        self._never_saved = False
 
     def save(
         self,
@@ -749,6 +699,7 @@ class _RomSessionBase:
         self._sync_checksum_diff_to_working(payload)
         self.source_path = dest.resolve()
         self._saved_bytes = payload
+        self._never_saved = False
         dashboard_analytics.track_rom_saved(
             def_format=str(getattr(self.definition, "format_id", "") or "unknown"),
             checksum_recalculated=bool(recalculate_checksums and self.has_checksum_provider),

@@ -293,6 +293,7 @@ def start_write_op(  # noqa: PLR0913
         return False
     payload = dlg._target_image  # noqa: SLF001
     defn = dlg._rom_definition  # noqa: SLF001
+    resolution = dlg._target_resolution  # noqa: SLF001
     eff_policy = (
         policy
         if policy is not None
@@ -325,6 +326,7 @@ def start_write_op(  # noqa: PLR0913
                 conn,
                 payload,
                 rom_definition=defn,
+                resolution=resolution,
                 policy=eff_policy,
                 confirmed=True,
                 confirm_token="",
@@ -353,7 +355,7 @@ def _resolve_recovery_payload(
         payload = bytes(backup_image)
         if rom_definition is not _UNSET:
             defn = rom_definition if isinstance(rom_definition, RomDefinition) else None
-        elif dlg._rom_definition_resolver is not None:  # noqa: SLF001
+        elif dlg._rom_image_resolver is not None or dlg._rom_definition_resolver is not None:  # noqa: SLF001
             defn = dlg._safe_resolve_definition(payload)  # noqa: SLF001
         else:
             defn = dlg._rom_definition  # noqa: SLF001

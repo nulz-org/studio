@@ -340,6 +340,28 @@ def _audit_size(dlg: FlashDialog, img: bytes, caps: FlashCapabilities | None) ->
         )
 
 
+def _rom_id_compatible_with_ecu(
+    ecu_tag: str,
+    rom_def: RomDefinition,
+    embedded: str,
+    *,
+    def_matches_image: bool,
+    part_prefixes: tuple[str, ...],
+) -> bool:
+    if not ecu_tag:
+        return False
+    if not def_matches_image:
+        return bool(embedded) and _ids_compatible(ecu_tag, embedded, part_prefixes=part_prefixes)
+    return (
+        _ids_compatible(ecu_tag, rom_def.rom_id.xmlid, part_prefixes=part_prefixes)
+        or (bool(embedded) and _ids_compatible(ecu_tag, embedded, part_prefixes=part_prefixes))
+        or (
+            bool(rom_def.rom_id.ecu_id)
+            and _ids_compatible(ecu_tag, rom_def.rom_id.ecu_id, part_prefixes=part_prefixes)
+        )
+    )
+
+
 def _audit_rom_id(
     dlg: FlashDialog,
     img: bytes,
@@ -352,31 +374,31 @@ def _audit_rom_id(
         dlg.supersession_detail_label.setVisible(False)
         return
     xmlid = rom_def.rom_id.xmlid
+    def_matches_image = bool(img and rom_def.match_image(img))
     embedded = _extract_embedded_rom_id(img, rom_def) if img else ""
+    target_id = xmlid if def_matches_image else (embedded or xmlid)
     ecu_tag = (ident.rom_id or ident.ecu_id).strip()
     part_prefixes = caps.ecu_part_prefixes if caps is not None else ()
-    id_compatible = bool(ecu_tag) and (
-        _ids_compatible(ecu_tag, xmlid, part_prefixes=part_prefixes)
-        or (bool(embedded) and _ids_compatible(ecu_tag, embedded, part_prefixes=part_prefixes))
-        or (
-            bool(rom_def.rom_id.ecu_id)
-            and _ids_compatible(ecu_tag, rom_def.rom_id.ecu_id, part_prefixes=part_prefixes)
-        )
-    )
-    if id_compatible:
+    if _rom_id_compatible_with_ecu(
+        ecu_tag,
+        rom_def,
+        embedded,
+        def_matches_image=def_matches_image,
+        part_prefixes=part_prefixes,
+    ):
         dlg.check_id_badge.setVisible(False)
         dlg.supersession_detail_label.setVisible(False)
         return
 
     dlg._last_rom_id_mismatch = True  # noqa: SLF001
     dlg._last_ecu_rom_id = ecu_tag  # noqa: SLF001
-    dlg._last_target_rom_id = xmlid  # noqa: SLF001
+    dlg._last_target_rom_id = target_id  # noqa: SLF001
     matched_sup = (
         resolve_advisory_supersession(
             dlg._supersessions,  # noqa: SLF001
             ecu_tag,
             image_rom_id=embedded,
-            rom_definition=rom_def,
+            rom_definition=rom_def if def_matches_image else None,
             part_prefixes=part_prefixes,
         )
         if ecu_tag
@@ -385,13 +407,13 @@ def _audit_rom_id(
     dlg._detected_supersession = matched_sup  # noqa: SLF001
     if not ecu_tag:
         warn = (
-            f"ECU did not report a ROM/ECU identifier (target image: {xmlid}). "
+            f"ECU did not report a ROM/ECU identifier (target image: {target_id}). "
             "Verify hardware compatibility; full flash write is required."
         )
         dlg._supersession_detail = ""  # noqa: SLF001
         dlg._last_rom_id_warning = warn  # noqa: SLF001
         dlg.supersession_detail_label.setText(
-            f"Cross-flash: <unknown ECU> -> {xmlid} "
+            f"Cross-flash: <unknown ECU> -> {target_id} "
             "(ECU did not report a ROM ID; full write required)."
         )
         dlg.supersession_detail_label.setStyleSheet(
@@ -410,11 +432,11 @@ def _audit_rom_id(
         badge_tip = detail
         badge_ecu = ecu_tag
     else:
-        warn = format_unknown_cross_flash_warning(ecu_tag, xmlid)
+        warn = format_unknown_cross_flash_warning(ecu_tag, target_id)
         dlg._supersession_detail = ""  # noqa: SLF001
         dlg._last_rom_id_warning = warn  # noqa: SLF001
         dlg.supersession_detail_label.setText(
-            f"Cross-flash: {ecu_tag} -> {xmlid} "
+            f"Cross-flash: {ecu_tag} -> {target_id} "
             "(not listed in compatibility catalog; full write required)."
         )
         dlg.supersession_detail_label.setStyleSheet(
@@ -425,7 +447,7 @@ def _audit_rom_id(
         badge_ecu = ecu_tag
     set_badge(
         dlg.check_id_badge,
-        f"ROM ID: {xmlid} (ECU: {badge_ecu})",
+        f"ROM ID: {target_id} (ECU: {badge_ecu})",
         "warn",
         badge_tip,
     )

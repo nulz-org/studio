@@ -16,7 +16,11 @@ from nulz_studio_sdk.rom_overlays import (
     RomMatchKind,
 )
 
-from nulz.rom.codec import _match_image_fallback
+from nulz.rom.codec import (
+    MAX_ROM_IMAGE_BYTES,
+    _format_id_mismatch_warning,
+    _match_image_fallback,
+)
 from nulz.rom.def_parsing import _parse_table_dict
 from nulz.rom.models import RomDefinition, RomDefinitionPack, TableDef
 
@@ -266,6 +270,46 @@ def resolve_rom_image(  # noqa: PLR0913
     if fallback_base is not None and matched_base is fallback_base and fallback_warnings:
         warn_list[initial_warn_len:initial_warn_len] = fallback_warnings
     return matched_base, resolution
+
+
+def _resolve_and_materialize_rom_bytes(  # noqa: PLR0913
+    image_bytes: bytes | bytearray,
+    pack: RomDefinitionPack | None,
+    *,
+    definition: RomDefinition | None = None,
+    source_label: str = "in-memory ROM image",
+    warnings: list[str] | None = None,
+    resolver_registry: RomImageResolverRegistry | None = None,
+    overlay_registry: RomDefinitionOverlayRegistry | None = None,
+) -> tuple[bytes, RomDefinition, RomDefinition, RomImageResolution | None, list[str]]:
+    """Validate, resolve, and materialize a ROM image buffer via the canonical SDK 1.5 pipeline."""
+    data = bytes(image_bytes)
+    if len(data) > MAX_ROM_IMAGE_BYTES:
+        raise ValueError(
+            f"ROM image ({len(data)} bytes) exceeds size limit ({MAX_ROM_IMAGE_BYTES} bytes)"
+        )
+    warn_list: list[str] = list(warnings) if warnings is not None else []
+    if definition is not None and not definition.match_image(data):
+        warn_list.append(_format_id_mismatch_warning(definition, data))
+    base_def, resolution = resolve_rom_image(
+        data,
+        pack,
+        base_definition=definition,
+        resolver_registry=resolver_registry,
+        overlay_registry=overlay_registry,
+        warnings=warn_list,
+    )
+    if base_def is None:
+        pack_desc = (
+            f"in definition pack ({len(pack.roms)} ROMs)"
+            if pack is not None
+            else "without a definition pack"
+        )
+        raise ValueError(
+            f"Could not auto-detect ROM identity for {source_label} ({len(data)} bytes) {pack_desc}"
+        )
+    effective_def = materialize_rom_overlay(base_def, resolution)
+    return data, base_def, effective_def, resolution, warn_list
 
 
 def resolve_compare_image_definition(  # noqa: PLR0913

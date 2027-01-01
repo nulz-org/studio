@@ -5,8 +5,6 @@ from __future__ import annotations
 import contextlib
 import threading
 import time
-from dataclasses import replace
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from nulz import analytics as dashboard_analytics
@@ -21,13 +19,11 @@ from nulz.flashing.helpers import (
     _format_size,
     _ids_compatible,
     _parse_finite_voltage,
-    _poll_provider_ecu_identity,
     _probe_battery_voltage,
     _probe_ecu_identity,
     _probe_live_vbat,
     _read_provider_ecu_identity,
     _resolve_error_ecu_identity,
-    _resolve_final_ecu_identity,
     _sha256_hex,
     _strip_protected_stock_prefix,
     _total_blocks_for_image,
@@ -35,13 +31,17 @@ from nulz.flashing.helpers import (
     _verify_writable_image_checksums,
     compare_rom_images,
     format_advisory_supersession,
-    format_compare_summary,
     format_unknown_cross_flash_warning,
     provider_capabilities,
     resolve_advisory_supersession,
     write_atomic_backup,
 )
 from nulz.flashing.preflight import evaluate_preflight
+from nulz.flashing.read_ops import (
+    execute_compare_rom,
+    execute_read_rom,
+    execute_verify_rom,
+)
 from nulz.flashing.recover_ops import execute_recover_ecu
 from nulz.flashing.types import (
     FlashAbortedError,
@@ -62,8 +62,11 @@ from nulz.flashing.write_ops import execute_write_rom
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
+    from pathlib import Path
 
-    from nulz.plugins.api import FlashProvider, FlashResult
+    from nulz_studio_sdk.rom_overlays import RomImageResolution
+
+    from nulz.plugins.api import FlashProvider
     from nulz.rom.checksums import ChecksumRegistry, ChecksumReport
     from nulz.rom.defs import RomDefinition, RomSupersession
 
@@ -154,6 +157,8 @@ class FlashStateMachine:
         image: bytes | bytearray,
         *,
         rom_definition: RomDefinition | None = None,
+        resolution: RomImageResolution | None = None,
+        reference_image: bytes | bytearray | None = None,
         policy: FlashPolicy | None = None,
         confirmed: bool = False,
         confirm_token: str = "",
@@ -187,6 +192,8 @@ class FlashStateMachine:
                 connection,
                 image,
                 rom_definition=rom_definition,
+                resolution=resolution,
+                reference_image=reference_image,
                 policy=policy,
                 confirmed=confirmed,
                 confirm_token=confirm_token,
@@ -214,6 +221,8 @@ class FlashStateMachine:
         image: bytes | bytearray,
         *,
         rom_definition: RomDefinition | None = None,
+        resolution: RomImageResolution | None = None,
+        reference_image: bytes | bytearray | None = None,
         policy: FlashPolicy | None = None,
         confirmed: bool = False,
         confirm_token: str = "",
@@ -229,6 +238,8 @@ class FlashStateMachine:
             image,
             checksum_registry=self._checksum_registry,
             rom_definition=rom_definition,
+            resolution=resolution,
+            reference_image=reference_image,
             policy=policy,
             confirmed=confirmed,
             confirm_token=confirm_token,
@@ -237,92 +248,6 @@ class FlashStateMachine:
             ecu_identity=ecu_identity,
             supersessions=supersessions,
             write_mode=write_mode,
-        )
-
-    def _read_rom_unlocked(  # noqa: PLR0913
-        self,
-        provider: FlashProvider,
-        connection: Any,  # noqa: ANN401
-        *,
-        output_path: Path | str | None,
-        on_progress: Callable[[FlashProgress], None] | None,
-        prior_id: FlashEcuIdentity | None,
-        ident_box: list[FlashEcuIdentity | None],
-    ) -> FlashSessionOutcome:
-        caps = provider_capabilities(provider)
-        if not caps.supports_read:
-            self._set_state("error", on_progress=on_progress, message="Provider cannot read ROM.")
-            return FlashSessionOutcome(
-                ok=False,
-                operation="read",
-                state="error",
-                error=f"provider {provider.provider_id!r} does not support ROM read",
-            )
-        self._set_state("preflight", on_progress=on_progress, message="Preparing ROM read...")
-        self._check_cancelled()
-
-        vbat_probe_ts: list[float] = []
-        emitted_ident: list[FlashEcuIdentity | None] = [None]
-
-        def _prog(done: int, total: int) -> None:
-            self._check_cancelled()
-            blk_idx, blk_total = _compute_block_progress(done, total, None, caps)
-            prog_id = _poll_provider_ecu_identity(provider, prior_id, ident_box, emitted_ident)
-            self._set_state(
-                "reading",
-                on_progress=on_progress,
-                bytes_done=done,
-                bytes_total=total,
-                block_index=blk_idx,
-                block_total=blk_total,
-                message=(
-                    f"Reading ECU ROM "
-                    f"({_format_progress_size(done)} / {_format_progress_size(total)})..."
-                ),
-                battery_voltage=_probe_live_vbat(provider, connection, last_hw_probe=vbat_probe_ts),
-                ecu_identity=prog_id,
-            )
-
-        data = bytes(provider.read_rom(connection, on_progress=_prog))
-        self._check_cancelled()
-        if not data:
-            raise RuntimeError("ECU returned empty ROM image")
-        final_id = _resolve_final_ecu_identity(provider, prior_id, ident_box)
-        ident_box[0] = final_id
-        digest = _sha256_hex(data)
-        saved_path: Path | None = None
-        if output_path is not None:
-            saved_path = Path(output_path).expanduser()
-            _atomic_write_bytes(saved_path, data)
-            if _sha256_hex(saved_path.read_bytes()) != digest:
-                saved_path.unlink(missing_ok=True)
-                raise OSError(f"saved ROM file failed SHA-256 verification: {saved_path}")
-        saved_note = f", saved to {saved_path}" if saved_path is not None else ""
-        final_blk_idx, final_blk_total = _compute_block_progress(len(data), len(data), None, caps)
-        self._set_state(
-            "complete",
-            on_progress=on_progress,
-            bytes_done=len(data),
-            bytes_total=len(data),
-            block_index=final_blk_idx,
-            block_total=final_blk_total,
-            message=(
-                f"ROM read complete ({_format_size(len(data))}, "
-                f"SHA-256: {digest[:12]}{saved_note})."
-            ),
-            battery_voltage=_probe_live_vbat(provider, connection, last_hw_probe=[]),
-            ecu_identity=final_id if final_id != emitted_ident[0] else None,
-        )
-        return FlashSessionOutcome(
-            ok=True,
-            operation="read",
-            state="complete",
-            bytes_transferred=len(data),
-            sha256=digest,
-            rom_bytes=data,
-            backup_path=saved_path,
-            ecu_identity=final_id,
-            detail=f"Read {_format_size(len(data))} (SHA-256: {digest[:12]}{saved_note}).",
         )
 
     def read_rom(
@@ -345,7 +270,8 @@ class FlashStateMachine:
         prior_id = _read_provider_ecu_identity(provider)
         ident_box: list[FlashEcuIdentity | None] = [None]
         try:
-            return self._read_rom_unlocked(
+            return execute_read_rom(
+                self,
                 provider,
                 connection,
                 output_path=output_path,
@@ -369,104 +295,6 @@ class FlashStateMachine:
             self._ensure_terminal_state()
             self._op_lock.release()
 
-    def _verify_rom_unlocked(  # noqa: PLR0913
-        self,
-        provider: FlashProvider,
-        connection: Any,  # noqa: ANN401
-        image: bytes | bytearray,
-        *,
-        on_progress: Callable[[FlashProgress], None] | None,
-        prior_id: FlashEcuIdentity | None,
-        ident_box: list[FlashEcuIdentity | None],
-    ) -> FlashSessionOutcome:
-        caps = provider_capabilities(provider)
-        if not caps.supports_verify:
-            self._set_state("error", on_progress=on_progress, message="Provider cannot verify ROM.")
-            return FlashSessionOutcome(
-                ok=False,
-                operation="verify",
-                state="error",
-                error=f"provider {provider.provider_id!r} does not support ROM verify",
-            )
-        img = bytes(image)
-        if not img:
-            raise ValueError("cannot verify an empty image")
-        self._set_state("preflight", on_progress=on_progress, message="Preparing ECU verify...")
-        self._check_cancelled()
-        self._set_state(
-            "verifying",
-            on_progress=on_progress,
-            bytes_done=0,
-            bytes_total=len(img),
-            message="Verifying ECU flash against target image...",
-        )
-        self._check_cancelled()
-
-        vbat_probe_ts: list[float] = []
-        emitted_ident: list[FlashEcuIdentity | None] = [None]
-
-        def _ver_prog(done: int, total: int) -> None:
-            self._check_cancelled()
-            blk_idx, blk_total = _compute_block_progress(done, total, None, caps)
-            prog_id = _poll_provider_ecu_identity(provider, prior_id, ident_box, emitted_ident)
-            self._set_state(
-                "verifying",
-                on_progress=on_progress,
-                bytes_done=done,
-                bytes_total=total,
-                block_index=blk_idx,
-                block_total=blk_total,
-                message=(
-                    f"Verifying ECU flash "
-                    f"({_format_progress_size(done)} / {_format_progress_size(total)})..."
-                ),
-                battery_voltage=_probe_live_vbat(provider, connection, last_hw_probe=vbat_probe_ts),
-                ecu_identity=prog_id,
-            )
-
-        res: FlashResult = _call_verify_rom(provider, connection, img, _ver_prog)
-        self._check_cancelled()
-        final_id = _resolve_final_ecu_identity(provider, prior_id, ident_box)
-        ident_box[0] = final_id
-        digest = res.sha256 or _sha256_hex(img)
-        if res.ok:
-            final_blk_idx, final_blk_total = _compute_block_progress(len(img), len(img), None, caps)
-            self._set_state(
-                "complete",
-                on_progress=on_progress,
-                bytes_done=res.bytes_transferred or len(img),
-                bytes_total=len(img),
-                block_index=final_blk_idx,
-                block_total=final_blk_total,
-                message=res.detail or "ECU flash matches target image.",
-                battery_voltage=_probe_live_vbat(provider, connection, last_hw_probe=[]),
-                ecu_identity=final_id if final_id != emitted_ident[0] else None,
-            )
-            return FlashSessionOutcome(
-                ok=True,
-                operation="verify",
-                state="complete",
-                bytes_transferred=res.bytes_transferred or len(img),
-                sha256=digest,
-                ecu_identity=final_id,
-                detail=res.detail or "ECU flash verified identical to target image.",
-            )
-        self._set_state(
-            "error",
-            on_progress=on_progress,
-            message=res.detail or "ECU flash verification mismatch.",
-            ecu_identity=final_id if final_id != emitted_ident[0] else None,
-        )
-        return FlashSessionOutcome(
-            ok=False,
-            operation="verify",
-            state="error",
-            bytes_transferred=res.bytes_transferred,
-            sha256=digest,
-            ecu_identity=final_id,
-            error=res.detail or "ECU flash does not match target image",
-        )
-
     def verify_rom(
         self,
         provider: FlashProvider,
@@ -487,7 +315,8 @@ class FlashStateMachine:
         prior_id = _read_provider_ecu_identity(provider)
         ident_box: list[FlashEcuIdentity | None] = [None]
         try:
-            return self._verify_rom_unlocked(
+            return execute_verify_rom(
+                self,
                 provider,
                 connection,
                 image,
@@ -511,105 +340,6 @@ class FlashStateMachine:
             self._ensure_terminal_state()
             self._op_lock.release()
 
-    def _compare_rom_unlocked(  # noqa: PLR0913
-        self,
-        provider: FlashProvider,
-        connection: Any,  # noqa: ANN401
-        image: bytes | bytearray,
-        *,
-        block_size: int | None,
-        on_progress: Callable[[FlashProgress], None] | None,
-        prior_id: FlashEcuIdentity | None,
-        ident_box: list[FlashEcuIdentity | None],
-    ) -> FlashSessionOutcome:
-        img = bytes(image)
-        if not img:
-            raise ValueError("cannot compare against an empty image")
-        caps = provider_capabilities(provider)
-        if not caps.supports_read:
-            self._set_state("error", on_progress=on_progress, message="Provider cannot read ROM.")
-            return FlashSessionOutcome(
-                ok=False,
-                operation="compare",
-                state="error",
-                error=f"provider {provider.provider_id!r} does not support ROM read",
-            )
-        use_erase_blocks = caps.erase_blocks if block_size is None else ()
-        eff_block_size = int(block_size) if block_size is not None else caps.block_size
-        if use_erase_blocks:
-            _validate_erase_blocks(use_erase_blocks)
-        elif eff_block_size <= 0:
-            raise ValueError(f"block_size must be positive, got {eff_block_size}")
-        prog_caps = (
-            caps
-            if block_size is None
-            else replace(caps, erase_blocks=(), block_size=eff_block_size)
-        )
-        self._set_state("preflight", on_progress=on_progress, message="Reading ECU for compare...")
-        self._check_cancelled()
-
-        vbat_probe_ts: list[float] = []
-        emitted_ident: list[FlashEcuIdentity | None] = [None]
-
-        def _prog(done: int, total: int) -> None:
-            self._check_cancelled()
-            blk_idx, blk_total = _compute_block_progress(done, total, None, prog_caps)
-            prog_id = _poll_provider_ecu_identity(provider, prior_id, ident_box, emitted_ident)
-            self._set_state(
-                "verifying",
-                on_progress=on_progress,
-                bytes_done=done,
-                bytes_total=total,
-                block_index=blk_idx,
-                block_total=blk_total,
-                message=(
-                    f"Reading ECU for compare "
-                    f"({_format_progress_size(done)} / {_format_progress_size(total)})..."
-                ),
-                battery_voltage=_probe_live_vbat(provider, connection, last_hw_probe=vbat_probe_ts),
-                ecu_identity=prog_id,
-            )
-
-        ecu_bytes = bytes(provider.read_rom(connection, on_progress=_prog))
-        self._check_cancelled()
-        if not ecu_bytes:
-            raise RuntimeError("ECU returned empty ROM image during compare")
-        final_id = _resolve_final_ecu_identity(provider, prior_id, ident_box)
-        ident_box[0] = final_id
-        prot_prefix = max(0, int(caps.protected_prefix_bytes or 0))
-        report = compare_rom_images(
-            ecu_bytes,
-            img,
-            block_size=eff_block_size,
-            erase_blocks=use_erase_blocks,
-            ignore_prefix_bytes=prot_prefix,
-        )
-        summary = format_compare_summary(report, protected_prefix_bytes=prot_prefix)
-        n = len(ecu_bytes)
-        final_blk_idx, final_blk_total = _compute_block_progress(n, n, None, prog_caps)
-        self._set_state(
-            "complete",
-            on_progress=on_progress,
-            bytes_done=n,
-            bytes_total=n,
-            block_index=final_blk_idx,
-            block_total=final_blk_total,
-            message=summary,
-            battery_voltage=_probe_live_vbat(provider, connection, last_hw_probe=[]),
-            ecu_identity=final_id if final_id != emitted_ident[0] else None,
-        )
-        return FlashSessionOutcome(
-            ok=True,
-            operation="compare",
-            state="complete",
-            bytes_transferred=n,
-            sha256=report.ecu_sha256,
-            rom_bytes=ecu_bytes,
-            compare_report=report,
-            ecu_identity=final_id,
-            detail=summary,
-        )
-
     def compare_rom(
         self,
         provider: FlashProvider,
@@ -631,7 +361,8 @@ class FlashStateMachine:
         prior_id = _read_provider_ecu_identity(provider)
         ident_box: list[FlashEcuIdentity | None] = [None]
         try:
-            return self._compare_rom_unlocked(
+            return execute_compare_rom(
+                self,
                 provider,
                 connection,
                 image,
@@ -663,6 +394,7 @@ class FlashStateMachine:
         image: bytes | bytearray,
         *,
         rom_definition: RomDefinition | None = None,
+        resolution: RomImageResolution | None = None,
         policy: FlashPolicy | None = None,
         confirmed: bool = False,
         confirm_token: str = "",
@@ -694,6 +426,7 @@ class FlashStateMachine:
                 connection,
                 image,
                 rom_definition=rom_definition,
+                resolution=resolution,
                 policy=policy,
                 confirmed=confirmed,
                 confirm_token=confirm_token,

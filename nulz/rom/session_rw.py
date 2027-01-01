@@ -19,7 +19,7 @@ from nulz.rom.def_parsing import MAX_STATIC_AXIS_LENGTH
 from nulz.rom.scaling import ScalingDef, _compile_callable, _compile_expr
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
     from nulz.rom.models import AxisDef, TableDef
 
@@ -451,3 +451,105 @@ def _pack_axis_updates(
                 changed = True
             edits[offset] = packed
     return edits, changed
+
+
+def _build_revert_switch_or_whole_edits(
+    working: bytearray, stock_bytes: bytes, tbl: TableDef, eff_mask: int | None
+) -> dict[int, bytes]:
+    edits: dict[int, bytes] = {}
+    if tbl.is_multi_segment_switch:
+        for addr, seg_len in tbl.switch_regions:
+            if addr < 0 or addr + seg_len > len(stock_bytes):
+                raise IndexError(
+                    f"switch segment range [0x{addr:X}, 0x{addr + seg_len:X}) "
+                    "out of bounds for stock image"
+                )
+            edits[addr] = stock_bytes[addr : addr + seg_len]
+        return edits
+    if tbl.is_multi_address_bitwise:
+        width = tbl.element_width
+        for addr, mask in tbl.bitwise_address_masks:
+            if addr < 0 or addr + width > len(stock_bytes):
+                raise IndexError(
+                    f"bitwise range [0x{addr:X}, 0x{addr + width:X}) out of bounds for stock image"
+                )
+            edits[addr] = _pack_masked_from_source(
+                working, addr, stock_bytes, addr, width, tbl.endian, mask
+            )
+        return edits
+    byte_len = tbl.byte_length
+    for addr in tbl.all_addresses:
+        if addr < 0 or addr + byte_len > len(stock_bytes):
+            raise IndexError(
+                f"table range [0x{addr:X}, 0x{addr + byte_len:X}) out of bounds for stock image"
+            )
+        if eff_mask is not None:
+            edits[addr] = _pack_masked_from_source(
+                working, addr, stock_bytes, addr, tbl.element_width, tbl.endian, eff_mask
+            )
+        else:
+            edits[addr] = stock_bytes[addr : addr + byte_len]
+    return edits
+
+
+def _build_revert_cells_edits(
+    working: bytearray,
+    stock_bytes: bytes,
+    tbl: TableDef,
+    cell_list: Sequence[tuple[int, int]],
+    cell_offset_fn: Callable[[TableDef, int, int, int], int],
+) -> dict[int, bytes]:
+    eff_mask = _table_effective_bit_mask(tbl)
+    if (
+        tbl.is_multi_segment_switch
+        or tbl.is_switch
+        or tbl.is_bitwise
+        or tbl.storage_type == "bloblist"
+    ):
+        return _build_revert_switch_or_whole_edits(working, stock_bytes, tbl, eff_mask)
+    edits: dict[int, bytes] = {}
+    width = tbl.element_width
+    for row, col in cell_list:
+        for base_addr in tbl.all_addresses:
+            offset = cell_offset_fn(tbl, row, col, base_addr)
+            if offset < 0 or offset + width > len(stock_bytes):
+                raise IndexError(
+                    f"cell range [0x{offset:X}, 0x{offset + width:X}) out of bounds for stock image"
+                )
+            if eff_mask is not None:
+                edits[offset] = _pack_masked_from_source(
+                    working, offset, stock_bytes, offset, width, tbl.endian, eff_mask
+                )
+            else:
+                edits[offset] = stock_bytes[offset : offset + width]
+    return edits
+
+
+def _read_table_raw_bytes_from_buf(buf: bytes | bytearray, tbl: TableDef) -> bytes:
+    if tbl.is_multi_segment_switch:
+        chunks: list[bytes] = []
+        for addr, seg_len in tbl.switch_regions:
+            if addr < 0 or addr + seg_len > len(buf):
+                raise IndexError(
+                    f"switch segment range [0x{addr:X}, 0x{addr + seg_len:X}) "
+                    f"out of bounds for buffer of length {len(buf)}"
+                )
+            chunks.append(bytes(buf[addr : addr + seg_len]))
+        return b"".join(chunks)
+    if tbl.is_multi_address_bitwise:
+        chunks = []
+        for addr, seg_len in tbl.bitwise_regions:
+            if addr < 0 or addr + seg_len > len(buf):
+                raise IndexError(
+                    f"bitwise range [0x{addr:X}, 0x{addr + seg_len:X}) "
+                    f"out of bounds for buffer of length {len(buf)}"
+                )
+            chunks.append(bytes(buf[addr : addr + seg_len]))
+        return b"".join(chunks)
+    byte_len = tbl.byte_length
+    if tbl.address < 0 or tbl.address + byte_len > len(buf):
+        raise IndexError(
+            f"table range [0x{tbl.address:X}, 0x{tbl.address + byte_len:X}) "
+            f"out of bounds for buffer of length {len(buf)}"
+        )
+    return bytes(buf[tbl.address : tbl.address + byte_len])

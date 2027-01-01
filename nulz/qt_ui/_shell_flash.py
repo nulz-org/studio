@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import contextlib
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 from nulz import analytics as dashboard_analytics
 from nulz import logfile as dashboard_log
 from nulz.qt_ui._shell_modeless import is_update_mutation_active
+from nulz.rom.overlays import materialize_rom_overlay, resolve_rom_image
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+    from nulz_studio_sdk.rom_overlays import RomImageResolution
 
     from nulz.qt_ui.dialogs.flash_dialog import FlashDialog
     from nulz.qt_ui.shell import DashboardMainWindow
@@ -27,6 +30,7 @@ class _ActiveRomFlashContext:
     active_bytes: bytes | None = None
     active_original_bytes: bytes | None = None
     active_def: RomDefinition | None = None
+    active_resolution: RomImageResolution | None = None
     active_session: RomSession | None = None
     active_label: str = ""
     active_dirty: bool = False
@@ -202,20 +206,49 @@ class _ShellFlashMixin:
             active_bytes=bytes(rom_session.working),
             active_original_bytes=bytes(orig) if orig is not None else None,
             active_def=rom_session.definition,
+            active_resolution=rom_session.resolution,
             active_session=rom_session,
             active_label=f"{rom_session.definition.rom_id.xmlid} (active editor ROM{dirty_suffix})",
             active_dirty=active_dirty,
             active_mirror_mismatches=len(rom_session.check_mirror_parity(source="current")),
         )
 
+    def _resolve_flash_rom_image(
+        self: DashboardMainWindow, data: bytes
+    ) -> tuple[RomDefinition | None, RomImageResolution | None]:
+        if not data:
+            return None, None
+        rp = self.rom_plugin
+        pack = rp.pack if rp is not None else None
+        host = getattr(self, "plugin_host", None)
+        resolver_registry = getattr(host, "rom_image_resolvers", None) if host is not None else None
+        overlay_registry = (
+            getattr(host, "rom_overlay_providers", None) if host is not None else None
+        )
+        if pack is None and resolver_registry is None and overlay_registry is None:
+            return None, None
+        base_def, resolution = resolve_rom_image(
+            bytes(data),
+            pack,
+            resolver_registry=resolver_registry,
+            overlay_registry=overlay_registry,
+        )
+        if base_def is None:
+            return None, None
+        try:
+            return materialize_rom_overlay(base_def, resolution), resolution
+        except ValueError:
+            LOG.debug("ROM overlay materialization failed in flasher lookup", exc_info=True)
+            if resolution is None:
+                return base_def, None
+            clean_res = replace(resolution, overlay=None)
+            return materialize_rom_overlay(base_def, clean_res), clean_res
+
     def _resolve_flash_rom_definition(
         self: DashboardMainWindow, data: bytes
     ) -> RomDefinition | None:
-        rp = self.rom_plugin
-        pack = rp.pack if rp is not None else None
-        if pack is not None:
-            return pack.match_image(data)
-        return None
+        defn, _resolution = self._resolve_flash_rom_image(data)
+        return defn
 
     def _open_flash_readback_rom(
         self: DashboardMainWindow, _data: bytes, saved_path: Path | None
@@ -302,12 +335,14 @@ class _ShellFlashMixin:
             active_rom_bytes=rom_ctx.active_bytes,
             active_rom_original_bytes=rom_ctx.active_original_bytes,
             active_rom_definition=rom_ctx.active_def,
+            active_rom_resolution=rom_ctx.active_resolution,
             active_rom_session=rom_ctx.active_session,
             active_rom_label=rom_ctx.active_label,
             active_rom_dirty=rom_ctx.active_dirty,
             active_rom_mirror_mismatches=rom_ctx.active_mirror_mismatches,
             on_active_rom_changed=getattr(rom_plugin, "_on_rom_edited", None),
             rom_definition_resolver=self._resolve_flash_rom_definition,
+            rom_image_resolver=self._resolve_flash_rom_image,
             supersessions=rom_pack.supersessions if rom_pack is not None else None,
             live_bus_conflict_provider=self._flash_bus_conflict_reason,
             on_disconnect_live_bus=self._disconnect_live_bus_for_flashing,
