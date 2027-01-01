@@ -8,6 +8,7 @@ import threading
 import time
 from typing import TYPE_CHECKING
 
+from nulz._analytics_errors import classify_source_error
 from nulz._sources_calibration import (
     CALIBRATION_FLOW_CONTROL,
     CALIBRATION_PHASE_TIMEOUT,
@@ -366,7 +367,7 @@ def _open_transport_connection(
     except KeyError as error:
         msg = f"{prov_id}/{iface} initialization failed: {error}"
         _cancel_queued_on_exit(control_requests, emit, msg)
-        emit(SourceStatus("error", msg, at=time.monotonic()))
+        emit(SourceStatus("error", msg, at=time.monotonic(), error_kind="unknown_provider"))
         return None
     live_ifaces = prov.live_can_interfaces()
     iface_low = iface.strip().lower()
@@ -374,7 +375,7 @@ def _open_transport_connection(
     if not prov.capabilities.can_frames or not live_ifaces:
         msg = f"{prov_id}/{iface} does not support live raw CAN streaming"
         _cancel_queued_on_exit(control_requests, emit, msg)
-        emit(SourceStatus("error", msg, at=time.monotonic()))
+        emit(SourceStatus("error", msg, at=time.monotonic(), error_kind="unsupported_protocol"))
         return None
     if prov.provider_id != "python-can" and (
         iface_low not in live_ifaces
@@ -385,7 +386,7 @@ def _open_transport_connection(
             "does not support live raw CAN streaming"
         )
         _cancel_queued_on_exit(control_requests, emit, msg)
-        emit(SourceStatus("error", msg, at=time.monotonic()))
+        emit(SourceStatus("error", msg, at=time.monotonic(), error_kind="unsupported_protocol"))
         return None
 
     tcfg = TransportConfig(
@@ -403,7 +404,8 @@ def _open_transport_connection(
     except Exception as error:  # noqa: BLE001
         msg = f"{prov_id}/{iface} initialization failed: {error}"
         _cancel_queued_on_exit(control_requests, emit, msg)
-        emit(SourceStatus("error", msg, at=time.monotonic()))
+        err_kind = classify_source_error(error, detail=msg)
+        emit(SourceStatus("error", msg, at=time.monotonic(), error_kind=err_kind))
         return None
     return conn, prov_id, iface, bool(prov.supports_hardware_listen_only(iface))
 
@@ -415,11 +417,12 @@ def _drain_transport_burst(
     *,
     transient: _TransientCounter,
     label: str,
-) -> str | None:
+) -> tuple[str | None, Exception | None]:
     bus_shim = _TransportBusShim(conn)
     frame: FrameRecord | None = first_frame
     burst_count = 0
     terminal_error: str | None = None
+    terminal_exc: Exception | None = None
     supports_burst = bool(getattr(conn, "supports_nonblocking_burst_drain", True))
     while frame is not None:
         helper.process_frame(frame, bus_shim, _SimpleCanModuleShim)
@@ -433,9 +436,10 @@ def _drain_transport_burst(
             if conn.is_transient_error(error) and transient.allow_retry():
                 break
             terminal_error = f"{label} receive failed: {error}"
+            terminal_exc = error
             break
     helper.flush_batch()
-    return terminal_error
+    return terminal_error, terminal_exc
 
 
 def _transport_recv_loop(
@@ -445,7 +449,7 @@ def _transport_recv_loop(
     *,
     gate_holder: GateHolder | None,
     label: str,
-) -> str | None:
+) -> tuple[str | None, Exception | None]:
     transient = _TransientCounter()
     bus_shim = _TransportBusShim(conn)
     supports_burst = bool(getattr(conn, "supports_nonblocking_burst_drain", True))
@@ -469,7 +473,7 @@ def _transport_recv_loop(
         except Exception as error:  # noqa: BLE001
             if conn.is_transient_error(error) and transient.allow_retry():
                 continue
-            return f"{label} receive failed: {error}"
+            return f"{label} receive failed: {error}", error
         if frame is None:
             if helper.pacing.calibration_read is not None:
                 _read_calibration(
@@ -481,12 +485,12 @@ def _transport_recv_loop(
                     on_tx=helper.notify_calibration_tx,
                 )
             continue
-        terminal_error = _drain_transport_burst(
+        terminal_error, terminal_exc = _drain_transport_burst(
             conn, frame, helper, transient=transient, label=label
         )
         if terminal_error is not None:
-            return terminal_error
-    return None
+            return terminal_error, terminal_exc
+    return None, None
 
 
 def _resolve_bus_recording(capture: object) -> BusRecording | None:
@@ -522,6 +526,7 @@ def _run_transport(  # noqa: PLR0913, PLR0917
     else:
         mode = "active/ACK"
     terminal_error: str | None = None
+    terminal_exc: Exception | None = None
     bus_recording = _resolve_bus_recording(capture)
     ts_owner: object | None = None
     ts_clock = getattr(conn, "monotonic_clock", None)
@@ -549,7 +554,7 @@ def _run_transport(  # noqa: PLR0913, PLR0917
                 at=time.monotonic(),
             )
         )
-        terminal_error = _transport_recv_loop(
+        terminal_error, terminal_exc = _transport_recv_loop(
             conn, config, helper, gate_holder=gate_holder, label=label
         )
     finally:
@@ -561,8 +566,11 @@ def _run_transport(  # noqa: PLR0913, PLR0917
         except Exception as error:  # noqa: BLE001
             detail = f"close failed: {error}"
             terminal_error = f"{terminal_error}; {detail}" if terminal_error is not None else detail
+            if terminal_exc is None:
+                terminal_exc = error
         if terminal_error is not None:
-            emit(SourceStatus("error", terminal_error, at=time.monotonic()))
+            err_kind = classify_source_error(terminal_exc, detail=terminal_error)
+            emit(SourceStatus("error", terminal_error, at=time.monotonic(), error_kind=err_kind))
         else:
             emit(SourceStatus("stopped", f"{label} channel closed", at=time.monotonic()))
 
@@ -589,11 +597,12 @@ def _drain_pcan_burst(
     *,
     helper: _ReceiveHelper,
     transient: _TransientCounter,
-) -> str | None:
+) -> tuple[str | None, Exception | None]:
     recv_bus = getattr(bus, "recv", None)
     message: object | None = first_message
     burst_count = 0
     terminal_error: str | None = None
+    terminal_exc: Exception | None = None
     monotonic = time.monotonic
     while message is not None:
         frame = _message_to_frame(message, monotonic())
@@ -608,9 +617,10 @@ def _drain_pcan_burst(
             if _is_transient_pcan_error(error) and transient.allow_retry():
                 break
             terminal_error = f"PCAN receive failed: {error}"
+            terminal_exc = error
             break
     helper.flush_batch()
-    return terminal_error
+    return terminal_error, terminal_exc
 
 
 def _open_pcan_bus(
@@ -622,7 +632,14 @@ def _open_pcan_bus(
         import can  # noqa: PLC0415  # ty: ignore[import-not-found]
     except ImportError:
         _cancel_queued_on_exit(control_requests, emit, "python-can is not installed")
-        emit(SourceStatus("error", "python-can is not installed", at=time.monotonic()))
+        emit(
+            SourceStatus(
+                "error",
+                "python-can is not installed",
+                at=time.monotonic(),
+                error_kind="driver_missing",
+            )
+        )
         return None
 
     listen_only = bool(getattr(config, "listen_only", False))
@@ -650,7 +667,8 @@ def _open_pcan_bus(
                 LOG.debug("PCAN channel reset during open cleanup failed", exc_info=True)
         msg = f"PCAN initialization failed: {error}"
         _cancel_queued_on_exit(control_requests, emit, msg)
-        emit(SourceStatus("error", msg, at=time.monotonic()))
+        err_kind = classify_source_error(error, detail=msg)
+        emit(SourceStatus("error", msg, at=time.monotonic(), error_kind=err_kind))
         return None
     return can, bus
 
@@ -659,23 +677,28 @@ def _close_pcan_bus(
     bus: object,
     config: object,
     terminal_error: str | None,
-) -> str | None:
+    terminal_exc: Exception | None = None,
+) -> tuple[str | None, Exception | None]:
     cleanup_errors: list[str] = []
+    cleanup_exc: Exception | None = terminal_exc
     shutdown_fn = getattr(bus, "shutdown", None)
     if callable(shutdown_fn):
         try:
             shutdown_fn()
         except Exception as error:  # noqa: BLE001
             cleanup_errors.append(f"shutdown failed: {error}")
+            cleanup_exc = cleanup_exc or error
     if bool(getattr(config, "reset_channel", False)):
         try:
             _reset_pcan_channel(str(getattr(config, "channel", "")))
         except Exception as error:  # noqa: BLE001
             cleanup_errors.append(f"channel release failed: {error}")
+            cleanup_exc = cleanup_exc or error
     if cleanup_errors:
         detail = "; ".join(cleanup_errors)
-        return f"{terminal_error}; {detail}" if terminal_error is not None else detail
-    return terminal_error
+        merged = f"{terminal_error}; {detail}" if terminal_error is not None else detail
+        return merged, cleanup_exc
+    return terminal_error, cleanup_exc
 
 
 def _pcan_recv_loop(
@@ -685,7 +708,7 @@ def _pcan_recv_loop(
     helper: _ReceiveHelper,
     *,
     gate_holder: GateHolder | None,
-) -> str | None:
+) -> tuple[str | None, Exception | None]:
     transient = _TransientCounter()
     recv_bus = getattr(bus, "recv", None)
     while not helper.stop_event.is_set():
@@ -700,14 +723,14 @@ def _pcan_recv_loop(
             tx_observer=helper.tx_observer,
         )
         if not callable(recv_bus):
-            return "PCAN bus does not provide recv()"
+            return "PCAN bus does not provide recv()", None
         try:
             message = recv_bus(timeout=helper.pacing.wait(0.1))
             transient.reset()
         except Exception as error:  # noqa: BLE001
             if _is_transient_pcan_error(error) and transient.allow_retry():
                 continue
-            return f"PCAN receive failed: {error}"
+            return f"PCAN receive failed: {error}", error
         if message is None:
             if helper.pacing.calibration_read is not None:
                 _read_calibration(
@@ -719,12 +742,12 @@ def _pcan_recv_loop(
                     on_tx=helper.notify_calibration_tx,
                 )
             continue
-        terminal_error = _drain_pcan_burst(
+        terminal_error, terminal_exc = _drain_pcan_burst(
             bus, can_module, message, helper=helper, transient=transient
         )
         if terminal_error is not None:
-            return terminal_error
-    return None
+            return terminal_error, terminal_exc
+    return None, None
 
 
 def _run_pcan(  # noqa: PLR0913, PLR0917
@@ -744,6 +767,7 @@ def _run_pcan(  # noqa: PLR0913, PLR0917
     bitrate = getattr(config, "bitrate", DEFAULT_BITRATE)
     mode = "listen-only" if getattr(config, "listen_only", False) else "active/ACK"
     terminal_error: str | None = None
+    terminal_exc: Exception | None = None
     bus_recording = _resolve_bus_recording(capture)
     ts_owner: object | None = None
     if bus_recording is not None and not stop_event.is_set():
@@ -758,13 +782,16 @@ def _run_pcan(  # noqa: PLR0913, PLR0917
     )
     try:
         emit(SourceStatus("connected", f"{channel}, {bitrate} bit/s, {mode}", at=time.monotonic()))
-        terminal_error = _pcan_recv_loop(bus, can_module, config, helper, gate_holder=gate_holder)
+        terminal_error, terminal_exc = _pcan_recv_loop(
+            bus, can_module, config, helper, gate_holder=gate_holder
+        )
     finally:
         if bus_recording is not None and ts_owner is not None:
             bus_recording.clear_timestamp_source(owner=ts_owner)
         helper.cancel_pending_on_close("PCAN channel closed")
-        terminal_error = _close_pcan_bus(bus, config, terminal_error)
+        terminal_error, terminal_exc = _close_pcan_bus(bus, config, terminal_error, terminal_exc)
         if terminal_error is not None:
-            emit(SourceStatus("error", terminal_error, at=time.monotonic()))
+            err_kind = classify_source_error(terminal_exc, detail=terminal_error)
+            emit(SourceStatus("error", terminal_error, at=time.monotonic(), error_kind=err_kind))
         else:
             emit(SourceStatus("stopped", "PCAN channel closed", at=time.monotonic()))

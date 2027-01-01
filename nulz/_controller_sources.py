@@ -10,7 +10,7 @@ import time
 import weakref
 from typing import TYPE_CHECKING
 
-from nulz import analytics as dashboard_analytics
+from nulz import _source_analytics as source_analytics
 from nulz._controller_host import _ControllerHost
 from nulz.controller_types import CONTROL_QUEUE_SIZE
 from nulz.model import FrameRecord
@@ -651,14 +651,17 @@ class _ControllerSourcesMixin(_ControllerHost):
             name="pcan-reader" if use_legacy_pcan else f"{norm_provider}-reader",
         )
         self.set_source_status("connecting", f"opening {stripped}")
-        dashboard_analytics.track(
-            "source_connect_started",
-            {
-                "transport": norm_provider,
-                "protocol": config.protocol,
-                "listen_only": bool(config.listen_only),
-                "external_sensors_count": len(self._external_sensors),
-            },
+        self._source_session = source_analytics.SourceSessionState(
+            generation=self.generation,
+            kind="can",
+            transport=norm_provider,
+            protocol=config.protocol,
+        )
+        source_analytics.track_source_connect_started(
+            transport=norm_provider,
+            protocol=config.protocol,
+            listen_only=bool(config.listen_only),
+            external_sensors_count=len(self._external_sensors),
         )
         self.worker.start()
         return True

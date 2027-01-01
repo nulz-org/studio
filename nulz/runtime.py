@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Literal, Protocol
 
 from nulz import excerpt as replay_excerpt
 from nulz import settings as dashboard_settings
+from nulz._analytics_errors import classify_source_error
 from nulz.inbox import (
     ProducerPort,
     WorkerExited,
@@ -441,10 +442,12 @@ def run_source_with_exit(
 ) -> None:
     """Run a source worker and always emit WorkerExited last on its port."""
     detail = None
+    error_kind = ""
     try:
         target(*args)
     except Exception as error:
         detail = f"{type(error).__name__}: {error}"
+        error_kind = classify_source_error(error, detail=detail)
         raise
     finally:
-        port.post(WorkerExited(clock(), detail=detail))
+        port.post(WorkerExited(clock(), detail=detail, error_kind=error_kind))

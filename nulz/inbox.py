@@ -5,7 +5,7 @@ from __future__ import annotations
 import threading
 import time
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal, Protocol, cast, runtime_checkable
 
 from nulz.model import FrameRecord, SnapshotRecord
@@ -47,6 +47,7 @@ class _MonotonicClock(Protocol):
 class WorkerExited:
     at: float
     detail: str | None = None
+    error_kind: str = field(default="", compare=False)
 
 
 @dataclass(frozen=True, slots=True)
