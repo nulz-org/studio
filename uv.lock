@@ -233,7 +233,7 @@ dev = [
     { name = "actionlint-py", specifier = ">=1.7.12.25" },
     { name = "deptry", specifier = ">=0.25.1" },
     { name = "nulz-gsusb", specifier = ">=0.1.1,<1" },
-    { name = "nulz-sm2", specifier = ">=0.2.0,<1" },
+    { name = "nulz-sm2", specifier = ">=0.2.1,<1" },
     { name = "pre-commit", specifier = ">=4.7.0" },
     { name = "pytest", specifier = ">=8.3,<9" },
     { name = "pytest-xdist", specifier = ">=3.6,<4" },
@@ -258,14 +258,14 @@ wheels = [
 
 [[package]]
 name = "nulz-sm2"
-version = "0.2.0"
+version = "0.2.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "pyusb" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/1e/33/75ccd04d26a50acf39a47bd169e120b13be7f339e3e4a6114ce7cabbc430/nulz_sm2-0.2.0.tar.gz", hash = "sha256:438f1c4164e6239cdbb9f09251fbb2cc829f3b7efb90ead5b66a6e8580f9de4a", size = 86538, upload-time = "2026-12-28T10:53:53.005Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/b6/bb/5120d1168ae09e51e287b15417efe6a36bfe82a3835fd3771edee272e96e/nulz_sm2-0.2.1.tar.gz", hash = "sha256:ec3dc7973b1d7b2fe87a8085730087892dd015279590c6e1e6402ac99b5d07c2", size = 97595, upload-time = "2027-01-01T17:13:53.344Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/39/32/a8079f85f10ca7375df26211e54879e4184c9b689e282033ec59b4759542/nulz_sm2-0.2.0-py3-none-any.whl", hash = "sha256:af6dab772da2cd54e767d0c7e45baa0e8120d5ed09005fa2746fd382ef1c3eab", size = 65613, upload-time = "2026-12-28T10:53:52.099Z" },
+    { url = "https://files.pythonhosted.org/packages/eb/7f/4892c6ff25892599aae9e902b06cd681d9670b8781d05b695d4937b943de/nulz_sm2-0.2.1-py3-none-any.whl", hash = "sha256:9ff45c0d369a68344b56975d87f73e4028f0443ea8dd1d4c4173dfa55d63efb0", size = 71929, upload-time = "2027-01-01T17:13:52.134Z" },
 ]
 
 [[package]]

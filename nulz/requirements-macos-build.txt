@@ -2,7 +2,7 @@ PySide6-Essentials==6.11.2
 PySide6-QtAds==5.1.1
 libusb-package==1.0.26.3
 nulz-gsusb==0.1.1
-nulz-sm2==0.2.0
+nulz-sm2==0.2.1
 nulz-telemetry==0.1.2
 posthog==8.20.1
 pyinstaller==6.21.0
