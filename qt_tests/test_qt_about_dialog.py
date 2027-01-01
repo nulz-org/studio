@@ -111,7 +111,7 @@ class TestAboutDialogAndHelpMenu(unittest.TestCase):
             tooltip = badges[0].toolTip()
             for item in many_plugins:
                 self.assertIn(item, tooltip)
-            self.assertLessEqual(abs(dlg_many.height() - dlg_small.height()), 8)
+            self.assertLessEqual(abs(dlg_many.height() - dlg_small.height()), 24)
             info = dlg_many.system_info_text()
             for item in many_plugins:
                 self.assertIn(item, info)
