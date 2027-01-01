@@ -5,9 +5,13 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol
 
+from nulz.flashing.constraints import (
+    check_preflight_full_write_mode,
+    evaluate_planned_blocks_constraints,
+    evaluate_post_readback_block_guard,
+)
 from nulz.flashing.helpers import (
     _as_flash_result,
-    _call_verify_rom,
     _compute_block_progress,
     _format_progress_size,
     _probe_live_vbat,
@@ -18,6 +22,7 @@ from nulz.flashing.helpers import (
     provider_capabilities,
     write_atomic_backup,
 )
+from nulz.flashing.read_ops import _run_post_flash_verify
 from nulz.flashing.rom_ops import _compute_writable_blocks
 from nulz.flashing.types import (
     FlashAbortedError,
@@ -37,7 +42,9 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
     from pathlib import Path
 
-    from nulz.plugins.api import FlashProvider, FlashResult
+    from nulz_studio_sdk.rom_overlays import RomImageResolution
+
+    from nulz.plugins.api import FlashProvider
     from nulz.rom.checksums import ChecksumRegistry, ChecksumReport
     from nulz.rom.defs import RomDefinition, RomSupersession
 
@@ -58,6 +65,7 @@ class _FlashMachineHost(Protocol):
         block_total: int | None = None,
         message: str = "",
         battery_voltage: float | None = None,
+        ecu_identity: FlashEcuIdentity | None = None,
     ) -> None: ...
 
     def _check_cancelled(self) -> None: ...
@@ -69,6 +77,8 @@ class _FlashMachineHost(Protocol):
         image: bytes | bytearray,
         *,
         rom_definition: RomDefinition | None = None,
+        resolution: RomImageResolution | None = None,
+        reference_image: bytes | bytearray | None = None,
         policy: FlashPolicy | None = None,
         confirmed: bool = False,
         confirm_token: str = "",
@@ -216,7 +226,10 @@ def _plan_target_blocks(
     total_blocks = _total_blocks_for_image(
         len(ctx.img), block_size=caps.block_size, erase_blocks=caps.erase_blocks
     )
-    force_full_write = bool(ctx.preflight is not None and ctx.preflight.rom_id_mismatch)
+    force_full_write = bool(
+        ctx.preflight is not None
+        and (ctx.preflight.rom_id_mismatch or ctx.preflight.requires_full_write)
+    )
     write_blocks_fn = getattr(provider, "write_blocks", None)
     use_block_write = (
         (not force_full_write)
@@ -314,50 +327,6 @@ def _run_dry_run_write(
         blocks_written=actual_blocks,
         detail=f"Dry-run simulation passed ({len(actual_blocks)} block(s) planned).",
     )
-
-
-def _run_post_flash_verify(  # noqa: PLR0913
-    host: _FlashMachineHost,
-    provider: FlashProvider,
-    connection: Any,  # noqa: ANN401
-    image: bytes,
-    *,
-    caps: FlashCapabilities,
-    vbat_probe_ts: list[float],
-    label: str,
-    on_progress: Callable[[FlashProgress], None] | None,
-) -> FlashResult:
-    if not caps.supports_verify:
-        raise RuntimeError(
-            f"post-{label} verification required, but provider {provider.provider_id!r} "
-            "cannot verify"
-        )
-    verb = "programmed" if label == "write" else "recovered"
-    host._set_state(  # noqa: SLF001
-        "verifying",
-        on_progress=on_progress,
-        bytes_done=0,
-        bytes_total=len(image),
-        message=f"Verifying {verb} ECU flash...",
-    )
-
-    def _ver_prog(done: int, total: int) -> None:
-        blk_idx, blk_total = _compute_block_progress(done, total, None, caps)
-        host._set_state(  # noqa: SLF001
-            "verifying",
-            on_progress=on_progress,
-            bytes_done=done,
-            bytes_total=total,
-            block_index=blk_idx,
-            block_total=blk_total,
-            message=(
-                f"Verifying {verb} ECU flash "
-                f"({_format_progress_size(done)} / {_format_progress_size(total)})..."
-            ),
-            battery_voltage=_probe_live_vbat(provider, connection, last_hw_probe=vbat_probe_ts),
-        )
-
-    return _call_verify_rom(provider, connection, image, _ver_prog)
 
 
 def _execute_live_write(
@@ -511,6 +480,110 @@ def _execute_live_write(
     )
 
 
+def _abort_write_before_erase(
+    host: _FlashMachineHost,
+    ctx: _WriteContext,
+    detail: str,
+    on_progress: Callable[[FlashProgress], None] | None,
+) -> FlashSessionOutcome:
+    host._set_state(  # noqa: SLF001
+        "error",
+        on_progress=on_progress,
+        message=f"Write aborted before erase: {detail}",
+    )
+    return FlashSessionOutcome(
+        ok=False,
+        operation="write",
+        state="error",
+        dry_run=ctx.eff_policy.dry_run,
+        sha256=ctx.img_sha,
+        backup_path=ctx.backup_path,
+        compare_report=ctx.compare_report,
+        preflight=ctx.preflight,
+        blocks_written=(),
+        ecu_corrupted_possible=False,
+        error=detail,
+    )
+
+
+def _recheck_post_readback_write_constraints(  # noqa: PLR0913
+    host: _FlashMachineHost,
+    ctx: _WriteContext,
+    provider: FlashProvider,
+    *,
+    resolution: RomImageResolution | None,
+    rom_definition: RomDefinition | None,
+    on_progress: Callable[[FlashProgress], None] | None,
+) -> FlashSessionOutcome | None:
+    """Re-evaluate write constraints against live ECU readback strictly before erasing."""
+    if ctx.ecu_readback is None:
+        return None
+    detail, updated_preflight = evaluate_post_readback_block_guard(
+        provider,
+        ctx.img,
+        caps=ctx.caps,
+        ecu_readback=ctx.ecu_readback,
+        resolution=resolution,
+        rom_definition=rom_definition,
+        preflight=ctx.preflight,
+    )
+    ctx.preflight = updated_preflight
+    if detail is None:
+        return None
+    return _abort_write_before_erase(host, ctx, detail, on_progress)
+
+
+def _check_planned_blocks_write_constraints(
+    host: _FlashMachineHost,
+    ctx: _WriteContext,
+    on_progress: Callable[[FlashProgress], None] | None,
+) -> FlashSessionOutcome | None:
+    if not ctx.use_block_write or ctx.preflight is None:
+        return None
+    blocked = evaluate_planned_blocks_constraints(
+        ctx.caps,
+        len(ctx.img),
+        ctx.actual_blocks,
+        ctx.preflight.write_constraints,
+        preflight=ctx.preflight,
+    )
+    if blocked is None:
+        return None
+    detail, updated_preflight = blocked
+    ctx.preflight = updated_preflight
+    return _abort_write_before_erase(host, ctx, detail, on_progress)
+
+
+def _validate_provider_write_geometry(caps: FlashCapabilities, image_len: int) -> None:
+    if caps.erase_blocks:
+        _validate_erase_blocks(caps.erase_blocks, expected_size=image_len, require_contiguous=True)
+    elif caps.block_size <= 0:
+        raise ValueError(f"invalid provider block_size={caps.block_size}")
+
+
+def _enforce_preflight_full_write_gate(
+    host: _FlashMachineHost,
+    ctx: _WriteContext,
+    mode: FlashWriteMode,
+    on_progress: Callable[[FlashProgress], None] | None,
+) -> tuple[FlashWriteMode, FlashSessionOutcome | None]:
+    effective_mode, block_reason = check_preflight_full_write_mode(ctx.preflight, mode)
+    if block_reason is None:
+        return effective_mode, None
+    host._set_state("error", on_progress=on_progress, message=f"Write blocked: {block_reason}")  # noqa: SLF001
+    return mode, FlashSessionOutcome(
+        ok=False,
+        operation="write",
+        state="error",
+        dry_run=ctx.eff_policy.dry_run,
+        sha256=ctx.img_sha,
+        preflight=ctx.preflight,
+        blocks_written=(),
+        ecu_corrupted_possible=False,
+        error=f"write blocked: {block_reason}",
+    )
+
+
 def _run_write_pipeline(  # noqa: PLR0913
     host: _FlashMachineHost,
     ctx: _WriteContext,
@@ -518,6 +591,7 @@ def _run_write_pipeline(  # noqa: PLR0913
     connection: Any,  # noqa: ANN401
     *,
     rom_definition: RomDefinition | None,
+    resolution: RomImageResolution | None,
     confirmed: bool,
     confirm_token: str,
     mode: FlashWriteMode,
@@ -540,6 +614,8 @@ def _run_write_pipeline(  # noqa: PLR0913
         connection,
         ctx.img,
         rom_definition=rom_definition,
+        resolution=resolution,
+        reference_image=reference_image,
         policy=eff_policy,
         confirmed=confirmed,
         confirm_token=confirm_token,
@@ -564,14 +640,13 @@ def _run_write_pipeline(  # noqa: PLR0913
             error=f"preflight failed: {reasons}",
         )
 
-    if caps.erase_blocks:
-        _validate_erase_blocks(
-            caps.erase_blocks, expected_size=len(ctx.img), require_contiguous=True
-        )
-    elif caps.block_size <= 0:
-        raise ValueError(f"invalid provider block_size={caps.block_size}")
+    _validate_provider_write_geometry(caps, len(ctx.img))
 
-    effective_mode: FlashWriteMode = "full" if ctx.preflight.rom_id_mismatch else mode
+    effective_mode, blocked_outcome = _enforce_preflight_full_write_gate(
+        host, ctx, mode, on_progress
+    )
+    if blocked_outcome is not None:
+        return blocked_outcome
     has_supplied_ref = _perform_readback_and_backup(
         host,
         ctx,
@@ -591,6 +666,19 @@ def _run_write_pipeline(  # noqa: PLR0913
             erase_blocks=caps.erase_blocks,
             ignore_prefix_bytes=prot_prefix,
         )
+
+    # Post-readback TOCTOU re-check strictly before erasing (never silently escalate cal_only).
+    if effective_mode == "block" and ctx.ecu_readback is not None:
+        toctou_outcome = _recheck_post_readback_write_constraints(
+            host,
+            ctx,
+            provider,
+            resolution=resolution,
+            rom_definition=rom_definition,
+            on_progress=on_progress,
+        )
+        if toctou_outcome is not None:
+            return toctou_outcome
 
     if ctx.compare_report is not None and ctx.compare_report.identical and not has_supplied_ref:
         host._set_state(  # noqa: SLF001
@@ -615,10 +703,15 @@ def _run_write_pipeline(  # noqa: PLR0913
         )
 
     ctx.use_block_write, ctx.actual_blocks = _plan_target_blocks(ctx, provider, effective_mode)
+    block_guard_outcome = _check_planned_blocks_write_constraints(host, ctx, on_progress)
+    if block_guard_outcome is not None:
+        return block_guard_outcome
     host._check_cancelled()  # noqa: SLF001
-    if eff_policy.dry_run:
-        return _run_dry_run_write(host, ctx, on_progress)
-    return _execute_live_write(host, ctx, provider, connection, on_progress)
+    return (
+        _run_dry_run_write(host, ctx, on_progress)
+        if eff_policy.dry_run
+        else _execute_live_write(host, ctx, provider, connection, on_progress)
+    )
 
 
 def execute_write_rom(  # noqa: PLR0913
@@ -628,6 +721,7 @@ def execute_write_rom(  # noqa: PLR0913
     image: bytes | bytearray,
     *,
     rom_definition: RomDefinition | None = None,
+    resolution: RomImageResolution | None = None,
     policy: FlashPolicy | None = None,
     confirmed: bool = False,
     confirm_token: str = "",
@@ -651,6 +745,7 @@ def execute_write_rom(  # noqa: PLR0913
             provider,
             connection,
             rom_definition=rom_definition,
+            resolution=resolution,
             confirmed=confirmed,
             confirm_token=confirm_token,
             mode=mode,

@@ -8,6 +8,7 @@ import threading
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from nulz_studio_sdk.rom_overlays import RomImageResolution
 from PySide6.QtCore import QSignalBlocker, Qt
 from PySide6.QtWidgets import QDialog, QFileDialog, QMessageBox
 
@@ -106,6 +107,10 @@ class FlashDialogFields:
     _target_image: bytes
     _reference_image: bytes | None
     _rom_definition: RomDefinition | None
+    _target_resolution: RomImageResolution | None
+    _rom_image_resolver: (
+        Callable[[bytes], tuple[RomDefinition | None, RomImageResolution | None]] | None
+    )
     _target_label: str
     _target_dirty: bool
     _target_mirror_mismatches: int
@@ -151,12 +156,48 @@ class FlashDialogFields:
     _machine: FlashStateMachine
 
 
+def _resolve_dialog_rom_target(
+    dlg: FlashDialog,
+    data: bytes,
+    *,
+    log_errors: bool = False,
+) -> tuple[RomDefinition | None, RomImageResolution | None]:
+    if not data:
+        return None, None
+    if dlg._rom_image_resolver is not None:  # noqa: SLF001
+        try:
+            defn, res = dlg._rom_image_resolver(data)  # noqa: SLF001
+            return (
+                defn if isinstance(defn, RomDefinition) else None,
+                res if isinstance(res, RomImageResolution) else None,
+            )
+        except Exception as exc:  # noqa: BLE001
+            if log_errors:
+                dlg._append_log(f"ROM definition resolver error: {exc}")  # noqa: SLF001
+            return None, None
+    if dlg._rom_definition_resolver is not None:  # noqa: SLF001
+        try:
+            defn = dlg._rom_definition_resolver(data)  # noqa: SLF001
+            return (defn if isinstance(defn, RomDefinition) else None), None
+        except Exception as exc:  # noqa: BLE001
+            if log_errors:
+                dlg._append_log(f"ROM definition resolver error: {exc}")  # noqa: SLF001
+            return None, None
+    return None, None
+
+
+def safe_resolve_dialog_definition(dlg: FlashDialog, data: bytes) -> RomDefinition | None:
+    defn, _res = _resolve_dialog_rom_target(dlg, data, log_errors=True)
+    return defn
+
+
 def init_flash_rom_state(  # noqa: PLR0913
     dlg: FlashDialog,
     *,
     active_rom_bytes: bytes | None,
     active_rom_original_bytes: bytes | None,
     active_rom_definition: RomDefinition | None,
+    active_rom_resolution: RomImageResolution | None = None,
     active_rom_session: RomSession | None,
     active_rom_label: str,
     active_rom_dirty: bool,
@@ -173,6 +214,8 @@ def init_flash_rom_state(  # noqa: PLR0913
         active_rom_original_bytes = bytes(active_rom_session.stock_bytes)
     if active_rom_definition is None and active_rom_session is not None:
         active_rom_definition = active_rom_session.definition
+    if active_rom_resolution is None and active_rom_session is not None:
+        active_rom_resolution = active_rom_session.resolution
     dlg._target_image = bytes(active_rom_bytes) if active_rom_bytes is not None else b""  # noqa: SLF001
     dlg._reference_image = (  # noqa: SLF001
         bytes(active_rom_original_bytes)
@@ -180,18 +223,15 @@ def init_flash_rom_state(  # noqa: PLR0913
         else None
     )
     dlg._rom_definition = active_rom_definition  # noqa: SLF001
+    dlg._target_resolution = active_rom_resolution  # noqa: SLF001
     dlg._target_label = active_rom_label  # noqa: SLF001
     dlg._target_dirty = bool(active_rom_dirty)  # noqa: SLF001
     dlg._target_mirror_mismatches = int(active_rom_mirror_mismatches)  # noqa: SLF001
-    if (
-        dlg._target_image  # noqa: SLF001
-        and dlg._rom_definition is None  # noqa: SLF001
-        and dlg._rom_definition_resolver is not None  # noqa: SLF001
-    ):
-        try:
-            dlg._rom_definition = dlg._rom_definition_resolver(dlg._target_image)  # noqa: SLF001
-        except Exception:  # noqa: BLE001
-            dlg._rom_definition = None  # noqa: SLF001
+    if dlg._target_image and dlg._rom_definition is None:  # noqa: SLF001
+        resolved_def, resolved_res = _resolve_dialog_rom_target(dlg, dlg._target_image)  # noqa: SLF001
+        dlg._rom_definition = resolved_def  # noqa: SLF001
+        if dlg._target_resolution is None:  # noqa: SLF001
+            dlg._target_resolution = resolved_res  # noqa: SLF001
 
     dlg._last_read_bytes = None  # noqa: SLF001
     dlg._last_read_path = None  # noqa: SLF001
@@ -339,6 +379,7 @@ def set_dialog_target_image(  # noqa: PLR0913
     image: bytes | bytearray,
     *,
     rom_definition: object = _UNSET,
+    rom_resolution: object = _UNSET,
     reference_image: object = _UNSET,
     active_rom_session: object = _UNSET,
     label: str = "",
@@ -355,15 +396,25 @@ def set_dialog_target_image(  # noqa: PLR0913
             active_rom_session if isinstance(active_rom_session, RomSession) else None
         )
     if rom_definition is _UNSET or rom_definition is None:
-        resolved: RomDefinition | None = None
-        if dlg._target_image and dlg._rom_definition_resolver is not None:  # noqa: SLF001
-            try:
-                resolved = dlg._rom_definition_resolver(dlg._target_image)  # noqa: SLF001
-            except Exception:  # noqa: BLE001
-                resolved = None
-        dlg._rom_definition = resolved  # noqa: SLF001
+        resolved_def, resolved_res = _resolve_dialog_rom_target(dlg, dlg._target_image)  # noqa: SLF001
+        dlg._rom_definition = resolved_def  # noqa: SLF001
+        if rom_resolution is _UNSET:
+            dlg._target_resolution = resolved_res  # noqa: SLF001
+        else:
+            dlg._target_resolution = (  # noqa: SLF001
+                rom_resolution if isinstance(rom_resolution, RomImageResolution) else None
+            )
     elif isinstance(rom_definition, RomDefinition):
         dlg._rom_definition = rom_definition  # noqa: SLF001
+        if rom_resolution is _UNSET:
+            sess = dlg._active_rom_session  # noqa: SLF001
+            dlg._target_resolution = (  # noqa: SLF001
+                sess.resolution if sess is not None and sess.definition == rom_definition else None
+            )
+        else:
+            dlg._target_resolution = (  # noqa: SLF001
+                rom_resolution if isinstance(rom_resolution, RomImageResolution) else None
+            )
     dlg._target_label = label or f"ROM ({_format_size(len(dlg._target_image))})"  # noqa: SLF001
     dlg._target_dirty = bool(dirty)  # noqa: SLF001
     dlg._target_mirror_mismatches = int(mirror_mismatches)  # noqa: SLF001
@@ -377,6 +428,8 @@ def on_diff_session_changed(dlg: FlashDialog) -> None:
     if sess is not None:
         dlg._target_image = bytes(sess.working)  # noqa: SLF001
         dlg._reference_image = bytes(sess.stock_bytes)  # noqa: SLF001
+        dlg._rom_definition = sess.definition  # noqa: SLF001
+        dlg._target_resolution = sess.resolution  # noqa: SLF001
         dlg._target_dirty = bool(sess.is_dirty)  # noqa: SLF001
         dlg._target_mirror_mismatches = len(sess.check_mirror_parity(source="current"))  # noqa: SLF001
         dirty_suffix = " (unsaved edits)" if dlg._target_dirty else ""  # noqa: SLF001

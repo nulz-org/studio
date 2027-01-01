@@ -47,6 +47,7 @@ from nulz.qt_ui.dialogs._flash_dialog_actions import (
     open_flash_settings_dialog,
     refresh_bus_conflict_banner,
     refresh_dialog_providers,
+    safe_resolve_dialog_definition,
     set_dialog_target_image,
 )
 from nulz.qt_ui.dialogs._flash_dialog_audit import (
@@ -107,7 +108,7 @@ if TYPE_CHECKING:
 
     from nulz.qt_ui.services import DialogService
     from nulz.rom.checksums import ChecksumRegistry, ChecksumReport
-    from nulz.rom.defs import RomDefinition, RomSupersession
+    from nulz.rom.defs import RomDefinition, RomImageResolution, RomSupersession
     from nulz.rom.engine import RomSession
 
 __all__ = ["EepromWriteConfirmDialog", "FlashConfirmDialog", "FlashDialog"]
@@ -137,12 +138,16 @@ class FlashDialog(FlashDialogFields, QDialog):
         active_rom_bytes: bytes | None = None,
         active_rom_original_bytes: bytes | None = None,
         active_rom_definition: RomDefinition | None = None,
+        active_rom_resolution: RomImageResolution | None = None,
         active_rom_session: RomSession | None = None,
         active_rom_label: str = "",
         active_rom_dirty: bool = False,
         active_rom_mirror_mismatches: int = 0,
         on_active_rom_changed: Callable[[], None] | None = None,
         rom_definition_resolver: Callable[[bytes], RomDefinition | None] | None = None,
+        rom_image_resolver: (
+            Callable[[bytes], tuple[RomDefinition | None, RomImageResolution | None]] | None
+        ) = None,
         supersessions: Mapping[str, RomSupersession] | None = None,
         live_bus_conflict_provider: Callable[[], str] | None = None,
         on_disconnect_live_bus: Callable[[], None] | None = None,
@@ -169,6 +174,7 @@ class FlashDialog(FlashDialogFields, QDialog):
         self._reset_channel: bool = bool(default_reset_channel)
         self._channel_label: str = default_channel_label.strip() if self._channel else ""
         self._rom_definition_resolver = rom_definition_resolver
+        self._rom_image_resolver = rom_image_resolver
         self._supersessions: dict[str, RomSupersession] = (
             dict(supersessions) if supersessions is not None else {}
         )
@@ -188,6 +194,7 @@ class FlashDialog(FlashDialogFields, QDialog):
             active_rom_bytes=active_rom_bytes,
             active_rom_original_bytes=active_rom_original_bytes,
             active_rom_definition=active_rom_definition,
+            active_rom_resolution=active_rom_resolution,
             active_rom_session=active_rom_session,
             active_rom_label=active_rom_label,
             active_rom_dirty=active_rom_dirty,
@@ -379,6 +386,7 @@ class FlashDialog(FlashDialogFields, QDialog):
         image: bytes | bytearray,
         *,
         rom_definition: object = _UNSET,
+        rom_resolution: object = _UNSET,
         reference_image: object = _UNSET,
         active_rom_session: object = _UNSET,
         label: str = "",
@@ -389,6 +397,7 @@ class FlashDialog(FlashDialogFields, QDialog):
             self,
             image,
             rom_definition=rom_definition,
+            rom_resolution=rom_resolution,
             reference_image=reference_image,
             active_rom_session=active_rom_session,
             label=label,
@@ -427,13 +436,7 @@ class FlashDialog(FlashDialogFields, QDialog):
         )
 
     def _safe_resolve_definition(self, data: bytes) -> RomDefinition | None:
-        if not data or self._rom_definition_resolver is None:
-            return None
-        try:
-            return self._rom_definition_resolver(data)
-        except Exception as exc:  # noqa: BLE001
-            self._append_log(f"ROM definition resolver error: {exc}")
-            return None
+        return safe_resolve_dialog_definition(self, data)
 
     def _sync_controls(self) -> None:
         sync_flash_controls(self)
