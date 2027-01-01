@@ -20,7 +20,7 @@ Edit ROMs, tune live, log and replay vehicle buses, run diagnostics, and flash E
 > to drive. Keep verified stock backups and validate changes on a bench before
 > road use.
 
-**Contents:** [Motivation](#motivation) · [Features](#features) · [Hardware, protocols & formats](#hardware-protocols--formats) · [Architecture & safety](#architecture--safety) · [Quick start](#quick-start) · [Plugin ecosystem](#plugin-ecosystem) · [Documentation](#documentation) · [Versioning policy](#versioning-policy) · [Support](#support) · [License](#license)
+**Contents:** [Motivation](#motivation) · [Features](#features) · [Hardware, protocols & formats](#hardware-protocols--formats) · [Architecture & safety](#architecture--safety) · [Quick start](#quick-start) · [Plugin ecosystem](#plugin-ecosystem) · [Documentation](#documentation) · [Versioning policy](#versioning-policy) · [Donate](#donate) · [License](#license)
 
 ## Motivation
 
@@ -138,9 +138,9 @@ See [docs/plugins.md](docs/plugins.md) for the complete user and developer guide
 - **MINOR (`1.x.0`)**: Backward-compatible workbench features, new widgets, core protocol enhancements, or additive Plugin API extensions.
 - **PATCH (`1.0.x`)**: Bug fixes, performance improvements, and packaging/dependency maintenance.
 
-## Support
+## Donate
 
-`nulz studio` is developed and maintained independently. If it saves you time on the bench or at the track, you can support ongoing development at [nulz.org/support](https://nulz.org/support/?from=studio).
+`nulz studio` is developed and maintained independently. If it saves you time on the bench or at the track, you can support ongoing development at [nulz.org/donate](https://nulz.org/donate/?from=studio).
 
 ## License
 

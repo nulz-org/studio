@@ -124,7 +124,7 @@ class TestAboutDialogAndHelpMenu(unittest.TestCase):
     def test_open_external_url_requires_https(self) -> None:
         with mock.patch("nulz.qt_ui.dialogs.about_dialog.QDesktopServices.openUrl") as open_mock:
             open_mock.return_value = True
-            self.assertFalse(open_external_url("http://nulz.org/support/"))
+            self.assertFalse(open_external_url("http://nulz.org/donate/"))
             self.assertFalse(open_external_url("javascript:alert(1)"))
             self.assertFalse(open_external_url("file:///etc/passwd"))
             self.assertFalse(open_external_url("not a url"))
