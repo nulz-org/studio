@@ -12,6 +12,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 from weakref import WeakKeyDictionary
 
+from nulz._analytics_errors import classify_source_error
 from nulz._sources_control import SourceStatus, _cancel_queued_on_exit
 from nulz.model import DemoGenerator, FrameRecord, SnapshotRecord
 from nulz.raw_log import BusRecording
@@ -181,7 +182,7 @@ def _plugin_demo_loop(  # noqa: PLR0913
     step: float,
     started: float,
     prov_lock: threading.Lock,
-) -> str | None:
+) -> tuple[str | None, Exception | None]:
     source_id = str(getattr(provider, "source_id", "plugin") or "plugin").strip()
     display_name = str(getattr(provider, "display_name", source_id) or source_id).strip()
     deadline = started
@@ -202,11 +203,11 @@ def _plugin_demo_loop(  # noqa: PLR0913
             sink.emit_step(produced, elapsed, now)
         except Exception as exc:
             LOG.warning("DemoSourceProvider %r step failed: %s", source_id, exc, exc_info=True)
-            return f"demo source {display_name} failed: {exc}"
+            return f"demo source {display_name} failed: {exc}", exc
         deadline += step
         if now - deadline > 0.25:
             deadline = now + step
-    return None
+    return None, None
 
 
 def _resolve_provider_step(
@@ -244,7 +245,7 @@ def _run_plugin_demo(  # noqa: PLR0913
     if mode not in ("frames", "snapshots"):
         msg = f"demo source {display_name!r} has unsupported mode {mode!r}"
         _cancel_queued_on_exit(control_requests, emit, msg)
-        emit(SourceStatus("error", msg, at=time.monotonic()))
+        emit(SourceStatus("error", msg, at=time.monotonic(), error_kind="invalid_config"))
         return
 
     try:
@@ -258,7 +259,14 @@ def _run_plugin_demo(  # noqa: PLR0913
         )
         msg = f"demo source {display_name} configuration failed: {exc}"
         _cancel_queued_on_exit(control_requests, emit, msg)
-        emit(SourceStatus("error", msg, at=time.monotonic()))
+        emit(
+            SourceStatus(
+                "error",
+                msg,
+                at=time.monotonic(),
+                error_kind=classify_source_error(exc, detail=msg, stage="demo_init"),
+            )
+        )
         return
 
     prov_lock = _provider_lock(provider)
@@ -273,7 +281,14 @@ def _run_plugin_demo(  # noqa: PLR0913
         LOG.warning("DemoSourceProvider %r reset failed: %s", source_id, exc, exc_info=True)
         msg = f"demo source {display_name} initialization failed: {exc}"
         _cancel_queued_on_exit(control_requests, emit, msg)
-        emit(SourceStatus("error", msg, at=time.monotonic()))
+        emit(
+            SourceStatus(
+                "error",
+                msg,
+                at=time.monotonic(),
+                error_kind=classify_source_error(exc, detail=msg, stage="demo_init"),
+            )
+        )
         return
 
     started = time.monotonic()
@@ -281,7 +296,7 @@ def _run_plugin_demo(  # noqa: PLR0913
         f", scenario={eff_scenario}" if eff_scenario is not None and eff_scenario else ""
     )
     emit(SourceStatus("connected", f"demo: {display_name} ({mode}{scenario_suffix})", at=started))
-    terminal_error = _plugin_demo_loop(
+    terminal_error, terminal_exc = _plugin_demo_loop(
         provider,
         stop_event,
         _DemoFrameSink(emit, capture, mode=mode),
@@ -291,7 +306,16 @@ def _run_plugin_demo(  # noqa: PLR0913
     )
     if terminal_error is not None:
         _cancel_queued_on_exit(control_requests, emit, terminal_error)
-        emit(SourceStatus("error", terminal_error, at=time.monotonic()))
+        emit(
+            SourceStatus(
+                "error",
+                terminal_error,
+                at=time.monotonic(),
+                error_kind=classify_source_error(
+                    terminal_exc, detail=terminal_error, stage="demo_step"
+                ),
+            )
+        )
     else:
         _cancel_queued_on_exit(control_requests, emit, "demo source stopped")
         emit(SourceStatus("stopped", "demo source stopped", at=time.monotonic()))

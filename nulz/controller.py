@@ -11,6 +11,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from nulz import _source_analytics as source_analytics
 from nulz import analytics as dashboard_analytics
 from nulz import logfile as dashboard_log
 from nulz import settings as dashboard_settings
@@ -314,6 +315,7 @@ class DashboardController(
         self._bus_lifecycle_lock = threading.Lock()
         self._bus_lifecycle_listeners: list[Callable[[str], None]] = []
         self._disconnect_emitted_gen: int = -1
+        self._source_session: source_analytics.SourceSessionState | None = None
         self.source_state = "stopped"
         self.source_detail = "not connected"
         self.control_status = "Control: idle"
@@ -559,15 +561,19 @@ class DashboardController(
             self.stop_recording()
         self._can_coalescer.reset()
         self._last_live_snapshot_mono = None
+        prev_session = self._source_session
+        self._source_session = None
+        had_replay = (
+            self.player is not None
+            or self.replay_loading is not None
+            or (prev_session is not None and prev_session.kind == "replay")
+        )
         self._reset_replay_state_on_stop(on_clear_player)
         was_primary_proto = self._stop_primary_protocol_session()
         prev_generation = self.generation
         self.generation += 1
-        if self.active_source_port is not None:
-            self.active_source_port.seal_frames()
-            self.active_source_port = None
         self._publish_source_gate(stop_requested=True)
-        was_active = (
+        was_bus_active = (not had_replay) and (
             was_primary_proto
             or self._manual_source_active
             or self.worker is not None
@@ -575,7 +581,6 @@ class DashboardController(
             or self.source_state in {"connected", "connecting"}
         )
         was_demo = bool(self.demo_source)
-        self._manual_source_active = False
         self.demo_source = False
         self.active_demo_provider = None
         self.active_demo_source_id = None
@@ -585,29 +590,19 @@ class DashboardController(
             self.sync_workspace_runtime()
         if self.stop_event is not None:
             self.stop_event.set()
-        self.stop_event = None
         self.bus_recording.clear_timestamp_source()
-        self._retire_previous_worker(self.worker, was_demo=was_demo)
-        self.worker = None
-        self.control_requests = None
-        self.control_active = False
-        with self._can_rx_lock:
-            self._can_rx_capture_seen.clear()
-        self.pcan_listen_only = True
+        source_analytics.clear_source_worker_handles(self, retire=True, was_demo=was_demo)
         self.source_gate = GateHolder(SourceGate(generation=self.generation))
         if self.source_state not in {"stopped", "error"}:
             self.set_source_status("stopped", "source stopped")
-        if was_active and not was_demo and self._disconnect_emitted_gen != prev_generation:
+        if was_bus_active and not was_demo and self._disconnect_emitted_gen != prev_generation:
             self._disconnect_emitted_gen = prev_generation
             self.emit_bus_lifecycle("disconnected")
-        if was_active:
-            dashboard_analytics.track(
-                "source_disconnected",
-                {
-                    "transport": "demo" if was_demo else self.transport_provider,
-                    "protocol": self.transport_interface if not was_demo else "demo",
-                    "reason": "user",
-                },
+        if prev_session is not None and prev_session.kind != "replay" and prev_session.connected:
+            source_analytics.track_source_disconnected(
+                transport=prev_session.transport,
+                protocol=prev_session.protocol,
+                reason="user",
             )
         for cb in tuple(self._source_stop_callbacks):
             try:
@@ -734,14 +729,15 @@ class DashboardController(
             port=port,
             name="telemetry-demo",
         )
-        dashboard_analytics.track(
-            "source_connect_started",
-            {
-                "transport": "demo",
-                "protocol": dashboard_analytics.sanitize_provider_id(resolved_id),
-                "listen_only": True,
-                "external_sensors_count": len(self._external_sensors),
-            },
+        demo_proto = dashboard_analytics.sanitize_provider_id(resolved_id)
+        self._source_session = source_analytics.SourceSessionState(
+            generation=self.generation, kind="demo", transport="demo", protocol=demo_proto
+        )
+        source_analytics.track_source_connect_started(
+            transport="demo",
+            protocol=demo_proto,
+            listen_only=True,
+            external_sensors_count=len(self._external_sensors),
         )
         self.worker.start()
         return True

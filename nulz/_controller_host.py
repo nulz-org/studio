@@ -25,6 +25,7 @@ if TYPE_CHECKING:
         ProtocolSessionMeta,
         _ProtocolSessionSync,
     )
+    from nulz._source_analytics import SourceSessionState
     from nulz.controller_types import Clock, PrimarySourceKind, PumpResult, SeekToken, _PendingSeek
     from nulz.diagnostics import DiagnosticTargetSpec
     from nulz.events import EventDetector, EventRecord, TimeSeriesBuffer
@@ -127,6 +128,7 @@ class _ControllerHost:
         _bus_lifecycle_lock: threading.Lock
         _bus_lifecycle_listeners: list[Callable[[str], None]]
         _disconnect_emitted_gen: int
+        _source_session: SourceSessionState | None
         source_state: str
         source_detail: str
         control_status: str

@@ -8,6 +8,7 @@ from collections import deque
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
+from nulz import _source_analytics as source_analytics
 from nulz import analytics as dashboard_analytics
 from nulz._controller_host import _ControllerHost
 from nulz.controller_types import (
@@ -501,33 +502,24 @@ class _ControllerPumpMixin(_ControllerHost):
                 self.set_primary_source("can_decoder", "", persist=True)
             open_at = event.at if event.at is not None else current
             self.model.clock = FrameClock(open_at)
-            dashboard_analytics.track(
-                "source_connected",
-                {
-                    "transport": "demo" if self.demo_source else self.transport_provider,
-                    "protocol": "demo" if self.demo_source else self.transport_interface,
-                    "listen_only": bool(self.pcan_listen_only),
-                    "channel_count": len(self.catalog) if self.catalog is not None else 0,
-                },
-            )
-        if event.state == "error" and event.detail:
-            dashboard_analytics.track(
-                "source_connect_failed",
-                {
-                    "transport": "demo" if self.demo_source else self.transport_provider,
-                    "protocol": "demo" if self.demo_source else self.transport_interface,
-                    "error_kind": "source_error",
-                },
-            )
-            self._emit_notice(
-                kind="source",
-                severity="error",
-                detail=event.detail,
-            )
+            source_analytics.record_source_connected(self)
         if event.state in {"stopped", "error"}:
+            is_replay = source_analytics.record_source_terminal_status(
+                self,
+                state=event.state,
+                detail=event.detail,
+                error_kind=event.error_kind,
+            )
+            if event.state == "error" and event.detail:
+                self._emit_notice(kind="source", severity="error", detail=event.detail)
             self.replay_loading = None
             stop_recording_fn()
-            if not self.demo_source and self._disconnect_emitted_gen != self.generation:
+            source_analytics.clear_source_worker_handles(self)
+            if (
+                not is_replay
+                and not self.demo_source
+                and self._disconnect_emitted_gen != self.generation
+            ):
                 self._disconnect_emitted_gen = self.generation
                 self.emit_bus_lifecycle("disconnected")
 
@@ -541,7 +533,17 @@ class _ControllerPumpMixin(_ControllerHost):
         handled = True
         if isinstance(event, WorkerExited):
             self._pending_resources.discard(envelope.origin)
-            if not self.demo_source and self._disconnect_emitted_gen != self.generation:
+            is_replay = source_analytics.record_worker_exit_analytics(
+                self,
+                detail=str(event.detail or "").strip(),
+                error_kind=event.error_kind,
+            )
+            source_analytics.clear_source_worker_handles(self)
+            if (
+                not is_replay
+                and not self.demo_source
+                and self._disconnect_emitted_gen != self.generation
+            ):
                 self._disconnect_emitted_gen = self.generation
                 self.emit_bus_lifecycle("disconnected")
         elif isinstance(event, SourceStatus):

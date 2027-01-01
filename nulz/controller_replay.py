@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
 
+from nulz import _source_analytics as source_analytics
 from nulz import analytics as dashboard_analytics
 from nulz import settings as dashboard_settings
 from nulz._controller_host import _ControllerHost
@@ -130,6 +131,9 @@ class _ControllerReplayMixin(_ControllerHost):
             name="replay-loader",
         )
         self.set_source_status("connecting", f"loading {replay_path.name}")
+        self._source_session = source_analytics.SourceSessionState(
+            generation=self.generation, kind="replay", transport="replay", protocol="replay"
+        )
         if self._on_replay_bar is not None:
             self._on_replay_bar()
         self.worker.start()
@@ -223,6 +227,9 @@ class _ControllerReplayMixin(_ControllerHost):
             "connected",
             f"replay {timeline.path.name}, {timeline.kind}, "
             f"{format_replay_time(timeline.duration)}{tail_note}",
+        )
+        self._source_session = source_analytics.SourceSessionState(
+            self.generation, "replay", "replay", "replay", connected=True
         )
         dashboard_analytics.track(
             "replay_opened",

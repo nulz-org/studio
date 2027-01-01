@@ -54,6 +54,7 @@ class SourceStatus:
     state: str
     detail: str
     at: float | None = field(default=None, compare=False)
+    error_kind: str = field(default="", compare=False)
 
 
 @dataclass(frozen=True)

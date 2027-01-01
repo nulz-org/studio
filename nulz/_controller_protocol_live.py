@@ -7,8 +7,9 @@ import math
 import threading
 from typing import TYPE_CHECKING, Any, cast
 
-from nulz import analytics as dashboard_analytics
+from nulz import _source_analytics as source_analytics
 from nulz import units as dashboard_units
+from nulz._analytics_errors import classify_source_error
 from nulz._controller_host import _ControllerHost
 from nulz._protocol_live_helpers import (
     ConnectionMode,
@@ -413,6 +414,8 @@ class _ControllerProtocolLiveMixin(_ControllerHost):
         conn: TransportConnection | None = None
         session: ProtocolSession | None = None
         exit_detail: str | None = None
+        exit_error_kind = ""
+        stage = "transport_open"
         try:
             if not _acquire_protocol_session_lock(stop_ev):
                 return
@@ -420,12 +423,14 @@ class _ControllerProtocolLiveMixin(_ControllerHost):
             conn = self.transport_registry.open(transport_cfg)
             if stop_ev.is_set():
                 return
+            stage = "session_open"
             session = self.protocol_registry.create_session(
                 target.protocol_id, conn, **session_opts
             )
             session.open()
             if stop_ev.is_set():
                 return
+            stage = "ecu_init"
             ecu_info = self._prepare_primary_session_params(session, stop_ev)
             if stop_ev.is_set():
                 return
@@ -450,6 +455,7 @@ class _ControllerProtocolLiveMixin(_ControllerHost):
                     uses_controller_logger_def=uses_controller_logger_def,
                 )
             )
+            stage = "poll"
             run_protocol_poll_loop(
                 session=session,
                 stop_ev=stop_ev,
@@ -469,14 +475,15 @@ class _ControllerProtocolLiveMixin(_ControllerHost):
             )
         except Exception as exc:  # noqa: BLE001
             if not stop_ev.is_set():
-                exit_detail = str(exc)
+                exit_detail = str(exc) or type(exc).__name__
+                exit_error_kind = classify_source_error(exc, detail=exit_detail, stage=stage)
                 self.log.warning("primary protocol session %s failed: %s", sid, exc)
         finally:
             sync.begin_close(session, wait_for_borrow=True, timeout_s=2.0)
             _cleanup_session_and_connection(session, conn, clear_watch=True)
             if lock_held:
                 _PCAN_SESSION.release()
-            port.post(WorkerExited(at=self.clock.monotonic(), detail=exit_detail))
+            port.post(WorkerExited(self.clock.monotonic(), exit_detail, exit_error_kind))
 
     def _validate_start_protocol_target(
         self,
@@ -611,14 +618,8 @@ class _ControllerProtocolLiveMixin(_ControllerHost):
         )
         self._primary_protocol_connect_worker = worker
         self.set_source_status("connecting", f"Connecting to {target.name}...")
-        dashboard_analytics.track(
-            "source_connect_started",
-            {
-                "transport": norm_prov,
-                "protocol": dashboard_analytics.sanitize_provider_id(target.protocol_id),
-                "listen_only": False,
-                "external_sensors_count": len(self._external_sensors),
-            },
+        source_analytics.start_protocol_source_session(
+            self, transport=norm_prov, protocol_id=target.protocol_id
         )
         worker.start()
         return True
@@ -675,22 +676,16 @@ class _ControllerProtocolLiveMixin(_ControllerHost):
         if self._disconnect_emitted_gen == self.generation:
             self._disconnect_emitted_gen = -1
         self.set_source_status("connected", f"{event.display_name} ({event.protocol_id})")
-        dashboard_analytics.track(
-            "source_connected",
-            {
-                "transport": self.transport_provider,
-                "protocol": dashboard_analytics.sanitize_provider_id(event.protocol_id),
-                "listen_only": False,
-                "channel_count": len(self.catalog) if self.catalog is not None else 0,
-            },
-        )
+        source_analytics.mark_protocol_source_connected(self, protocol_id=event.protocol_id)
         return False
 
     def _finalize_primary_protocol_exit(
-        self,
-        envelope: Envelope,
-        detail: str,
+        self, envelope: Envelope, event: WorkerExited, *, during_connect: bool = False
     ) -> None:
+        detail = str(event.detail or "").strip()
+        source_analytics.record_protocol_exit_analytics(
+            self, detail=detail, error_kind=event.error_kind, during_connect=during_connect
+        )
         self.stop_recording()
         self._clear_primary_protocol_metadata()
         prev_gen = self.generation
@@ -716,14 +711,13 @@ class _ControllerProtocolLiveMixin(_ControllerHost):
 
     def _handle_protocol_worker_exited(self, envelope: Envelope, event: WorkerExited) -> bool:
         self._pending_resources.discard(envelope.origin)
-        detail = str(event.detail or "").strip()
         if (
             self._primary_protocol_connect_origin is not None
             and envelope.origin == self._primary_protocol_connect_origin
             and envelope.origin.generation == self.generation
         ):
             self._clear_connect_state()
-            self._finalize_primary_protocol_exit(envelope, detail)
+            self._finalize_primary_protocol_exit(envelope, event, during_connect=True)
             return False
         sid = self._protocol_by_origin.get(envelope.origin)
         if sid is None:
@@ -731,8 +725,8 @@ class _ControllerProtocolLiveMixin(_ControllerHost):
         was_primary = sid == self._primary_protocol_session_id
         self._detach_protocol_session_internal(sid)
         if was_primary:
-            self._finalize_primary_protocol_exit(envelope, detail)
-        elif detail:
+            self._finalize_primary_protocol_exit(envelope, event)
+        elif detail := str(event.detail or "").strip():
             self._emit_notice(
                 origin_sequence=envelope.sequence,
                 origin=envelope.origin,
