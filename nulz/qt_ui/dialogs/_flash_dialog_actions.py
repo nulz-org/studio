@@ -131,6 +131,7 @@ class FlashDialogFields:
     _last_outcome: FlashSessionOutcome | None
     _checksum_verifier: Callable[[bytes], ChecksumReport | bool] | None
     _last_checksum_valid: bool
+    _last_checksum_source: str
     _last_checksum_text: str
     _last_size_ok: bool
     _last_size_blocker: str
@@ -270,6 +271,7 @@ def init_flash_rom_state(  # noqa: PLR0913
     dlg._last_outcome = None  # noqa: SLF001
     dlg._checksum_verifier = None  # noqa: SLF001
     dlg._last_checksum_valid = True  # noqa: SLF001
+    dlg._last_checksum_source = ""  # noqa: SLF001
     dlg._last_checksum_text = "Checksums: --"  # noqa: SLF001
     dlg._last_size_ok = True  # noqa: SLF001
     dlg._last_size_blocker = ""  # noqa: SLF001

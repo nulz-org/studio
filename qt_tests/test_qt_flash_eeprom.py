@@ -686,3 +686,132 @@ def test_flash_dialog_read_and_eeprom_propose_rich_dot_free_filenames(tmp_path: 
     finally:
         dlg.cleanup_signals()
         dlg.close()
+
+
+def test_flash_dialog_checksum_audit_matches_preflight_fail_closed_for_xml_without_checksums(
+    tmp_path: Path,
+) -> None:
+    """FlashDialog must fail closed (like FlashStateMachine) for XML defs lacking <checksum>."""
+    from nulz.qt_ui.dialogs._flash_confirm_dialogs import build_confirm_dialog
+    from nulz.rom.checksums import ChecksumRegistry
+    from nulz.rom.defs import RomDefinition, RomIdDef
+
+    class _ProviderWithRecalc(_CapabilityDrivenFlashProvider):
+        def __init__(self, image: bytes) -> None:
+            super().__init__(image, initial_eeprom=bytes(EEP_TOTAL_SIZE))
+            self.verify_calls = 0
+            self.recalc_calls = 0
+
+        def verify_image_checksums(self, image: bytes | bytearray) -> ChecksumReport:
+            self.verify_calls += 1
+            return super().verify_image_checksums(image)
+
+        def recalculate_image_checksums(self, image: bytes | bytearray) -> bytes:
+            self.recalc_calls += 1
+            out = bytearray(image)
+            out[PROTECTED_PREFIX] ^= 0xFF
+            return bytes(out)
+
+    _ensure_qapp()
+    stock = bytes(_build_synthetic_rom())
+    xml_def_no_cs = RomDefinition(
+        rom_id=RomIdDef(
+            xmlid="XML_NO_CHECKSUM",
+            internal_id_address=0x100,
+            internal_id_string="SYNROM01",
+            file_size=len(stock),
+        ),
+        tables=(),
+        checksum_layout=None,
+        format_id="romraider-xml",
+    )
+
+    reg = FlashRegistry()
+    prov = _ProviderWithRecalc(stock)
+    reg.register(prov)
+    empty_cs_reg = ChecksumRegistry(())
+
+    dlg = FlashDialog(
+        reg,
+        connection_factory=lambda _prov: object(),
+        active_rom_bytes=stock,
+        active_rom_label="xml_no_cs.bin",
+        active_rom_definition=xml_def_no_cs,
+        checksum_registry=empty_cs_reg,
+        get_dir=lambda _k: str(tmp_path),
+    )
+    try:
+        dlg.select_provider(CAPABLE_PROVIDER_ID)
+
+        # 1) Provider fallback must NOT run when RomDefinition lacks checksums.
+        assert dlg._last_checksum_valid is False
+        assert dlg._last_checksum_text == "Checksums: no definition"
+        assert dlg.check_checksum_badge.text() == "Checksums: no definition"
+        assert prov.verify_calls == 0
+        assert dlg._can_recalculate_checksums() is False
+        assert dlg.fix_checksums_btn.isHidden() is True
+
+        # Recalculate must fail closed and leave _target_image untouched.
+        ok_rec, _txt, _sha = dlg.recalculate_target_checksums()
+        assert ok_rec is False
+        assert prov.recalc_calls == 0
+        assert dlg._target_image == stock
+
+        # FlashConfirmDialog disables Write ROM and Recover ECU and hides Recalculate.
+        for op in ("write", "recovery"):
+            cdlg = build_confirm_dialog(dlg, op)
+            try:
+                assert cdlg.confirm_btn.isEnabled() is False
+                assert cdlg.recalc_btn.isHidden() is True
+            finally:
+                cdlg.deleteLater()
+
+        # 2) Non-bool checksum_verifier return must also fail closed in FlashDialog.
+        from typing import cast
+
+        dlg.set_checksum_verifier(cast("Any", lambda _img: "CHECKSUM FAILED!"))
+        assert dlg._last_checksum_valid is False
+        assert dlg.check_checksum_badge.text() == "Checksums: error"
+        cdlg_err = build_confirm_dialog(dlg, "write")
+        try:
+            assert cdlg_err.confirm_btn.isEnabled() is False
+        finally:
+            cdlg_err.deleteLater()
+    finally:
+        dlg.cleanup_signals()
+        dlg.close()
+
+    # 3) rom_definition=None with empty provider ChecksumReport(domains=()) must also block
+    #    recalculate in both FlashDialog and FlashConfirmDialog (audit.source == "missing").
+    class _EmptyReportProvider(_ProviderWithRecalc):
+        def verify_image_checksums(self, image: bytes | bytearray) -> ChecksumReport:
+            self.verify_calls += 1
+            return ChecksumReport(layout_key="empty", domains=())
+
+    reg_empty = FlashRegistry()
+    prov_empty = _EmptyReportProvider(stock)
+    reg_empty.register(prov_empty)
+    dlg_empty = FlashDialog(
+        reg_empty,
+        connection_factory=lambda _prov: object(),
+        active_rom_bytes=stock,
+        active_rom_label="no_def.bin",
+        active_rom_definition=None,
+        checksum_registry=empty_cs_reg,
+        get_dir=lambda _k: str(tmp_path),
+    )
+    try:
+        dlg_empty.select_provider(CAPABLE_PROVIDER_ID)
+        assert dlg_empty._last_checksum_valid is False
+        assert dlg_empty._last_checksum_source == "missing"
+        assert dlg_empty._can_recalculate_checksums() is False
+        assert dlg_empty.fix_checksums_btn.isHidden() is True
+        cdlg_empty = build_confirm_dialog(dlg_empty, "write")
+        try:
+            assert cdlg_empty.confirm_btn.isEnabled() is False
+            assert cdlg_empty.recalc_btn.isHidden() is True
+        finally:
+            cdlg_empty.deleteLater()
+    finally:
+        dlg_empty.cleanup_signals()
+        dlg_empty.close()
