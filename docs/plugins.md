@@ -1,6 +1,6 @@
 # nulz Plugin Ecosystem & Developer Guide
 
-`nulz` is built around a versioned **Plugin API v1** (`PLUGIN_API_VERSION`, `major.minor` backwards-compatible across v1.x releases; see `packages/nulz-studio-sdk/CHANGELOG.md` for minor additions). Core workbench capabilities remain completely vendor-neutral while ECU protocols, CAN frame decoders, checksums, flashers, DTC catalogs, dyno presets, and custom UI views ship as isolated plugins.
+`nulz` is built around a versioned **Plugin API v1** (see `packages/nulz-studio-sdk/CHANGELOG.md` for minor additions). Core workbench capabilities remain completely vendor-neutral while ECU protocols, CAN frame decoders, checksums, flashers, DTC catalogs, dyno presets, and custom UI views ship as isolated plugins.
 
 ---
 
@@ -8,7 +8,7 @@
 
 | Tier | Description | Default State |
 | --- | --- | --- |
-| **Core Workbench (`core.workbench`)** | Generic transports (`python-can`, J2534, Serial K-Line, External Sensors), open protocols (OBD-II, UDS, DBC), log formats (MLVLG v2, PEAK TRC, Candump, CSV), ROM loaders (RomRaider XML, `nulz` JSON), and generic UDS flasher. | Always enabled |
+| **Core Workbench (`core.workbench`)** | Generic transports (native `sm2`, native `gs_usb`, `python-can`, J2534, Serial K-Line, External Sensors), open protocols (OBD-II, UDS, DBC), log formats (MLVLG v2, PEAK TRC, Candump, CSV), ROM loaders (RomRaider XML, `nulz` JSON), and generic UDS flasher. | Always enabled |
 | **Built-in Opt-in Plugins** | Platform modules bundled inside `nulz` with `default_enabled = false` (for example, `subaru`, providing SSM2 CAN/K-Line protocol, 16-bit/32-bit Denso checksums, Subaru DTC descriptions, and WRX road dyno preset). | Disabled until enabled by operator |
 | **External Catalog & Community Plugins** | Independent plugins distributed as `.zip` packages, local directories, or Python entry points (`nulz.plugins`). Official and community ECU platform packs hosted on GitHub Releases can be discovered, installed, verified, and updated in one click from the built-in **Plugin Catalog**. | Installed on demand |
 
@@ -125,6 +125,7 @@ Installed Python packages can also expose plugins automatically via `pyproject.t
 | `ctx.register_diagnostics(provider)` | `diagnostics` | Register a `DiagnosticsExtensionProvider` contributing DTC tables and routines. |
 | `ctx.register_service_action(provider)` | `service_action` | Register a `ServiceActionProvider` for exclusive Active Tests, Work Support, and Routine Control procedures. |
 | `ctx.register_dynamic_watch(provider)` | `dynamic_watch` | Register a `StudioDynamicWatchProvider` for live CAN or protocol-backed RAM watch channels. |
+| `ctx.data_pack()` | *(data pack)* | Load the validated plugin `data/pack.toml` manifest with `[pack.assets]` support across directory and `.zip` packages (Plugin API >= 1.1). |
 | `ctx.register_preset(provider)` | `preset` | Register a `PresetProvider` contributing starter workspaces, virtuals, channel descriptions, and aliases. |
 | `ctx.register_dyno_preset(preset_id, profile)` | `dyno_preset` | Register a `VehicleDynoProfile` for Road Dyno calculations. |
 | `ctx.register_logparam_aliases(mapping)` | `logparam_alias` | Map external logger parameter IDs (for example, RomRaider logparams) to canonical channel keys. |
@@ -144,13 +145,17 @@ Installed Python packages can also expose plugins automatically via `pyproject.t
 | --- | --- | --- |
 | `ctx.register_widget(spec)` | `widget` | Custom telemetry or calibration canvas widget card. |
 | `ctx.register_dock(spec)` | `dock` | Custom dockable side panel (`left`, `right`, or `bottom`). |
-| `ctx.register_menu(contribution)` | `menu` | Top-level menu, submenu, or inline core menu items with Qt action handlers. |
+| `ctx.register_menu(contribution)` | `menu` | Top-level menu, submenu, or inline core menu items (including `help`) with Qt action handlers. |
 | `ctx.register_toolbar_item(spec)` | `toolbar_item` | Compact action widget on the top bar or tab bar. |
 | `ctx.register_toolbar(toolbar_id, title, factory)` | `toolbar` | Dedicated movable plugin toolbar managed by the workbench shell (auto-removed on unload). |
 | `ctx.register_status_pill(spec)` | `status_pill` | Compact live status indicator pill (auto-mounted inside matching plugin toolbar when `pill_id` starts with `<toolbar_id>.`). |
 | `ctx.register_status_bar_contributor(id, fn)` | `status_bar_contributor` | Dynamic status bar segment contributor. |
 | `ctx.register_protocol_info_contributor(id, fn)` | `protocol_info_contributor` | Custom metadata rows in the Protocol Info dialog. |
 | `ctx.register_settings_section(spec)` | `settings_section` | Custom tab/section inside the Settings dialog (`validate` + `on_apply`). |
+| `ctx.register_chrome_sync_listener(fn)` | *(listener)* | Scoped window chrome refresh listener. |
+| `ctx.register_theme_listener(fn)` | *(listener)* | Scoped theme-change listener. |
+| `ctx.register_menu_state_listener(fn)` | *(listener)* | Scoped menu enable/check state listener. |
+| `ctx.register_shutdown_listener(fn)` | *(listener)* | Scoped window-shutdown listener invoked before teardown. |
 | `ctx.register_can_rx_listener(arb_id, fn, *, live_only=True)` | *(listener)* | Scoped GUI-thread CAN RX frame listener auto-unsubscribed on unload and detached before window shutdown (`live_only=True` excludes synthetic Demo and Replay frames). |
 | `ctx.register_bus_lifecycle_listener(fn)` | *(listener)* | Scoped GUI-thread bus lifecycle listener (`disconnected`, `ecu_reset`, etc.) marshaled onto the Qt main thread, auto-unsubscribed on unload, and detached before window shutdown. |
 | `ctx.play_audio_cue(cue_id)` | *(audio)* | Play a standard workbench audio cue (for example `stream_start` / `stream_stop`). |
@@ -176,7 +181,7 @@ When an ECU or aftermarket controller broadcasts custom binary telemetry over CA
 
 ## 6. Validating a Plugin (`verify_plugin_contract`)
 
-Every plugin can be validated programmatically or in CI against Plugin API v1.0 without installing `nulz studio` using `verify_plugin_contract()` from `nulz_studio_sdk`:
+Every plugin can be validated programmatically or in CI against Plugin API v1 without installing `nulz studio` using `verify_plugin_contract()` from `nulz_studio_sdk`:
 
 ```python
 from pathlib import Path
@@ -191,7 +196,7 @@ assert report.passed, [issue.message for issue in report.errors]
 2. Import boundaries: zero forbidden `nulz.*` core imports across all `.py` files, and zero top-level or core-load Qt (`PySide6`, `PySide6QtAds`, `shiboken6`, `nulz.qt_ui`) imports.
 3. Manifest validity and API compatibility against `PLUGIN_API_VERSION`.
 4. Clean isolated `register_core()` load in a sandboxed `PluginHost`.
-5. Declared capabilities match actual registered providers.
+5. Declared capabilities match actual registered providers and meet minimum API versions (`CAPABILITY_MIN_API_VERSIONS`: `service_action >= 1.1`, `rom_image_resolver` / `rom_overlay_provider >= 1.5`, `rom_builder >= 1.6`).
 6. Clean atomic unload and rollback leaving zero leaked registry entries or `sys.modules` leftovers.
 
 A minimal working starter plugin is included in `nulz/plugins/starter_template/`.
@@ -204,14 +209,14 @@ A minimal working starter plugin is included in `nulz/plugins/starter_template/`
 
 ### How Catalog Discovery & Updates Work
 
-1. **Catalog Entry & Remote Refresh**: Each entry declares `plugin_id`, display `name`, `description`, `author`, `github_repo` (`owner/repo`), `asset_prefix` / `asset_suffix`, `api_version`, `tags`, and optional `homepage`. Startup and dialog open stay fast and local-only (version-gated disk cache or bundled catalog), while background refresh resolves the channel-appropriate `nulz-org/studio` release via `api.github.com` (`If-None-Match` / HTTP `304`), records the source release version in the disk cache, and applies remote catalog entries only when the release version is `>=` the running application version.
+1. **Catalog Entry & Remote Refresh**: Each entry declares `plugin_id`, display `name`, `description`, `author`, `github_repo` (`owner/repo`), `asset_prefix` / `asset_suffix`, `api_version`, `tags`, and optional `homepage`, `capabilities`, and `release_api_versions`. Startup and dialog open stay fast and local-only (version-gated disk cache or bundled catalog), while background refresh resolves the channel-appropriate `nulz-org/studio` release via `api.github.com` (`If-None-Match` / HTTP `304`), records the source release version in the disk cache, and applies remote catalog entries only when the release version is `>=` the running application version.
 2. **Release Resolution & Provenance Pinning**: Queries GitHub Releases over HTTPS (`api.github.com` only, TLS >= 1.2) using per-window ETag caching and selects the newest compatible release (detecting both SemVer bumps and rolling rebuilds via composite `(plugin_id, version, release_tag, sha256)` identity and GitHub API `asset.digest`). For already-installed plugins, provenance pins to the installed `.install-meta.json` `github_repo`.
 3. **Fail-Closed Verification**:
    - Downloads both the plugin `.zip` asset and the release's `SHA256SUMS.txt` over allowlisted hosts (`github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`, `github-releases.githubusercontent.com`) with bounded sizes, `Content-Length` checks, and cancellation support.
    - Verifies exact SHA-256 match (cross-checked against GitHub `asset.digest` when present) and re-verifies before unpacking to eliminate TOCTOU races.
    - Runs static `inspect_plugin_package()` on the archive before touching the user's plugin directory.
 4. **Safety Gate & Two-Phase Transactional Swap**:
-   - Blocks live plugin apply while ECU flashing, telemetry recording, live bus session, armed live tuning, or a Settings dialog with active plugin sections is open (`InstallSafetyState`).
+   - Blocks live plugin apply while ECU flashing, telemetry recording, live bus session, armed live tuning, an active Service Functions procedure, an active Custom ROM Builder session, or a Settings dialog with active plugin sections is open (`InstallSafetyState`).
    - Phase A downloads, verifies, and stages the archive into `<staging_root>/plugins/<plugin_id>/<safe_tag>/` on a background thread.
    - Phase B swaps the verified package on the GUI thread, writes `.install-meta.json` provenance, reloads core and UI, and commits only when `state == "loaded"` with no `ui_error`; otherwise it rolls back atomically to the previous version. Startup also recovers orphaned `.plugin_backup_*` directories after interrupted swaps.
    - Users can inspect combined changelogs, open release pages, skip specific plugin releases (including rolling builds), or apply updates from either **Software Updates** or **Tools -> Plugins...**.
