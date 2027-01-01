@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import faulthandler
-import locale
 import logging
 import os
 import platform as py_platform
@@ -19,7 +18,15 @@ from typing import TYPE_CHECKING, Any, TextIO
 from posthog import Posthog
 
 from nulz import TELEMETRY_HOST, TELEMETRY_PUBLIC_API_KEY, __version__
+from nulz._analytics_errors import (
+    classify_agent_error,  # noqa: F401
+    classify_diagnostic_error,  # noqa: F401
+    classify_mcp_error,  # noqa: F401
+    classify_source_error,  # noqa: F401
+    sanitize_error_kind,
+)
 from nulz._analytics_http import BatchSendOutcome, create_capture_session, send_v1_batch
+from nulz._analytics_locale import detect_locale
 from nulz._analytics_scrub import (
     ExceptionRateLimiter,
     FatalNativeCrashError,
@@ -89,16 +96,6 @@ def normalize_arch(machine: str | None = None) -> str:
     return raw or "unknown"
 
 
-def detect_locale() -> str:
-    try:
-        loc, _enc = locale.getlocale()
-        if loc is not None and loc != "":
-            return str(loc)
-    except (ValueError, TypeError, OSError):
-        pass
-    return "unknown"
-
-
 @lru_cache(maxsize=1)
 def official_plugin_ids() -> frozenset[str]:
     """Return known built-in and catalog plugin IDs safe to include in telemetry."""
@@ -120,10 +117,12 @@ def official_plugin_ids() -> frozenset[str]:
 
 @lru_cache(maxsize=1)
 def official_provider_ids() -> frozenset[str]:
-    """Return built-in flash/demo provider IDs safe to include in telemetry."""
+    """Return built-in flash/demo/protocol IDs safe to include in telemetry."""
     from nulz.plugins import UDS_FLASH_PROVIDER_ID  # noqa: PLC0415
 
-    return frozenset({UDS_FLASH_PROVIDER_ID, "sim.flash", "universal"})
+    return frozenset(
+        {UDS_FLASH_PROVIDER_ID, "sim.flash", "universal", "obd2", "uds", "ssm", "dbc-can"}
+    )
 
 
 def sanitize_plugin_id(plugin_id: str | None) -> str:
@@ -728,8 +727,9 @@ def track_flash_finished(  # noqa: PLR0913
     }
     if write_mode:
         props["write_mode"] = write_mode
-    if error_kind:
-        props["error_kind"] = error_kind
+    safe_err = sanitize_error_kind(error_kind)
+    if safe_err:
+        props["error_kind"] = safe_err
     track("flash_finished", props)
 
 
@@ -761,13 +761,19 @@ def track_agent_turn_finished(
     engine: str,
     outcome: str,
     duration_sec: int,
+    error_kind: str = "",
 ) -> None:
     if not engine:
         return
-    track(
-        "agent_turn_finished",
-        {"engine": engine, "outcome": outcome, "duration_sec": max(0, duration_sec)},
-    )
+    props: dict[str, Any] = {
+        "engine": engine,
+        "outcome": outcome,
+        "duration_sec": max(0, duration_sec),
+    }
+    safe_err = sanitize_error_kind(error_kind)
+    if safe_err:
+        props["error_kind"] = safe_err
+    track("agent_turn_finished", props)
 
 
 def shutdown(*, drain_timeout_seconds: float | None = None) -> None:
