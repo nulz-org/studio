@@ -95,6 +95,7 @@ class QtAnalyticsSettingsTest(unittest.TestCase):
         fake_client = types.SimpleNamespace(
             session_duration_sec=12.5,
             had_unhandled_error=False,
+            flush_rom_table_edits=lambda: calls.append("flush_rom_table_edits"),
             track=lambda name, _props=None: calls.append(f"track:{name}"),
             flush=lambda *, timeout_seconds: calls.append(f"flush:{timeout_seconds}"),
         )
@@ -113,12 +114,16 @@ class QtAnalyticsSettingsTest(unittest.TestCase):
                 f"analytics.shutdown:{drain_timeout_seconds}"
             ),
         ):
-            # 1) Exception in window.shutdown during aboutToQuit must still emit app_closed
-            #    and flush without shutting down analytics prematurely.
+            # 1) Exception in window.shutdown during aboutToQuit must flush ROM edits before
+            #    app_closed and flush without shutting down analytics prematurely.
             guard.on_about_to_quit()
             self.assertEqual(
                 calls,
-                ["track:app_closed", f"flush:{analytics.DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_SECONDS}"],
+                [
+                    "flush_rom_table_edits",
+                    "track:app_closed",
+                    f"flush:{analytics.DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_SECONDS}",
+                ],
             )
 
             # 2) Finalize disconnects, runs shutdown, avoids duplicate app_closed,
@@ -131,6 +136,7 @@ class QtAnalyticsSettingsTest(unittest.TestCase):
             self.assertEqual(
                 calls,
                 [
+                    "flush_rom_table_edits",
                     "track:app_closed",
                     f"flush:{analytics.DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_SECONDS}",
                     "analytics.shutdown:0.0",
@@ -138,12 +144,13 @@ class QtAnalyticsSettingsTest(unittest.TestCase):
                 ],
             )
 
-        # 3) Exception in window.shutdown during finalize still emits app_closed,
-        #    shuts down analytics with full default drain, and restores hooks.
+        # 3) Exception in window.shutdown during finalize still flushes ROM edits before
+        #    app_closed, shuts down analytics with full default drain, and restores hooks.
         calls2: list[str] = []
         fake_client2 = types.SimpleNamespace(
             session_duration_sec=1.0,
             had_unhandled_error=False,
+            flush_rom_table_edits=lambda: calls2.append("flush_rom_table_edits"),
             track=lambda name, _props=None: calls2.append(f"track:{name}"),
             flush=lambda *, timeout_seconds: calls2.append(f"flush:{timeout_seconds}"),
         )
@@ -168,4 +175,128 @@ class QtAnalyticsSettingsTest(unittest.TestCase):
                 owns_app=False,
                 restore_hooks=lambda: calls2.append("restore_hooks"),
             )
-        self.assertEqual(calls2, ["track:app_closed", "analytics.shutdown:None", "restore_hooks"])
+        self.assertEqual(
+            calls2,
+            [
+                "flush_rom_table_edits",
+                "track:app_closed",
+                "analytics.shutdown:None",
+                "restore_hooks",
+            ],
+        )
+
+    def test_shutdown_flushes_buffered_rom_edits_before_app_closed(self) -> None:
+        import types
+        from typing import Any, cast
+
+        from nulz.qt_ui.launch import _LaunchShutdownGuard
+
+        captured: list[tuple[str, dict[str, Any]]] = []
+
+        class _CapturePosthog:
+            def capture(self, event: str, *, properties: dict[str, Any], **_kw: Any) -> None:
+                captured.append((event, dict(properties)))
+
+            def flush(self, **_kw: Any) -> None:
+                pass
+
+            def shutdown(self) -> None:
+                pass
+
+        for path_mode in ("about_to_quit", "finalize_only"):
+            captured.clear()
+            with tempfile.TemporaryDirectory() as tmp:
+                client = analytics.AnalyticsClient(
+                    distinct_id="11111111-2222-3333-4444-555555555555",
+                    enabled=True,
+                    api_key="phc_test_key",
+                    host="https://us.i.posthog.com",
+                    client_factory=lambda *_a, **_kw: _CapturePosthog(),
+                    environ={},
+                )
+                # Buffer an edit within the 15s debounce window (not flushed yet).
+                client.record_rom_table_edit(
+                    widget_type="rom3d", op="math", cells_count=4, debounce_sec=60.0
+                )
+                self.assertEqual(captured, [])
+
+                plan = make_plan(Path(tmp) / "settings.json")
+                fake_window = types.SimpleNamespace(
+                    workspace=types.SimpleNamespace(tabs=()),
+                    shutdown=mock.Mock(),
+                )
+                guard = _LaunchShutdownGuard(plan, client, {"value": False})
+                guard.window = cast("Any", fake_window)
+
+                with mock.patch.object(
+                    analytics,
+                    "shutdown",
+                    side_effect=lambda c=client, **_kw: c.shutdown(),
+                ):
+                    if path_mode == "about_to_quit":
+                        guard.on_about_to_quit()
+                    guard.finalize(self.app, owns_app=False, restore_hooks=lambda: None)
+
+                self.assertEqual([ev for ev, _ in captured], ["rom_table_edited", "app_closed"])
+                self.assertEqual(captured[0][1]["widget_type"], "rom3d")
+                self.assertEqual(captured[0][1]["op"], "math")
+                self.assertEqual(captured[0][1]["cells_count"], 4)
+
+    def test_failed_adapter_connect_then_settings_switch_emits_no_phantom_disconnect(self) -> None:
+        from typing import Any
+
+        from nulz.transport.base import (
+            TransportCapabilities,
+            TransportConfig,
+            TransportError,
+            TransportProvider,
+        )
+
+        class _FailingProvider(TransportProvider):
+            provider_id = "sm2"
+            display_name = "SM2 Stub"
+            capabilities = TransportCapabilities(can_frames=True)
+
+            def supported_interfaces(self) -> tuple[str, ...]:
+                return ("can",)
+
+            def live_can_interfaces(self) -> tuple[str, ...]:
+                return ("can",)
+
+            def default_config(self) -> TransportConfig:
+                return TransportConfig(provider_id="sm2", interface="can", channel="SM2:0")
+
+            def open(self, config: TransportConfig) -> Any:
+                raise TransportError("no scanmatik device found")
+
+        events: list[tuple[str, dict[str, Any]]] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_path = Path(tmp) / "settings.json"
+            win = DashboardMainWindow(make_plan(settings_path))
+            try:
+                win.controller.transport_registry.register(_FailingProvider())
+                with mock.patch.object(
+                    analytics,
+                    "track",
+                    side_effect=lambda n, p=None: events.append((n, dict(p or {}))),
+                ):
+                    win.controller.start_pcan("SM2:0", provider_id="sm2", interface="can")
+                    for _ in range(200):
+                        win.controller.pump()
+                        if win.controller.source_state == "error":
+                            break
+                        self.app.processEvents()
+                    win.controller.pump()
+                    # Switch adapter in shell UI and sync controller config, then shut down.
+                    win._transport_provider = "j2534"
+                    win._transport_interface = "can"
+                    win._sync_controller_adapter_config()
+                    win.shutdown()
+
+                names = [n for n, _ in events]
+                self.assertEqual(names, ["source_connect_started", "source_connect_failed"])
+                self.assertEqual(events[1][1]["transport"], "sm2")
+                self.assertEqual(events[1][1]["error_kind"], "device_not_found")
+            finally:
+                win.deleteLater()
+                self.app.processEvents()

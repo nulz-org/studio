@@ -1057,7 +1057,8 @@ class QtWorkbenchDiagnosticsTest(unittest.TestCase):
             ):
                 dlg.ltv_btn.click()
             track_mock.assert_called_once_with(
-                "ecu_tools_action", {"action": "read_ltv", "outcome": "failed"}
+                "ecu_tools_action",
+                {"action": "read_ltv", "outcome": "failed", "error_kind": "unexpected_error"},
             )
             self.assertIs(dlg._last_ltv, first_snap)
             self.assertEqual(
@@ -1077,12 +1078,29 @@ class QtWorkbenchDiagnosticsTest(unittest.TestCase):
             ):
                 dlg.ltv_btn.click()
             track_mock.assert_called_once_with(
-                "ecu_tools_action", {"action": "read_ltv", "outcome": "failed"}
+                "ecu_tools_action",
+                {"action": "read_ltv", "outcome": "failed", "error_kind": "timeout"},
             )
             self.assertIn("Refresh LTV failed: no response from module", dlg.status_label.text())
             self.assertEqual(dlg.status_label.toolTip(), "model read timed out")
 
-            # 4) Subsequent successful click clears the error tooltip and emits outcome="ok".
+            # 4) Sync ECU info failure populates concise error_kind (NegativeResponseError NRC).
+            from nulz.protocols.base import NegativeResponseError
+
+            with (
+                mock.patch(
+                    "nulz.qt_ui.dialogs.ecu_tools_dialog._sync_exec_info",
+                    side_effect=NegativeResponseError(0x27, 0x33),
+                ),
+                mock.patch.object(dashboard_analytics, "track") as track_mock,
+            ):
+                self.assertIsNone(dlg.read_ecu_info())
+            track_mock.assert_called_once_with(
+                "ecu_tools_action",
+                {"action": "read_id", "outcome": "failed", "error_kind": "security_denied"},
+            )
+
+            # 5) Subsequent successful click clears the error tooltip and emits outcome="ok".
             with mock.patch.object(dashboard_analytics, "track") as track_mock:
                 dlg.ltv_btn.click()
             track_mock.assert_called_once_with(

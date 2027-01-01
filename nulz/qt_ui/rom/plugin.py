@@ -626,7 +626,6 @@ class RomWorkbenchPlugin(_RomPluginSessionsBase):
             self.open_info_dialog()
 
     def _on_rom_edited(self) -> None:
-        dashboard_analytics.record_rom_table_edit(widget_type="rom", op="edit")
         self._refresh_chrome(tree_mode="badges")
 
     def _on_theme_changed(self, theme: ThemeTokens) -> None:

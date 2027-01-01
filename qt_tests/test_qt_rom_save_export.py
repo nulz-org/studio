@@ -340,3 +340,36 @@ def test_save_as_rechecks_collisions_introduced_during_modal_preflight(
         assert sess_a.source_path == rom_a.resolve()
     finally:
         window.shutdown()
+
+
+def test_export_copy_menu_action_emits_rom_saved(
+    qt_app, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ROM -> Export Copy (.bin) must emit ``rom_saved`` analytics."""
+    from nulz import analytics as dashboard_analytics
+
+    pack_path, rom_a = create_synthetic_rom_and_pack(tmp_path)
+    export_target = tmp_path / "exported_copy.bin"
+    dialogs = _StubSaveDialogService(responses=[str(export_target)])
+    window = _make_window(tmp_path, dialogs)
+    events: list[tuple[str, dict[str, object]]] = []
+    try:
+        plugin = install_rom_plugin(window)
+        plugin.load_definition_pack(pack_path, persist=False)
+        sess = plugin.open_rom(rom_a, persist=False, interactive=False)
+        tbl = sess.definition.table_by_name("Main Cam Target")
+        assert tbl is not None
+        sess.write_table_cells(tbl.id, {(0, 0): sess.read_cell(tbl.id, 0, 0) + 1.0})
+
+        monkeypatch.setattr(
+            dashboard_analytics,
+            "track",
+            lambda name, props=None: events.append((name, dict(props or {}))),
+        )
+        plugin.prompt_export_rom()
+        assert export_target.is_file()
+        saved_evs = [p for n, p in events if n == "rom_saved"]
+        assert len(saved_evs) == 1
+        assert saved_evs[0]["tables_modified_count"] == 1
+    finally:
+        window.shutdown()

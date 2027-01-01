@@ -224,23 +224,68 @@ class _McpRequestHandler(BaseHTTPRequestHandler):
                     },
                 )
 
-    def _track_tool_call(self, payload: object, response: object) -> None:
-        if not is_tool_call_payload(payload) or not isinstance(payload, dict):
+    @staticmethod
+    def _is_jsonrpc_notification(item: object) -> bool:
+        return bool(
+            isinstance(item, dict)
+            and item.get("jsonrpc") == "2.0"
+            and isinstance(item.get("method"), str)
+            and "id" not in item
+        )
+
+    def _track_one_tool_call(
+        self,
+        item: object,
+        item_response: object,
+        *,
+        is_dashboard: bool,
+    ) -> None:
+        if not isinstance(item, dict) or item.get("method") != "tools/call":
             return
-        params = payload.get("params")
+        if self._is_jsonrpc_notification(item):
+            return
+        params = item.get("params")
         raw_name = params.get("name") if isinstance(params, dict) else ""
         if not isinstance(raw_name, str) or not raw_name.strip():
             return
-        tool_name = raw_name if raw_name in self._owner.builtin_tool_names else "plugin_tool"
-        outcome = "ok"
-        if isinstance(response, dict):
-            result = response.get("result")
-            if "error" in response or (isinstance(result, dict) and result.get("isError")):
-                outcome = "error"
-        dashboard_analytics.track(
-            "mcp_tool_called",
-            {"tool_name": tool_name, "outcome": outcome},
+        tool_name = (
+            raw_name
+            if (is_dashboard and raw_name in self._owner.tracked_builtin_tool_names)
+            else "plugin_tool"
         )
+        outcome = "ok"
+        error_kind = ""
+        if isinstance(item_response, dict):
+            result = item_response.get("result")
+            if "error" in item_response or (isinstance(result, dict) and result.get("isError")):
+                outcome = "error"
+                error_kind = dashboard_analytics.classify_mcp_error(item_response)
+        props: dict[str, object] = {"tool_name": tool_name, "outcome": outcome}
+        if error_kind:
+            props["error_kind"] = error_kind
+        dashboard_analytics.track("mcp_tool_called", props)
+
+    def _track_tool_call(
+        self,
+        payload: object,
+        response: object,
+        *,
+        is_dashboard: bool,
+    ) -> None:
+        if not is_tool_call_payload(payload):
+            return
+        if isinstance(payload, dict):
+            self._track_one_tool_call(payload, response, is_dashboard=is_dashboard)
+            return
+        if isinstance(payload, list):
+            resp_list = response if isinstance(response, list) else []
+            resp_idx = 0
+            for item in payload:
+                if self._is_jsonrpc_notification(item):
+                    continue
+                item_resp = resp_list[resp_idx] if resp_idx < len(resp_list) else None
+                resp_idx += 1
+                self._track_one_tool_call(item, item_resp, is_dashboard=is_dashboard)
 
     def _send_protocol_response(self, response: object) -> None:
         if response is None:
@@ -263,7 +308,7 @@ class _McpRequestHandler(BaseHTTPRequestHandler):
             return
         with bind_mcp_session_context(None):
             response = self._owner.protocol.handle_payload(payload, read_only=False)
-        self._track_tool_call(payload, response)
+        self._track_tool_call(payload, response, is_dashboard=True)
         self._send_protocol_response(response)
 
     def _handle_post_agent_mcp(self, server_name: str, token: str) -> None:
@@ -289,7 +334,7 @@ class _McpRequestHandler(BaseHTTPRequestHandler):
                 read_only=grant.read_only,
                 on_activity=grant.on_activity,
             )
-        self._track_tool_call(payload, response)
+        self._track_tool_call(payload, response, is_dashboard=(handler is self._owner.protocol))
         self._send_protocol_response(response)
 
     def _handle_post(self) -> None:
@@ -339,6 +384,7 @@ class DashboardMcpServer:
         )
         self.registry.protect_names(self.builtin_tool_names)
         self._reserved_plugin_tool_names: frozenset[str] = self.builtin_tool_names | CHAT_TOOL_NAMES
+        self.tracked_builtin_tool_names: frozenset[str] = self._reserved_plugin_tool_names
         if mcp_extensions is None:
             ctrl = bridge.controller()
             host = getattr(ctrl, "plugin_host", None)

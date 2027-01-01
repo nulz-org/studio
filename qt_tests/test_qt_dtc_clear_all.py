@@ -1140,6 +1140,7 @@ def test_clear_all_worker_and_sync_handle_unexpected_exceptions_cleanly() -> Non
             {
                 "scope": "all",
                 "outcome": "failed",
+                "error_kind": "unexpected_error",
                 "cleared_count": 0,
                 "failed_count": 0,
                 "skipped_count": 0,
@@ -1164,3 +1165,140 @@ def test_clear_all_worker_and_sync_handle_unexpected_exceptions_cleanly() -> Non
     finally:
         dlg.close()
         dlg.deleteLater()
+
+
+def test_dtc_scan_all_zero_response_cancelled_and_single_scope_analytics() -> None:
+    """Verify scan-all 0-response/cancelled classification, single-DTC scope, and error_kind."""
+    ensure_qt_app()
+    targets = _sample_targets()[:2]
+
+    # 1) Scan All where 0 modules respond must NOT emit outcome="ok".
+    dlg_nr, _ = _build_dialog(
+        targets=targets,
+        read_handler=lambda _k: (_ for _ in ()).throw(TimeoutError("no response")),
+        clear_handler=lambda _k, _c: True,
+    )
+    try:
+        assert dlg_nr.is_scan_all_selected()
+        with mock.patch.object(dashboard_analytics, "track") as track_mock:
+            dlg_nr.read_btn.click()
+            _wait_worker_idle(dlg_nr)
+        track_mock.assert_called_once_with(
+            "dtc_scan_completed",
+            {
+                "scope": "all",
+                "dtcs_found_count": 0,
+                "outcome": "failed",
+                "error_kind": "timeout",
+            },
+        )
+    finally:
+        dlg_nr.close()
+        dlg_nr.deleteLater()
+
+    # 2) Scan All cancelled emits outcome="cancelled" (without error_kind, not "ok").
+    dlg_cancel, _ = _build_dialog(
+        targets=targets,
+        read_handler=lambda _k: [],
+        clear_handler=lambda _k, _c: True,
+    )
+    try:
+        from nulz.qt_ui.dialogs._dtc_dialog_ui import _ScanAllPayload
+
+        cancelled_payload = _ScanAllPayload(
+            rows=[],
+            row_target_ids=[],
+            summaries={},
+            status="Scan cancelled (0/2 module(s) checked).",
+            responded_count=0,
+            cancelled=True,
+            error_kind="",
+        )
+        with (
+            mock.patch(
+                "nulz.qt_ui.dialogs._dtc_dialog_ops.run_scan_all_targets_detailed",
+                return_value=cancelled_payload,
+            ),
+            mock.patch.object(dashboard_analytics, "track") as track_mock,
+        ):
+            dlg_cancel.read_btn.click()
+            _wait_worker_idle(dlg_cancel)
+        track_mock.assert_called_once_with(
+            "dtc_scan_completed",
+            {"scope": "all", "dtcs_found_count": 0, "outcome": "cancelled"},
+        )
+    finally:
+        dlg_cancel.close()
+        dlg_cancel.deleteLater()
+
+    # 3) Single-target DTC clear (ok + failed) emits scope="single" and error_kind on failure.
+    clear_should_fail = {"flag": False}
+
+    def _clear_toggle(_k: str, _c: TransportConnection) -> bool:
+        if clear_should_fail["flag"]:
+            raise NegativeResponseError(0x14, 0x22)
+        return True
+
+    dlg_single, _ = _build_dialog(
+        targets=targets,
+        read_handler=lambda _k: (_ for _ in ()).throw(NegativeResponseError(0x19, 0x33)),
+        clear_handler=_clear_toggle,
+    )
+    try:
+        # Select first concrete target (index 1, after All Compatible Modules).
+        dlg_single.session_combo.setCurrentIndex(1)
+        assert not dlg_single.is_scan_all_selected()
+
+        with mock.patch.object(dashboard_analytics, "track") as track_mock:
+            dlg_single.read_btn.click()
+            _wait_worker_idle(dlg_single)
+        track_mock.assert_called_once_with(
+            "dtc_scan_completed",
+            {
+                "scope": "single",
+                "dtcs_found_count": 0,
+                "outcome": "failed",
+                "error_kind": "security_denied",
+            },
+        )
+
+        with (
+            mock.patch.object(dlg_single, "_confirm_clear_prompt", return_value=True),
+            mock.patch.object(dashboard_analytics, "track") as track_mock,
+        ):
+            dlg_single.clear_btn.click()
+            _wait_worker_idle(dlg_single)
+        track_mock.assert_called_once_with("dtc_cleared", {"scope": "single", "outcome": "ok"})
+
+        clear_should_fail["flag"] = True
+        with (
+            mock.patch.object(dlg_single, "_confirm_clear_prompt", return_value=True),
+            mock.patch.object(dashboard_analytics, "track") as track_mock,
+        ):
+            dlg_single.clear_btn.click()
+            _wait_worker_idle(dlg_single)
+        track_mock.assert_called_once_with(
+            "dtc_cleared",
+            {"scope": "single", "outcome": "failed", "error_kind": "conditions_not_met"},
+        )
+    finally:
+        dlg_single.close()
+        dlg_single.deleteLater()
+
+    # 4) Multi-module clear partial/failed aggregates error_kind (single kind and mixed).
+    mixed_report = ClearAllReport(
+        outcomes=(
+            ModuleClearOutcome("ecm", "ECM", "failed", error_kind="timeout"),
+            ModuleClearOutcome("tcm", "TCM", "failed", error_kind="conditions_not_met"),
+        )
+    )
+    assert clear_all_analytics_props(mixed_report)["error_kind"] == "mixed"
+    single_kind_report = ClearAllReport(
+        outcomes=(
+            ModuleClearOutcome("ecm", "ECM", "cleared"),
+            ModuleClearOutcome("tcm", "TCM", "failed", error_kind="timeout"),
+        )
+    )
+    props_partial = clear_all_analytics_props(single_kind_report)
+    assert props_partial["outcome"] == "partial"
+    assert props_partial["error_kind"] == "timeout"

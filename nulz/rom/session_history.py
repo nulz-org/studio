@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from nulz import analytics as dashboard_analytics
+from nulz.rom._edit_analytics import classify_rom_edit
 from nulz.rom.checksums import (
     ChecksumProvider,
     ChecksumRegistry,
@@ -451,13 +452,33 @@ class _RomSessionBase:
         tables = (self.table(table_id),) if table_id is not None else self.definition.tables
         return _check_mirror_parity_for_tables(buf, tables)
 
-    def _commit(
+    def _record_edit_analytics(
+        self,
+        tx: Transaction,
+        kind: str,
+        *,
+        explicit_op: str | None = None,
+        explicit_cells: int | None = None,
+    ) -> None:
+        tbl = self._table_index.get(tx.table_id) if tx.table_id is not None else None
+        widget_type, op, cells_count = classify_rom_edit(
+            tx, kind, tbl, explicit_op=explicit_op, explicit_cells=explicit_cells
+        )
+        dashboard_analytics.record_rom_table_edit(
+            widget_type=widget_type,
+            op=op,
+            cells_count=cells_count,
+        )
+
+    def _commit(  # noqa: PLR0913
         self,
         edits: dict[int, bytes],
         *,
         label: str,
         table_id: str | None = None,
         capture_short_term: bool = True,
+        analytics_op: str | None = None,
+        analytics_cells: int | None = None,
     ) -> bool:
         changes = _merge_byte_edits(self.working, edits)
         if not changes:
@@ -472,6 +493,9 @@ class _RomSessionBase:
             del self._undo_stack[: len(self._undo_stack) - MAX_UNDO_HISTORY]
         self._redo_stack.clear()
         self._bump_revision()
+        self._record_edit_analytics(
+            tx, "commit", explicit_op=analytics_op, explicit_cells=analytics_cells
+        )
         self._notify_transaction_listeners(tx, "commit")
         return True
 
@@ -503,6 +527,7 @@ class _RomSessionBase:
             self.working[ch.offset : ch.offset + len(ch.before)] = ch.before
         self._redo_stack.append(tx)
         self._bump_revision()
+        self._record_edit_analytics(tx, "undo")
         self._notify_transaction_listeners(tx, "undo")
         return tx
 
@@ -514,6 +539,7 @@ class _RomSessionBase:
             self.working[ch.offset : ch.offset + len(ch.after)] = ch.after
         self._undo_stack.append(tx)
         self._bump_revision()
+        self._record_edit_analytics(tx, "redo")
         self._notify_transaction_listeners(tx, "redo")
         return tx
 
@@ -562,12 +588,19 @@ class _RomSessionBase:
         return self._commit(edits, label=f"Revert {tbl.name} to stock", table_id=table_id)
 
     def revert_all(self) -> bool:
+        pre_cells = self.total_modified_cells()
         edits = {
             pos: bytes([self.stock_bytes[pos]])
             for pos in range(len(self.working))
             if self.working[pos] != self.stock_bytes[pos]
         }
-        return self._commit(edits, label="Revert all changes to stock", table_id=None)
+        return self._commit(
+            edits,
+            label="Revert all changes to stock",
+            table_id=None,
+            analytics_op="revert",
+            analytics_cells=pre_cells or None,
+        )
 
     def _modified_cells_cached(self, table_id: str) -> frozenset[tuple[int, int]]:
         cached = self._modified_cells_cache.get(table_id)
@@ -683,6 +716,16 @@ class _RomSessionBase:
         self._redo_stack.clear()
         self._bump_revision()
 
+    def _track_rom_saved(self, *, recalculate_checksums: bool) -> None:
+        has_cs = self.has_checksum_provider or (
+            not self._explicit_checksum_registry and self.definition.checksum_layout is not None
+        )
+        dashboard_analytics.track_rom_saved(
+            def_format=str(getattr(self.definition, "format_id", "") or "unknown"),
+            checksum_recalculated=bool(recalculate_checksums and has_cs),
+            tables_modified_count=len(self.modified_table_counts()),
+        )
+
     def save_as(
         self,
         output_path: Path | str,
@@ -700,11 +743,7 @@ class _RomSessionBase:
         self.source_path = dest.resolve()
         self._saved_bytes = payload
         self._never_saved = False
-        dashboard_analytics.track_rom_saved(
-            def_format=str(getattr(self.definition, "format_id", "") or "unknown"),
-            checksum_recalculated=bool(recalculate_checksums and self.has_checksum_provider),
-            tables_modified_count=len(self.modified_table_counts()),
-        )
+        self._track_rom_saved(recalculate_checksums=recalculate_checksums)
         return dest
 
     def export_file(
@@ -719,6 +758,7 @@ class _RomSessionBase:
             recalculate_checksums=recalculate_checksums,
             verify_mirrors=verify_mirrors,
         )
+        self._track_rom_saved(recalculate_checksums=recalculate_checksums)
         return dest
 
     def _write_payload_atomic(

@@ -109,17 +109,20 @@ class _ScanAllPayload:
     row_target_ids: list[str]
     summaries: dict[str, TargetScanSummary]
     status: str
+    responded_count: int = 0
+    cancelled: bool = False
+    error_kind: str = ""
 
 
 class _DtcWorkerSignals(QObject):
     """Unparented signal bridge carrying background DTC worker updates to the Qt GUI thread."""
 
     progress = Signal(int, str)
-    read_finished = Signal(int, object, str, str, str)
-    scan_all_finished = Signal(int, object, str, str)
+    read_finished = Signal(int, object, str, str, str, str)
+    scan_all_finished = Signal(int, object, str, str, str)
     freeze_finished = Signal(int, object, str, str)
-    clear_finished = Signal(int, bool, str, str, str)
-    clear_all_finished = Signal(int, object, str, str)
+    clear_finished = Signal(int, bool, str, str, str, str)
+    clear_all_finished = Signal(int, object, str, str, str)
 
 
 def _build_dtc_table_box(dlg: DtcManagerDialog) -> QGroupBox:

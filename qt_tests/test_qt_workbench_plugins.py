@@ -840,6 +840,185 @@ class QtWorkbenchPluginManagerTest(unittest.TestCase):
                 win.deleteLater()
                 self.app.processEvents()
 
+    def test_plugin_action_analytics_labels_for_catalog_and_local_install_and_update(self) -> None:
+        from dataclasses import replace
+
+        from nulz import analytics as dashboard_analytics
+        from nulz.plugins.catalog_apply import prepare_local_plugin_package
+
+        starter_dir = Path(__file__).resolve().parents[1] / "nulz" / "plugins" / "starter_template"
+        events: list[tuple[str, dict[str, Any]]] = []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            win = DashboardMainWindow(make_plan(root / "settings.json"))
+            try:
+                self.app.processEvents()
+                dlg = PluginManagerDialog(
+                    win.plugin_host,
+                    plugins_dir=win._plugins_dir,
+                    plugin_dirs=win._plugin_dirs,
+                    disabled_plugins=win.controller.settings.disabled_plugins,
+                    enabled_plugins=win.controller.settings.enabled_plugins,
+                    on_disabled_changed=win._store_plugin_toggle_state,
+                    on_toggle_state_changed=win._store_plugin_toggle_state,
+                    on_reload_plugins=win._reload_plugins_live,
+                    on_apply_verified_plugin=win.apply_verified_plugin_live,
+                    catalog_entries=(),
+                    parent=win,
+                )
+                try:
+                    with mock.patch.object(
+                        dashboard_analytics,
+                        "track",
+                        side_effect=lambda n, p=None: events.append((n, dict(p or {}))),
+                    ):
+                        # 1) Fresh local directory install -> action="install", source="local".
+                        ok, _msg = dlg.install_from_path(starter_dir, overwrite=False)
+                        self.assertTrue(ok)
+                        plugin_evs = [p for n, p in events if n == "plugin_action"]
+                        self.assertEqual(len(plugin_evs), 1)
+                        self.assertEqual(plugin_evs[0]["action"], "install")
+                        self.assertEqual(plugin_evs[0]["source"], "local")
+                        self.assertEqual(plugin_evs[0]["outcome"], "ok")
+
+                        # 2) Overwrite local directory install -> action="update", source="local".
+                        events.clear()
+                        ok2, _msg2 = dlg.install_from_path(starter_dir, overwrite=True)
+                        self.assertTrue(ok2)
+                        plugin_evs2 = [p for n, p in events if n == "plugin_action"]
+                        self.assertEqual(len(plugin_evs2), 1)
+                        self.assertEqual(plugin_evs2[0]["action"], "update")
+                        self.assertEqual(plugin_evs2[0]["source"], "local")
+                        self.assertEqual(plugin_evs2[0]["outcome"], "ok")
+                finally:
+                    dlg.deleteLater()
+            finally:
+                win.shutdown()
+                win.deleteLater()
+                self.app.processEvents()
+
+        # 3) Fresh catalog install via on_catalog_download_finished -> install/catalog,
+        #    followed by catalog update -> update/catalog.
+        import zipfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            win = DashboardMainWindow(make_plan(root / "settings.json"))
+            try:
+                self.app.processEvents()
+                zip_path = root / "starter.zip"
+                with zipfile.ZipFile(zip_path, "w") as zf:
+                    for item in sorted(starter_dir.rglob("*")):
+                        if item.is_file():
+                            zf.write(item, item.relative_to(starter_dir))
+                local_zip_pkg = prepare_local_plugin_package(
+                    zip_path, host_api_version=win.plugin_host.api_version
+                )
+                catalog_pkg = replace(local_zip_pkg, source_kind="catalog")
+                dlg = PluginManagerDialog(
+                    win.plugin_host,
+                    plugins_dir=win._plugins_dir,
+                    plugin_dirs=win._plugin_dirs,
+                    disabled_plugins=win.controller.settings.disabled_plugins,
+                    enabled_plugins=win.controller.settings.enabled_plugins,
+                    on_disabled_changed=win._store_plugin_toggle_state,
+                    on_toggle_state_changed=win._store_plugin_toggle_state,
+                    on_reload_plugins=win._reload_plugins_live,
+                    on_apply_verified_plugin=win.apply_verified_plugin_live,
+                    catalog_entries=(),
+                    parent=win,
+                )
+                try:
+                    events.clear()
+                    with (
+                        mock.patch("nulz.qt_ui.dialogs.plugins_dialog.QMessageBox.warning"),
+                        mock.patch.object(
+                            dashboard_analytics,
+                            "track",
+                            side_effect=lambda n, p=None: events.append((n, dict(p or {}))),
+                        ),
+                    ):
+                        dlg._op_seq = 1
+                        dlg._on_catalog_download_finished(1, catalog_pkg, "")
+                        cat_install_evs = [p for n, p in events if n == "plugin_action"]
+                        self.assertEqual(len(cat_install_evs), 1)
+                        self.assertEqual(cat_install_evs[0]["action"], "install")
+                        self.assertEqual(cat_install_evs[0]["source"], "catalog")
+                        self.assertEqual(cat_install_evs[0]["outcome"], "ok")
+
+                        events.clear()
+                        ok_upd, _res_upd, _err_upd = win.apply_verified_plugin_live(
+                            catalog_pkg, overwrite=True, enable_on_fresh=False
+                        )
+                        self.assertTrue(ok_upd)
+                        cat_update_evs = [p for n, p in events if n == "plugin_action"]
+                        self.assertEqual(len(cat_update_evs), 1)
+                        self.assertEqual(cat_update_evs[0]["action"], "update")
+                        self.assertEqual(cat_update_evs[0]["source"], "catalog")
+                        self.assertEqual(cat_update_evs[0]["outcome"], "ok")
+                finally:
+                    dlg.deleteLater()
+            finally:
+                win.shutdown()
+                win.deleteLater()
+                self.app.processEvents()
+
+        # 4) Catalog install over a broken leftover folder succeeds and emits action="install".
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            win = DashboardMainWindow(make_plan(root / "settings.json"))
+            try:
+                self.app.processEvents()
+                zip_path = root / "starter_broken.zip"
+                with zipfile.ZipFile(zip_path, "w") as zf:
+                    for item in sorted(starter_dir.rglob("*")):
+                        if item.is_file():
+                            zf.write(item, item.relative_to(starter_dir))
+                local_zip_pkg = prepare_local_plugin_package(
+                    zip_path, host_api_version=win.plugin_host.api_version
+                )
+                catalog_pkg = replace(local_zip_pkg, source_kind="catalog")
+                broken_dir = win._plugins_dir / catalog_pkg.plugin_id
+                broken_dir.mkdir(parents=True, exist_ok=True)
+                (broken_dir / "corrupt.txt").write_text("broken", encoding="utf-8")
+                dlg = PluginManagerDialog(
+                    win.plugin_host,
+                    plugins_dir=win._plugins_dir,
+                    plugin_dirs=win._plugin_dirs,
+                    disabled_plugins=win.controller.settings.disabled_plugins,
+                    enabled_plugins=win.controller.settings.enabled_plugins,
+                    on_disabled_changed=win._store_plugin_toggle_state,
+                    on_toggle_state_changed=win._store_plugin_toggle_state,
+                    on_reload_plugins=win._reload_plugins_live,
+                    on_apply_verified_plugin=win.apply_verified_plugin_live,
+                    catalog_entries=(),
+                    parent=win,
+                )
+                try:
+                    events.clear()
+                    with (
+                        mock.patch("nulz.qt_ui.dialogs.plugins_dialog.QMessageBox.warning"),
+                        mock.patch.object(
+                            dashboard_analytics,
+                            "track",
+                            side_effect=lambda n, p=None: events.append((n, dict(p or {}))),
+                        ),
+                    ):
+                        dlg._op_seq = 1
+                        dlg._on_catalog_download_finished(1, catalog_pkg, "")
+                        broken_evs = [p for n, p in events if n == "plugin_action"]
+                        self.assertEqual(len(broken_evs), 1)
+                        self.assertEqual(broken_evs[0]["action"], "install")
+                        self.assertEqual(broken_evs[0]["source"], "catalog")
+                        self.assertEqual(broken_evs[0]["outcome"], "ok")
+                finally:
+                    dlg.deleteLater()
+            finally:
+                win.shutdown()
+                win.deleteLater()
+                self.app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()

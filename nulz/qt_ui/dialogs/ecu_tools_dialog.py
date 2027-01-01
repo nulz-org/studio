@@ -592,60 +592,69 @@ class EcuToolsDialog(QDialog):
             return False
         return True
 
-    def _on_worker_info_finished(
-        self, op_id: int, info: object, msg: str, err: str, tech: str
+    def _on_worker_info_finished(  # noqa: PLR0913, PLR0917
+        self, op_id: int, info: object, msg: str, err: str, tech: str, error_kind: str = ""
     ) -> None:
         if not self._finish_worker_op(op_id):
             return
         if err or not isinstance(info, EcuInfo):
+            ek = dashboard_analytics.sanitize_error_kind(error_kind, default="unexpected_error")
             dashboard_analytics.track(
-                "ecu_tools_action", {"action": "read_id", "outcome": "failed"}
+                "ecu_tools_action", {"action": "read_id", "outcome": "failed", "error_kind": ek}
             )
             self._set_status(err or "Read ECU Info failed.", tech)
             return
         dashboard_analytics.track("ecu_tools_action", {"action": "read_id", "outcome": "ok"})
         self._apply_ecu_info(info, msg)
 
-    def _on_worker_probe_finished(
-        self, op_id: int, caps: object, msg: str, err: str, tech: str
+    def _on_worker_probe_finished(  # noqa: PLR0913, PLR0917
+        self, op_id: int, caps: object, msg: str, err: str, tech: str, error_kind: str = ""
     ) -> None:
         if not self._finish_worker_op(op_id):
             return
         if err or not isinstance(caps, dict):
-            dashboard_analytics.track("ecu_tools_action", {"action": "probe", "outcome": "failed"})
+            ek = dashboard_analytics.sanitize_error_kind(error_kind, default="unexpected_error")
+            dashboard_analytics.track(
+                "ecu_tools_action", {"action": "probe", "outcome": "failed", "error_kind": ek}
+            )
             self._set_status(err or "Probe Capabilities failed.", tech)
             return
         dashboard_analytics.track("ecu_tools_action", {"action": "probe", "outcome": "ok"})
         self._apply_probe_caps(caps, msg)
 
-    def _on_worker_ltv_finished(
-        self, op_id: int, snap: object, msg: str, err: str, tech: str
+    def _on_worker_ltv_finished(  # noqa: PLR0913, PLR0917
+        self, op_id: int, snap: object, msg: str, err: str, tech: str, error_kind: str = ""
     ) -> None:
         if not self._finish_worker_op(op_id):
             return
         if err or not isinstance(snap, LearningTableSnapshot):
+            ek = dashboard_analytics.sanitize_error_kind(error_kind, default="unexpected_error")
             dashboard_analytics.track(
-                "ecu_tools_action", {"action": "read_ltv", "outcome": "failed"}
+                "ecu_tools_action", {"action": "read_ltv", "outcome": "failed", "error_kind": ek}
             )
             self._set_status(err or "Refresh LTV failed.", tech)
             return
         dashboard_analytics.track("ecu_tools_action", {"action": "read_ltv", "outcome": "ok"})
         self._apply_ltv_snapshot(snap, msg)
 
-    def _on_worker_reset_finished(
+    def _on_worker_reset_finished(  # noqa: PLR0913, PLR0917
         self,
         op_id: int,
         ok: bool,  # noqa: FBT001
         detail: str,
         err: str,
         tech: str,
+        error_kind: str = "",
     ) -> None:
         if not self._finish_worker_op(op_id):
             return
         mode = str(self.reset_mode_combo.currentData() or "learned")
         action = "learned_reset" if mode == "learned" else "ecu_reset"
         if not ok:
-            dashboard_analytics.track("ecu_tools_action", {"action": action, "outcome": "failed"})
+            ek = dashboard_analytics.sanitize_error_kind(error_kind, default="unexpected_error")
+            dashboard_analytics.track(
+                "ecu_tools_action", {"action": action, "outcome": "failed", "error_kind": ek}
+            )
             self._set_status(err or "ECU Reset failed.", tech)
             return
         dashboard_analytics.track("ecu_tools_action", {"action": action, "outcome": "ok"})
@@ -686,7 +695,12 @@ class EcuToolsDialog(QDialog):
                 info = _sync_exec_info(self)
         except Exception as exc:  # noqa: BLE001
             dashboard_analytics.track(
-                "ecu_tools_action", {"action": "read_id", "outcome": "failed"}
+                "ecu_tools_action",
+                {
+                    "action": "read_id",
+                    "outcome": "failed",
+                    "error_kind": dashboard_analytics.classify_diagnostic_error(exc),
+                },
             )
             self._set_status(f"Read ECU Info failed: {exc}")
             return None
@@ -701,7 +715,14 @@ class EcuToolsDialog(QDialog):
             with self._busy():
                 caps = _sync_exec_probe(self)
         except Exception as exc:  # noqa: BLE001
-            dashboard_analytics.track("ecu_tools_action", {"action": "probe", "outcome": "failed"})
+            dashboard_analytics.track(
+                "ecu_tools_action",
+                {
+                    "action": "probe",
+                    "outcome": "failed",
+                    "error_kind": dashboard_analytics.classify_diagnostic_error(exc),
+                },
+            )
             self._set_status(f"Probe Capabilities failed: {exc}")
             return {}
         if caps is None:
@@ -716,7 +737,12 @@ class EcuToolsDialog(QDialog):
                 snap = _sync_exec_ltv(self)
         except Exception as exc:  # noqa: BLE001
             dashboard_analytics.track(
-                "ecu_tools_action", {"action": "read_ltv", "outcome": "failed"}
+                "ecu_tools_action",
+                {
+                    "action": "read_ltv",
+                    "outcome": "failed",
+                    "error_kind": dashboard_analytics.classify_diagnostic_error(exc),
+                },
             )
             self._set_status(f"Refresh LTV failed: {exc}")
             return None
@@ -741,7 +767,12 @@ class EcuToolsDialog(QDialog):
                 ok, detail = _sync_exec_reset(self, mode, mode_label)
         except Exception as exc:  # noqa: BLE001
             dashboard_analytics.track(
-                "ecu_tools_action", {"action": reset_action, "outcome": "failed"}
+                "ecu_tools_action",
+                {
+                    "action": reset_action,
+                    "outcome": "failed",
+                    "error_kind": dashboard_analytics.classify_diagnostic_error(exc),
+                },
             )
             self._set_status(f"ECU Reset failed: {exc}")
             return False

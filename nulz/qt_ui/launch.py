@@ -363,6 +363,7 @@ def _record_app_closed(
 ) -> None:
     if window is not None and not plan.smoke_test:
         ws = window.workspace
+        client.flush_rom_table_edits()
         client.track(
             "app_closed",
             {

@@ -7,6 +7,7 @@ import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
+from nulz import analytics as dashboard_analytics
 from nulz.diagnostics import (
     DiagnosticsProvider,
     DiagnosticTargetSpec,
@@ -19,7 +20,12 @@ from nulz.qt_ui.dialogs._dtc_dialog_transport import (
     create_target_session,
     open_target_connection,
 )
-from nulz.qt_ui.dialogs._dtc_dialog_ui import TargetScanSummary, _AdapterSnapshot, _opt_int
+from nulz.qt_ui.dialogs._dtc_dialog_ui import (
+    TargetScanSummary,
+    _AdapterSnapshot,
+    _opt_int,
+    _ScanAllPayload,
+)
 
 if TYPE_CHECKING:
     import threading
@@ -49,6 +55,7 @@ class ModuleClearOutcome:
     detail: str = ""
     technical_detail: str = ""
     cancelled: bool = False
+    error_kind: str = ""
 
 
 @dataclass(frozen=True)
@@ -217,6 +224,30 @@ def format_clear_all_status(report: ClearAllReport) -> tuple[str, str]:
     return status, "\n".join(fail_lines)
 
 
+def scan_all_analytics_props(payload: _ScanAllPayload) -> dict[str, object]:
+    """Build sanitized aggregate analytics payload for a multi-module Scan All run."""
+    if payload.cancelled:
+        return {
+            "scope": "all",
+            "dtcs_found_count": len(payload.rows),
+            "outcome": "cancelled",
+        }
+    if payload.responded_count <= 0:
+        return {
+            "scope": "all",
+            "dtcs_found_count": 0,
+            "outcome": "failed",
+            "error_kind": dashboard_analytics.sanitize_error_kind(
+                payload.error_kind, default="no_response"
+            ),
+        }
+    return {
+        "scope": "all",
+        "dtcs_found_count": len(payload.rows),
+        "outcome": "ok",
+    }
+
+
 def clear_all_analytics_props(report: ClearAllReport) -> dict[str, object]:
     """Build sanitized aggregate analytics payload for a multi-module Clear DTC run."""
     if report.cancelled:
@@ -227,13 +258,24 @@ def clear_all_analytics_props(report: ClearAllReport) -> dict[str, object]:
         outcome = "partial"
     else:
         outcome = "failed"
-    return {
+    props: dict[str, object] = {
         "scope": "all",
         "outcome": outcome,
         "cleared_count": len(report.cleared),
         "failed_count": len(report.failed),
         "skipped_count": len(report.skipped),
     }
+    if outcome in {"failed", "partial"}:
+        kinds = {
+            safe
+            for o in report.failed
+            if (safe := dashboard_analytics.sanitize_error_kind(o.error_kind))
+        }
+        if len(kinds) == 1:
+            props["error_kind"] = next(iter(kinds))
+        elif len(kinds) > 1:
+            props["error_kind"] = "mixed"
+    return props
 
 
 def _clear_one_target(
@@ -257,6 +299,7 @@ def _clear_one_target(
                     status="failed",
                     detail=detail,
                     technical_detail=tech,
+                    error_kind=dashboard_analytics.classify_diagnostic_error(exc),
                 ),
                 False,
             )
@@ -287,6 +330,7 @@ def _clear_one_target(
                 status="failed",
                 detail="Module declined clear request.",
                 technical_detail="clear_dtcs() returned False",
+                error_kind="declined",
             ),
             False,
         )
@@ -300,6 +344,7 @@ def _clear_one_target(
                 status="failed",
                 detail=detail,
                 technical_detail=tech,
+                error_kind=dashboard_analytics.classify_diagnostic_error(exc),
             ),
             conn_broken,
         )
@@ -340,6 +385,7 @@ def _fail_targets_with_error(
     outcomes_by_id: dict[str, ModuleClearOutcome],
     progress: _ClearAllProgress,
 ) -> None:
+    err_kind = dashboard_analytics.classify_diagnostic_error(exc)
     for tgt in targets:
         detail, tech = format_clear_error_detail(exc, target_name=tgt.name)
         outcomes_by_id[tgt.target_id.strip().lower()] = ModuleClearOutcome(
@@ -348,6 +394,7 @@ def _fail_targets_with_error(
             status="failed",
             detail=detail,
             technical_detail=tech,
+            error_kind=err_kind,
         )
         progress.index += 1
 
@@ -365,6 +412,7 @@ def _fail_targets_bus_lost(
             status="failed",
             detail="Shared bus connection lost.",
             technical_detail=lost_tech,
+            error_kind="device_disconnected",
         )
         progress.index += 1
 
