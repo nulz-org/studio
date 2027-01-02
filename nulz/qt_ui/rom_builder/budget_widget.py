@@ -363,6 +363,8 @@ class _SpaceBudgetSection(QFrame):
         fallback_windows: tuple[MemoryWindowSpec, ...],
         feature_colors: Mapping[str, QColor],
         feature_labels: Mapping[str, str],
+        *,
+        overflow_detail: str = "",
     ) -> None:
         if budget is None:
             self.render_windows_preview(fallback_windows, feature_colors)
@@ -381,7 +383,7 @@ class _SpaceBudgetSection(QFrame):
             f"{format_bytes_compact(budget.free_bytes)} free"
         )
         self._render_pool_badge(budget)
-        self._render_status_and_banners(budget)
+        notes_in_banner = self._render_status_and_banners(budget, overflow_detail=overflow_detail)
 
         for win in windows:
             allocs = budget.allocations_for_window(win.window_id)
@@ -395,7 +397,7 @@ class _SpaceBudgetSection(QFrame):
             self._windows_layout.addWidget(row)
 
         self._populate_legend(budget.allocations, feature_colors, feature_labels)
-        if budget.notes:
+        if budget.notes and not notes_in_banner:
             self.notes_label.setText(budget.notes)
             self.notes_label.setVisible(True)
         else:
@@ -412,46 +414,82 @@ class _SpaceBudgetSection(QFrame):
         self.pool_badge.setToolTip(f"Dynamic RAM pool allocation: {format_bytes(pool_total)}")
         self.pool_badge.setVisible(True)
 
-    def _render_status_and_banners(self, budget: ResourceBudgetSummary) -> None:
+    def _render_status_and_banners(
+        self,
+        budget: ResourceBudgetSummary,
+        *,
+        overflow_detail: str = "",
+    ) -> bool:
+        """Update status pill and failure banners; return True if ``budget.notes`` was embedded."""
         if budget.fragmentation_blocked:
             self._set_status("Fragmentation Blocked", "error")
-            unit_lbl = budget.unplaced_unit_label or "contiguous block"
-            unit_req = (
-                f"{budget.unplaced_unit_bytes:,} B"
-                if budget.unplaced_unit_bytes > 0
-                else "a contiguous span"
+            has_structured_gap = bool(
+                budget.unplaced_unit_label
+                or budget.unplaced_unit_bytes > 0
+                or budget.largest_free_gap_bytes > 0
             )
-            gap_txt = f"{budget.largest_free_gap_bytes:,} B"
+            detail = budget.notes.strip() or overflow_detail.strip()
+            if has_structured_gap:
+                unit_lbl = budget.unplaced_unit_label or "contiguous block"
+                unit_req = (
+                    f"{budget.unplaced_unit_bytes:,} B"
+                    if budget.unplaced_unit_bytes > 0
+                    else "a contiguous span"
+                )
+                gap_txt = f"{budget.largest_free_gap_bytes:,} B"
+                frag_body = (
+                    f"{unit_lbl} requires {unit_req} contiguous bytes "
+                    f"(largest contiguous free gap: {gap_txt}; "
+                    f"total free: {budget.free_bytes:,} B)."
+                )
+                used_notes = False
+            else:
+                frag_body = detail or (
+                    f"{self.title_label.text()} is fragmented and cannot place a contiguous block."
+                )
+                used_notes = bool(budget.notes.strip())
             self.fragmentation_banner.set_content(
-                f"{unit_lbl} requires {unit_req} contiguous bytes "
-                f"(largest contiguous free gap: {gap_txt}; total free: {budget.free_bytes:,} B).",
+                frag_body,
                 title="Fragmentation Blocked",
                 severity="warn",
             )
             self.fragmentation_banner.setVisible(True)
             self.overflow_banner.setVisible(False)
-            return
+            return used_notes
         if not budget.fits:
             over_txt = (
                 f"+{budget.overflow_bytes:,} B" if budget.overflow_bytes > 0 else "exceeds capacity"
             )
             self._set_status(f"Overflow {over_txt}", "error")
             self.fragmentation_banner.setVisible(False)
-            unit_note = (
-                f" ({budget.unplaced_unit_label}: {budget.unplaced_unit_bytes:,} B)"
-                if budget.unplaced_unit_label and budget.unplaced_unit_bytes > 0
-                else ""
-            )
+            detail = budget.notes.strip() or overflow_detail.strip()
+            if budget.overflow_bytes > 0:
+                unit_note = (
+                    f" ({budget.unplaced_unit_label}: {budget.unplaced_unit_bytes:,} B)"
+                    if budget.unplaced_unit_label and budget.unplaced_unit_bytes > 0
+                    else ""
+                )
+                headline = (
+                    f"{self.title_label.text()} exceeded by {budget.overflow_bytes:,} B{unit_note}."
+                )
+                body = (
+                    f"{headline}\n{detail}"
+                    if (detail and detail.lower() != headline.lower())
+                    else headline
+                )
+            else:
+                body = detail or f"{self.title_label.text()} capacity exceeded."
             self.overflow_banner.set_content(
-                f"{self.title_label.text()} exceeded by {budget.overflow_bytes:,} B{unit_note}.",
+                body,
                 title="Capacity Exceeded",
                 severity="error",
             )
             self.overflow_banner.setVisible(True)
-            return
+            return bool(budget.notes.strip())
         self._set_status("Fits", "ok")
         self.fragmentation_banner.setVisible(False)
         self.overflow_banner.setVisible(False)
+        return False
 
 
 class ResourceBudgetPanel(QWidget):
@@ -543,6 +581,8 @@ class ResourceBudgetPanel(QWidget):
         ram_budget: ResourceBudgetSummary | None,
         *,
         feature_labels: Mapping[str, str] | None = None,
+        flash_overflow_detail: str = "",
+        ram_overflow_detail: str = "",
     ) -> None:
         if feature_labels is not None:
             self._feature_labels = dict(feature_labels)
@@ -563,12 +603,14 @@ class ResourceBudgetPanel(QWidget):
             self._flash_windows,
             self._feature_colors,
             self._feature_labels,
+            overflow_detail=flash_overflow_detail,
         )
         self.ram_section.render_budget(
             ram_budget,
             self._ram_windows,
             self._feature_colors,
             self._feature_labels,
+            overflow_detail=ram_overflow_detail,
         )
 
     def set_theme(self, theme: ThemeTokens) -> None:

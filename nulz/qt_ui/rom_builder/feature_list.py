@@ -92,6 +92,7 @@ class _FeatureRowWidget(QFrame):
         supports_options: bool,
         on_toggled: Callable[[str, bool], None],
         on_options_changed: Callable[[], None],
+        on_options_pending_changed: Callable[[bool], None],
         on_fit_hint_clicked: Callable[[str], None],
         parent: QWidget | None = None,
     ) -> None:
@@ -112,6 +113,7 @@ class _FeatureRowWidget(QFrame):
             spec,
             supports_options=supports_options,
             on_options_changed=on_options_changed,
+            on_options_pending_changed=on_options_pending_changed,
         )
         self.apply_theme(theme)
 
@@ -204,6 +206,7 @@ class _FeatureRowWidget(QFrame):
         *,
         supports_options: bool,
         on_options_changed: Callable[[], None],
+        on_options_pending_changed: Callable[[bool], None],
     ) -> None:
         indent = checkbox_text_indent(self.checkbox)
         if spec.description or (not spec.available and spec.unavailable_reason):
@@ -243,6 +246,7 @@ class _FeatureRowWidget(QFrame):
                 spec.feature_id, spec.options, theme=self._theme, parent=self._options_wrap
             )
             self.options_panel.options_changed.connect(on_options_changed)
+            self.options_panel.pending_changed.connect(on_options_pending_changed)
             opt_wrap_lay.addWidget(self.options_panel)
             self._options_wrap.setVisible(False)
             self.options_panel.setVisible(False)
@@ -310,6 +314,7 @@ class FeatureListPanel(QWidget):
     """Layout-aware feature list with auto-dependency resolution and conflict guards."""
 
     selection_changed = Signal()
+    option_pending_changed = Signal(bool)
     fit_hint_clicked = Signal(str, str)
 
     def __init__(
@@ -327,6 +332,7 @@ class FeatureListPanel(QWidget):
         self._auto_required: set[str] = set()
         self._plan_auto_deps: set[str] = set()
         self._interactive = True
+        self._was_option_pending = False
         self.setObjectName("RomBuilderFeatureListPanel")
         set_ui_id(self, "dialog.rom_builder.feature_list")
 
@@ -350,6 +356,7 @@ class FeatureListPanel(QWidget):
         root.addStretch(1)
 
     def clear(self) -> None:
+        self.cancel_pending_option_changes()
         self._specs.clear()
         self._spec_order.clear()
         self._rows.clear()
@@ -413,6 +420,7 @@ class FeatureListPanel(QWidget):
                     supports_options=supports_options,
                     on_toggled=self._on_feature_toggled,
                     on_options_changed=self._on_options_changed,
+                    on_options_pending_changed=self._on_options_pending_changed,
                     on_fit_hint_clicked=self._on_fit_hint_clicked,
                     parent=self._rows_host,
                 )
@@ -496,11 +504,21 @@ class FeatureListPanel(QWidget):
             for dep_owner in self._dependents_of(feature_id):
                 self._user_selected.discard(dep_owner)
         self._recompute_dependencies()
+        active = self._effective_selected() | self._plan_auto_deps
+        for fid, row in self._rows.items():
+            if fid not in active and row.options_panel is not None:
+                row.options_panel.cancel_pending_changes(reset_emitted=True)
         self._sync_row_states()
         self.selection_changed.emit()
 
     def _on_options_changed(self) -> None:
         self.selection_changed.emit()
+
+    def _on_options_pending_changed(self, _pending: bool) -> None:  # noqa: FBT001
+        now = self.has_pending_option_changes()
+        if now != self._was_option_pending:
+            self._was_option_pending = now
+            self.option_pending_changed.emit(now)
 
     def _on_fit_hint_clicked(self, feature_id: str) -> None:
         row = self._rows.get(feature_id)
@@ -568,12 +586,45 @@ class FeatureListPanel(QWidget):
         active_with_plan = self._effective_selected() | self._plan_auto_deps
         hints = plan.feature_fit_hints if plan is not None else {}
         for fid, row in self._rows.items():
+            if row.options_panel is not None:
+                if fid not in active_with_plan:
+                    row.options_panel.cancel_pending_changes(reset_emitted=True)
+                row.options_panel.apply_plan(plan)
             conflicts = self._conflicts_with_selected(fid, active_with_plan - {fid})
             if fid in active_with_plan or not row.spec.available or conflicts:
                 row.set_fit_hint(None)
             else:
                 row.set_fit_hint(hints.get(fid))
         self._sync_row_states()
+
+    def has_pending_option_changes(self) -> bool:
+        return any(
+            row.options_panel is not None and row.options_panel.has_pending_changes()
+            for row in self._rows.values()
+        )
+
+    def flush_pending_option_changes(self) -> None:
+        selected = self._effective_selected() | self._plan_auto_deps
+        for fid in self._spec_order:
+            if fid not in selected:
+                continue
+            row = self._rows[fid]
+            if row.options_panel is not None:
+                row.options_panel.flush_pending_changes()
+
+    def sync_emitted_option_states(self) -> None:
+        selected = self._effective_selected() | self._plan_auto_deps
+        for fid in self._spec_order:
+            if fid not in selected:
+                continue
+            row = self._rows[fid]
+            if row.options_panel is not None:
+                row.options_panel.sync_emitted_states()
+
+    def cancel_pending_option_changes(self) -> None:
+        for row in self._rows.values():
+            if row.options_panel is not None:
+                row.options_panel.cancel_pending_changes()
 
     def selected_features(self) -> tuple[str, ...]:
         selected = self._effective_selected()
@@ -598,7 +649,12 @@ class FeatureListPanel(QWidget):
             return
         self._on_feature_toggled(feature_id, selected)
 
-    def set_option_value(self, feature_id: str, option_id: str, value: OptionScalar) -> bool:
+    def set_option_value(
+        self,
+        feature_id: str,
+        option_id: str,
+        value: OptionScalar | None,
+    ) -> bool:
         row = self._rows.get(feature_id)
         if row is None or row.options_panel is None:
             return False

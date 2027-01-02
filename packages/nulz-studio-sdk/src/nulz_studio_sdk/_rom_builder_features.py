@@ -10,8 +10,10 @@ from nulz_studio_sdk._rom_builder_errors import (
     _EMPTY_MAPPING,
     VALID_ROM_BUILDER_DIAGNOSTIC_SEVERITIES,
     VALID_ROM_BUILDER_FEATURE_OPTION_KINDS,
+    VALID_ROM_BUILDER_INT_DISPLAY_FORMATS,
     RomBuilderDiagnosticSeverity,
     RomBuilderFeatureOptionKind,
+    RomBuilderIntDisplayFormat,
     _freeze_mapping,
     _require_non_empty_str,
     _validate_bool,
@@ -190,6 +192,53 @@ def _validate_option_default(
     _validate_numeric_option_default(spec, option_id, default)
 
 
+def _validate_option_choices(
+    raw_choices: object,
+    *,
+    kind: RomBuilderFeatureOptionKind,
+    option_id: str,
+) -> tuple[RomBuilderFeatureOptionChoice, ...]:
+    if isinstance(raw_choices, (str, bytes)) or not isinstance(raw_choices, Sequence):
+        raise TypeError(
+            f"option {option_id!r}.choices must be a sequence of RomBuilderFeatureOptionChoice, "
+            f"got {type(raw_choices).__name__}"
+        )
+    norm_choices: list[RomBuilderFeatureOptionChoice] = []
+    seen_vals: set[tuple[bool, object]] = set()
+    for idx, item in enumerate(raw_choices):
+        if not isinstance(item, RomBuilderFeatureOptionChoice):
+            raise TypeError(
+                f"option {option_id!r}.choices[{idx}] must be RomBuilderFeatureOptionChoice, "
+                f"got {type(item).__name__}"
+            )
+        key = _choice_identity_key(item.value)
+        if key in seen_vals:
+            raise ValueError(f"option {option_id!r}: duplicate choice value {item.value!r}")
+        seen_vals.add(key)
+        norm_choices.append(item)
+    choices_tuple = tuple(norm_choices)
+    if kind == "choice" and not choices_tuple:
+        raise ValueError(
+            f"option {option_id!r} with kind='choice' must declare at least one choice"
+        )
+    return choices_tuple
+
+
+def _validate_hex_non_negative(spec: RomBuilderFeatureOptionSpec, option_id: str) -> None:
+    if spec.display_format != "hex":
+        return
+    for bound_name, bound_val in (
+        ("min_value", spec.min_value),
+        ("max_value", spec.max_value),
+        ("default", spec.default),
+    ):
+        if isinstance(bound_val, int) and not isinstance(bound_val, bool) and bound_val < 0:
+            raise ValueError(
+                f"option {option_id!r}.{bound_name} must be >= 0 for display_format='hex', "
+                f"got {bound_val!r}"
+            )
+
+
 @dataclass(frozen=True)
 class RomBuilderFeatureOptionSpec:
     """Declarative per-feature option descriptor for ``RomBuilderFeatureSpec``."""
@@ -204,6 +253,9 @@ class RomBuilderFeatureOptionSpec:
     max_value: int | float | None = None
     step: int | float | None = None
     choices: tuple[RomBuilderFeatureOptionChoice, ...] = ()
+    auto_label: str = ""
+    display_format: RomBuilderIntDisplayFormat = "decimal"
+    advanced: bool = False
 
     def __post_init__(self) -> None:
         oid = _require_non_empty_str(self.option_id, "RomBuilderFeatureOptionSpec.option_id")
@@ -216,6 +268,29 @@ class RomBuilderFeatureOptionSpec:
                 f"option {oid!r}: unsupported kind {self.kind!r}; "
                 f"expected one of {sorted(VALID_ROM_BUILDER_FEATURE_OPTION_KINDS)}"
             )
+        if (
+            not isinstance(self.display_format, str)
+            or self.display_format not in VALID_ROM_BUILDER_INT_DISPLAY_FORMATS
+        ):
+            raise ValueError(
+                f"option {oid!r}: unsupported display_format {self.display_format!r}; "
+                f"expected one of {sorted(VALID_ROM_BUILDER_INT_DISPLAY_FORMATS)}"
+            )
+        if self.display_format != "decimal" and self.kind != "int":
+            raise ValueError(
+                f"option {oid!r}.display_format={self.display_format!r} is only supported "
+                "for kind='int'"
+            )
+        _validate_bool(self.advanced, f"option {oid!r}.advanced")
+        auto_label = _validate_str(self.auto_label, f"option {oid!r}.auto_label")
+        if auto_label:
+            if self.kind != "int":
+                raise ValueError(f"option {oid!r}.auto_label is only supported for kind='int'")
+            if self.default is not None:
+                raise ValueError(
+                    f"option {oid!r}.auto_label requires default=None so omitted option keys "
+                    "unambiguously represent Auto mode"
+                )
         _validate_option_bounds(
             self.min_value,
             self.max_value,
@@ -223,29 +298,9 @@ class RomBuilderFeatureOptionSpec:
             kind=self.kind,
             option_id=oid,
         )
-        raw_choices: object = self.choices
-        if isinstance(raw_choices, (str, bytes)) or not isinstance(raw_choices, Sequence):
-            raise TypeError(
-                f"option {oid!r}.choices must be a sequence of RomBuilderFeatureOptionChoice, "
-                f"got {type(raw_choices).__name__}"
-            )
-        norm_choices: list[RomBuilderFeatureOptionChoice] = []
-        seen_vals: set[tuple[bool, object]] = set()
-        for idx, item in enumerate(raw_choices):
-            if not isinstance(item, RomBuilderFeatureOptionChoice):
-                raise TypeError(
-                    f"option {oid!r}.choices[{idx}] must be RomBuilderFeatureOptionChoice, "
-                    f"got {type(item).__name__}"
-                )
-            key = _choice_identity_key(item.value)
-            if key in seen_vals:
-                raise ValueError(f"option {oid!r}: duplicate choice value {item.value!r}")
-            seen_vals.add(key)
-            norm_choices.append(item)
-        choices_tuple = tuple(norm_choices)
-        if self.kind == "choice" and not choices_tuple:
-            raise ValueError(f"option {oid!r} with kind='choice' must declare at least one choice")
+        choices_tuple = _validate_option_choices(self.choices, kind=self.kind, option_id=oid)
         _validate_option_default(self, oid, choices_tuple)
+        _validate_hex_non_negative(self, oid)
         object.__setattr__(self, "option_id", oid)
         object.__setattr__(self, "label", label)
         object.__setattr__(
@@ -253,6 +308,12 @@ class RomBuilderFeatureOptionSpec:
         )
         object.__setattr__(self, "unit", _validate_str(self.unit, f"option {oid!r}.unit"))
         object.__setattr__(self, "choices", choices_tuple)
+        object.__setattr__(self, "auto_label", auto_label)
+
+    @property
+    def supports_auto(self) -> bool:
+        """Return True when this option declares an Auto mode via ``auto_label``."""
+        return bool(self.auto_label)
 
 
 @dataclass(frozen=True)
