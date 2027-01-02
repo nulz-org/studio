@@ -670,33 +670,8 @@ def _format_checksum_blocker(dlg: FlashDialog) -> str:
     return f"{dlg._last_checksum_text}. Recalculate checksums before flashing."  # noqa: SLF001
 
 
-def collect_confirm_warnings_and_blockers(
-    dlg: FlashDialog,
-    operation: FlashOperation,
-) -> tuple[list[str], list[str]]:
-    """Collect current confirmation warnings and hard blockers for ``operation``."""
+def _collect_confirm_warnings(dlg: FlashDialog, operation: FlashOperation) -> list[str]:
     warnings: list[str] = []
-    blockers: list[str] = []
-    ident = dlg._last_identity  # noqa: SLF001
-
-    if operation == "write" and ident is not None and ident.in_bootloader:
-        blockers.append("ECU is in bootloader mode; use Recover ECU instead of normal write.")
-    if not dlg._last_size_ok and dlg._last_size_blocker:  # noqa: SLF001
-        blockers.append(dlg._last_size_blocker)  # noqa: SLF001
-    if not dlg._last_checksum_valid:  # noqa: SLF001
-        blockers.append(_format_checksum_blocker(dlg))
-    if operation == "write" and dlg._last_write_constraints_error:  # noqa: SLF001
-        blockers.append(dlg._last_write_constraints_error)  # noqa: SLF001
-    is_superseded = (
-        dlg._target_resolution is not None and dlg._target_resolution.match_kind == "superseded"  # noqa: SLF001
-    ) or (
-        dlg._rom_definition is not None and dlg._rom_definition.match_kind == "superseded"  # noqa: SLF001
-    )
-    if operation == "write" and is_superseded and ident is None:
-        blockers.append(
-            "Superseded ROM upgrade requires running Identify ECU first to verify the "
-            "installed ECU ROM ID before cross-flashing."
-        )
     if dlg._last_rom_id_warning and operation == "write":  # noqa: SLF001
         warnings.append(dlg._last_rom_id_warning)  # noqa: SLF001
     if dlg._last_voltage is not None and dlg._last_voltage < _VBAT_WARN_THRESHOLD_V:  # noqa: SLF001
@@ -710,7 +685,37 @@ def collect_confirm_warnings_and_blockers(
         warnings.append(
             f"Target ROM has {dlg._target_mirror_mismatches} mirrored map mismatch(es)."  # noqa: SLF001
         )
-    return warnings, blockers
+    return warnings
+
+
+def collect_confirm_warnings_and_blockers(
+    dlg: FlashDialog,
+    operation: FlashOperation,
+) -> tuple[list[str], list[str]]:
+    """Collect current confirmation warnings and hard blockers for ``operation``."""
+    blockers: list[str] = []
+    ident = dlg._last_identity  # noqa: SLF001
+    if operation == "write" and ident is not None and ident.in_bootloader:
+        blockers.append("ECU is in bootloader mode; use Recover ECU instead of normal write.")
+    if not dlg._last_size_ok and dlg._last_size_blocker:  # noqa: SLF001
+        blockers.append(dlg._last_size_blocker)  # noqa: SLF001
+    if not dlg._last_checksum_valid:  # noqa: SLF001
+        blockers.append(_format_checksum_blocker(dlg))
+    if operation == "write" and dlg._last_rom_id_blocker:  # noqa: SLF001
+        blockers.append(dlg._last_rom_id_blocker)  # noqa: SLF001
+    if operation == "write" and dlg._last_write_constraints_error:  # noqa: SLF001
+        blockers.append(dlg._last_write_constraints_error)  # noqa: SLF001
+    is_superseded = (
+        dlg._target_resolution is not None and dlg._target_resolution.match_kind == "superseded"  # noqa: SLF001
+    ) or (
+        dlg._rom_definition is not None and dlg._rom_definition.match_kind == "superseded"  # noqa: SLF001
+    )
+    if operation == "write" and is_superseded and ident is None:
+        blockers.append(
+            "Superseded ROM upgrade requires running Identify ECU first to verify the "
+            "installed ECU ROM ID before cross-flashing."
+        )
+    return _collect_confirm_warnings(dlg, operation), blockers
 
 
 def apply_confirm_refresh_state(
@@ -754,10 +759,10 @@ def apply_confirm_refresh_state(
 
 def execute_confirmed_write(dlg: FlashDialog, confirm_dlg: FlashConfirmDialog) -> None:
     """Validate post-confirmation write constraints and start the confirmed write mode."""
-    if dlg._last_write_constraints_error:  # noqa: SLF001
-        err = dlg._last_write_constraints_error  # noqa: SLF001
-        dlg._append_log(f"Write blocked: {err}")  # noqa: SLF001
-        QMessageBox.warning(dlg, "Write Blocked", err)
+    block_err = dlg._last_write_constraints_error or dlg._last_rom_id_blocker  # noqa: SLF001
+    if block_err:
+        dlg._append_log(f"Write blocked: {block_err}")  # noqa: SLF001
+        QMessageBox.warning(dlg, "Write Blocked", block_err)
         return
     is_cross_flash = bool(dlg._last_rom_id_mismatch)  # noqa: SLF001
     choice = confirm_dlg.selected_write_choice()

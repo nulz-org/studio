@@ -137,6 +137,7 @@ class FlashDialogFields:
     _last_size_ok: bool
     _last_size_blocker: str
     _last_rom_id_warning: str
+    _last_rom_id_blocker: str
     _transfer_state: FlashState | None
     _transfer_started_at: float
     _transfer_start_bytes: int
@@ -278,6 +279,7 @@ def init_flash_rom_state(  # noqa: PLR0913
     dlg._last_size_ok = True  # noqa: SLF001
     dlg._last_size_blocker = ""  # noqa: SLF001
     dlg._last_rom_id_warning = ""  # noqa: SLF001
+    dlg._last_rom_id_blocker = ""  # noqa: SLF001
 
 
 def init_flash_worker_state(dlg: FlashDialog) -> None:

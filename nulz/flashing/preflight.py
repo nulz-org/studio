@@ -6,13 +6,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from nulz.flashing.constraints import (
-    NON_STOCK_MATCH_KINDS,
     evaluate_preflight_write_constraints,
-    is_resolution_verified_for_definition,
 )
 from nulz.flashing.helpers import (
+    RomDefinitionImageAudit,
     _check_backup_dir_writable,
-    _extract_embedded_rom_id,
     _format_size,
     _ids_compatible,
     _probe_battery_voltage,
@@ -20,6 +18,8 @@ from nulz.flashing.helpers import (
     _sha256_hex,
     _validate_erase_blocks,
     _verify_writable_image_checksums,
+    audit_image_size,
+    audit_rom_definition_image_match,
     provider_capabilities,
 )
 from nulz.flashing.supersession import (
@@ -279,66 +279,48 @@ def _check_identity_and_size(  # noqa: PLR0913
         )
 
     # 6. Image size match
-    size_issues: list[str] = []
     if eff_policy.require_size_match and img:
-        if ident is not None and ident.rom_size > 0 and len(img) != ident.rom_size:
-            size_issues.append(f"image size {len(img)} != ECU ROM size {ident.rom_size}")
-        if caps.expected_rom_sizes and len(img) not in caps.expected_rom_sizes:
-            allowed = ", ".join(str(s) for s in caps.expected_rom_sizes)
-            size_issues.append(f"image size {len(img)} not in provider expected sizes ({allowed})")
-        if (
-            rom_definition is not None
-            and rom_definition.rom_id.file_size > 0
-            and len(img) != rom_definition.rom_id.file_size
-        ):
-            size_issues.append(
-                f"image size {len(img)} != definition file_size {rom_definition.rom_id.file_size}"
-            )
+        size_audit = audit_image_size(
+            len(img),
+            ecu_identity=ident,
+            caps=caps,
+            rom_definition=rom_definition,
+        )
+        size_ok = size_audit.ok
+        size_detail = size_audit.preflight_detail
+    else:
+        size_ok = True
+        size_detail = f"Image size ({_format_size(len(img))}) matches target constraints."
     checks.append(
         FlashPreflightCheck(
             code="image_size_match",
-            passed=not size_issues,
+            passed=size_ok,
             blocking=True,
-            detail=(
-                "; ".join(size_issues)
-                if size_issues
-                else f"Image size ({_format_size(len(img))}) matches target constraints."
-            ),
+            detail=size_detail,
         )
     )
     return ident, checks
 
 
 def _evaluate_rom_id_against_definition(  # noqa: PLR0913
-    img: bytes,
     rom_definition: RomDefinition | None,
     ident: FlashEcuIdentity | None,
     *,
-    image_rom_id: str,
-    def_matches_image: bool,
-    resolution_verified: bool,
+    id_audit: RomDefinitionImageAudit | None,
     ecu_rom_id: str,
     caps: FlashCapabilities,
     eff_policy: FlashPolicy,
     supersessions: Mapping[str, RomSupersession] | None,
     write_mode: FlashWriteMode,
 ) -> tuple[str, RomSupersession | None, bool, list[FlashPreflightCheck]]:
-    if rom_definition is None:
+    if rom_definition is None or id_audit is None:
         return evaluate_missing_rom_definition_checks(
-            image_rom_id, ident, eff_policy=eff_policy, write_mode=write_mode
+            "", ident, eff_policy=eff_policy, write_mode=write_mode
         )
 
-    if not img or (not def_matches_image and not resolution_verified):
-        expected_id = (
-            rom_definition.rom_id.internal_id_string
-            or rom_definition.rom_id.internal_id_hex
-            or rom_definition.rom_id.xmlid
-        )
-        res_note = (
-            " (no matching verified RomImageResolution supplied)"
-            if img and rom_definition.match_kind in NON_STOCK_MATCH_KINDS
-            else ""
-        )
+    image_rom_id = id_audit.image_rom_id
+    def_matches_image = id_audit.def_matches_image
+    if id_audit.blocker_detail:
         return (
             image_rom_id,
             None,
@@ -348,30 +330,7 @@ def _evaluate_rom_id_against_definition(  # noqa: PLR0913
                     code="rom_id_match",
                     passed=False,
                     blocking=True,
-                    detail=(
-                        "Target image does not match ROM definition "
-                        f"{rom_definition.rom_id.xmlid!r} "
-                        f"(expected embedded ID {expected_id!r}, found {image_rom_id!r})"
-                        f"{res_note}."
-                    ),
-                )
-            ],
-        )
-
-    if not def_matches_image and not image_rom_id:
-        return (
-            image_rom_id,
-            None,
-            False,
-            [
-                FlashPreflightCheck(
-                    code="rom_id_match",
-                    passed=False,
-                    blocking=True,
-                    detail=(
-                        f"Target {rom_definition.match_kind} image has no readable embedded "
-                        f"ROM ID for definition {rom_definition.rom_id.xmlid!r}."
-                    ),
+                    detail=id_audit.blocker_detail,
                 )
             ],
         )
@@ -454,14 +413,12 @@ def _check_rom_id_and_supersession(  # noqa: PLR0913
     write_mode: FlashWriteMode,
     resolution: RomImageResolution | None = None,
 ) -> tuple[str, RomSupersession | None, bool, list[FlashPreflightCheck]]:
-    image_rom_id = ""
-    def_matches_image = False
-    resolution_verified = False
-    if rom_definition is not None and img:
-        def_matches_image = bool(rom_definition.match_image(img))
-        resolution_verified = is_resolution_verified_for_definition(img, rom_definition, resolution)
-        embedded = _extract_embedded_rom_id(img, rom_definition)
-        image_rom_id = (embedded or rom_definition.rom_id.xmlid) if def_matches_image else embedded
+    id_audit = (
+        audit_rom_definition_image_match(img, rom_definition, resolution)
+        if rom_definition is not None
+        else None
+    )
+    image_rom_id = id_audit.image_rom_id if id_audit is not None else ""
 
     expected_ecu_id = eff_policy.expected_ecu_rom_id.strip()
     # Recovery (bootloader restore) never requires a matching ROM ID or supersession entry.
@@ -482,12 +439,9 @@ def _check_rom_id_and_supersession(  # noqa: PLR0913
         return image_rom_id, None, False, []
 
     return _evaluate_rom_id_against_definition(
-        img,
         rom_definition,
         ident,
-        image_rom_id=image_rom_id,
-        def_matches_image=def_matches_image,
-        resolution_verified=resolution_verified,
+        id_audit=id_audit,
         ecu_rom_id=ecu_rom_id,
         caps=caps,
         eff_policy=eff_policy,

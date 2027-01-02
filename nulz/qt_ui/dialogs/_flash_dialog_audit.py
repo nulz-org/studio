@@ -14,12 +14,15 @@ from nulz.flashing import (
     resolve_advisory_supersession,
 )
 from nulz.flashing.engine import (
-    _extract_embedded_rom_id,
     _format_size,
     _ids_compatible,
-    _strip_protected_stock_prefix,
 )
-from nulz.flashing.helpers import audit_writable_image_checksums
+from nulz.flashing.helpers import (
+    audit_image_size,
+    audit_rom_definition_image_match,
+    audit_writable_image_checksums,
+    recalculate_writable_image_checksums,
+)
 from nulz.model import DEFAULT_BITRATE, is_valid_live_can_bitrate
 from nulz.qt_ui.dialogs._flash_dialog_builder import (
     evaluate_dialog_write_constraints,
@@ -29,11 +32,7 @@ from nulz.qt_ui.dialogs._flash_dialog_ui import set_badge
 from nulz.qt_ui.theme import MONO_CSS
 from nulz.rom.checksums import (
     ChecksumReport,
-    recalculate_rom_definition_checksums,
     resolve_checksum_provider,
-)
-from nulz.rom.checksums import (
-    recalculate_checksums as recalc_rom_checksums,
 )
 from nulz.transport.base import TransportConfig
 
@@ -251,45 +250,13 @@ def _recalc_bytes(
     *,
     prot_end: int,
 ) -> bytes | None:
-    prov_recalc = getattr(prov, "recalculate_image_checksums", None) if prov is not None else None
-    eff_def = _strip_protected_stock_prefix(rom_def, prot_end)
-    cs_provider = (
-        resolve_checksum_provider(eff_def, registry=dlg._checksum_registry)  # noqa: SLF001
-        if eff_def is not None
-        else None
+    return recalculate_writable_image_checksums(
+        dlg._target_image,  # noqa: SLF001
+        rom_definition=rom_def,
+        checksum_registry=dlg._checksum_registry,  # noqa: SLF001
+        provider=prov,
+        prot_end=prot_end,
     )
-    img = dlg._target_image  # noqa: SLF001
-    if cs_provider is not None and eff_def is not None:
-        updated = recalculate_rom_definition_checksums(
-            img,
-            eff_def,
-            registry=dlg._checksum_registry,  # noqa: SLF001
-        )
-        if callable(prov_recalc):
-            with contextlib.suppress(Exception):
-                raw_up = prov_recalc(updated)
-                if isinstance(raw_up, (bytes, bytearray)):
-                    updated = recalculate_rom_definition_checksums(
-                        bytes(raw_up),
-                        eff_def,
-                        registry=dlg._checksum_registry,  # noqa: SLF001
-                    )
-        return bytes(updated)
-    if rom_def is not None and rom_def.checksum_layout is not None:
-        updated = recalc_rom_checksums(img, rom_def.checksum_layout)
-        if callable(prov_recalc):
-            with contextlib.suppress(Exception):
-                raw_up = prov_recalc(updated)
-                if isinstance(raw_up, (bytes, bytearray)):
-                    updated = recalc_rom_checksums(bytes(raw_up), rom_def.checksum_layout)
-        return bytes(updated)
-    if rom_def is not None:
-        return None
-    if callable(prov_recalc):
-        raw_up = prov_recalc(img)
-        if isinstance(raw_up, (bytes, bytearray)):
-            return bytes(raw_up)
-    return None
 
 
 def recalculate_target_checksums(dlg: FlashDialog) -> tuple[bool, str, str]:
@@ -321,19 +288,16 @@ def recalculate_target_checksums(dlg: FlashDialog) -> tuple[bool, str, str]:
 
 
 def _audit_size(dlg: FlashDialog, img: bytes, caps: FlashCapabilities | None) -> None:
-    ident = dlg._last_identity  # noqa: SLF001
     size_str = _format_size(len(img))
-    if ident is not None and ident.rom_size > 0 and len(img) != ident.rom_size:
+    size_audit = audit_image_size(
+        len(img),
+        ecu_identity=dlg._last_identity,  # noqa: SLF001
+        caps=caps,
+        rom_definition=dlg._rom_definition,  # noqa: SLF001
+    )
+    if not size_audit.ok:
         dlg._last_size_ok = False  # noqa: SLF001
-        dlg._last_size_blocker = (  # noqa: SLF001
-            f"ROM size mismatch: image is {size_str}, ECU requires {_format_size(ident.rom_size)}."
-        )
-    elif caps is not None and caps.expected_rom_sizes and len(img) not in caps.expected_rom_sizes:
-        expected_str = " / ".join(_format_size(s) for s in caps.expected_rom_sizes)
-        dlg._last_size_ok = False  # noqa: SLF001
-        dlg._last_size_blocker = (  # noqa: SLF001
-            f"ROM size {size_str} is not supported by this flasher ({expected_str})."
-        )
+        dlg._last_size_blocker = size_audit.ui_detail  # noqa: SLF001
     if dlg._last_size_ok:  # noqa: SLF001
         set_badge(dlg.check_size_badge, f"Size: {size_str}", "normal")
     else:
@@ -367,49 +331,13 @@ def _rom_id_compatible_with_ecu(
     )
 
 
-def _audit_rom_id(
+def _apply_rom_id_mismatch_badges(
     dlg: FlashDialog,
-    img: bytes,
-    caps: FlashCapabilities | None,
+    *,
+    ecu_tag: str,
+    target_id: str,
 ) -> None:
-    rom_def = dlg._rom_definition  # noqa: SLF001
-    ident = dlg._last_identity  # noqa: SLF001
-    if rom_def is None or ident is None or ident.in_bootloader:
-        dlg.check_id_badge.setVisible(False)
-        dlg.supersession_detail_label.setVisible(False)
-        return
-    xmlid = rom_def.rom_id.xmlid
-    def_matches_image = bool(img and rom_def.match_image(img))
-    embedded = _extract_embedded_rom_id(img, rom_def) if img else ""
-    target_id = xmlid if def_matches_image else (embedded or xmlid)
-    ecu_tag = (ident.rom_id or ident.ecu_id).strip()
-    part_prefixes = caps.ecu_part_prefixes if caps is not None else ()
-    if _rom_id_compatible_with_ecu(
-        ecu_tag,
-        rom_def,
-        embedded,
-        def_matches_image=def_matches_image,
-        part_prefixes=part_prefixes,
-    ):
-        dlg.check_id_badge.setVisible(False)
-        dlg.supersession_detail_label.setVisible(False)
-        return
-
-    dlg._last_rom_id_mismatch = True  # noqa: SLF001
-    dlg._last_ecu_rom_id = ecu_tag  # noqa: SLF001
-    dlg._last_target_rom_id = target_id  # noqa: SLF001
-    matched_sup = (
-        resolve_advisory_supersession(
-            dlg._supersessions,  # noqa: SLF001
-            ecu_tag,
-            image_rom_id=embedded,
-            rom_definition=rom_def if def_matches_image else None,
-            part_prefixes=part_prefixes,
-        )
-        if ecu_tag
-        else None
-    )
-    dlg._detected_supersession = matched_sup  # noqa: SLF001
+    matched_sup = dlg._detected_supersession  # noqa: SLF001
     if not ecu_tag:
         warn = (
             f"ECU did not report a ROM/ECU identifier (target image: {target_id}). "
@@ -457,6 +385,71 @@ def _audit_rom_id(
         badge_tip,
     )
     dlg.check_id_badge.setVisible(True)
+
+
+def _audit_rom_id(
+    dlg: FlashDialog,
+    img: bytes,
+    caps: FlashCapabilities | None,
+) -> None:
+    rom_def = dlg._rom_definition  # noqa: SLF001
+    ident = dlg._last_identity  # noqa: SLF001
+    if rom_def is None or (ident is not None and ident.in_bootloader):
+        dlg.check_id_badge.setVisible(False)
+        dlg.supersession_detail_label.setVisible(False)
+        return
+    xmlid = rom_def.rom_id.xmlid
+    id_audit = audit_rom_definition_image_match(
+        img,
+        rom_def,
+        dlg._target_resolution,  # noqa: SLF001
+    )
+    if id_audit.blocker_detail:
+        dlg._last_rom_id_blocker = id_audit.blocker_detail  # noqa: SLF001
+        badge_txt = (
+            f"ROM ID: unreadable ({xmlid})"
+            if id_audit.resolution_verified and not id_audit.image_rom_id
+            else f"ROM ID: mismatch ({xmlid})"
+        )
+        set_badge(dlg.check_id_badge, badge_txt, "bad", id_audit.blocker_detail)
+        dlg.check_id_badge.setVisible(True)
+        dlg.supersession_detail_label.setVisible(False)
+        return
+    if ident is None:
+        dlg.check_id_badge.setVisible(False)
+        dlg.supersession_detail_label.setVisible(False)
+        return
+    def_matches_image = id_audit.def_matches_image
+    embedded = id_audit.image_rom_id
+    target_id = xmlid if def_matches_image else (embedded or xmlid)
+    ecu_tag = (ident.rom_id or ident.ecu_id).strip()
+    part_prefixes = caps.ecu_part_prefixes if caps is not None else ()
+    if _rom_id_compatible_with_ecu(
+        ecu_tag,
+        rom_def,
+        embedded,
+        def_matches_image=def_matches_image,
+        part_prefixes=part_prefixes,
+    ):
+        dlg.check_id_badge.setVisible(False)
+        dlg.supersession_detail_label.setVisible(False)
+        return
+
+    dlg._last_rom_id_mismatch = True  # noqa: SLF001
+    dlg._last_ecu_rom_id = ecu_tag  # noqa: SLF001
+    dlg._last_target_rom_id = target_id  # noqa: SLF001
+    dlg._detected_supersession = (  # noqa: SLF001
+        resolve_advisory_supersession(
+            dlg._supersessions,  # noqa: SLF001
+            ecu_tag,
+            image_rom_id=embedded,
+            rom_definition=rom_def if def_matches_image else None,
+            part_prefixes=part_prefixes,
+        )
+        if ecu_tag
+        else None
+    )
+    _apply_rom_id_mismatch_badges(dlg, ecu_tag=ecu_tag, target_id=target_id)
 
 
 def _apply_checksum_report_badges(
@@ -543,7 +536,7 @@ def _missing_checksum_badge_info(dlg: FlashDialog) -> tuple[str, str, str]:
 
 
 def run_local_image_audit(dlg: FlashDialog) -> None:
-    """Offline check of target ROM: size (hard), checksums (hard), ROM ID (advisory)."""
+    """Offline check of target ROM: size, definition/ECU ROM ID, and checksums."""
     prov = dlg.selected_provider()
     caps = provider_capabilities(prov) if prov is not None else None
     img = dlg._target_image  # noqa: SLF001
@@ -551,6 +544,7 @@ def run_local_image_audit(dlg: FlashDialog) -> None:
     dlg._last_size_ok = True  # noqa: SLF001
     dlg._last_size_blocker = ""  # noqa: SLF001
     dlg._last_rom_id_warning = ""  # noqa: SLF001
+    dlg._last_rom_id_blocker = ""  # noqa: SLF001
     dlg._last_rom_id_mismatch = False  # noqa: SLF001
     dlg._last_ecu_rom_id = ""  # noqa: SLF001
     dlg._last_target_rom_id = ""  # noqa: SLF001
