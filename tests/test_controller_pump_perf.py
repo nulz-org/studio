@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import struct
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -34,6 +35,9 @@ from tests.test_recording import read_f32_records
 
 if TYPE_CHECKING:
     from nulz_studio_sdk.records import EventRecord
+
+    from nulz.controller_types import PumpResult
+    from nulz.inbox import InboxStats
 
 
 class _FakeClock:
@@ -203,6 +207,68 @@ def _make_controller(
 
 
 class ControllerPumpPerfTest(unittest.TestCase):
+    def _drain_pump(
+        self,
+        ctrl: dashboard_controller.DashboardController,
+        *,
+        now: float,
+        budget: PumpBudget | None = None,
+        timeout: float = 5.0,
+    ) -> PumpResult:
+        """Drain bounded pump_step() slices until idle, yielding on zero-progress contention."""
+        effective = PumpBudget(max_ns=0) if budget is None else budget
+        deadline = time.monotonic() + timeout
+        while True:
+            result = ctrl.pump_step(effective, now=now)
+            if not result.more_work:
+                return result
+            self.assertLess(
+                time.monotonic(),
+                deadline,
+                f"controller pump did not drain within {timeout:.1f}s (last={result!r})",
+            )
+            if result.consumed_events == 0 and result.consumed_replay_items == 0:
+                time.sleep(0.001)
+
+    def _pump_until_progress(
+        self,
+        ctrl: dashboard_controller.DashboardController,
+        budget: PumpBudget,
+        *,
+        now: float,
+        timeout: float = 5.0,
+    ) -> PumpResult:
+        """Run pump_step(), retrying across transient nonblocking inbox lock contention."""
+        deadline = time.monotonic() + timeout
+        while True:
+            result = ctrl.pump_step(budget, now=now)
+            if (
+                not result.more_work
+                or result.consumed_events > 0
+                or result.consumed_replay_items > 0
+            ):
+                return result
+            self.assertLess(
+                time.monotonic(),
+                deadline,
+                f"controller pump made no progress within {timeout:.1f}s (last={result!r})",
+            )
+            time.sleep(0.001)
+
+    def _read_inbox_stats(self, inbox: Inbox, *, timeout: float = 5.0) -> InboxStats:
+        """Read nonblocking inbox stats, retrying across transient producer lock contention."""
+        deadline = time.monotonic() + timeout
+        while True:
+            stats = inbox.try_stats()
+            if stats is not None:
+                return stats
+            self.assertLess(
+                time.monotonic(),
+                deadline,
+                f"inbox.try_stats() stayed contended for {timeout:.1f}s",
+            )
+            time.sleep(0.001)
+
     def test_sustained_2500fps_can_emits_unified_cadence_without_duplicate_detector_calls(
         self,
     ) -> None:
@@ -219,7 +285,7 @@ class ControllerPumpPerfTest(unittest.TestCase):
                     t0 = clock.monotonic()
                     w0 = clock.wall_time()
                     port.post(SourceStatus("connected", "pcan", at=t0))
-                    ctrl.pump(now=t0)
+                    self._drain_pump(ctrl, now=t0)
                     with tempfile.TemporaryDirectory() as td:
                         mlg_path = Path(td) / "stream_2500fps.mlg"
                         if record_mlg:
@@ -241,10 +307,10 @@ class ControllerPumpPerfTest(unittest.TestCase):
                             clock._monotonic = end_t
                             clock._wall_time = w0 + (end_t - t0)
                             port.post_frames(chunk)
-                            ctrl.pump(now=end_t)
+                            self._drain_pump(ctrl, now=end_t)
                         end_mono = t0 + 1.02
                         clock._monotonic = end_mono
-                        ctrl.pump(now=end_mono)
+                        self._drain_pump(ctrl, now=end_mono)
 
                         self.assertEqual(decoder.decoded_frames, 2500)
                         # Coalesced snapshots & EventDetector stay bounded <= 100 Hz (~100 calls).
@@ -535,19 +601,23 @@ class ControllerPumpPerfTest(unittest.TestCase):
                 ]
                 self.assertEqual(port.post_frames(batch2), 5)
                 with mock.patch.object(recorder, "try_put", return_value="busy"):
-                    r_def = ctrl.pump_step(PumpBudget(max_events=64, max_ns=0), now=t_base + 0.1)
+                    r_def = self._pump_until_progress(
+                        ctrl,
+                        PumpBudget(max_events=64, max_ns=0),
+                        now=t_base + 0.1,
+                    )
                 self.assertTrue(r_def.more_work)
                 self.assertIsNotNone(ctrl._deferred_mlg_row)
                 # Frame 0 opened window, frame 1 flushed frame 0 -> busy -> frames 2..4 requeued!
-                st_def = ctrl.inbox.try_stats()
-                assert st_def is not None
+                st_def = self._read_inbox_stats(ctrl.inbox)
                 self.assertEqual(st_def.pending_frames, 3)
 
                 # Once writer is free, pump drains deferred row and remaining 3 frames in order.
-                while ctrl.pump_step(
-                    PumpBudget(max_events=64, max_ns=0), now=t_base + 0.1
-                ).more_work:
-                    pass
+                self._drain_pump(
+                    ctrl,
+                    now=t_base + 0.1,
+                    budget=PumpBudget(max_events=64, max_ns=0),
+                )
                 ctrl.stop_recording()
                 self.assertTrue(ctrl.drain_until_idle(timeout=5.0))
                 _hdr, _flds, rows, _m = read_f32_records(mlg_path)
