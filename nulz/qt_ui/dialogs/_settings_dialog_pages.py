@@ -51,6 +51,7 @@ from nulz.qt_ui.dialogs._settings_dialog_conn import (
     provider_supports_live_can,
     repopulate_discovered_channels,
     resolve_connection_bitrate,
+    resolve_initial_settings_provider,
     sync_bitrate_options_ui,
     sync_connection_mode_ui,
     sync_provider_options_ui,
@@ -437,7 +438,7 @@ def _build_provider_and_channel_rows(  # noqa: PLR0913
         QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
     )
     dlg.provider_combo.setMinimumContentsLength(24)
-    init_prov = (provider_id or "python-can").strip().lower()
+    init_prov = resolve_initial_settings_provider(provider_id, dlg._transport_registry)  # noqa: SLF001
     matched_prov_idx = 0
     for prov in dlg._transport_registry.providers():  # noqa: SLF001
         if str(getattr(prov, "kind", "") or "").strip().lower() == "external":
@@ -508,14 +509,14 @@ def build_connection_page(  # noqa: PLR0913
     ack: bool,
     auto_connect: bool,
 ) -> QWidget:
-    if (provider_id or "python-can").strip().lower() in {"", "python-can"} and (
-        interface or ""
-    ).strip().lower() == "gs_usb":
+    eff_prov = resolve_initial_settings_provider(provider_id, dlg._transport_registry)  # noqa: SLF001
+    if eff_prov == "python-can" and (interface or "").strip().lower() == "gs_usb":
         with contextlib.suppress(KeyError):
             dlg._transport_registry.get("gs_usb")  # noqa: SLF001
             provider_id = "gs_usb"
             interface = "can"
-    dlg._initial_provider = (provider_id or "python-can").strip().lower()  # noqa: SLF001
+            eff_prov = "gs_usb"
+    dlg._initial_provider = eff_prov  # noqa: SLF001
     dlg._initial_bitrate = int(bitrate)  # noqa: SLF001
     conn_tab = QWidget(dlg.pages_stack)
     conn_outer = QVBoxLayout(conn_tab)

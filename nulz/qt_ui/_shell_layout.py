@@ -169,13 +169,8 @@ class _ShellLayoutMixin:
         self.settings_btn = self.add_toolbar_action_button(self.top_bar, self.act_settings)
 
         # Off-toolbar labels kept updated for status queries; live state lives in QStatusBar.
-        self.source_badge = QLabel("\u25cf DISCONNECTED", self)
-        self.source_badge.setTextFormat(Qt.TextFormat.RichText)
-        self.source_badge.hide()
-
-        self.schema_warn_badge = QLabel("SCHEMA MISMATCH", self)
-        self.schema_warn_badge.setTextFormat(Qt.TextFormat.RichText)
-        self.schema_warn_badge.hide()
+        self.source_badge = self._make_hidden_rich_label("\u25cf DISCONNECTED")
+        self.schema_warn_badge = self._make_hidden_rich_label("SCHEMA MISMATCH")
 
         # Recording timer & TRC badge mounted in ProtocolFooter while recording is active.
         self._clock_group = QWidget(self)
@@ -230,6 +225,12 @@ class _ShellLayoutMixin:
                 (self.clock_label, "shell.clock.value"),
             )
         )
+
+    def _make_hidden_rich_label(self: DashboardMainWindow, text: str) -> QLabel:
+        lbl = QLabel(text, self)
+        lbl.setTextFormat(Qt.TextFormat.RichText)
+        lbl.hide()
+        return lbl
 
     def _init_watch_pill(self: DashboardMainWindow) -> None:
         self.watch_pill_btn = QToolButton(self)
@@ -356,6 +357,9 @@ class _ShellLayoutMixin:
 
         self.footer = ProtocolFooter(self)
         self.footer.info_requested.connect(self.open_protocol_info_dialog)
+        self.footer.adapter_settings_requested.connect(
+            lambda: self.open_settings_dialog(section="connection")
+        )
         self.footer.add_recording_widget(self._clock_group)
         self.setStatusBar(self.footer)
 

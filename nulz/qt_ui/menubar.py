@@ -166,7 +166,7 @@ def _build_file_menu(
         window.open_last_recording,
     )
     file_menu.addSeparator()
-    _add_action(
+    save_session_act = _add_action(
         window,
         file_menu,
         "file.save_session",
@@ -174,6 +174,12 @@ def _build_file_menu(
         window.save_current_session,
         shortcut="Ctrl+S",
     )
+    save_session_tip = (
+        "Save workbench session layout & tabs (Ctrl+S). "
+        "Does not save ROM .bin edits (use ROM -> Save ROM)."
+    )
+    save_session_act.setToolTip(save_session_tip)
+    save_session_act.setStatusTip(save_session_tip)
     _add_action(
         window,
         file_menu,

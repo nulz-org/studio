@@ -133,6 +133,7 @@ class FlashDialogFields:
     _last_checksum_valid: bool
     _last_checksum_source: str
     _last_checksum_text: str
+    _last_checksum_blocker: str
     _last_size_ok: bool
     _last_size_blocker: str
     _last_rom_id_warning: str
@@ -273,6 +274,7 @@ def init_flash_rom_state(  # noqa: PLR0913
     dlg._last_checksum_valid = True  # noqa: SLF001
     dlg._last_checksum_source = ""  # noqa: SLF001
     dlg._last_checksum_text = "Checksums: --"  # noqa: SLF001
+    dlg._last_checksum_blocker = ""  # noqa: SLF001
     dlg._last_size_ok = True  # noqa: SLF001
     dlg._last_size_blocker = ""  # noqa: SLF001
     dlg._last_rom_id_warning = ""  # noqa: SLF001
@@ -476,8 +478,7 @@ def on_diff_session_changed(dlg: FlashDialog) -> None:
         dlg._target_resolution = sess.resolution  # noqa: SLF001
         dlg._target_dirty = bool(sess.is_dirty)  # noqa: SLF001
         dlg._target_mirror_mismatches = len(sess.check_mirror_parity(source="current"))  # noqa: SLF001
-        dirty_suffix = " (unsaved edits)" if dlg._target_dirty else ""  # noqa: SLF001
-        dlg._target_label = f"{sess.definition.rom_id.xmlid} (active editor ROM{dirty_suffix})"  # noqa: SLF001
+        dlg._target_label = f"{sess.definition.rom_id.xmlid} \u00b7 In-memory ROM Editor"  # noqa: SLF001
         dlg._refresh_target_display()  # noqa: SLF001
         dlg._run_local_image_audit()  # noqa: SLF001
         dlg._sync_controls()  # noqa: SLF001

@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from nulz.rom.checksums import resolve_checksum_provider
 from nulz.rom.def_metadata import (
     DefinitionSourceDisplayInfo,
     PluginRomDefSource,
@@ -21,6 +22,7 @@ from nulz.rom.def_metadata import (
 )
 
 if TYPE_CHECKING:
+    from nulz_studio_sdk.rom import ChecksumRegistry
     from nulz_studio_sdk.rom_overlays import RomImageResolution
 from nulz.rom.def_sharded import is_sharded_index_file
 from nulz.rom.models import (
@@ -46,6 +48,7 @@ from nulz.rom.romraider_xml import (
     _RawRom,
     _register_file_raw_roms,
 )
+from nulz.rom.scaling import parse_hex_bytes
 
 _ParsedXmlDoc = tuple[Path, list[_RawRom], dict[str, dict[str, str]]]
 
@@ -72,6 +75,82 @@ class DefinitionSourceStatus:
     rom_count: int
     rom_ids: tuple[str, ...]
     error: str = ""
+    shadowed_rom_count: int = 0
+
+
+@dataclass
+class _MergedRomSlot:
+    source_idx: int
+    order_key: tuple[int, int, int]
+    rom: RomDefinition
+    id_key: tuple[int, int, bytes] | None = None
+    replaced: bool = False
+    shadowed: bool = False
+
+
+@dataclass
+class _LoadMergeState:
+    slots: list[_MergedRomSlot]
+    by_xmlid: dict[str, _MergedRomSlot]
+    best_by_id: dict[tuple[int, int, bytes], _MergedRomSlot]
+    shadowed_counts: list[int]
+
+
+def _mark_slot_shadowed(slot: _MergedRomSlot, shadowed_counts: list[int]) -> None:
+    if not slot.shadowed:
+        slot.shadowed = True
+        shadowed_counts[slot.source_idx] += 1
+
+
+def _rom_has_native_checksum(
+    rom: RomDefinition,
+    checksum_registry: ChecksumRegistry | None = None,
+) -> bool:
+    if rom.checksum_layout is not None or bool(rom.checksum_layout_id.strip()):
+        return True
+    if checksum_registry is not None:
+        return resolve_checksum_provider(rom, registry=checksum_registry) is not None
+    return False
+
+
+def _native_supersedes_xml(
+    existing: RomDefinition,
+    candidate: RomDefinition,
+    *,
+    checksum_registry: ChecksumRegistry | None = None,
+) -> bool:
+    """Return True when a native ``nulz-json`` def with checksums beats a ``romraider-xml`` def.
+
+    For ``existing`` (RomRaider XML), only a native ``checksum_layout`` /
+    ``checksum_layout_id`` prevents promotion so XML checksum providers do not
+    keep a RomRaider XML fallback ahead of a native ``nulz-json`` definition.
+    """
+    if existing.format_id != "romraider-xml" or candidate.format_id != "nulz-json":
+        return False
+    existing_has_native_layout = existing.checksum_layout is not None or bool(
+        existing.checksum_layout_id.strip()
+    )
+    return (not existing_has_native_layout) and _rom_has_native_checksum(
+        candidate, checksum_registry
+    )
+
+
+def _rom_binary_identity_key(rom: RomDefinition) -> tuple[int, int, bytes] | None:
+    """Return ``(file_size, internal_id_address, needle)`` for binary match identity comparison."""
+    needle: bytes | None = None
+    if rom.rom_id.internal_id_hex:
+        try:
+            needle = parse_hex_bytes(rom.rom_id.internal_id_hex, strict_single_token=True)
+        except ValueError:
+            return None
+    elif rom.rom_id.internal_id_string:
+        try:
+            needle = rom.rom_id.internal_id_string.encode("latin-1")
+        except UnicodeEncodeError:
+            return None
+    if needle is None or not needle or rom.rom_id.internal_id_address < 0:
+        return None
+    return (rom.rom_id.file_size, rom.rom_id.internal_id_address, needle)
 
 
 def _norm_path_key(path: Path | str) -> str:
@@ -169,8 +248,12 @@ class DefinitionManager:
         entries: Sequence[DefinitionSourceEntry] = (),
         *,
         registry: RomFormatRegistry | None = None,
+        checksum_registry: ChecksumRegistry | None = None,
+        prefer_native_with_checksum: bool = True,
     ) -> None:
         self._registry = registry or default_format_registry()
+        self._checksum_registry = checksum_registry
+        self._prefer_native_with_checksum = bool(prefer_native_with_checksum)
         self._entries: list[DefinitionSourceEntry] = []
         self._pack: RomDefinitionPack = RomDefinitionPack(
             schema_version=SCHEMA_VERSION,
@@ -186,6 +269,17 @@ class DefinitionManager:
     @property
     def registry(self) -> RomFormatRegistry:
         return self._registry
+
+    @property
+    def checksum_registry(self) -> ChecksumRegistry | None:
+        return self._checksum_registry
+
+    @property
+    def prefer_native_with_checksum(self) -> bool:
+        return self._prefer_native_with_checksum
+
+    def set_prefer_native_with_checksum(self, enabled: bool) -> None:  # noqa: FBT001
+        self._prefer_native_with_checksum = bool(enabled)
 
     def statuses(self) -> tuple[DefinitionSourceStatus, ...]:
         return self._statuses
@@ -389,23 +483,122 @@ class DefinitionManager:
         fmt_label = fmt_ids[0] if len(fmt_ids) == 1 else "mixed"
         return source_roms, source_supersessions, fmt_label
 
+    def _active_best_by_id(
+        self,
+        state: _LoadMergeState,
+        id_key: tuple[int, int, bytes] | None,
+    ) -> _MergedRomSlot | None:
+        if id_key is None:
+            return None
+        prev_id = state.best_by_id.get(id_key)
+        if prev_id is None or prev_id.replaced:
+            state.best_by_id.pop(id_key, None)
+            return None
+        return prev_id
+
+    def _replace_slot_on_xmlid(
+        self,
+        idx: int,
+        rom: RomDefinition,
+        prev: _MergedRomSlot,
+        state: _LoadMergeState,
+    ) -> None:
+        rkey = rom.rom_id.xmlid.strip().upper()
+        id_key = _rom_binary_identity_key(rom)
+        cs_reg = self._checksum_registry
+        prev.replaced = True
+        _mark_slot_shadowed(prev, state.shadowed_counts)
+        if prev.id_key is not None and state.best_by_id.get(prev.id_key) is prev:
+            state.best_by_id.pop(prev.id_key, None)
+        order_key = prev.order_key
+        prev_id = self._active_best_by_id(state, id_key)
+        if prev_id is not None and _native_supersedes_xml(
+            prev_id.rom, rom, checksum_registry=cs_reg
+        ):
+            order_key = min(
+                order_key,
+                (prev_id.order_key[0], prev_id.order_key[1], prev_id.order_key[2] - 1),
+            )
+            _mark_slot_shadowed(prev_id, state.shadowed_counts)
+        slot = _MergedRomSlot(source_idx=idx, order_key=order_key, rom=rom, id_key=id_key)
+        state.slots.append(slot)
+        state.by_xmlid[rkey] = slot
+        if id_key is not None and (
+            prev_id is None or _native_supersedes_xml(prev_id.rom, rom, checksum_registry=cs_reg)
+        ):
+            state.best_by_id[id_key] = slot
+
+    def _merge_source_roms(
+        self,
+        idx: int,
+        source_roms: Sequence[RomDefinition],
+        state: _LoadMergeState,
+    ) -> None:
+        cs_reg = self._checksum_registry
+        auto_promote = self._prefer_native_with_checksum
+        for rom_pos, rom in enumerate(source_roms):
+            rkey = rom.rom_id.xmlid.strip().upper()
+            id_key = _rom_binary_identity_key(rom)
+            prev = state.by_xmlid.get(rkey)
+            if prev is not None:
+                if auto_promote and _native_supersedes_xml(prev.rom, rom, checksum_registry=cs_reg):
+                    self._replace_slot_on_xmlid(idx, rom, prev, state)
+                else:
+                    state.shadowed_counts[idx] += 1
+                continue
+
+            order_key = (idx, rom_pos, 0)
+            prev_id = self._active_best_by_id(state, id_key)
+            if (
+                auto_promote
+                and prev_id is not None
+                and _native_supersedes_xml(prev_id.rom, rom, checksum_registry=cs_reg)
+            ):
+                order_key = (
+                    prev_id.order_key[0],
+                    prev_id.order_key[1],
+                    prev_id.order_key[2] - 1,
+                )
+                _mark_slot_shadowed(prev_id, state.shadowed_counts)
+                slot = _MergedRomSlot(source_idx=idx, order_key=order_key, rom=rom, id_key=id_key)
+                if id_key is not None:
+                    state.best_by_id[id_key] = slot
+            else:
+                slot = _MergedRomSlot(source_idx=idx, order_key=order_key, rom=rom, id_key=id_key)
+                if prev_id is not None:
+                    if prev_id.source_idx != idx:
+                        _mark_slot_shadowed(slot, state.shadowed_counts)
+                elif id_key is not None:
+                    state.best_by_id[id_key] = slot
+            state.slots.append(slot)
+            state.by_xmlid[rkey] = slot
+
     def load_all(
         self,
     ) -> tuple[RomDefinitionPack, tuple[DefinitionSourceStatus, ...]]:
-        """Load all enabled sources in priority order and build the merged pack."""
+        """Load all enabled sources in priority order and build the merged pack.
+
+        When a native ``nulz-json`` definition with checksum support matches the same
+        ROM as a lower-capability ``romraider-xml`` definition, the native definition
+        automatically takes precedence.
+        """
         preparsed_xml, preparsed_xml_errors, xml_parse_errors = self._collect_shared_xml_pool()
-        merged_roms: list[RomDefinition] = []
-        seen_rom_keys: set[str] = set()
+        state = _LoadMergeState(
+            slots=[],
+            by_xmlid={},
+            best_by_id={},
+            shadowed_counts=[0] * len(self._entries),
+        )
         merged_supersessions: dict[str, RomSupersession] = {}
         poisoned_sup_tokens: set[str] = set()
-        statuses: list[DefinitionSourceStatus] = []
+        raw_statuses: list[DefinitionSourceStatus] = []
         first_loaded_path: Path | None = None
 
         for idx, entry in enumerate(self._entries):
             src = Path(entry.path).expanduser()
             if not entry.enabled:
                 fmt = self._registry.detect_format(src) if src.exists() else ""
-                statuses.append(
+                raw_statuses.append(
                     DefinitionSourceStatus(
                         entry=entry,
                         loaded=False,
@@ -417,7 +610,7 @@ class DefinitionManager:
                 )
                 continue
             if not src.exists():
-                statuses.append(
+                raw_statuses.append(
                     DefinitionSourceStatus(
                         entry=entry,
                         loaded=False,
@@ -438,12 +631,8 @@ class DefinitionManager:
                 )
                 if first_loaded_path is None:
                     first_loaded_path = src
-                for rom in source_roms:
-                    rkey = rom.rom_id.xmlid.strip().upper()
-                    if rkey not in seen_rom_keys:
-                        seen_rom_keys.add(rkey)
-                        merged_roms.append(rom)
-                statuses.append(
+                self._merge_source_roms(idx, source_roms, state)
+                raw_statuses.append(
                     DefinitionSourceStatus(
                         entry=entry,
                         loaded=True,
@@ -453,7 +642,7 @@ class DefinitionManager:
                     )
                 )
             except Exception as exc:  # noqa: BLE001
-                statuses.append(
+                raw_statuses.append(
                     DefinitionSourceStatus(
                         entry=entry,
                         loaded=False,
@@ -464,6 +653,22 @@ class DefinitionManager:
                     )
                 )
 
+        merged_roms = [
+            s.rom
+            for s in sorted((s for s in state.slots if not s.replaced), key=lambda s: s.order_key)
+        ]
+        statuses = [
+            DefinitionSourceStatus(
+                entry=st.entry,
+                loaded=st.loaded,
+                format_id=st.format_id,
+                rom_count=st.rom_count,
+                rom_ids=st.rom_ids,
+                error=st.error,
+                shadowed_rom_count=state.shadowed_counts[idx] if st.loaded else 0,
+            )
+            for idx, st in enumerate(raw_statuses)
+        ]
         self._pack = RomDefinitionPack(
             schema_version=SCHEMA_VERSION,
             source_path=first_loaded_path,

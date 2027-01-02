@@ -55,6 +55,15 @@ class _ShellRuntimeMixin(_ShellThemeMixin):
         self.toasts.push(self.controller.source_detail or "Demo source unavailable")
         return False
 
+    def _maybe_show_first_run_plugin_hint(
+        self: DashboardMainWindow,
+        *,
+        qpa_platform: str | None = None,
+    ) -> bool:
+        from nulz.qt_ui._shell_onboarding import maybe_show_first_run_plugin_hint  # noqa: PLC0415
+
+        return maybe_show_first_run_plugin_hint(self, qpa_platform=qpa_platform)
+
     def _start_initial_source(self: DashboardMainWindow) -> None:
         if self.plan.replay is not None:
             self.controller.start_replay(self.plan.replay)
@@ -595,6 +604,17 @@ class _ShellRuntimeMixin(_ShellThemeMixin):
             source_short = f"{tgt_lbl} \u00b7 {ch_disp}" if ch_disp else tgt_lbl
         else:
             source_short = ch_disp
+        from nulz.qt_ui._shell_onboarding import format_adapter_footer_summary  # noqa: PLC0415
+
+        target_summary = format_adapter_footer_summary(
+            self._transport_provider,
+            self._transport_interface,
+            ch_disp,
+            bitrate=self._bitrate,
+            demo=self._demo,
+            demo_name=self.controller.active_demo_source_name or "",
+            is_kline=is_kline,
+        )
         plugin_segments = self._collect_footer_segments(view, in_replay=in_replay)
         self.footer.update_from_snapshot(
             view,
@@ -602,6 +622,7 @@ class _ShellRuntimeMixin(_ShellThemeMixin):
             raw_record_status=self.controller.raw_record_status,
             control_status=self.controller.control_status,
             source_short=source_short,
+            target_summary=target_summary,
             bitrate=self._bitrate,
             in_replay=in_replay,
             demo=self._demo,

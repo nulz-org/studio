@@ -203,6 +203,46 @@ def migrate_persisted_definition_sources(
     return tuple(clean_sources), next_configured, clean_last_defs, did_migrate
 
 
+def compute_plugin_priority_from_entries(
+    entries: Sequence[DefinitionSourceEntry],
+    *,
+    plugin_sources: Sequence[PluginRomDefSource],
+    plugin_dirs: Sequence[Path],
+) -> int | None:
+    """Return how many user sources precede the first plugin-owned source, or ``None``."""
+    user_before = 0
+    seen: set[str] = set()
+    for entry in entries:
+        resolved, key = norm_resolved_path(entry.path)
+        if resolved is None or not key:
+            continue
+        if is_plugin_owned_definition_path(
+            resolved, plugin_sources=plugin_sources, plugin_dirs=plugin_dirs
+        ):
+            return user_before
+        if key in seen:
+            continue
+        seen.add(key)
+        user_before += 1
+    return None
+
+
+def _append_unique_existing(
+    candidates: Iterable[Path | str | None],
+    seen: set[str],
+) -> list[DefinitionSourceEntry]:
+    out: list[DefinitionSourceEntry] = []
+    for candidate in candidates:
+        if candidate is None:
+            continue
+        resolved, key = norm_resolved_path(candidate)
+        if resolved is None or not key or key in seen or not resolved.exists():
+            continue
+        seen.add(key)
+        out.append(DefinitionSourceEntry(path=str(resolved), enabled=True))
+    return out
+
+
 def build_effective_definition_entries(  # noqa: PLR0913
     user_entries: Sequence[DefinitionSourceEntry],
     *,
@@ -212,9 +252,16 @@ def build_effective_definition_entries(  # noqa: PLR0913
     last_defs_path: str = "",
     plugin_sources: Sequence[PluginRomDefSource] = (),
     plugin_dirs: Sequence[Path] = (),
+    plugin_priority: int | None = None,
 ) -> list[DefinitionSourceEntry]:
-    """Combine user-configured sources (higher priority) with dynamic plugin-bundled paths."""
-    out: list[DefinitionSourceEntry] = []
+    """Combine user-configured sources with dynamic plugin-bundled packs in priority order.
+
+    When ``plugin_priority`` is ``None``, dynamic plugin-bundled packs follow user sources
+    (and ``DefinitionManager.load_all()`` resolves native checksum-capable definitions ahead
+    of RomRaider XML fallbacks). When ``plugin_priority`` is an explicit non-negative integer
+    saved from Definition Manager, dynamic plugin packs are inserted at that slot.
+    """
+    user_out: list[DefinitionSourceEntry] = []
     seen: set[str] = set()
 
     for entry in user_entries:
@@ -222,32 +269,39 @@ def build_effective_definition_entries(  # noqa: PLR0913
         if resolved is None or not key or key in seen:
             continue
         seen.add(key)
-        out.append(DefinitionSourceEntry(path=entry.path, enabled=bool(entry.enabled)))
+        user_out.append(DefinitionSourceEntry(path=entry.path, enabled=bool(entry.enabled)))
 
     if not include_plugin_bundled:
-        return out
-
-    def _append_dynamic(candidate: Path | str | None) -> None:
-        if candidate is None:
-            return
-        resolved, key = norm_resolved_path(candidate)
-        if resolved is None or not key or key in seen or not resolved.exists():
-            return
-        seen.add(key)
-        out.append(DefinitionSourceEntry(path=str(resolved), enabled=True))
+        return user_out
 
     if (
-        not user_entries
+        not user_out
         and last_defs_path.strip()
         and not is_plugin_owned_definition_path(
             last_defs_path, plugin_sources=plugin_sources, plugin_dirs=plugin_dirs
         )
     ):
-        _append_dynamic(last_defs_path)
-    _append_dynamic(default_env_path)
-    for path in bundled_paths:
-        _append_dynamic(path)
-    return out
+        resolved_last, key_last = norm_resolved_path(last_defs_path)
+        if (
+            resolved_last is not None
+            and key_last
+            and key_last not in seen
+            and resolved_last.exists()
+        ):
+            seen.add(key_last)
+            user_out.append(DefinitionSourceEntry(path=str(resolved_last), enabled=True))
+
+    plugin_out = _append_unique_existing(bundled_paths, seen)
+    env_out = _append_unique_existing((default_env_path,), seen)
+    if not plugin_out:
+        return [*user_out, *env_out]
+
+    insert_at = (
+        len(user_out)
+        if plugin_priority is None
+        else max(0, min(int(plugin_priority), len(user_out)))
+    )
+    return [*user_out[:insert_at], *plugin_out, *user_out[insert_at:], *env_out]
 
 
 def load_effective_sources(
@@ -256,6 +310,7 @@ def load_effective_sources(
     *,
     include_plugin_bundled: bool,
     last_defs_path: str = "",
+    plugin_priority: int | None = None,
 ) -> RomDefinitionPack:
     """Load effective user + dynamic plugin ROM definitions into ``plugin.def_manager``."""
     plugin_sources = collect_plugin_rom_def_sources(plugin.window)
@@ -268,17 +323,30 @@ def load_effective_sources(
         last_defs_path=last_defs_path,
         plugin_sources=plugin_sources,
         plugin_dirs=plugin_dirs,
+        plugin_priority=plugin_priority,
     )
     if not entries:
         plugin.def_manager.replace_entries(())
         plugin.pack = None
         return plugin.def_manager.pack()
-    probe = DefinitionManager(entries, registry=plugin.def_manager.registry)
+    cs_reg = plugin.def_manager.checksum_registry
+    prefer_native = plugin_priority is None
+    probe = DefinitionManager(
+        entries,
+        registry=plugin.def_manager.registry,
+        checksum_registry=cs_reg,
+        prefer_native_with_checksum=prefer_native,
+    )
     pack, statuses = probe.load_all()
     if not user_entries:
         loaded_entries = [st.entry for st in statuses if st.loaded]
         if len(loaded_entries) != len(entries):
-            probe = DefinitionManager(loaded_entries, registry=plugin.def_manager.registry)
+            probe = DefinitionManager(
+                loaded_entries,
+                registry=plugin.def_manager.registry,
+                checksum_registry=cs_reg,
+                prefer_native_with_checksum=prefer_native,
+            )
             pack, _statuses = probe.load_all()
     plugin.def_manager = probe
     plugin.pack = pack if pack.roms else None
@@ -295,10 +363,16 @@ def restore_and_migrate_definition_sources(plugin: _RomPluginCore) -> None:
         plugin_sources=plugin_sources,
         plugin_dirs=plugin_dirs,
     )
+    plugin_priority = (
+        None
+        if (did_migrate and not user_sources)
+        else getattr(settings, "definition_plugin_priority", None)
+    )
     if did_migrate:
         plugin.window.controller.store_settings(
             definition_sources=user_sources,
             definition_sources_configured=configured,
+            definition_plugin_priority=plugin_priority,
             last_defs_path=clean_last_defs,
         )
         plugin.window.controller.flush_settings()
@@ -322,6 +396,7 @@ def restore_and_migrate_definition_sources(plugin: _RomPluginCore) -> None:
             user_entries,
             include_plugin_bundled=True,
             last_defs_path=clean_last_defs,
+            plugin_priority=plugin_priority,
         )
     plugin.tree_dock.set_pack_summary(plugin._format_pack_summary())  # noqa: SLF001
     plugin._refresh_chrome()  # noqa: SLF001
@@ -351,6 +426,7 @@ def refresh_plugin_definitions(plugin: _RomPluginCore) -> None:
         user_entries,
         include_plugin_bundled=True,
         last_defs_path=settings.last_defs_path,
+        plugin_priority=getattr(settings, "definition_plugin_priority", None),
     )
     plugin.tree_dock.set_pack_summary(plugin._format_pack_summary())  # noqa: SLF001
     plugin._refresh_chrome()  # noqa: SLF001
@@ -373,6 +449,15 @@ def apply_definition_sources(
             plugin_sources=plugin_sources,
             plugin_dirs=plugin_dirs,
         )
+        explicit_plugin_priority = (
+            compute_plugin_priority_from_entries(
+                entries,
+                plugin_sources=plugin_sources,
+                plugin_dirs=plugin_dirs,
+            )
+            if had_plugin_entries
+            else None
+        )
         if not entries:
             plugin._include_plugin_bundled_defs = False  # noqa: SLF001
             plugin._using_autoloaded_defs = False  # noqa: SLF001
@@ -382,21 +467,30 @@ def apply_definition_sources(
             plugin.window.controller.store_settings(
                 definition_sources=(),
                 definition_sources_configured=True,
+                definition_plugin_priority=None,
                 last_defs_path="",
             )
         elif not user_entries and had_plugin_entries:
             plugin._include_plugin_bundled_defs = True  # noqa: SLF001
             plugin._using_autoloaded_defs = True  # noqa: SLF001
-            pack = load_effective_sources(plugin, (), include_plugin_bundled=True)
+            pack = load_effective_sources(
+                plugin, (), include_plugin_bundled=True, plugin_priority=None
+            )
             plugin.window.controller.store_settings(
                 definition_sources=(),
                 definition_sources_configured=False,
+                definition_plugin_priority=None,
                 last_defs_path="",
             )
         else:
             plugin._include_plugin_bundled_defs = True  # noqa: SLF001
             plugin._using_autoloaded_defs = False  # noqa: SLF001
-            pack = load_effective_sources(plugin, user_entries, include_plugin_bundled=True)
+            pack = load_effective_sources(
+                plugin,
+                user_entries,
+                include_plugin_bundled=True,
+                plugin_priority=explicit_plugin_priority,
+            )
             settings_sources = tuple(
                 dashboard_settings.DefinitionSourceSetting(path=e.path, enabled=e.enabled)
                 for e in user_entries
@@ -405,6 +499,7 @@ def apply_definition_sources(
             plugin.window.controller.store_settings(
                 definition_sources=settings_sources,
                 definition_sources_configured=True,
+                definition_plugin_priority=explicit_plugin_priority,
                 last_defs_path=primary_path,
             )
         plugin.window.controller.flush_settings()
@@ -425,6 +520,7 @@ def _build_load_pack_entries(  # noqa: PLR0913
     replace_sources: bool,
     plugin_sources: Sequence[PluginRomDefSource],
     plugin_dirs: Sequence[Path],
+    plugin_priority: int | None = None,
 ) -> list[DefinitionSourceEntry]:
     _, resolved_key = norm_resolved_path(resolved)
     if not persist:
@@ -450,6 +546,7 @@ def _build_load_pack_entries(  # noqa: PLR0913
             entry for entry in existing_users if norm_resolved_path(entry.path)[1] != resolved_key
         )
 
+    eff_priority = 0 if is_plugin_path else (None if replace_sources else plugin_priority)
     entries = build_effective_definition_entries(
         user_entries,
         include_plugin_bundled=True,
@@ -457,6 +554,7 @@ def _build_load_pack_entries(  # noqa: PLR0913
         default_env_path=default_definition_pack_path(),
         plugin_sources=plugin_sources,
         plugin_dirs=plugin_dirs,
+        plugin_priority=eff_priority,
     )
     if is_plugin_path and all(norm_resolved_path(e.path)[1] != resolved_key for e in entries):
         entries.insert(0, DefinitionSourceEntry(path=str(resolved), enabled=True))
@@ -479,6 +577,7 @@ def load_definition_pack_into_plugin(
     is_plugin_path = is_plugin_owned_definition_path(
         resolved, plugin_sources=plugin_sources, plugin_dirs=plugin_dirs
     )
+    saved_priority = getattr(plugin.window.controller.settings, "definition_plugin_priority", None)
     new_entries = _build_load_pack_entries(
         plugin,
         resolved,
@@ -487,9 +586,16 @@ def load_definition_pack_into_plugin(
         replace_sources=replace_sources,
         plugin_sources=plugin_sources,
         plugin_dirs=plugin_dirs,
+        plugin_priority=saved_priority,
     )
 
-    probe = DefinitionManager(new_entries, registry=plugin.def_manager.registry)
+    eff_priority = 0 if is_plugin_path else (None if replace_sources else saved_priority)
+    probe = DefinitionManager(
+        new_entries,
+        registry=plugin.def_manager.registry,
+        checksum_registry=plugin.def_manager.checksum_registry,
+        prefer_native_with_checksum=(eff_priority is None),
+    )
     pack, statuses = probe.load_all()
     _, resolved_key = norm_resolved_path(resolved)
     target_st = next(
@@ -520,10 +626,16 @@ def load_definition_pack_into_plugin(
             if not is_plugin_path
             else next((e.path for e in persisted_users if e.enabled), "")
         )
+        next_priority = (
+            0
+            if (is_plugin_path and persisted_users)
+            else (None if (replace_sources or not persisted_users) else saved_priority)
+        )
         plugin.window.controller.store_settings(
             last_defs_path=primary_path,
             definition_sources=settings_sources,
             definition_sources_configured=bool(persisted_users),
+            definition_plugin_priority=next_priority,
         )
         plugin.window.controller.flush_settings()
     elif replace_sources:
@@ -539,6 +651,7 @@ __all__ = [
     "collect_bundled_plugin_definition_paths",
     "collect_plugin_dirs",
     "collect_plugin_rom_def_sources",
+    "compute_plugin_priority_from_entries",
     "is_plugin_owned_definition_path",
     "load_definition_pack_into_plugin",
     "load_effective_sources",

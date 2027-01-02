@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from typing import TYPE_CHECKING, Any
 
 from PySide6.QtCore import QSignalBlocker
@@ -32,6 +33,33 @@ CAN_BITRATE_OPTIONS: tuple[tuple[str, int], ...] = (
 BITRATE_OPTIONS: tuple[tuple[str, int], ...] = CAN_BITRATE_OPTIONS
 
 _CORE_CONN_OPTION_KEYS: frozenset[str] = frozenset({"interface", "channel", "bitrate"})
+
+
+def resolve_initial_settings_provider(
+    provider_id: str,
+    registry: object,
+    *,
+    platform: str | None = None,
+) -> str:
+    """Resolve the initial provider selected in SettingsDialog when none is configured yet."""
+    cleaned = (provider_id or "").strip().lower()
+    if cleaned:
+        return cleaned
+    resolved_platform = sys.platform if platform is None else platform
+    get_fn = getattr(registry, "get", None)
+    if resolved_platform == "win32" and callable(get_fn):
+        for candidate in ("j2534", "sm2", "gs_usb", "python-can"):
+            try:
+                prov = get_fn(candidate)
+            except KeyError:
+                continue
+            avail_fn = getattr(prov, "is_available", None)
+            if not callable(avail_fn):
+                return candidate
+            avail = avail_fn()
+            if isinstance(avail, tuple) and avail and avail[0]:
+                return candidate
+    return "python-can"
 
 
 def format_interface_label(provider_id: str, iface: str) -> str:

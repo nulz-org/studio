@@ -18,6 +18,7 @@ from nulz import presets as dashboard_presets
 from nulz import settings as dashboard_settings
 from nulz.controller import default_recording_name, format_replay_time
 from nulz.controller_types import demo_source_id_for_preset_id
+from nulz.qt_ui import _shell_onboarding as _onboarding
 from nulz.qt_ui._shell_protocol_menu import (
     find_live_polling_target,
     open_load_logger_xml_dialog,
@@ -33,7 +34,6 @@ from nulz.workspace import SessionPreset, Workspace
 
 if TYPE_CHECKING:
     from nulz.qt_ui.shell import DashboardMainWindow
-    from nulz.rom.engine import RomSession
 
 
 def workspace_content_snapshot(workspace: Workspace) -> dict[str, object]:
@@ -42,16 +42,6 @@ def workspace_content_snapshot(workspace: Workspace) -> dict[str, object]:
     doc.pop("active", None)
     doc.pop("active_tab_id", None)
     return doc
-
-
-def _compare_rom_title_name(sess: RomSession) -> str:
-    if sess.compare_path is not None:
-        return sess.compare_path.name
-    if sess.compare_session is not None:
-        if sess.compare_session.source_path is not None:
-            return sess.compare_session.source_path.name
-        return sess.compare_session.definition.rom_id.xmlid
-    return (sess.compare_label or "").strip()
 
 
 _CONN_ERROR_TOAST_KEY = "connection_error"
@@ -118,7 +108,7 @@ class _ShellSessionsMixin:
         if sess.is_dirty:
             rom_name = f"{rom_name}*"
         if sess.has_compare:
-            cmp_name = _compare_rom_title_name(sess)
+            cmp_name = _onboarding.compare_rom_title_name(sess)
             if cmp_name:
                 return f"{rom_name} (vs {cmp_name})"
         return rom_name
@@ -195,7 +185,7 @@ class _ShellSessionsMixin:
             saved = self._persist_user_preset(cur.name, self._workspace, preset_id=cur.id)
             if saved is None:
                 return False
-            self.toasts.push(f"Saved session \u00b7 {saved.name}")
+            _onboarding.push_session_saved_toast(self, saved.name)
             return True
         return self.save_session_as()
 
@@ -204,19 +194,20 @@ class _ShellSessionsMixin:
         default_name = suggested_name.strip() or (
             f"{self._active_preset_name} (copy)" if self._active_preset_name else "My Session"
         )
-        name, ok = QInputDialog.getText(
-            self,
-            "Save Session As",
-            "Session name:",
-            text=default_name,
+        prompt = (
+            "Session layout name (saves workspace tabs/widgets only; "
+            "use ROM -> Save ROM to save .bin edits):"
+            if _onboarding.has_dirty_rom_session(self)
+            else "Session name (saves workspace layout & tabs):"
         )
+        name, ok = QInputDialog.getText(self, "Save Session As", prompt, text=default_name)
         cleaned = name.strip()
         if not ok or not cleaned:
             return False
         preset = self._persist_user_preset(cleaned, self._workspace)
         if preset is None:
             return False
-        self.toasts.push(f"Saved session \u00b7 {preset.name}")
+        _onboarding.push_session_saved_toast(self, preset.name)
         return True
 
     def _prompt_unsaved_workspace_choice(
@@ -415,6 +406,8 @@ class _ShellSessionsMixin:
     @property
     def live_can_mode_selected(self: DashboardMainWindow) -> bool:
         """Return True when the configured adapter/protocol supports live CAN telemetry."""
+        if not (self._transport_provider or "").strip():
+            return False
         ok, _err, _np, _ni = self.controller.validate_live_can_transport(
             self._transport_provider,
             self._effective_live_interface(),
@@ -424,6 +417,8 @@ class _ShellSessionsMixin:
     @property
     def hardware_listen_only_supported(self: DashboardMainWindow) -> bool:
         """Return True when the active live CAN provider enforces hardware listen-only."""
+        if not (self._transport_provider or "").strip():
+            return False
         ok, _err, norm_prov, norm_iface = self.controller.validate_live_can_transport(
             self._transport_provider,
             self._effective_live_interface(),
@@ -469,18 +464,22 @@ class _ShellSessionsMixin:
 
     def _start_live_transport(self: DashboardMainWindow) -> bool:
         self._dismiss_connection_error_toast()
+        resolved_proto_tgt = None
         if getattr(self, "_connect_mode", "can") == "protocol":
             tgt = find_live_polling_target(self, getattr(self, "_connect_target_id", ""))
             if tgt is not None:
                 ok_t, _err_t, _hint = self.controller.validate_protocol_target_transport(
-                    tgt,
-                    self._transport_provider,
-                    self._transport_interface,
+                    tgt, self._transport_provider, self._transport_interface
                 )
                 if ok_t:
-                    return start_protocol_target_checked(self, tgt)
-            self._connect_mode = "can"
-            self._connect_target_id = ""
+                    resolved_proto_tgt = tgt
+            if resolved_proto_tgt is None:
+                self._connect_mode = "can"
+                self._connect_target_id = ""
+        if _onboarding.handle_unconfigured_connect(self, open_settings=False):
+            return False
+        if resolved_proto_tgt is not None:
+            return start_protocol_target_checked(self, resolved_proto_tgt)
         if (
             hasattr(self.controller, "validate_live_can_transport")
             and hasattr(self.controller, "compatible_live_polling_targets")
@@ -514,7 +513,7 @@ class _ShellSessionsMixin:
             return
         if self.controller.source_is_active():
             self.controller.stop_source()
-        else:
+        elif not _onboarding.handle_unconfigured_connect(self, open_settings=True):
             self._start_live_transport()
 
     def toggle_ack(self: DashboardMainWindow) -> None:

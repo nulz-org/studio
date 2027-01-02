@@ -141,6 +141,21 @@ def _sync_tools_and_watch_actions(
             if has_watch
             else "No Dynamic Watch providers registered by enabled plugins"
         )
+    from nulz.qt_ui._shell_onboarding import (  # noqa: PLC0415
+        available_official_catalog_plugins,
+        has_external_plugins_installed,
+    )
+
+    avail_cat = (
+        0
+        if has_external_plugins_installed(window)
+        else len(available_official_catalog_plugins(window))
+    )
+    _set_action_text(
+        actions,
+        "tools.plugins",
+        f"Plugins... ({avail_cat} available)" if avail_cat > 0 else "Plugins...",
+    )
 
 
 def _apply_menu_action_states(  # noqa: PLR0913
@@ -302,6 +317,8 @@ def sync_menu_states(
         int(watch_snap.signal_count) if watch_snap is not None else 0,
         int(wm.revision) if wm is not None else 0,
     )
+    ch_label_fn = getattr(window, "_cached_channel_display_label", None)
+    ch_label_sig = str(ch_label_fn()) if callable(ch_label_fn) else ""
     sig: tuple[object, ...] = (
         in_replay,
         recording,
@@ -310,6 +327,12 @@ def sync_menu_states(
         loop_on,
         last_rec_key,
         window.channel_name,
+        str(getattr(window, "_transport_provider", "") or ""),
+        str(getattr(window, "_transport_interface", "") or ""),
+        ch_label_sig,
+        str(getattr(window, "_connect_mode", "can") or "can"),
+        str(getattr(window, "_connect_target_id", "") or ""),
+        int(getattr(window, "_bitrate", 0) or 0),
         window.ack_enabled,
         window.live_can_mode_selected,
         window.controller.connection_mode()
@@ -330,6 +353,7 @@ def sync_menu_states(
         rom_sig,
         avail_ver,
         plugin_update_count,
+        tuple(window.plugin_host.loaded_plugin_ids()),
         watch_sig,
         flashing,
     )

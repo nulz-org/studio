@@ -60,6 +60,13 @@ def refresh_dialog_tables(dlg: PluginManagerDialog, *, select_id: str | None = N
 
     dlg.tabs.setTabText(0, f"Installed ({len(dlg._records)})")  # noqa: SLF001
     refresh_catalog_table(dlg, installed_ids)
+    avail_n = len(dlg._available_entries)  # noqa: SLF001
+    avail_note = f" \u00b7 {avail_n} official available in Catalog" if avail_n > 0 else ""
+    dlg.summary_label.setText(
+        f"Plugin API v{dlg._host.api_version} (frozen v{PLUGIN_API_VERSION}) \u00b7 "  # noqa: SLF001
+        f"{loaded_n} loaded, {disabled_n} disabled, {broken_n} failed/incompatible"
+        f"{avail_note} \u00b7 Plugins folder: {dlg._plugins_dir}"  # noqa: SLF001
+    )
     sync_selection_details(dlg)
     sync_catalog_details(dlg)
 

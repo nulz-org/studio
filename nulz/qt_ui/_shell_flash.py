@@ -209,14 +209,13 @@ class _ShellFlashMixin:
         if orig is None:
             orig = getattr(rom_session, "original", None)
         active_dirty = bool(rom_session.is_dirty)
-        dirty_suffix = " (unsaved edits)" if active_dirty else ""
         return _ActiveRomFlashContext(
             active_bytes=bytes(rom_session.working),
             active_original_bytes=bytes(orig) if orig is not None else None,
             active_def=rom_session.definition,
             active_resolution=rom_session.resolution,
             active_session=rom_session,
-            active_label=f"{rom_session.definition.rom_id.xmlid} (active editor ROM{dirty_suffix})",
+            active_label=f"{rom_session.definition.rom_id.xmlid} \u00b7 In-memory ROM Editor",
             active_dirty=active_dirty,
             active_mirror_mismatches=len(rom_session.check_mirror_parity(source="current")),
         )

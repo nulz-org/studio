@@ -745,8 +745,9 @@ def test_flash_dialog_checksum_audit_matches_preflight_fail_closed_for_xml_witho
 
         # 1) Provider fallback must NOT run when RomDefinition lacks checksums.
         assert dlg._last_checksum_valid is False
-        assert dlg._last_checksum_text == "Checksums: no definition"
-        assert dlg.check_checksum_badge.text() == "Checksums: no definition"
+        assert dlg._last_checksum_text == "Checksums: unsupported"
+        assert dlg.check_checksum_badge.text() == "Checksums: unsupported"
+        assert "RomRaider XML" in dlg.check_checksum_badge.toolTip()
         assert prov.verify_calls == 0
         assert dlg._can_recalculate_checksums() is False
         assert dlg.fix_checksums_btn.isHidden() is True
@@ -763,6 +764,7 @@ def test_flash_dialog_checksum_audit_matches_preflight_fail_closed_for_xml_witho
             try:
                 assert cdlg.confirm_btn.isEnabled() is False
                 assert cdlg.recalc_btn.isHidden() is True
+                assert "Recalculate checksums before flashing" not in cdlg.blockers_label.text()
             finally:
                 cdlg.deleteLater()
 
@@ -804,6 +806,7 @@ def test_flash_dialog_checksum_audit_matches_preflight_fail_closed_for_xml_witho
         dlg_empty.select_provider(CAPABLE_PROVIDER_ID)
         assert dlg_empty._last_checksum_valid is False
         assert dlg_empty._last_checksum_source == "missing"
+        assert dlg_empty.check_checksum_badge.text() == "Checksums: no ROM definition"
         assert dlg_empty._can_recalculate_checksums() is False
         assert dlg_empty.fix_checksums_btn.isHidden() is True
         cdlg_empty = build_confirm_dialog(dlg_empty, "write")

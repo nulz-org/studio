@@ -707,3 +707,36 @@ def _find_copy_sources(
             continue
         matches.append(entry)
     return matches
+
+
+def make_rom_tree_action_btn(
+    label: str,
+    tooltip: str,
+    on_click: Callable[[], object],
+    parent: QWidget,
+) -> _ElidedPushButton:
+    """Create one compact icon+text action button for ``RomCalibrationTreeDock``."""
+    btn = _ElidedPushButton(label, parent)
+    btn.setIconSize(QSize(13, 13))
+    btn.setFixedHeight(26)
+    btn.setToolTip(tooltip)
+    btn.clicked.connect(on_click)
+    return btn
+
+
+def format_rom_save_button_state(session: RomSession | None) -> tuple[str, str]:
+    """Return ``(label, tooltip)`` for the ROM Tree Save button."""
+    if session is None:
+        return (
+            "Save",
+            "Save active ROM (.bin) (note: Ctrl+S saves Workspace Session, not ROM edits)",
+        )
+    label = "Save*" if session.is_dirty else "Save"
+    if session.source_path is not None:
+        tip = (
+            f"Save active ROM to {session.source_path.name} "
+            "(Ctrl+Shift+S for Save As; Ctrl+S saves Workspace Session)"
+        )
+    else:
+        tip = "Save in-memory ROM to a .bin file (Ctrl+Shift+S; Ctrl+S saves Workspace Session)"
+    return label, tip

@@ -257,7 +257,7 @@ class DashboardMainWindow(
         if not transport_explicit and saved_conn.provider_id:
             self._transport_provider: str = saved_conn.provider_id
         else:
-            self._transport_provider = getattr(plan, "transport", "python-can") or "python-can"
+            self._transport_provider = str(getattr(plan, "transport", "") or "").strip().lower()
         self._transport_interface: str = (
             "pcan"
             if self._transport_provider == "python-can"
@@ -611,6 +611,7 @@ class DashboardMainWindow(
         if not self.plan.smoke_test:
             self._bg_update_timer.start()
             self._periodic_update_timer.start()
+            QTimer.singleShot(1200, self, self._maybe_show_first_run_plugin_hint)
 
     @property
     def services(self) -> WorkbenchServices:

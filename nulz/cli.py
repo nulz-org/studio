@@ -348,6 +348,18 @@ def _resolve_paths(
     return demo, no_auto_connect, settings, log_file, no_log_file
 
 
+def default_transport_for_platform(platform: str | None = None) -> tuple[str, str]:
+    """Return the default ``(transport, channel)`` pair for ``platform``.
+
+    Windows starts with no blind hardware adapter selected so fresh installs do not
+    immediately fail against ``PCAN_USBBUS1`` when no PCAN device is attached.
+    """
+    resolved = sys.platform if platform is None else platform
+    if resolved == "win32":
+        return "", ""
+    return "python-can", "PCAN_USBBUS1"
+
+
 def parse_cli(
     argv: Sequence[str] | None = None,
     *,
@@ -384,14 +396,27 @@ def parse_cli(
     channel_explicit = args.channel is not None
     transport_explicit = args.transport is not None
     bitrate_explicit = args.bitrate is not None
+    default_transport, default_channel = default_transport_for_platform(platform)
+    if transport_explicit:
+        resolved_transport = str(args.transport).strip().lower()
+    elif channel_explicit and not default_transport:
+        resolved_transport = "python-can"
+    else:
+        resolved_transport = default_transport
+    if channel_explicit:
+        resolved_channel = str(args.channel)
+    elif transport_explicit:
+        resolved_channel = "PCAN_USBBUS1" if resolved_transport == "python-can" else ""
+    else:
+        resolved_channel = default_channel
     raw_demo_source = getattr(args, "demo_source", None)
     demo_source = (
         str(raw_demo_source).strip().lower() or None if raw_demo_source is not None else None
     )
     return LaunchDashboard(
-        channel=args.channel if channel_explicit else "PCAN_USBBUS1",
+        channel=resolved_channel,
         bitrate=bitrate,
-        transport=str(args.transport if transport_explicit else "python-can").strip().lower(),
+        transport=resolved_transport,
         protocol=str(args.protocol or "").strip().lower(),
         listen_only=args.listen_only,
         reset_channel=args.reset_channel,

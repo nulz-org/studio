@@ -659,6 +659,11 @@ class _ShellPluginsMixin:
         self._sync_workspace_ui()
         self._sync_menu_states(force=True)
         sync_rom_builder_ui_on_plugins_reloaded(self)
+        if any(
+            not ((rec.manifest is not None and rec.manifest.builtin) or rec.source == "builtin")
+            for rec in self.plugin_host.statuses()
+        ):
+            self.toasts.dismiss("plugin_catalog_onboarding")
         self._enabled_plugins_cache = effective_enabled
 
     def _prompt_load_plugin_preset(
@@ -719,6 +724,7 @@ class _ShellPluginsMixin:
         *,
         catalog_entries: Sequence[CatalogEntry] | None = None,
         urlopen_fn: Callable[..., Any] | None = None,
+        initial_tab: str | None = None,
     ) -> None:
         if self.bus_exclusive_active:
             return
@@ -775,6 +781,7 @@ class _ShellPluginsMixin:
             get_dir=self.dialog_dir,
             remember_dir=self.remember_dialog_dir,
             dialogs=self.services.dialogs,
+            initial_tab=initial_tab,
             parent=self,
         )
         before_loaded = frozenset(self.plugin_host.loaded_plugin_ids())

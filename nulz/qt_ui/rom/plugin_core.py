@@ -95,7 +95,10 @@ class _RomPluginCore:
 
     def __init__(self, window: DashboardMainWindow) -> None:
         self.window = window
-        self.def_manager = DefinitionManager(registry=window.plugin_host.rom_formats)
+        self.def_manager = DefinitionManager(
+            registry=window.plugin_host.rom_formats,
+            checksum_registry=window.plugin_host.checksums,
+        )
         self.pack: RomDefinitionPack | None = None
         self.session_manager = RomSessionManager(
             checksum_registry=window.plugin_host.checksums,
@@ -151,6 +154,7 @@ class _RomPluginCore:
         self.tree_dock.session_close_requested.connect(self._on_close_rom_requested)
         self.tree_dock.load_defs_requested.connect(self.open_definition_manager)
         self.tree_dock.open_rom_requested.connect(self.prompt_open_rom)
+        self.tree_dock.save_rom_requested.connect(lambda: self.save_rom(interactive=True))
         self.tree_dock.compare_rom_requested.connect(self.prompt_compare_rom)
         self.tree_dock.export_rom_requested.connect(self.prompt_save_rom_as)
         self.tree_dock.open_params_requested.connect(self.open_params_widget)

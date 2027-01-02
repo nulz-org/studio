@@ -366,6 +366,9 @@ class SettingsDialog(QDialog):
 
         self._mount_plugin_sections(plugin_sections)
         self._select_initial_section(initial_section)
+        self._build_footer(root)
+        if self.nav_list.currentRow() == self._conn_tab_index and not channel.strip():
+            self._auto_scan_selected_provider()
         self._capture_initial_section_state(
             provider_id=provider_id,
             interface=interface,
@@ -378,8 +381,6 @@ class SettingsDialog(QDialog):
             auto_connect=auto_connect,
             transport_options=transport_options,
         )
-
-        self._build_footer(root)
 
     def _build_nav_and_stack(self, root: QVBoxLayout) -> None:
         body = QHBoxLayout()
@@ -417,7 +418,7 @@ class SettingsDialog(QDialog):
         transport_options: Mapping[str, Any] | None,
     ) -> None:
         self._initial_conn_state = ConnectionSettingsValues(
-            provider_id=(provider_id or "python-can").strip().lower(),
+            provider_id=provider_id.strip().lower(),
             interface=(interface or "").strip().lower(),
             channel=channel.strip(),
             channel_label=channel_label.strip(),

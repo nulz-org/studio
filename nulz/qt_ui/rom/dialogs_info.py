@@ -314,14 +314,23 @@ class RomInfoDialog(QDialog):
         self._set_label_role(self.cs_status, "warn")
         if not xml_cs and not cs_mod:
             self.cs_status.setText(
-                "Manual override \u00b7 no checksum provider (unverified export)"
+                "Manual override \u00b7 no checksum provider "
+                "(offline .bin save allowed; ECU flashing requires verified checksums)"
+            )
+            self.cs_status.setToolTip(
+                "Install the matching platform plugin (Tools -> Plugins -> Catalog) or promote "
+                "a native definition in ROM -> Definition Manager to enable checksum verification."
             )
             self.cs_table.setRowCount(0)
             return
         mod_note = f"module={cs_mod}" if cs_mod else "XML checksum rules"
         self.cs_status.setText(
             f"Manual override \u00b7 no provider for {mod_note} "
-            f"({len(xml_cs)} domain(s), unverified)"
+            f"({len(xml_cs)} domain(s); offline .bin save allowed, ECU flashing blocked)"
+        )
+        self.cs_status.setToolTip(
+            "Install or enable the matching platform plugin in Tools -> Plugins to verify "
+            "and recalculate checksums before flashing."
         )
         self.cs_table.setHorizontalHeaderLabels(["Type", "Locations", "Range", "Skip", "Status"])
         self.cs_table.setRowCount(len(xml_cs))

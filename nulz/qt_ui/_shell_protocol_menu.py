@@ -125,16 +125,36 @@ def sync_connect_tooltip_and_channels_dock(
     connected: bool,
     flashing: bool,
 ) -> None:
-    """Keep Connect tooltip and Channels dock Poll Parameters button aligned with session state."""
-    if connected:
-        tip = "Disconnect (F5)"
-    elif getattr(window, "_demo", False):
-        tip = "Connect: Demo (F5)"
-    elif getattr(window, "_connect_mode", "can") == "protocol":
-        tgt = find_live_polling_target(window, getattr(window, "_connect_target_id", ""))
-        tip = f"Connect: {tgt.name} (F5)" if tgt is not None else "Connect: ECU Polling (F5)"
-    else:
-        tip = "Connect: CAN Bus Stream (F5)"
+    """Keep Connect tooltip and Channels dock Poll button aligned."""
+    from nulz.qt_ui._shell_onboarding import (  # noqa: PLC0415
+        format_adapter_target_short,
+        format_connect_tooltip,
+    )
+
+    demo_on = bool(getattr(window, "_demo", False))
+    connect_mode = str(getattr(window, "_connect_mode", "can") or "can")
+    tgt = (
+        find_live_polling_target(window, getattr(window, "_connect_target_id", ""))
+        if connect_mode == "protocol"
+        else None
+    )
+    fmt_ch = getattr(window, "_format_channel_display", None)
+    ch_disp = str(fmt_ch()) if callable(fmt_ch) else str(getattr(window, "_channel", "") or "")
+    adapter_short, adapter_configured = format_adapter_target_short(
+        str(getattr(window, "_transport_provider", "") or ""),
+        str(getattr(window, "_transport_interface", "") or ""),
+        ch_disp,
+        demo=demo_on,
+        demo_name=str(getattr(window.controller, "active_demo_source_name", "") or ""),
+    )
+    tip = format_connect_tooltip(
+        connected=connected,
+        demo=demo_on,
+        connect_mode=connect_mode,
+        target_name=tgt.name if tgt is not None else "",
+        adapter_short=adapter_short,
+        adapter_configured=adapter_configured,
+    )
     act_connect = getattr(window, "act_connect", None)
     if act_connect is not None and act_connect.toolTip() != tip:
         act_connect.setToolTip(tip)

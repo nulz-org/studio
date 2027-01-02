@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QSize, Qt
+from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QMessageBox
 
 from nulz import analytics as dashboard_analytics
@@ -652,6 +653,12 @@ class RomWorkbenchPlugin(_RomPluginSessionsBase):
             )
             cmp_n = len(compute_compare_counts(session))
             tip_lines.append(f"Compare: {cmp_lbl} ({cmp_n} differing table(s))")
+        if session.warnings:
+            tip_lines.append("Warnings:")
+            tip_lines.extend(f"  - {warning}" for warning in session.warnings[:5])
+            if len(session.warnings) > 5:
+                tip_lines.append(f"  ... and {len(session.warnings) - 5} more")
+            tip_lines.append("Click to inspect ROM Info & Checksum details.")
         return tip_lines
 
     def _format_status_pill_text(
@@ -682,11 +689,10 @@ class RomWorkbenchPlugin(_RomPluginSessionsBase):
             suffix_parts.append("*unsaved")
         if session.has_compare:
             suffix_parts.append("CMP")
-        if session.warnings:
-            suffix_parts.append("WARN")
 
         fm = self.status_pill.fontMetrics()
-        max_text_w = max(scaled_px(120), max_pill_w - scaled_px(26))
+        icon_pad = scaled_px(20) if session.warnings else 0
+        max_text_w = max(scaled_px(120), max_pill_w - scaled_px(26) - icon_pad)
         sep = " \u00b7 "
         fixed_parts = [*prefix_parts, *suffix_parts]
         if short_fname:
@@ -733,6 +739,8 @@ class RomWorkbenchPlugin(_RomPluginSessionsBase):
         if self.session is None:
             self.rom_toggle_btn.setText("ROM")
             self.window.dock_host.set_dock_title(ROM_DOCK_ID, "ROM")
+            self.status_pill.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+            self.status_pill.setIcon(QIcon())
             self.status_pill.setText("ROM: None")
             self.status_pill.setToolTip("No ROM image loaded (click to open ROM)")
             self.status_pill.setStyleSheet("")
@@ -751,6 +759,13 @@ class RomWorkbenchPlugin(_RomPluginSessionsBase):
         self.rom_toggle_btn.setText(dock_label)
         self.window.dock_host.set_dock_title(ROM_DOCK_ID, dock_label)
         pill_text, tip_lines = self._format_status_pill_text(self.session, max_pill_w)
+        has_warnings = bool(self.session.warnings)
+        self.status_pill.setToolButtonStyle(
+            Qt.ToolButtonStyle.ToolButtonTextBesideIcon
+            if has_warnings
+            else Qt.ToolButtonStyle.ToolButtonTextOnly
+        )
+        self.status_pill.setIcon(render_icon("warn", t.amber, ico_s) if has_warnings else QIcon())
         self.status_pill.setText(pill_text)
         self.status_pill.updateGeometry()
         self.status_pill.setToolTip("\n".join(tip_lines))

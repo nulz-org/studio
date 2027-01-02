@@ -723,21 +723,28 @@ def test_qt_definition_manager_plugin_rows_readonly_and_load_pack_after_clear(
             assert bool(user_prio.flags() & Qt.ItemFlag.ItemIsUserCheckable)
             assert not bool(plug_prio.flags() & Qt.ItemFlag.ItemIsUserCheckable)
 
-            # Selecting plugin row disables Move Up/Down/Remove and blocks programmatic mutations.
+            # Selecting plugin row keeps check/remove locked, while allowing priority reordering.
             dlg.table.selectRow(1)
-            assert not dlg.move_up_btn.isEnabled()
+            assert dlg.move_up_btn.isEnabled()
             assert not dlg.move_down_btn.isEnabled()
             assert not dlg.remove_btn.isEnabled()
             assert "Plugin Manager" in dlg.remove_btn.toolTip()
             assert dlg.set_row_enabled(1, False) is False
-            assert dlg.move_selected(-1) is False
             assert dlg.remove_selected() is False
+            assert dlg.move_selected(-1) is True
+            assert dlg.table.currentRow() == 0
 
-            # Selecting user row right above plugin row blocks moving user below plugin row.
+            # Moving the plugin row back down restores row 0 = user, row 1 = plugin.
+            assert dlg.move_selected(1) is True
+            assert dlg.table.currentRow() == 1
+
+            # Selecting user row above plugin row allows moving user below plugin row too.
             dlg.table.selectRow(0)
-            assert not dlg.move_down_btn.isEnabled()
+            assert dlg.move_down_btn.isEnabled()
             assert dlg.remove_btn.isEnabled()
-            assert dlg.move_selected(1) is False
+            assert dlg.move_selected(1) is True
+            assert dlg.table.currentRow() == 1
+            assert dlg.move_selected(-1) is True
             assert dlg.set_row_enabled(0, False) is True
         finally:
             dlg.close()

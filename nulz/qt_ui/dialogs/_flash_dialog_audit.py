@@ -506,6 +506,42 @@ def _apply_checksum_report_badges(
     set_badge(dlg.check_checksum_badge, dlg._last_checksum_text, "bad", tip)  # noqa: SLF001
 
 
+def _missing_checksum_badge_info(dlg: FlashDialog) -> tuple[str, str, str]:
+    """Return neutral ``(badge_text, tooltip_text, short_blocker)`` for missing checksums."""
+    defn = dlg._rom_definition  # noqa: SLF001
+    if defn is not None and defn.format_id == "romraider-xml":
+        tip = (
+            "RomRaider XML definition has no native checksum layout. "
+            "Install a platform plugin (Tools -> Plugins -> Catalog) or use a native "
+            "definition pack in ROM -> Definition Manager."
+        )
+        blocker = (
+            "Checksums unsupported for this RomRaider XML definition \u2013 "
+            "install a platform plugin or use a native definition."
+        )
+        return ("Checksums: unsupported", tip, blocker)
+    if defn is not None:
+        tip = (
+            f"ROM definition '{defn.rom_id.xmlid}' has no registered checksum provider. "
+            "Install or enable the matching platform plugin in Tools -> Plugins."
+        )
+        blocker = (
+            "Checksums unsupported for this ROM definition \u2013 "
+            "install or enable a platform plugin with checksum support."
+        )
+        return ("Checksums: unsupported", tip, blocker)
+    tip = (
+        "No ROM definition matched this image. Install a platform plugin "
+        "(Tools -> Plugins -> Catalog) or load a native definition pack in "
+        "ROM -> Definition Manager."
+    )
+    blocker = (
+        "No ROM definition matched \u2013 load a native definition pack or install "
+        "a platform plugin before flashing."
+    )
+    return ("Checksums: no ROM definition", tip, blocker)
+
+
 def run_local_image_audit(dlg: FlashDialog) -> None:
     """Offline check of target ROM: size (hard), checksums (hard), ROM ID (advisory)."""
     prov = dlg.selected_provider()
@@ -523,6 +559,7 @@ def run_local_image_audit(dlg: FlashDialog) -> None:
     dlg._last_checksum_valid = True  # noqa: SLF001
     dlg._last_checksum_source = ""  # noqa: SLF001
     dlg._last_checksum_text = "Checksums: --"  # noqa: SLF001
+    dlg._last_checksum_blocker = ""  # noqa: SLF001
 
     if not img:
         evaluate_dialog_write_constraints(dlg, img, prov, caps)
@@ -571,13 +608,10 @@ def run_local_image_audit(dlg: FlashDialog) -> None:
         )
     else:
         dlg._last_checksum_valid = False  # noqa: SLF001
-        dlg._last_checksum_text = "Checksums: no definition"  # noqa: SLF001
-        set_badge(
-            dlg.check_checksum_badge,
-            dlg._last_checksum_text,  # noqa: SLF001
-            "bad",
-            "No checksum definition matched this ROM image.",
-        )
+        badge_txt, tip_txt, blocker_txt = _missing_checksum_badge_info(dlg)
+        dlg._last_checksum_text = badge_txt  # noqa: SLF001
+        dlg._last_checksum_blocker = blocker_txt  # noqa: SLF001
+        set_badge(dlg.check_checksum_badge, badge_txt, "bad", tip_txt)
 
     dlg.fix_checksums_btn.setVisible(
         (not dlg._last_checksum_valid) and can_recalculate_checksums(dlg)  # noqa: SLF001

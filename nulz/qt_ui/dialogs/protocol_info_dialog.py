@@ -106,6 +106,15 @@ class ProtocolInfoDialog(QDialog):
             return "Active ACK"
         return "Listen-only" if self._hardware_listen_only else "TX disabled (adapter ACKs)"
 
+    def _format_adapter_summary(self, *, eff_bitrate: int, is_kline: bool) -> str:
+        ch_clean = self._channel.strip()
+        prov_clean = str(getattr(self.controller, "transport_provider", "") or "").strip()
+        if not ch_clean:
+            return f"{prov_clean} (not configured)" if prov_clean else "Not configured"
+        if is_kline:
+            return ch_clean
+        return f"{ch_clean} \u00b7 {format_bitrate_label(eff_bitrate, can_unit='kbit/s')}"
+
     def refresh(self) -> None:
         ctrl = self.controller
         model = ctrl.model
@@ -140,11 +149,7 @@ class ProtocolInfoDialog(QDialog):
         is_kline = getattr(ctrl, "transport_provider", "") == "serial-kline" or (
             conn_mode == "protocol" and proto_hint == "kline"
         )
-        adapter_txt = (
-            self._channel
-            if is_kline
-            else f"{self._channel} \u00b7 {format_bitrate_label(eff_bitrate, can_unit='kbit/s')}"
-        )
+        adapter_txt = self._format_adapter_summary(eff_bitrate=eff_bitrate, is_kline=is_kline)
         if ctrl.demo_source:
             rows.append(
                 (
