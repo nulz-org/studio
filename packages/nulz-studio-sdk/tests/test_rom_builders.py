@@ -167,11 +167,11 @@ def _plugin_code(
 
 class RomBuilderApiSurfaceTest(_ContractCase):
     def test_sdk_version_and_api_1_6_compatibility(self) -> None:
-        self.assertEqual((sdk.__version__, sdk.PLUGIN_API_VERSION), ("1.6.0", "1.6"))
-        for minor in range(7):
-            self.assertTrue(sdk.is_api_compatible(f"1.{minor}", "1.6"))
-        self.assertFalse(sdk.is_api_compatible("1.7", "1.6"))
-        self.assertFalse(sdk.is_api_compatible("2.0", "1.6"))
+        self.assertEqual((sdk.__version__, sdk.PLUGIN_API_VERSION), ("1.7.0", "1.7"))
+        for minor in range(8):
+            self.assertTrue(sdk.is_api_compatible(f"1.{minor}", "1.7"))
+        self.assertFalse(sdk.is_api_compatible("1.8", "1.7"))
+        self.assertFalse(sdk.is_api_compatible("2.0", "1.7"))
 
     def test_all_rom_builder_symbols_exported_across_public_modules(self) -> None:
         expected = set(rb.__all__)

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
@@ -50,6 +50,8 @@ from nulz_studio_sdk.rom_builder import (
     RomBuilderSupersededConfirmationError,
     RomBuilderTargetBaseImageError,
     RomBuilderUnsupportedImageError,
+    RomFactoryConfigFlag,
+    RomVehicleMetadata,
 )
 from nulz_studio_sdk.rom_overlays import (
     VALID_ROM_MATCH_KINDS,
@@ -219,7 +221,7 @@ class TableDefProtocol(Protocol):
 
 @runtime_checkable
 class RomIdDefProtocol(Protocol):
-    """Structural contract for ROM identification metadata."""
+    """Structural contract for ROM identification metadata (Plugin API 1.0+)."""
 
     @property
     def xmlid(self) -> str: ...
@@ -235,6 +237,59 @@ class RomIdDefProtocol(Protocol):
 
     @property
     def checksum_module(self) -> str: ...
+
+
+@runtime_checkable
+class RomIdMetadataProtocol(RomIdDefProtocol, Protocol):
+    """Extended structural contract for ROM vehicle/trim and factory-option metadata."""
+
+    @property
+    def ecu_id(self) -> str: ...
+
+    @property
+    def case_id(self) -> str: ...
+
+    @property
+    def make(self) -> str: ...
+
+    @property
+    def model(self) -> str: ...
+
+    @property
+    def submodel(self) -> str: ...
+
+    @property
+    def trim(self) -> str: ...
+
+    @property
+    def family(self) -> str: ...
+
+    @property
+    def market(self) -> str: ...
+
+    @property
+    def year(self) -> str: ...
+
+    @property
+    def engine(self) -> str: ...
+
+    @property
+    def transmission(self) -> str: ...
+
+    @property
+    def transmission_gears(self) -> str: ...
+
+    @property
+    def drivetrain(self) -> str: ...
+
+    @property
+    def cruise(self) -> str: ...
+
+    @property
+    def memmodel(self) -> str: ...
+
+    @property
+    def factory_options(self) -> Mapping[str, Any]: ...
 
 
 @runtime_checkable
@@ -557,11 +612,13 @@ __all__ = [
     "RomDefinitionOverlayProvider",
     "RomDefinitionOverlayRegistry",
     "RomDefinitionProtocol",
+    "RomFactoryConfigFlag",
     "RomFeatureInfo",
     "RomFormatProvider",
     "RomFormatRegistry",
     "RomIdDef",
     "RomIdDefProtocol",
+    "RomIdMetadataProtocol",
     "RomImageResolution",
     "RomImageResolver",
     "RomImageResolverRegistry",
@@ -570,6 +627,7 @@ __all__ = [
     "RomSession",
     "RomSessionProtocol",
     "RomSupersession",
+    "RomVehicleMetadata",
     "TableDef",
     "TableDefProtocol",
     "Transaction",

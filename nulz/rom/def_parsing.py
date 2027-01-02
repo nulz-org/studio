@@ -654,33 +654,7 @@ def _parse_rom_definition_raw(
 ) -> tuple[RomDefinition, str | None]:
     if not isinstance(raw, dict):
         raise ValueError(f"ROM definition entry must be a JSON object, got {type(raw).__name__}")
-    rid = raw["rom_id"]
-    internal_id_address = int(rid["internal_id_address"])
-    if internal_id_address < 0:
-        raise ValueError(f"internal_id_address must be non-negative, got {internal_id_address!r}")
-    file_size = int(rid["file_size"])
-    if file_size < 0:
-        raise ValueError(f"file_size must be non-negative, got {file_size!r}")
-    rom_id = RomIdDef(
-        xmlid=str(rid["xmlid"]),
-        internal_id_address=internal_id_address,
-        internal_id_string=str(rid.get("internal_id_string", "")),
-        ecu_id=str(rid.get("ecu_id", "")),
-        case_id=str(rid.get("case_id", "")),
-        make=str(rid.get("make", "")),
-        model=str(rid.get("model", "")),
-        submodel=str(rid.get("submodel", "")),
-        market=str(rid.get("market", "")),
-        transmission=str(rid.get("transmission", "")),
-        memmodel=str(rid.get("memmodel", "")),
-        endian=str(rid.get("endian", "big")),
-        file_size=file_size,
-        year=str(rid.get("year", "")),
-        flash_method=str(rid.get("flash_method", "")),
-        checksum_module=str(rid.get("checksum_module", "")),
-        offset=int(rid.get("offset", 0)),
-        internal_id_hex=str(rid.get("internal_id_hex", "")),
-    )
+    rom_id = RomIdDef.from_dict(raw["rom_id"])
     inherits_raw: object = raw.get("inherits_tables_from")
     inherits_from: str | None = None
     if inherits_raw is not None:

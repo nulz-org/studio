@@ -34,6 +34,14 @@ from nulz_studio_sdk._rom_builder_features import (
     RomBuilderFeatureFitHint,
     RomBuilderFeatureSpec,
 )
+from nulz_studio_sdk._rom_builder_meta import (
+    RomFactoryConfigFlag,
+    RomVehicleMetadata,
+    _resolve_inspection_target_vehicle,
+    _resolve_inspection_vehicle,
+    _validate_factory_config,
+    _validate_vehicle_optional,
+)
 from nulz_studio_sdk.flashing import FlashWriteConstraints
 from nulz_studio_sdk.rom_overlays import RomImageResolution, RomMatchKind
 from nulz_studio_sdk.rom_supersession import RomSupersession
@@ -163,6 +171,10 @@ class RomBuilderInspection:
     unsupported_reason: str = ""
     diagnostics: tuple[RomBuilderDiagnostic, ...] = ()
     details: Mapping[str, Any] = field(default_factory=lambda: _EMPTY_MAPPING)
+    vehicle: RomVehicleMetadata | None = None
+    factory_config: tuple[RomFactoryConfigFlag, ...] = ()
+    target_vehicle: RomVehicleMetadata | None = None
+    target_factory_config: tuple[RomFactoryConfigFlag, ...] = ()
 
     def __post_init__(self) -> None:
         pid = _require_non_empty_str(self.provider_id, "RomBuilderInspection.provider_id")
@@ -231,6 +243,28 @@ class RomBuilderInspection:
         object.__setattr__(
             self, "details", _freeze_mapping(self.details, "RomBuilderInspection.details")
         )
+        object.__setattr__(
+            self,
+            "vehicle",
+            _validate_vehicle_optional(self.vehicle, "RomBuilderInspection.vehicle"),
+        )
+        object.__setattr__(
+            self,
+            "factory_config",
+            _validate_factory_config(self.factory_config, "RomBuilderInspection.factory_config"),
+        )
+        object.__setattr__(
+            self,
+            "target_vehicle",
+            _validate_vehicle_optional(self.target_vehicle, "RomBuilderInspection.target_vehicle"),
+        )
+        object.__setattr__(
+            self,
+            "target_factory_config",
+            _validate_factory_config(
+                self.target_factory_config, "RomBuilderInspection.target_factory_config"
+            ),
+        )
 
     @property
     def match_kind(self) -> RomMatchKind | None:
@@ -250,6 +284,28 @@ class RomBuilderInspection:
             if feat.feature_id == key:
                 return feat
         return None
+
+    def factory_config_by_key(self, key: str) -> RomFactoryConfigFlag | None:
+        target = key.strip().lower()
+        for flag in self.factory_config:
+            if flag.key.lower() == target:
+                return flag
+        return None
+
+    def target_factory_config_by_key(self, key: str) -> RomFactoryConfigFlag | None:
+        target = key.strip().lower()
+        for flag in self.target_factory_config:
+            if flag.key.lower() == target:
+                return flag
+        return None
+
+    def resolved_vehicle(self) -> RomVehicleMetadata | None:
+        """Return effective source vehicle metadata with ``base_definition.rom_id`` fallback."""
+        return _resolve_inspection_vehicle(self)
+
+    def resolved_target_vehicle(self) -> RomVehicleMetadata | None:
+        """Return effective superseded target vehicle metadata with safe fallback."""
+        return _resolve_inspection_target_vehicle(self)
 
 
 @dataclass(frozen=True)

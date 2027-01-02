@@ -121,6 +121,12 @@ def _run_image_resolvers(
         if not accepted:
             continue
         ctx.warnings.extend(res.warnings)
+        if next_base is not None and not isinstance(res.base_definition, RomDefinition):
+            res = replace(
+                res,
+                base_definition=next_base,
+                base_xmlid=res.base_xmlid or next_base.rom_id.xmlid,
+            )
         if not res.resolver_id and rid:
             res = replace(res, resolver_id=rid)
         return next_base, res
