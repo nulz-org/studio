@@ -2,6 +2,13 @@
 
 from __future__ import annotations
 
+from nulz_studio_sdk.transport_bridge import (
+    TRANSPORT_BRIDGE_VERSION,
+    BridgeCapabilities,
+    BridgeSessionResult,
+    TransportBridgeServer,
+)
+
 from nulz.transport.base import (
     DiscoveredDevice,
     ExternalChannelDef,
@@ -186,8 +193,11 @@ __all__ = [
     "SM2_USB_PID",
     "SM2_USB_VID",
     "SUPPORTED_PYTHON_CAN_INTERFACES",
+    "TRANSPORT_BRIDGE_VERSION",
     "AemUegoSerialParser",
     "AemXSeriesCanParser",
+    "BridgeCapabilities",
+    "BridgeSessionResult",
     "DiscoveredDevice",
     "ExternalChannelDef",
     "ExternalSensorConnection",
@@ -219,6 +229,7 @@ __all__ = [
     "SerialKlineTransport",
     "Sm2Connection",
     "Sm2Transport",
+    "TransportBridgeServer",
     "TransportCapabilities",
     "TransportConfig",
     "TransportConnection",

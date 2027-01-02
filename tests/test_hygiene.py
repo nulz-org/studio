@@ -108,6 +108,7 @@ class HygieneChecksTest(unittest.TestCase):
         from nulz.rom.providers import (
             RomBuilderRegistry as RomProvidersBuilderRegistry,
         )
+        from nulz.transport import TransportBridgeServer
         from nulz.transport.isotp import IsoTpError, IsoTpTimeoutError
         from nulz.workspace import TabSpec, WidgetSpec, Workspace
 
@@ -147,6 +148,7 @@ class HygieneChecksTest(unittest.TestCase):
             (UdsProtocol, nulz_studio_sdk.UdsProtocol),
             (IsoTpError, nulz_studio_sdk.IsoTpError),
             (IsoTpTimeoutError, nulz_studio_sdk.IsoTpTimeoutError),
+            (TransportBridgeServer, nulz_studio_sdk.TransportBridgeServer),
             (ChecksumError, nulz_studio_sdk.ChecksumError),
             (Workspace, nulz_studio_sdk.Workspace),
             (TabSpec, nulz_studio_sdk.TabSpec),

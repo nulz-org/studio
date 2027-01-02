@@ -28,6 +28,9 @@ classifiers = [
     "Typing :: Typed",
 ]
 
+[project.scripts]
+nulz-transport-bridge = "nulz_studio_sdk.transport_bridge_cli:main"
+
 [project.urls]
 Homepage = "https://github.com/nulz-org/studio"
 Repository = "https://github.com/nulz-org/studio"
@@ -36,6 +39,9 @@ Changelog = "https://github.com/nulz-org/studio/blob/master/packages/nulz-studio
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+"nulz_studio_sdk.contracts" = ["*.json"]
 
 [tool.deptry]
 known_first_party = ["nulz_studio_sdk"]

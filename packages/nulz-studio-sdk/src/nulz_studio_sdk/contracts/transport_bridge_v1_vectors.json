@@ -1,0 +1,1204 @@
+{
+  "schema_version": 1,
+  "bridge_version": 1,
+  "hello_vectors": [
+    {
+      "name": "raw_can_with_vbatt_zero_pad",
+      "message": {
+        "type": "hello",
+        "bridge_version": 1,
+        "capabilities": {
+          "bus_mode": "raw_can",
+          "can_frames": true,
+          "isotp_native": false,
+          "kline_bytes": false,
+          "vbatt": true,
+          "prog_voltage": false,
+          "pad_byte": 0
+        }
+      },
+      "valid": true
+    },
+    {
+      "name": "hw_isotp_with_vprog_and_0x55_pad",
+      "message": {
+        "type": "hello",
+        "bridge_version": 1,
+        "capabilities": {
+          "bus_mode": "hw_isotp",
+          "can_frames": false,
+          "isotp_native": true,
+          "kline_bytes": false,
+          "vbatt": true,
+          "prog_voltage": true,
+          "pad_byte": 85
+        }
+      },
+      "valid": true
+    },
+    {
+      "name": "kline_without_padding",
+      "message": {
+        "type": "hello",
+        "bridge_version": 1,
+        "capabilities": {
+          "bus_mode": "kline",
+          "can_frames": false,
+          "isotp_native": false,
+          "kline_bytes": true,
+          "vbatt": false,
+          "prog_voltage": false,
+          "pad_byte": null
+        }
+      },
+      "valid": true
+    },
+    {
+      "name": "invalid_mixed_hw_isotp_and_can_frames",
+      "message": {
+        "type": "hello",
+        "bridge_version": 1,
+        "capabilities": {
+          "bus_mode": "hw_isotp",
+          "can_frames": true,
+          "isotp_native": true,
+          "kline_bytes": false,
+          "vbatt": false,
+          "prog_voltage": false,
+          "pad_byte": 0
+        }
+      },
+      "valid": false
+    },
+    {
+      "name": "invalid_bridge_version",
+      "message": {
+        "type": "hello",
+        "bridge_version": 2,
+        "capabilities": {
+          "bus_mode": "raw_can",
+          "can_frames": true,
+          "isotp_native": false,
+          "kline_bytes": false,
+          "vbatt": false,
+          "prog_voltage": false,
+          "pad_byte": 0
+        }
+      },
+      "valid": false
+    },
+    {
+      "name": "invalid_pad_byte_out_of_range",
+      "message": {
+        "type": "hello",
+        "bridge_version": 1,
+        "capabilities": {
+          "bus_mode": "raw_can",
+          "can_frames": true,
+          "isotp_native": false,
+          "kline_bytes": false,
+          "vbatt": false,
+          "prog_voltage": false,
+          "pad_byte": 256
+        }
+      },
+      "valid": false
+    },
+    {
+      "name": "invalid_pad_byte_bool",
+      "message": {
+        "type": "hello",
+        "bridge_version": 1,
+        "capabilities": {
+          "bus_mode": "raw_can",
+          "can_frames": true,
+          "isotp_native": false,
+          "kline_bytes": false,
+          "vbatt": false,
+          "prog_voltage": false,
+          "pad_byte": true
+        }
+      },
+      "valid": false
+    }
+  ],
+  "rpc_vectors": [
+    {
+      "name": "isotp_request_11bit_sf_ok",
+      "bus_mode": "raw_can",
+      "capabilities": {"vbatt": false, "prog_voltage": false, "pad_byte": 0},
+      "mock_behavior": {
+        "isotp_responses_b64": ["UAM="]
+      },
+      "request": {
+        "type": "rpc",
+        "id": 1,
+        "op": "isotp_request",
+        "params": {
+          "tx_id": 2016,
+          "rx_id": 2024,
+          "extended_id": false,
+          "payload_b64": "EAM=",
+          "timeout_ms": 1000,
+          "handle_nrc78": true,
+          "pending_timeout_s": 5.0,
+          "max_pending": 10
+        }
+      },
+      "expected_reply": {
+        "type": "reply",
+        "id": 1,
+        "ok": true,
+        "data_b64": "UAM="
+      }
+    },
+    {
+      "name": "isotp_request_29bit_extended_ok",
+      "bus_mode": "hw_isotp",
+      "capabilities": {"vbatt": true, "prog_voltage": false, "pad_byte": 0},
+      "mock_behavior": {
+        "isotp_responses_b64": ["YvGQVEVTVA=="]
+      },
+      "request": {
+        "type": "rpc",
+        "id": 2,
+        "op": "isotp_request",
+        "params": {
+          "tx_id": 417009409,
+          "rx_id": 417005809,
+          "extended_id": true,
+          "payload_b64": "IvGQ",
+          "timeout_ms": 1000
+        }
+      },
+      "expected_reply": {
+        "type": "reply",
+        "id": 2,
+        "ok": true,
+        "data_b64": "YvGQVEVTVA=="
+      }
+    },
+    {
+      "name": "isotp_request_nrc78_handled_then_positive",
+      "bus_mode": "raw_can",
+      "capabilities": {"vbatt": false, "prog_voltage": false, "pad_byte": 0},
+      "mock_behavior": {
+        "isotp_responses_b64": ["fxB4", "fxB4", "UAI="]
+      },
+      "request": {
+        "type": "rpc",
+        "id": 3,
+        "op": "isotp_request",
+        "params": {
+          "tx_id": 2016,
+          "rx_id": 2024,
+          "extended_id": false,
+          "payload_b64": "EAI=",
+          "timeout_ms": 500,
+          "handle_nrc78": true,
+          "pending_timeout_s": 2.0,
+          "max_pending": 3
+        }
+      },
+      "expected_reply": {
+        "type": "reply",
+        "id": 3,
+        "ok": true,
+        "data_b64": "UAI="
+      }
+    },
+    {
+      "name": "isotp_request_nrc78_exceeds_max_pending",
+      "bus_mode": "raw_can",
+      "capabilities": {"vbatt": false, "prog_voltage": false, "pad_byte": 0},
+      "mock_behavior": {
+        "isotp_responses_b64": ["fxB4", "fxB4"]
+      },
+      "request": {
+        "type": "rpc",
+        "id": 4,
+        "op": "isotp_request",
+        "params": {
+          "tx_id": 2016,
+          "rx_id": 2024,
+          "extended_id": false,
+          "payload_b64": "EAI=",
+          "timeout_ms": 500,
+          "handle_nrc78": true,
+          "pending_timeout_s": 1.0,
+          "max_pending": 1
+        }
+      },
+      "expected_reply": {
+        "type": "reply",
+        "id": 4,
+        "ok": false,
+        "error_code": "nrc78_limit"
+      }
+    },
+    {
+      "name": "isotp_request_nrc78_passthrough_when_disabled",
+      "bus_mode": "raw_can",
+      "capabilities": {"vbatt": false, "prog_voltage": false, "pad_byte": 0},
+      "mock_behavior": {
+        "isotp_responses_b64": ["fxB4"]
+      },
+      "request": {
+        "type": "rpc",
+        "id": 5,
+        "op": "isotp_request",
+        "params": {
+          "tx_id": 2016,
+          "rx_id": 2024,
+          "extended_id": false,
+          "payload_b64": "EAI=",
+          "timeout_ms": 500,
+          "handle_nrc78": false
+        }
+      },
+      "expected_reply": {
+        "type": "reply",
+        "id": 5,
+        "ok": true,
+        "data_b64": "fxB4"
+      }
+    },
+    {
+      "name": "isotp_request_non78_negative_response_returned_verbatim",
+      "bus_mode": "raw_can",
+      "capabilities": {"vbatt": false, "prog_voltage": false, "pad_byte": 0},
+      "mock_behavior": {
+        "isotp_responses_b64": ["fyc1"]
+      },
+      "request": {
+        "type": "rpc",
+        "id": 6,
+        "op": "isotp_request",
+        "params": {
+          "tx_id": 2016,
+          "rx_id": 2024,
+          "extended_id": false,
+          "payload_b64": "JwKquw==",
+          "timeout_ms": 500,
+          "handle_nrc78": true
+        }
+      },
+      "expected_reply": {
+        "type": "reply",
+        "id": 6,
+        "ok": true,
+        "data_b64": "fyc1"
+      }
+    },
+    {
+      "name": "isotp_request_timeout",
+      "bus_mode": "hw_isotp",
+      "capabilities": {"vbatt": false, "prog_voltage": false, "pad_byte": 0},
+      "mock_behavior": {
+        "isotp_responses_b64": []
+      },
+      "request": {
+        "type": "rpc",
+        "id": 7,
+        "op": "isotp_request",
+        "params": {
+          "tx_id": 2016,
+          "rx_id": 2024,
+          "extended_id": false,
+          "payload_b64": "EAM=",
+          "timeout_ms": 50
+        }
+      },
+      "expected_reply": {
+        "type": "reply",
+        "id": 7,
+        "ok": false,
+        "error_code": "timeout"
+      }
+    },
+    {
+      "name": "isotp_send_ok",
+      "bus_mode": "hw_isotp",
+      "capabilities": {"vbatt": false, "prog_voltage": false, "pad_byte": 0},
+      "mock_behavior": {},
+      "request": {
+        "type": "rpc",
+        "id": 8,
+        "op": "isotp_send",
+        "params": {
+          "tx_id": 2016,
+          "rx_id": 2024,
+          "extended_id": false,
+          "payload_b64": "EAM=",
+          "timeout_ms": 500
+        }
+      },
+      "expected_reply": {
+        "type": "reply",
+        "id": 8,
+        "ok": true
+      }
+    },
+    {
+      "name": "isotp_recv_ok",
+      "bus_mode": "hw_isotp",
+      "capabilities": {"vbatt": false, "prog_voltage": false, "pad_byte": 0},
+      "mock_behavior": {
+        "isotp_responses_b64": ["UAM="]
+      },
+      "request": {
+        "type": "rpc",
+        "id": 9,
+        "op": "isotp_recv",
+        "params": {
+          "tx_id": 2016,
+          "rx_id": 2024,
+          "extended_id": false,
+          "timeout_ms": 500
+        }
+      },
+      "expected_reply": {
+        "type": "reply",
+        "id": 9,
+        "ok": true,
+        "data_b64": "UAM="
+      }
+    },
+    {
+      "name": "isotp_recv_timeout",
+      "bus_mode": "hw_isotp",
+      "capabilities": {"vbatt": false, "prog_voltage": false, "pad_byte": 0},
+      "mock_behavior": {
+        "isotp_responses_b64": []
+      },
+      "request": {
+        "type": "rpc",
+        "id": 10,
+        "op": "isotp_recv",
+        "params": {
+          "tx_id": 2016,
+          "rx_id": 2024,
+          "extended_id": false,
+          "timeout_ms": 50
+        }
+      },
+      "expected_reply": {
+        "type": "reply",
+        "id": 10,
+        "ok": false,
+        "error_code": "timeout"
+      }
+    },
+    {
+      "name": "isotp_bulk_begin_ok",
+      "bus_mode": "hw_isotp",
+      "capabilities": {"vbatt": false, "prog_voltage": false, "pad_byte": 0},
+      "mock_behavior": {},
+      "request": {
+        "type": "rpc",
+        "id": 11,
+        "op": "isotp_bulk_begin",
+        "params": {}
+      },
+      "expected_reply": {
+        "type": "reply",
+        "id": 11,
+        "ok": true
+      }
+    },
+    {
+      "name": "isotp_bulk_end_without_begin_fails",
+      "bus_mode": "hw_isotp",
+      "capabilities": {"vbatt": false, "prog_voltage": false, "pad_byte": 0},
+      "mock_behavior": {},
+      "request": {
+        "type": "rpc",
+        "id": 12,
+        "op": "isotp_bulk_end",
+        "params": {}
+      },
+      "expected_reply": {
+        "type": "reply",
+        "id": 12,
+        "ok": false,
+        "error_code": "bulk_state_error"
+      }
+    },
+    {
+      "name": "can_send_standard_ok",
+      "bus_mode": "raw_can",
+      "capabilities": {"vbatt": false, "prog_voltage": false, "pad_byte": 0},
+      "mock_behavior": {},
+      "request": {
+        "type": "rpc",
+        "id": 13,
+        "op": "can_send",
+        "params": {
+          "can_id": 2016,
+          "data_b64": "AQIDBAUGBwg=",
+          "extended_id": false,
+          "remote_frame": false,
+          "timeout_ms": 100
+        }
+      },
+      "expected_reply": {
+        "type": "reply",
+        "id": 13,
+        "ok": true
+      }
+    },
+    {
+      "name": "can_recv_frame_ok",
+      "bus_mode": "raw_can",
+      "capabilities": {"vbatt": false, "prog_voltage": false, "pad_byte": 0},
+      "mock_behavior": {
+        "can_frames": [
+          {
+            "can_id": 2024,
+            "data_b64": "AlADAAAAAAA=",
+            "extended_id": false,
+            "remote_frame": false,
+            "timestamp": 12.5
+          }
+        ]
+      },
+      "request": {
+        "type": "rpc",
+        "id": 14,
+        "op": "can_recv",
+        "params": {"timeout_ms": 100}
+      },
+      "expected_reply": {
+        "type": "reply",
+        "id": 14,
+        "ok": true,
+        "frame": {
+          "can_id": 2024,
+          "data_b64": "AlADAAAAAAA=",
+          "extended_id": false,
+          "remote_frame": false,
+          "timestamp": 12.5
+        }
+      }
+    },
+    {
+      "name": "can_recv_empty_returns_null_frame",
+      "bus_mode": "raw_can",
+      "capabilities": {"vbatt": false, "prog_voltage": false, "pad_byte": 0},
+      "mock_behavior": {"can_frames": []},
+      "request": {
+        "type": "rpc",
+        "id": 15,
+        "op": "can_recv",
+        "params": {"timeout_ms": 0}
+      },
+      "expected_reply": {
+        "type": "reply",
+        "id": 15,
+        "ok": true,
+        "frame": null
+      }
+    },
+    {
+      "name": "flush_ok",
+      "bus_mode": "raw_can",
+      "capabilities": {"vbatt": false, "prog_voltage": false, "pad_byte": 0},
+      "mock_behavior": {},
+      "request": {
+        "type": "rpc",
+        "id": 16,
+        "op": "flush",
+        "params": {}
+      },
+      "expected_reply": {
+        "type": "reply",
+        "id": 16,
+        "ok": true
+      }
+    },
+    {
+      "name": "kline_write_ok",
+      "bus_mode": "kline",
+      "capabilities": {"vbatt": false, "prog_voltage": false, "pad_byte": null},
+      "mock_behavior": {},
+      "request": {
+        "type": "rpc",
+        "id": 17,
+        "op": "kline_write",
+        "params": {"data_b64": "gBDwAb9A", "strip_echo": true}
+      },
+      "expected_reply": {
+        "type": "reply",
+        "id": 17,
+        "ok": true,
+        "written": 6
+      }
+    },
+    {
+      "name": "kline_read_ok",
+      "bus_mode": "kline",
+      "capabilities": {"vbatt": false, "prog_voltage": false, "pad_byte": null},
+      "mock_behavior": {"kline_rx_b64": "gBDwAb9A"},
+      "request": {
+        "type": "rpc",
+        "id": 18,
+        "op": "kline_read",
+        "params": {"size": 6, "timeout_ms": 200}
+      },
+      "expected_reply": {
+        "type": "reply",
+        "id": 18,
+        "ok": true,
+        "data_b64": "gBDwAb9A"
+      }
+    },
+    {
+      "name": "kline_read_empty_on_timeout",
+      "bus_mode": "kline",
+      "capabilities": {"vbatt": false, "prog_voltage": false, "pad_byte": null},
+      "mock_behavior": {"kline_rx_b64": ""},
+      "request": {
+        "type": "rpc",
+        "id": 19,
+        "op": "kline_read",
+        "params": {"size": 8, "timeout_ms": 50}
+      },
+      "expected_reply": {
+        "type": "reply",
+        "id": 19,
+        "ok": true,
+        "data_b64": ""
+      }
+    },
+    {
+      "name": "kline_set_baudrate_ok",
+      "bus_mode": "kline",
+      "capabilities": {"vbatt": false, "prog_voltage": false, "pad_byte": null},
+      "mock_behavior": {},
+      "request": {
+        "type": "rpc",
+        "id": 20,
+        "op": "kline_set_baudrate",
+        "params": {"baudrate": 15625}
+      },
+      "expected_reply": {
+        "type": "reply",
+        "id": 20,
+        "ok": true
+      }
+    },
+    {
+      "name": "kline_fast_init_with_response",
+      "bus_mode": "kline",
+      "capabilities": {"vbatt": false, "prog_voltage": false, "pad_byte": null},
+      "mock_behavior": {"fast_init_resp_b64": "wemP"},
+      "request": {
+        "type": "rpc",
+        "id": 21,
+        "op": "kline_fast_init",
+        "params": {"request_b64": "gRDxgQ=="}
+      },
+      "expected_reply": {
+        "type": "reply",
+        "id": 21,
+        "ok": true,
+        "data_b64": "wemP"
+      }
+    },
+    {
+      "name": "kline_fast_init_null_response",
+      "bus_mode": "kline",
+      "capabilities": {"vbatt": false, "prog_voltage": false, "pad_byte": null},
+      "mock_behavior": {"fast_init_resp_b64": null},
+      "request": {
+        "type": "rpc",
+        "id": 22,
+        "op": "kline_fast_init",
+        "params": {"request_b64": null}
+      },
+      "expected_reply": {
+        "type": "reply",
+        "id": 22,
+        "ok": true,
+        "data_b64": null
+      }
+    },
+    {
+      "name": "kline_five_baud_init_ok",
+      "bus_mode": "kline",
+      "capabilities": {"vbatt": false, "prog_voltage": false, "pad_byte": null},
+      "mock_behavior": {"five_baud_resp_b64": "6Y8="},
+      "request": {
+        "type": "rpc",
+        "id": 23,
+        "op": "kline_five_baud_init",
+        "params": {"address": 51}
+      },
+      "expected_reply": {
+        "type": "reply",
+        "id": 23,
+        "ok": true,
+        "data_b64": "6Y8="
+      }
+    },
+    {
+      "name": "read_vbatt_ok",
+      "bus_mode": "raw_can",
+      "capabilities": {"vbatt": true, "prog_voltage": false, "pad_byte": 0},
+      "mock_behavior": {"vbatt": 12.65},
+      "request": {
+        "type": "rpc",
+        "id": 24,
+        "op": "read_vbatt",
+        "params": {}
+      },
+      "expected_reply": {
+        "type": "reply",
+        "id": 24,
+        "ok": true,
+        "volts": 12.65
+      }
+    },
+    {
+      "name": "read_vbatt_unsupported",
+      "bus_mode": "raw_can",
+      "capabilities": {"vbatt": false, "prog_voltage": false, "pad_byte": 0},
+      "mock_behavior": {},
+      "request": {
+        "type": "rpc",
+        "id": 25,
+        "op": "read_vbatt",
+        "params": {}
+      },
+      "expected_reply": {
+        "type": "reply",
+        "id": 25,
+        "ok": false,
+        "error_code": "unsupported_op"
+      }
+    },
+    {
+      "name": "set_prog_voltage_ok",
+      "bus_mode": "hw_isotp",
+      "capabilities": {"vbatt": true, "prog_voltage": true, "pad_byte": 0},
+      "mock_behavior": {},
+      "request": {
+        "type": "rpc",
+        "id": 26,
+        "op": "set_prog_voltage",
+        "params": {"pin": 12, "voltage_mv": 12000}
+      },
+      "expected_reply": {
+        "type": "reply",
+        "id": 26,
+        "ok": true
+      }
+    },
+    {
+      "name": "set_prog_voltage_short_to_ground_ok",
+      "bus_mode": "kline",
+      "capabilities": {"vbatt": true, "prog_voltage": true, "pad_byte": null},
+      "mock_behavior": {},
+      "request": {
+        "type": "rpc",
+        "id": 27,
+        "op": "set_prog_voltage",
+        "params": {"pin": 12, "voltage_mv": 4294967294}
+      },
+      "expected_reply": {
+        "type": "reply",
+        "id": 27,
+        "ok": true
+      }
+    },
+    {
+      "name": "disable_prog_voltage_ok",
+      "bus_mode": "hw_isotp",
+      "capabilities": {"vbatt": true, "prog_voltage": true, "pad_byte": 0},
+      "mock_behavior": {},
+      "request": {
+        "type": "rpc",
+        "id": 28,
+        "op": "disable_prog_voltage",
+        "params": {"pin": null}
+      },
+      "expected_reply": {
+        "type": "reply",
+        "id": 28,
+        "ok": true
+      }
+    },
+    {
+      "name": "set_prog_voltage_unsupported",
+      "bus_mode": "raw_can",
+      "capabilities": {"vbatt": true, "prog_voltage": false, "pad_byte": 0},
+      "mock_behavior": {},
+      "request": {
+        "type": "rpc",
+        "id": 29,
+        "op": "set_prog_voltage",
+        "params": {"pin": 12, "voltage_mv": 12000}
+      },
+      "expected_reply": {
+        "type": "reply",
+        "id": 29,
+        "ok": false,
+        "error_code": "unsupported_op"
+      }
+    }
+  ],
+  "mode_isolation_vectors": [
+    {
+      "name": "can_send_rejected_in_hw_isotp",
+      "bus_mode": "hw_isotp",
+      "request": {
+        "type": "rpc",
+        "id": 101,
+        "op": "can_send",
+        "params": {"can_id": 2016, "data_b64": "AQID"}
+      },
+      "expected_error_code": "unsupported_mode"
+    },
+    {
+      "name": "can_recv_rejected_in_hw_isotp",
+      "bus_mode": "hw_isotp",
+      "request": {
+        "type": "rpc",
+        "id": 102,
+        "op": "can_recv",
+        "params": {"timeout_ms": 10}
+      },
+      "expected_error_code": "unsupported_mode"
+    },
+    {
+      "name": "kline_write_rejected_in_raw_can",
+      "bus_mode": "raw_can",
+      "request": {
+        "type": "rpc",
+        "id": 103,
+        "op": "kline_write",
+        "params": {"data_b64": "gBDwAb9A"}
+      },
+      "expected_error_code": "unsupported_mode"
+    },
+    {
+      "name": "kline_read_rejected_in_hw_isotp",
+      "bus_mode": "hw_isotp",
+      "request": {
+        "type": "rpc",
+        "id": 104,
+        "op": "kline_read",
+        "params": {"size": 4, "timeout_ms": 50}
+      },
+      "expected_error_code": "unsupported_mode"
+    },
+    {
+      "name": "isotp_request_rejected_in_kline",
+      "bus_mode": "kline",
+      "request": {
+        "type": "rpc",
+        "id": 105,
+        "op": "isotp_request",
+        "params": {
+          "tx_id": 2016,
+          "rx_id": 2024,
+          "extended_id": false,
+          "payload_b64": "EAM=",
+          "timeout_ms": 500
+        }
+      },
+      "expected_error_code": "unsupported_mode"
+    },
+    {
+      "name": "isotp_bulk_begin_rejected_in_kline",
+      "bus_mode": "kline",
+      "request": {
+        "type": "rpc",
+        "id": 106,
+        "op": "isotp_bulk_begin",
+        "params": {}
+      },
+      "expected_error_code": "unsupported_mode"
+    },
+    {
+      "name": "can_send_rejected_in_kline",
+      "bus_mode": "kline",
+      "request": {
+        "type": "rpc",
+        "id": 107,
+        "op": "can_send",
+        "params": {"can_id": 2016, "data_b64": "AQID"}
+      },
+      "expected_error_code": "unsupported_mode"
+    }
+  ],
+  "invalid_rpc_vectors": [
+    {
+      "name": "unknown_op",
+      "bus_mode": "raw_can",
+      "request": {"type": "rpc", "id": 201, "op": "nonexistent_op", "params": {}},
+      "expected_error_code": "unknown_op"
+    },
+    {
+      "name": "invalid_base64_payload",
+      "bus_mode": "raw_can",
+      "request": {
+        "type": "rpc",
+        "id": 202,
+        "op": "isotp_request",
+        "params": {
+          "tx_id": 2016,
+          "rx_id": 2024,
+          "extended_id": false,
+          "payload_b64": "!!!not-base64!!!",
+          "timeout_ms": 500
+        }
+      },
+      "expected_error_code": "invalid_params"
+    },
+    {
+      "name": "empty_isotp_payload",
+      "bus_mode": "raw_can",
+      "request": {
+        "type": "rpc",
+        "id": 203,
+        "op": "isotp_request",
+        "params": {
+          "tx_id": 2016,
+          "rx_id": 2024,
+          "extended_id": false,
+          "payload_b64": "",
+          "timeout_ms": 500
+        }
+      },
+      "expected_error_code": "invalid_params"
+    },
+    {
+      "name": "extended_id_required_for_29bit_can_id",
+      "bus_mode": "raw_can",
+      "request": {
+        "type": "rpc",
+        "id": 204,
+        "op": "isotp_request",
+        "params": {
+          "tx_id": 4096,
+          "rx_id": 2024,
+          "extended_id": false,
+          "payload_b64": "EAM=",
+          "timeout_ms": 500
+        }
+      },
+      "expected_error_code": "invalid_params"
+    },
+    {
+      "name": "missing_explicit_extended_id_on_isotp",
+      "bus_mode": "raw_can",
+      "request": {
+        "type": "rpc",
+        "id": 205,
+        "op": "isotp_request",
+        "params": {
+          "tx_id": 2016,
+          "rx_id": 2024,
+          "payload_b64": "EAM=",
+          "timeout_ms": 500
+        }
+      },
+      "expected_error_code": "invalid_params"
+    },
+    {
+      "name": "bool_disguised_as_can_id",
+      "bus_mode": "raw_can",
+      "request": {
+        "type": "rpc",
+        "id": 206,
+        "op": "can_send",
+        "params": {"can_id": true, "data_b64": "AQ=="}
+      },
+      "expected_error_code": "invalid_params"
+    },
+    {
+      "name": "non_positive_timeout_on_isotp_request",
+      "bus_mode": "raw_can",
+      "request": {
+        "type": "rpc",
+        "id": 207,
+        "op": "isotp_request",
+        "params": {
+          "tx_id": 2016,
+          "rx_id": 2024,
+          "extended_id": false,
+          "payload_b64": "EAM=",
+          "timeout_ms": 0
+        }
+      },
+      "expected_error_code": "invalid_params"
+    },
+    {
+      "name": "negative_max_pending",
+      "bus_mode": "raw_can",
+      "request": {
+        "type": "rpc",
+        "id": 208,
+        "op": "isotp_request",
+        "params": {
+          "tx_id": 2016,
+          "rx_id": 2024,
+          "extended_id": false,
+          "payload_b64": "EAM=",
+          "timeout_ms": 500,
+          "max_pending": -1
+        }
+      },
+      "expected_error_code": "invalid_params"
+    },
+    {
+      "name": "kline_five_baud_address_out_of_range",
+      "bus_mode": "kline",
+      "request": {
+        "type": "rpc",
+        "id": 209,
+        "op": "kline_five_baud_init",
+        "params": {"address": 256}
+      },
+      "expected_error_code": "invalid_params"
+    },
+    {
+      "name": "non_object_params_yields_reply_for_id",
+      "bus_mode": "raw_can",
+      "request": {"type": "rpc", "id": 210, "op": "flush", "params": [1, 2, 3]},
+      "expected_error_code": "invalid_params"
+    }
+  ],
+  "invalid_stdout_lines": [
+    {"name": "plain_text_not_json", "line": "debug print leaked to stdout"},
+    {"name": "json_array_not_object", "line": "[1, 2, 3]"},
+    {"name": "unknown_envelope_type", "line": "{\"type\":\"pong\"}"},
+    {"name": "rpc_bool_id", "line": "{\"type\":\"rpc\",\"id\":true,\"op\":\"flush\",\"params\":{}}"},
+    {"name": "rpc_zero_id", "line": "{\"type\":\"rpc\",\"id\":0,\"op\":\"flush\",\"params\":{}}"},
+    {"name": "empty_line", "line": "   "},
+    {
+      "name": "non_standard_nan_constant",
+      "line": "{\"type\":\"event\",\"event\":\"result\",\"ok\":true,\"ecu_modified\":false,\"summary\":{\"v\":NaN}}"
+    },
+    {
+      "name": "non_standard_infinity_constant",
+      "line": "{\"type\":\"event\",\"event\":\"result\",\"ok\":true,\"ecu_modified\":false,\"summary\":{\"v\":Infinity}}"
+    }
+  ],
+  "event_vectors": [
+    {
+      "name": "stage_before_ponr",
+      "message": {
+        "type": "event",
+        "event": "stage",
+        "stage": "kernel_upload",
+        "point_of_no_return": false
+      },
+      "valid": true
+    },
+    {
+      "name": "stage_entering_ponr",
+      "message": {
+        "type": "event",
+        "event": "stage",
+        "stage": "erase_flash",
+        "point_of_no_return": true
+      },
+      "valid": true
+    },
+    {
+      "name": "progress_bytes",
+      "message": {
+        "type": "event",
+        "event": "progress",
+        "done": 65536,
+        "total": 1048576,
+        "unit": "bytes"
+      },
+      "valid": true
+    },
+    {
+      "name": "result_ok_not_modified",
+      "message": {
+        "type": "event",
+        "event": "result",
+        "ok": true,
+        "ecu_modified": false,
+        "summary": {"bytes": 1048576}
+      },
+      "valid": true
+    },
+    {
+      "name": "result_ok_modified",
+      "message": {
+        "type": "event",
+        "event": "result",
+        "ok": true,
+        "ecu_modified": true,
+        "summary": {"blocks_written": [2, 3]}
+      },
+      "valid": true
+    },
+    {
+      "name": "result_failed_unknown_ecu_modified",
+      "message": {
+        "type": "event",
+        "event": "result",
+        "ok": false,
+        "ecu_modified": null,
+        "error_code": "transport_error",
+        "error": "bus dropped during flash write",
+        "summary": {}
+      },
+      "valid": true
+    },
+    {
+      "name": "invalid_stage_missing_ponr",
+      "message": {"type": "event", "event": "stage", "stage": "identify"},
+      "valid": false
+    },
+    {
+      "name": "invalid_result_missing_ecu_modified",
+      "message": {"type": "event", "event": "result", "ok": true, "summary": {}},
+      "valid": false
+    },
+    {
+      "name": "invalid_progress_negative_done",
+      "message": {"type": "event", "event": "progress", "done": -1, "total": 100, "unit": "bytes"},
+      "valid": false
+    },
+    {
+      "name": "invalid_unknown_event",
+      "message": {"type": "event", "event": "heartbeat"},
+      "valid": false
+    }
+  ],
+  "cancel_ponr_vectors": [
+    {
+      "name": "cancel_before_ponr_sends_cancel_and_single_reply",
+      "stages": [{"stage": "kernel_upload", "point_of_no_return": false}],
+      "request_cancel": true,
+      "expected_cancel_accepted": true,
+      "expected_cancel_sent": true,
+      "expected_ponr": false
+    },
+    {
+      "name": "cancel_after_ponr_is_suppressed",
+      "stages": [
+        {"stage": "kernel_upload", "point_of_no_return": false},
+        {"stage": "erase_flash", "point_of_no_return": true}
+      ],
+      "request_cancel": true,
+      "expected_cancel_accepted": false,
+      "expected_cancel_sent": false,
+      "expected_ponr": true
+    },
+    {
+      "name": "ponr_latches_monotonically_across_subsequent_stages",
+      "stages": [
+        {"stage": "erase_flash", "point_of_no_return": true},
+        {"stage": "verify", "point_of_no_return": false}
+      ],
+      "request_cancel": true,
+      "expected_cancel_accepted": false,
+      "expected_cancel_sent": false,
+      "expected_ponr": true
+    }
+  ],
+  "stderr_and_outcome_vectors": [
+    {
+      "name": "structured_log_and_exit_0_ok",
+      "stderr_lines": [
+        "{\"ts\":1735450000.123,\"level\":\"info\",\"msg\":\"Entering programming session\",\"fields\":{\"session\":\"0x02\"}}"
+      ],
+      "expected_structured_count": 1,
+      "expected_raw_count": 0,
+      "returncode": 0,
+      "result": {"ok": true, "ecu_modified": false},
+      "expected_outcome_kind": "ok"
+    },
+    {
+      "name": "python_warning_non_json_stderr_exit_0_is_ok",
+      "stderr_lines": [
+        "DeprecationWarning: legacy flag will be removed"
+      ],
+      "expected_structured_count": 0,
+      "expected_raw_count": 1,
+      "returncode": 0,
+      "result": {"ok": true, "ecu_modified": false},
+      "expected_outcome_kind": "ok"
+    },
+    {
+      "name": "argparse_plain_text_stderr_exit_2_is_invalid_args",
+      "stderr_lines": [
+        "usage: flasher [-h] --protocol PROTOCOL",
+        "flasher: error: the following arguments are required: --protocol"
+      ],
+      "expected_structured_count": 0,
+      "expected_raw_count": 2,
+      "returncode": 2,
+      "result": null,
+      "expected_outcome_kind": "invalid_args"
+    },
+    {
+      "name": "preflight_failed_exit_3",
+      "stderr_lines": [
+        "{\"ts\":1735450001.0,\"level\":\"error\",\"msg\":\"Battery voltage too low\",\"fields\":{\"volts\":11.2}}"
+      ],
+      "expected_structured_count": 1,
+      "expected_raw_count": 0,
+      "returncode": 3,
+      "result": {"ok": false, "ecu_modified": false},
+      "expected_outcome_kind": "preflight_failed"
+    },
+    {
+      "name": "transport_error_exit_4",
+      "stderr_lines": [],
+      "expected_structured_count": 0,
+      "expected_raw_count": 0,
+      "returncode": 4,
+      "result": {"ok": false, "ecu_modified": null},
+      "expected_outcome_kind": "transport_error"
+    },
+    {
+      "name": "ecu_rejected_exit_5",
+      "stderr_lines": [],
+      "expected_structured_count": 0,
+      "expected_raw_count": 0,
+      "returncode": 5,
+      "result": {"ok": false, "ecu_modified": false},
+      "expected_outcome_kind": "ecu_rejected"
+    },
+    {
+      "name": "verification_failed_exit_6",
+      "stderr_lines": [],
+      "expected_structured_count": 0,
+      "expected_raw_count": 0,
+      "returncode": 6,
+      "result": {"ok": false, "ecu_modified": true},
+      "expected_outcome_kind": "verification_failed"
+    },
+    {
+      "name": "cancelled_exit_130",
+      "stderr_lines": [],
+      "expected_structured_count": 0,
+      "expected_raw_count": 0,
+      "returncode": 130,
+      "result": {"ok": false, "ecu_modified": false},
+      "expected_outcome_kind": "cancelled"
+    },
+    {
+      "name": "unhandled_traceback_exit_1_without_result_is_crash",
+      "stderr_lines": [
+        "Traceback (most recent call last):",
+        "RuntimeError: boom"
+      ],
+      "expected_structured_count": 0,
+      "expected_raw_count": 2,
+      "returncode": 1,
+      "result": null,
+      "expected_outcome_kind": "crash"
+    }
+  ]
+}

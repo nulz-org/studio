@@ -130,6 +130,11 @@ class TransportConnection(ABC):
         return None
 
     @property
+    def hardware_isotp_pad_byte(self) -> int | None:
+        """Return active hardware ISO-TP pad byte (0..255) or None when unpadded."""
+        return None
+
+    @property
     def prefers_atomic_isotp_request(self) -> bool:
         """Return True when hardware ISO-TP should use atomic ``request_isotp()`` calls."""
         return False

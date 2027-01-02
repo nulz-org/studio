@@ -15,6 +15,9 @@ dependencies = [
 [project.scripts]
 nulz = "nulz.app:main"
 
+[project.entry-points."nulz.transport_providers"]
+builtin = "nulz.transport:default_transport_registry"
+
 [project.urls]
 Homepage = "https://github.com/nulz-org/studio"
 Repository = "https://github.com/nulz-org/studio"
