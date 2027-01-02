@@ -33,6 +33,8 @@ from nulz.protocols.base import ProtocolError, ProtocolSession
 from nulz.qt_ui.dialogs._dialog_ids import attach_service_functions_ui_ids
 from nulz.qt_ui.dialogs._service_functions_ui import (
     AdapterSettings,
+    ServiceStatusContext,
+    ServiceStatusController,
     _ServiceActionSignals,
     build_service_functions_ui,
     build_start_confirmation_text,
@@ -161,6 +163,7 @@ class ServiceFunctionsDialog(QDialog):
         )
         self._init_runtime_state()
         build_service_functions_ui(self)
+        self._status = ServiceStatusController(self.status_label)
         attach_service_functions_ui_ids(self)
         wire_service_functions_signals(self)
         self._refresh_adapter_label()
@@ -180,6 +183,7 @@ class ServiceFunctionsDialog(QDialog):
         self._last_results: dict[str, ServiceActionResult] = {}
         self._poll_paused_actions: set[str] = set()
         self._busy = False
+        self._background_op_action_id: str | None = None
         self._close_pending = False
         self._closed = False
         self._last_active_flag = False
@@ -219,6 +223,18 @@ class ServiceFunctionsDialog(QDialog):
     def _on_open_connection(self) -> None:
         if callable(self._on_open_connection_settings):
             self._on_open_connection_settings()
+
+    def _set_status(self, text: str, *, tooltip: str = "") -> None:
+        self._status.set_status(text, tooltip=tooltip)
+
+    def _status_context(self, *, background_op: bool = False) -> ServiceStatusContext:
+        selected_id = self._selected_spec.action_id if self._selected_spec is not None else None
+        return ServiceStatusContext(
+            selected_action_id=selected_id,
+            busy=self._busy,
+            close_pending=self._close_pending,
+            background_op=background_op,
+        )
 
     def _refresh_adapter_label(self) -> None:
         self.adapter_label.setText(
@@ -466,7 +482,14 @@ class ServiceFunctionsDialog(QDialog):
         self._sync_poll_timer()
         self._notify_active_changed()
 
-    def _run_worker(self, op_name: str, fn: Callable[[], object]) -> None:
+    def _run_worker(
+        self,
+        op_name: str,
+        fn: Callable[[], object],
+        *,
+        background_action_id: str | None = None,
+    ) -> None:
+        self._background_op_action_id = background_action_id
         self._busy = True
         self._sync_controls()
 
@@ -513,7 +536,7 @@ class ServiceFunctionsDialog(QDialog):
             finally:
                 self._close_unused_owned_sessions()
 
-        self.status_label.setText(f"Checking preconditions for {spec.name}...")
+        self._set_status(f"Checking preconditions for {spec.name}...")
         self._run_worker("check_preconditions", _work)
 
     def _is_closing(self) -> bool:
@@ -526,7 +549,7 @@ class ServiceFunctionsDialog(QDialog):
         try:
             params = spec.validate_params(self._collect_params())
         except (ValueError, ServiceActionError) as exc:
-            self.status_label.setText(f"Invalid parameter: {exc}")
+            self._set_status(f"Invalid parameter: {exc}")
             return
 
         confirmed = False
@@ -567,7 +590,7 @@ class ServiceFunctionsDialog(QDialog):
             finally:
                 self._close_unused_owned_sessions()
 
-        self.status_label.setText(f"Running {spec.name}...")
+        self._set_status(f"Running {spec.name}...")
         self._run_worker("start", _work)
 
     def on_update_action(self) -> None:
@@ -577,7 +600,7 @@ class ServiceFunctionsDialog(QDialog):
         try:
             params = spec.validate_params(self._collect_params())
         except (ValueError, ServiceActionError) as exc:
-            self.status_label.setText(f"Invalid parameter: {exc}")
+            self._set_status(f"Invalid parameter: {exc}")
             return
         if spec.commits_nvm:
             if not self._confirm(
@@ -595,7 +618,7 @@ class ServiceFunctionsDialog(QDialog):
             finally:
                 self._close_unused_owned_sessions()
 
-        self.status_label.setText(f"Updating {spec.name}...")
+        self._set_status(f"Updating {spec.name}...")
         self._run_worker("update", _work)
 
     def on_poll_action(self, *, from_timer: bool = False) -> None:
@@ -604,6 +627,7 @@ class ServiceFunctionsDialog(QDialog):
             return
         if not from_timer:
             self._poll_paused_actions.discard(spec.action_id)
+            self._set_status(f"Polling {spec.name}...")
 
         def _work() -> ServiceActionResult:
             try:
@@ -612,8 +636,8 @@ class ServiceFunctionsDialog(QDialog):
             finally:
                 self._close_unused_owned_sessions()
 
-        self.status_label.setText(f"Polling {spec.name}...")
-        self._run_worker("poll", _work)
+        bg_id = spec.action_id if from_timer else None
+        self._run_worker("poll", _work, background_action_id=bg_id)
 
     def on_stop_action(self) -> None:
         spec = self._selected_spec
@@ -627,7 +651,7 @@ class ServiceFunctionsDialog(QDialog):
             finally:
                 self._close_unused_owned_sessions()
 
-        self.status_label.setText(f"Stopping {spec.name}...")
+        self._set_status(f"Stopping {spec.name}...")
         self._run_worker("stop", _work)
 
     def on_stop_all(self) -> None:
@@ -640,7 +664,7 @@ class ServiceFunctionsDialog(QDialog):
             finally:
                 self._close_unused_owned_sessions()
 
-        self.status_label.setText("Stopping all active service functions...")
+        self._set_status("Stopping all active service functions...")
         self._run_worker("stop_all", _work)
 
     def _on_preconditions_ready(self, _op: str, results: object) -> None:
@@ -669,8 +693,10 @@ class ServiceFunctionsDialog(QDialog):
     def _on_runner_event_ui(self, event: object) -> None:
         if self._closed or not isinstance(event, ServiceActionEvent):
             return
-        ka = f" · keepalive #{event.keepalive_count}" if event.keepalive_count else ""
-        self.status_label.setText(f"{event.action_id}: {event.status}{ka} {event.message}".strip())
+        self._status.apply_runner_event(
+            event,
+            self._status_context(background_op=self._background_op_action_id == event.action_id),
+        )
         if event.result is not None:
             self._record_result(event.result)
         if event.status in _TERMINAL_STATUSES:
@@ -693,25 +719,20 @@ class ServiceFunctionsDialog(QDialog):
     def _on_op_finished(self, op_name: str, payload: object) -> None:
         if self._closed:
             return
+        bg_action_id = self._background_op_action_id
+        self._background_op_action_id = None
         self._busy = False
         if op_name == "check_preconditions" and isinstance(payload, tuple):
             populate_preconditions_table(
                 self.preconditions_table, payload, label=self.preconditions_label
             )
-            failed = [r for r in payload if r.blocking and not r.passed]
-            self.status_label.setText(
-                "Preconditions passed"
-                if not failed
-                else f"Preconditions blocked ({len(failed)} failed)"
-            )
+            self._status.apply_preconditions_status(payload)
         elif isinstance(payload, ServiceActionResult):
             self._record_result(payload)
-            self.status_label.setText(
-                f"{payload.action_id}: {payload.status}"
-                + (f" - {payload.message}" if payload.message else "")
-            )
+            ctx = self._status_context(background_op=bg_action_id == payload.action_id)
+            self._status.apply_op_result(op_name, payload, ctx)
         else:
-            self.status_label.setText(f"{op_name} completed")
+            self._set_status(f"{op_name} completed")
         self._refresh_action_badges()
         self._sync_controls()
         self._finish_pending_close_if_ready()
@@ -719,11 +740,11 @@ class ServiceFunctionsDialog(QDialog):
     def _on_op_failed(self, op_name: str, user_msg: str, tech_detail: str) -> None:
         if self._closed:
             return
+        self._background_op_action_id = None
         self._busy = False
         if op_name == "poll" and self._selected_spec is not None:
             self._poll_paused_actions.add(self._selected_spec.action_id)
-        self.status_label.setText(user_msg)
-        self.status_label.setToolTip(tech_detail)
+        self._set_status(user_msg, tooltip=tech_detail)
         self._refresh_action_badges()
         self._sync_controls()
         self._finish_pending_close_if_ready()
@@ -732,6 +753,7 @@ class ServiceFunctionsDialog(QDialog):
         if self._closed:
             return
         self._closed = True
+        self._background_op_action_id = None
         self._poll_timer.stop()
         for sig, slot in (
             (self._signals.op_finished, self._on_op_finished),
@@ -751,7 +773,7 @@ class ServiceFunctionsDialog(QDialog):
             self._close_pending = True
             self._poll_timer.stop()
             self.runner.cancel_pending_starts()
-            self.status_label.setText("Returning ECU control before closing...")
+            self._set_status("Returning ECU control before closing...")
             self._sync_controls()
             if not self._busy:
                 self.on_stop_all()
