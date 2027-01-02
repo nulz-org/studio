@@ -367,8 +367,12 @@ class SettingsDialog(QDialog):
         self._mount_plugin_sections(plugin_sections)
         self._select_initial_section(initial_section)
         self._build_footer(root)
+        self._initial_autoscan_populated = False
         if self.nav_list.currentRow() == self._conn_tab_index and not channel.strip():
             self._auto_scan_selected_provider()
+            self._initial_autoscan_populated = isinstance(
+                self._current_channel_item_data(), DiscoveredDevice
+            )
         self._capture_initial_section_state(
             provider_id=provider_id,
             interface=interface,

@@ -337,9 +337,19 @@ def _persist_dirty_general_settings(
         _sync_initial_logger_xml_state(dlg, general)
 
 
+@dataclass(frozen=True)
+class _ApplyConnectionOutcome:
+    values: ConnectionSettingsValues
+    connection_updated: bool
+    connection_modified: bool
+    adapter_preserved: bool
+
+
 def _persist_dirty_connection_settings(
     dlg: SettingsDialog,
     conn_values: ConnectionSettingsValues,
+    *,
+    adapter_preserved: bool = False,
 ) -> None:
     cb = dlg._on_persist_connection_settings  # noqa: SLF001
     if cb is None:
@@ -347,6 +357,8 @@ def _persist_dirty_connection_settings(
     cb(conn_values)
     dlg._initial_conn_state = conn_values  # noqa: SLF001
     dlg._initial_conn_ui_snapshot = snapshot_connection_ui(dlg)  # noqa: SLF001
+    if not adapter_preserved:
+        dlg._initial_autoscan_populated = False  # noqa: SLF001
 
 
 def run_plugin_section_phase(
@@ -406,66 +418,172 @@ def _validate_general_before_apply(
     return general, dirty_general
 
 
+def _initial_provider_matched(dlg: SettingsDialog) -> bool:
+    """Return True when the dialog opened with a configured provider present in the UI."""
+    raw_pid = dlg._initial_conn_state.provider_id  # noqa: SLF001
+    if not raw_pid:
+        return False
+    if dlg.provider_combo.findData(raw_pid) >= 0:
+        return True
+    return (
+        raw_pid == "python-can"
+        and dlg._initial_conn_state.interface == "gs_usb"  # noqa: SLF001
+        and dlg.provider_combo.findData("gs_usb") >= 0
+    )
+
+
+def _report_connection_apply_error(
+    dlg: SettingsDialog,
+    general: GeneralSettingsValues,
+    conn_err: str,
+    conn_focus: QWidget | None,
+) -> None:
+    _persist_dirty_general_settings(dlg, general)
+    dlg._apply_plugin_sections(show_error=False)  # noqa: SLF001
+    err_section = (
+        dlg._telemetry_tab_index  # noqa: SLF001
+        if conn_focus is getattr(dlg, "protocol_target_combo", None)
+        else dlg._conn_tab_index  # noqa: SLF001
+    )
+    dlg._show_section_error(err_section, conn_err, conn_focus)  # noqa: SLF001
+
+
+def _resolve_preserved_adapter_outcome(
+    dlg: SettingsDialog,
+    general: GeneralSettingsValues,
+    *,
+    telemetry_modified: bool,
+    initial_provider_matched: bool,
+) -> _ApplyConnectionOutcome | None:
+    if not telemetry_modified:
+        return _ApplyConnectionOutcome(
+            values=dlg._initial_conn_state,  # noqa: SLF001
+            connection_updated=False,
+            connection_modified=False,
+            adapter_preserved=True,
+        )
+    init_conn = dlg._initial_conn_state  # noqa: SLF001
+    eff_iface = init_conn.interface or (
+        "pcan"
+        if init_conn.provider_id == "python-can"
+        else ("kline" if init_conn.provider_id == "serial-kline" else "can")
+    )
+    if (
+        initial_provider_matched
+        and not init_conn.channel
+        and not dlg.demo_check.isChecked()
+        and not default_channel_for(init_conn.provider_id, eff_iface)[0]
+    ):
+        _report_connection_apply_error(
+            dlg,
+            general,
+            f"Channel / DLL path is required for {init_conn.provider_id}/{eff_iface}",
+            dlg.channel_combo,
+        )
+        return None
+    conn_mode, conn_tid = selected_connect_mode(dlg)
+    if conn_mode == "protocol" and not conn_tid and not dlg.demo_check.isChecked():
+        provider_id = init_conn.provider_id or dlg._selected_provider_id()  # noqa: SLF001
+        interface = init_conn.interface or dlg._selected_interface_id()  # noqa: SLF001
+        _report_connection_apply_error(
+            dlg,
+            general,
+            f"No compatible ECU polling target is available for {provider_id}/{interface}",
+            dlg.protocol_target_combo,
+        )
+        return None
+    conn_values = replace(
+        init_conn,
+        demo=dlg.demo_check.isChecked(),
+        demo_source=str(dlg.demo_source_combo.currentData() or "auto"),
+        connect_mode=conn_mode,
+        connect_target_id=conn_tid,
+    )
+    return _ApplyConnectionOutcome(
+        values=conn_values,
+        connection_updated=True,
+        connection_modified=True,
+        adapter_preserved=True,
+    )
+
+
+def _build_validated_connection_values(
+    dlg: SettingsDialog,
+    conn: tuple[str, str, str, str, int],
+) -> ConnectionSettingsValues:
+    provider_id, interface, channel, channel_label, bitrate = conn
+    conn_mode, conn_tid = selected_connect_mode(dlg)
+    return ConnectionSettingsValues(
+        provider_id=provider_id,
+        interface=interface,
+        channel=channel,
+        channel_label=channel_label if provider_id in {"gs_usb", "j2534", "sm2"} else "",
+        bitrate=bitrate,
+        ack=not dlg.passive_can_check.isChecked(),
+        demo=dlg.demo_check.isChecked(),
+        demo_source=str(dlg.demo_source_combo.currentData() or "auto"),
+        auto_connect=dlg.auto_connect_check.isChecked(),
+        transport_options=collect_provider_options(dlg),
+        connect_mode=conn_mode,
+        connect_target_id=conn_tid,
+    )
+
+
 def _resolve_apply_connection_outcome(
     dlg: SettingsDialog,
     general: GeneralSettingsValues,
-) -> tuple[ConnectionSettingsValues, bool, bool] | None:
-    """Resolve ``(conn_values, connection_updated, conn_modified)`` or show validation error."""
+) -> _ApplyConnectionOutcome | None:
+    """Resolve applied Connection values, flags, and adapter-preservation state."""
     cur_adapter, cur_telemetry = snapshot_connection_ui(dlg)
     init_adapter, init_telemetry = dlg._initial_conn_ui_snapshot  # noqa: SLF001
     adapter_modified = cur_adapter != init_adapter
     telemetry_modified = cur_telemetry != init_telemetry
-    conn_modified = adapter_modified or telemetry_modified
     conn_tab_active = dlg.nav_list.currentRow() == dlg._conn_tab_index  # noqa: SLF001
-    unconfigured_initial = not dlg._initial_conn_state.provider_id  # noqa: SLF001
-    auto_device_ready = conn_tab_active and isinstance(
-        dlg._current_channel_item_data(),  # noqa: SLF001
-        DiscoveredDevice,
+    initial_provider_matched = _initial_provider_matched(dlg)
+    initial_autoscan_populated = bool(getattr(dlg, "_initial_autoscan_populated", False))
+    cur_data = dlg._current_channel_item_data()  # noqa: SLF001
+    auto_confirmed = (
+        conn_tab_active
+        and initial_autoscan_populated
+        and isinstance(cur_data, DiscoveredDevice)
+        and cur_data.provider_id.strip().lower() == dlg._selected_provider_id()  # noqa: SLF001
+    )
+    conn_modified = adapter_modified or telemetry_modified or auto_confirmed
+    preserve_initial_adapter = (
+        not adapter_modified
+        and not auto_confirmed
+        and (
+            not initial_provider_matched
+            or initial_autoscan_populated
+            or (not dlg._initial_conn_state.channel and not conn_tab_active)  # noqa: SLF001
+        )
     )
 
-    if unconfigured_initial and not adapter_modified and not auto_device_ready:
-        if not telemetry_modified:
-            return dlg._initial_conn_state, False, False  # noqa: SLF001
-        conn_mode, conn_tid = selected_connect_mode(dlg)
-        conn_values = replace(
-            dlg._initial_conn_state,  # noqa: SLF001
-            demo=dlg.demo_check.isChecked(),
-            demo_source=str(dlg.demo_source_combo.currentData() or "auto"),
-            connect_mode=conn_mode,
-            connect_target_id=conn_tid,
+    if preserve_initial_adapter:
+        return _resolve_preserved_adapter_outcome(
+            dlg,
+            general,
+            telemetry_modified=telemetry_modified,
+            initial_provider_matched=initial_provider_matched,
         )
-        return conn_values, True, True
 
     conn, conn_err, conn_focus = validate_connection_inputs_quiet(dlg)
     if conn is not None:
-        provider_id, interface, channel, channel_label, bitrate = conn
-        conn_mode, conn_tid = selected_connect_mode(dlg)
-        conn_values = ConnectionSettingsValues(
-            provider_id=provider_id,
-            interface=interface,
-            channel=channel,
-            channel_label=channel_label if provider_id in {"gs_usb", "j2534", "sm2"} else "",
-            bitrate=bitrate,
-            ack=not dlg.passive_can_check.isChecked(),
-            demo=dlg.demo_check.isChecked(),
-            demo_source=str(dlg.demo_source_combo.currentData() or "auto"),
-            auto_connect=dlg.auto_connect_check.isChecked(),
-            transport_options=collect_provider_options(dlg),
-            connect_mode=conn_mode,
-            connect_target_id=conn_tid,
+        return _ApplyConnectionOutcome(
+            values=_build_validated_connection_values(dlg, conn),
+            connection_updated=True,
+            connection_modified=conn_modified,
+            adapter_preserved=False,
         )
-        return conn_values, True, conn_modified
     if conn_modified or conn_tab_active:
-        _persist_dirty_general_settings(dlg, general)
-        dlg._apply_plugin_sections(show_error=False)  # noqa: SLF001
-        err_section = (
-            dlg._telemetry_tab_index  # noqa: SLF001
-            if conn_focus is getattr(dlg, "protocol_target_combo", None)
-            else dlg._conn_tab_index  # noqa: SLF001
-        )
-        dlg._show_section_error(err_section, conn_err, conn_focus)  # noqa: SLF001
+        _report_connection_apply_error(dlg, general, conn_err, conn_focus)
         return None
-    return dlg._initial_conn_state, False, False  # noqa: SLF001
+    return _ApplyConnectionOutcome(
+        values=dlg._initial_conn_state,  # noqa: SLF001
+        connection_updated=False,
+        connection_modified=False,
+        adapter_preserved=True,
+    )
 
 
 def apply_settings_dialog(dlg: SettingsDialog) -> None:
@@ -479,14 +597,18 @@ def apply_settings_dialog(dlg: SettingsDialog) -> None:
     conn_outcome = _resolve_apply_connection_outcome(dlg, general)
     if conn_outcome is None:
         return
-    conn_values, connection_updated, conn_modified = conn_outcome
 
     if not dlg._apply_plugin_sections(show_error=True):  # noqa: SLF001
         _persist_dirty_general_settings(dlg, general)
-        if connection_updated and conn_modified:
-            _persist_dirty_connection_settings(dlg, conn_values)
+        if conn_outcome.connection_updated and conn_outcome.connection_modified:
+            _persist_dirty_connection_settings(
+                dlg,
+                conn_outcome.values,
+                adapter_preserved=conn_outcome.adapter_preserved,
+            )
         return
 
+    conn_values = conn_outcome.values
     dlg.error_label.hide()
     dlg.result_value = SettingsDialogResult(
         theme=general.theme,
@@ -519,8 +641,8 @@ def apply_settings_dialog(dlg: SettingsDialog) -> None:
         demo_source=conn_values.demo_source,
         connect_mode=conn_values.connect_mode,
         connect_target_id=conn_values.connect_target_id,
-        connection_updated=connection_updated,
-        connection_modified=bool(conn_modified),
+        connection_updated=conn_outcome.connection_updated,
+        connection_modified=bool(conn_outcome.connection_modified),
         changed_general_fields=dirty_general,
         logger_xml_path=general.logger_xml_path,
         logger_xml_def=general.logger_xml_def,
