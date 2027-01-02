@@ -755,7 +755,7 @@ class QtWorkbenchFlashTest(unittest.TestCase):
                 from nulz.flashing import FlashEcuIdentity
                 from nulz.rom import RomDefinition, RomIdDef, RomSupersession
 
-                rom_small = b"\x33" * 0x0800
+                rom_small = b"TARGET_B_ROM" + b"\x33" * (0x0800 - len(b"TARGET_B_ROM"))
                 rom_small_def = RomDefinition(
                     rom_id=RomIdDef(
                         xmlid="TARGET_B_ROM",

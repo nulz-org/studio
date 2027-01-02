@@ -390,20 +390,25 @@ def recalculate_checksums(
     *,
     strict_stock_prefix: bool = False,
     rewrite_low_rom: bool = False,
+    protected_prefix_end: int = 0,
 ) -> bytes:
     """Recalculate writable checksum domains in dependency order and verify the result.
 
     Recalculation is prefix-free by default: bytes below the protected prefix
     boundary (``layout.build_stock_prefix.end`` or ``0x8200`` for low-ROM
-    ``boot_sum16`` / ``vector_sum16`` layouts) remain untouched while
-    ``boot_sum16`` stays strictly verified and unrewritable ``vector_sum16`` is
-    retained. Pass ``strict_stock_prefix=True`` to enforce the pinned stock
-    prefix digest, or ``rewrite_low_rom=True`` for full-image closure across
-    low-ROM fields.
+    ``boot_sum16`` / ``vector_sum16`` layouts, extended by ``protected_prefix_end``
+    when supplied by a flasher) remain untouched while ``boot_sum16`` stays
+    strictly verified and unrewritable ``vector_sum16`` is retained. When
+    ``protected_prefix_end > 0`` and ``rewrite_low_rom`` is False, final
+    verification enforces writable domains with ``field >= protected_prefix_end``
+    (matching flasher checksum auditing) and fails closed if none exist. Pass
+    ``strict_stock_prefix=True`` to enforce the pinned stock prefix digest, or
+    ``rewrite_low_rom=True`` for full-image closure across low-ROM fields.
     """
     data = bytearray(image)
     _validate_image(data, layout, strict_stock_prefix=strict_stock_prefix)
-    prefix_end = 0 if rewrite_low_rom else _protected_prefix_end(layout)
+    eff_prot = 0 if rewrite_low_rom else max(0, int(protected_prefix_end))
+    prefix_end = 0 if rewrite_low_rom else max(_protected_prefix_end(layout), eff_prot)
     sum16_by_key = {domain.key: domain for domain in layout.sum16_domains}
     runtime32_by_key = {domain.key: domain for domain in layout.runtime32_domains}
 
@@ -435,8 +440,13 @@ def recalculate_checksums(
         strict_stock_prefix=strict_stock_prefix,
         retain_unrewritable_vector=not rewrite_low_rom,
     )
-    if not report.valid:
-        bad = ", ".join(f"{d.key}={d.stored:#x}/{d.calculated:#x}" for d in report.mismatches)
+    if eff_prot > 0 and not any(d.field >= eff_prot for d in report.domains):
+        raise ChecksumError(
+            f"recalculated {layout.key} has 0 writable checksum domains >= {eff_prot:#x}"
+        )
+    bad_domains = [d for d in report.mismatches if d.field >= eff_prot]
+    if bad_domains:
+        bad = ", ".join(f"{d.key}={d.stored:#x}/{d.calculated:#x}" for d in bad_domains)
         raise ChecksumError(f"recalculated {layout.key} failed verification: {bad}")
     return result
 

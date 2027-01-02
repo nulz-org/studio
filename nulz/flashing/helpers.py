@@ -9,6 +9,10 @@ import time
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal
 
+from nulz.flashing.constraints import (
+    NON_STOCK_MATCH_KINDS,
+    is_resolution_verified_for_definition,
+)
 from nulz.flashing.rom_ops import (
     _atomic_write_bytes,
     _block_index_for_offset,
@@ -29,12 +33,15 @@ from nulz.flashing.supersession import (
     format_unknown_cross_flash_warning,
     resolve_advisory_supersession,
 )
-from nulz.flashing.types import FlashEcuIdentity
+from nulz.flashing.types import FlashCapabilities, FlashEcuIdentity
 from nulz.plugins.api import FlashResult
 from nulz.rom.checksums import (
     ChecksumRegistry,
     ChecksumReport,
     default_checksum_registry,
+    recalculate_checksums,
+    recalculate_rom_definition_checksums,
+    resolve_checksum_provider,
     verify_checksums,
     verify_rom_definition_checksums,
 )
@@ -46,6 +53,8 @@ from nulz.rom.defs import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+    from nulz_studio_sdk.rom_overlays import RomImageResolution
 
 
 def _extract_embedded_rom_id(image: bytes, definition: RomDefinition) -> str:
@@ -260,6 +269,134 @@ def _ids_compatible(
     return rom_ids_compatible(left, right, part_prefixes=part_prefixes)
 
 
+@dataclass(frozen=True)
+class RomDefinitionImageAudit:
+    """Offline ROM definition vs image verification shared by preflight and FlashDialog."""
+
+    def_matches_image: bool
+    resolution_verified: bool
+    image_rom_id: str
+    blocker_detail: str = ""
+
+
+def audit_rom_definition_image_match(
+    image: bytes,
+    rom_definition: RomDefinition,
+    resolution: RomImageResolution | None = None,
+) -> RomDefinitionImageAudit:
+    """Verify that ``image`` matches ``rom_definition`` directly or via a verified resolution."""
+    def_matches_image = bool(image and rom_definition.match_image(image))
+    resolution_verified = bool(
+        image and is_resolution_verified_for_definition(image, rom_definition, resolution)
+    )
+    embedded = _extract_embedded_rom_id(image, rom_definition) if image else ""
+    image_rom_id = (embedded or rom_definition.rom_id.xmlid) if def_matches_image else embedded
+
+    if not image or (not def_matches_image and not resolution_verified):
+        expected_id = (
+            rom_definition.rom_id.internal_id_string
+            or rom_definition.rom_id.internal_id_hex
+            or rom_definition.rom_id.xmlid
+        )
+        res_note = (
+            " (no matching verified RomImageResolution supplied)"
+            if image and rom_definition.match_kind in NON_STOCK_MATCH_KINDS
+            else ""
+        )
+        return RomDefinitionImageAudit(
+            def_matches_image=def_matches_image,
+            resolution_verified=resolution_verified,
+            image_rom_id=image_rom_id,
+            blocker_detail=(
+                "Target image does not match ROM definition "
+                f"{rom_definition.rom_id.xmlid!r} "
+                f"(expected embedded ID {expected_id!r}, found {image_rom_id!r})"
+                f"{res_note}."
+            ),
+        )
+
+    if not def_matches_image and not image_rom_id:
+        return RomDefinitionImageAudit(
+            def_matches_image=def_matches_image,
+            resolution_verified=resolution_verified,
+            image_rom_id=image_rom_id,
+            blocker_detail=(
+                f"Target {rom_definition.match_kind} image has no readable embedded "
+                f"ROM ID for definition {rom_definition.rom_id.xmlid!r}."
+            ),
+        )
+
+    return RomDefinitionImageAudit(
+        def_matches_image=def_matches_image,
+        resolution_verified=resolution_verified,
+        image_rom_id=image_rom_id,
+    )
+
+
+@dataclass(frozen=True)
+class ImageSizeAudit:
+    """Unified ROM image size audit shared by preflight and FlashDialog."""
+
+    ok: bool
+    preflight_detail: str
+    ui_detail: str
+
+
+def audit_image_size(
+    image_size: int,
+    *,
+    ecu_identity: FlashEcuIdentity | None = None,
+    caps: FlashCapabilities | None = None,
+    rom_definition: RomDefinition | None = None,
+) -> ImageSizeAudit:
+    """Validate ``image_size`` against ECU identity, provider capabilities, and ROM definition."""
+    size_str = _format_size(image_size)
+    preflight_issues: list[str] = []
+    ui_issues: list[str] = []
+
+    if (
+        ecu_identity is not None
+        and ecu_identity.rom_size > 0
+        and image_size != ecu_identity.rom_size
+    ):
+        preflight_issues.append(f"image size {image_size} != ECU ROM size {ecu_identity.rom_size}")
+        ui_issues.append(
+            f"ROM size mismatch: image is {size_str}, "
+            f"ECU requires {_format_size(ecu_identity.rom_size)}."
+        )
+    if caps is not None and caps.expected_rom_sizes and image_size not in caps.expected_rom_sizes:
+        allowed = ", ".join(str(s) for s in caps.expected_rom_sizes)
+        expected_str = " / ".join(_format_size(s) for s in caps.expected_rom_sizes)
+        preflight_issues.append(
+            f"image size {image_size} not in provider expected sizes ({allowed})"
+        )
+        ui_issues.append(f"ROM size {size_str} is not supported by this flasher ({expected_str}).")
+    if (
+        rom_definition is not None
+        and rom_definition.rom_id.file_size > 0
+        and image_size != rom_definition.rom_id.file_size
+    ):
+        def_size = rom_definition.rom_id.file_size
+        def_label = f" {rom_definition.rom_id.xmlid!r}" if rom_definition.rom_id.xmlid else ""
+        preflight_issues.append(f"image size {image_size} != definition file_size {def_size}")
+        ui_issues.append(
+            f"ROM size mismatch: image is {size_str}, "
+            f"ROM definition{def_label} requires {_format_size(def_size)}."
+        )
+
+    if preflight_issues:
+        return ImageSizeAudit(
+            ok=False,
+            preflight_detail="; ".join(preflight_issues),
+            ui_detail=" ".join(ui_issues),
+        )
+    return ImageSizeAudit(
+        ok=True,
+        preflight_detail=f"Image size ({size_str}) matches target constraints.",
+        ui_detail="",
+    )
+
+
 def _strip_protected_stock_prefix(
     definition: RomDefinition | None,
     prot_end: int,
@@ -469,6 +606,73 @@ def audit_writable_image_checksums(  # noqa: PLR0913
     return WritableChecksumAudit(ok=False, report=None, detail=msg, source="missing")
 
 
+def _apply_recalc_with_provider_hook(
+    image: bytes,
+    recalc_fn: Callable[[bytes], bytes],
+    prov_recalc: object,
+) -> bytes:
+    recalc = recalc_fn(image)
+    if callable(prov_recalc):
+        with contextlib.suppress(Exception):
+            raw_up = prov_recalc(recalc)
+            if isinstance(raw_up, (bytes, bytearray)):
+                recalc = recalc_fn(bytes(raw_up))
+    return bytes(recalc)
+
+
+def recalculate_writable_image_checksums(
+    image: bytes,
+    *,
+    rom_definition: RomDefinition | None,
+    checksum_registry: ChecksumRegistry | None,
+    provider: Any,  # noqa: ANN401
+    prot_end: int,
+) -> bytes | None:
+    """Recalculate writable checksums while preserving any protected low-ROM prefix."""
+    eff_prot = prot_end if 0 < prot_end <= len(image) else 0
+    orig_prefix = image[:eff_prot] if eff_prot > 0 else b""
+    prov_recalc = (
+        getattr(provider, "recalculate_image_checksums", None) if provider is not None else None
+    )
+    eff_def = _strip_protected_stock_prefix(rom_definition, eff_prot)
+    cs_provider = (
+        resolve_checksum_provider(eff_def, registry=checksum_registry)
+        if eff_def is not None
+        else None
+    )
+    updated: bytes | None = None
+    if cs_provider is not None and eff_def is not None:
+        updated = _apply_recalc_with_provider_hook(
+            image,
+            lambda raw: recalculate_rom_definition_checksums(
+                raw,
+                eff_def,
+                registry=checksum_registry,
+            ),
+            prov_recalc,
+        )
+    elif rom_definition is not None and rom_definition.checksum_layout is not None:
+        raw_layout = rom_definition.checksum_layout
+        updated = _apply_recalc_with_provider_hook(
+            image,
+            lambda raw: recalculate_checksums(
+                raw,
+                raw_layout,
+                protected_prefix_end=eff_prot,
+            ),
+            prov_recalc,
+        )
+    elif rom_definition is None and callable(prov_recalc):
+        raw_up = prov_recalc(image)
+        if isinstance(raw_up, (bytes, bytearray)):
+            updated = bytes(raw_up)
+    if updated is None:
+        return None
+    if eff_prot > 0:
+        return orig_prefix + updated[eff_prot:]
+    return updated
+
+
 def _verify_writable_image_checksums(  # noqa: PLR0913
     image: bytes,
     *,
@@ -492,6 +696,8 @@ def _verify_writable_image_checksums(  # noqa: PLR0913
 
 __all__ = [
     "ChecksumAuditSource",
+    "ImageSizeAudit",
+    "RomDefinitionImageAudit",
     "WritableChecksumAudit",
     "_as_flash_result",
     "_atomic_write_bytes",
@@ -512,12 +718,15 @@ __all__ = [
     "_total_blocks_for_image",
     "_validate_erase_blocks",
     "_verify_writable_image_checksums",
+    "audit_image_size",
+    "audit_rom_definition_image_match",
     "audit_writable_image_checksums",
     "compare_rom_images",
     "format_advisory_supersession",
     "format_compare_summary",
     "format_unknown_cross_flash_warning",
     "provider_capabilities",
+    "recalculate_writable_image_checksums",
     "resolve_advisory_supersession",
     "write_atomic_backup",
 ]
