@@ -34,6 +34,7 @@ CalloutSeverity = Literal["info", "warn", "error", "ok", "muted"]
 __all__ = [
     "CalloutBanner",
     "CalloutSeverity",
+    "ElidedContextLabel",
     "HatchedSwatch",
     "KeyValueTable",
     "PillBadge",
@@ -150,6 +151,36 @@ def checkbox_text_indent(checkbox: QCheckBox) -> int:
     return max(0, rect.left()) if rect.isValid() and rect.left() > 0 else 19
 
 
+class ElidedContextLabel(QLabel):
+    """Single-line label that elides overflow on paint while preserving full ``text()``."""
+
+    def __init__(self, text: str = "", parent: QWidget | None = None) -> None:
+        super().__init__(text, parent)
+        self.setMinimumWidth(0)
+        self.setWordWrap(False)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.setToolTip(text)
+
+    def setText(self, text: str) -> None:
+        super().setText(text)
+        self.setToolTip(text)
+        self.update()
+
+    def minimumSizeHint(self) -> QSize:
+        sh = super().sizeHint()
+        return QSize(0, sh.height())
+
+    def paintEvent(self, _event: QPaintEvent) -> None:
+        painter = QPainter(self)
+        rect = self.contentsRect()
+        avail = max(0, rect.width())
+        elided = self.fontMetrics().elidedText(self.text(), Qt.TextElideMode.ElideRight, avail)
+        painter.setPen(self.palette().color(self.foregroundRole()))
+        painter.setFont(self.font())
+        painter.drawText(rect, int(self.alignment()) | int(Qt.TextFlag.TextSingleLine), elided)
+        painter.end()
+
+
 class KeyValueTable(QWidget):
     """Clean aligned two-column key/value metadata table with uniform typography."""
 
@@ -164,6 +195,7 @@ class KeyValueTable(QWidget):
         self._key_min_width = key_min_width
         self._theme = theme
         self._rows: list[tuple[str, str]] = []
+        self._row_specs: tuple[tuple[str, str, bool], ...] = ()
         self.setObjectName("RomBuilderKVTable")
         self._grid = QGridLayout(self)
         self._grid.setContentsMargins(0, 0, 0, 0)
@@ -187,6 +219,7 @@ class KeyValueTable(QWidget):
 
     def clear(self) -> None:
         self._rows.clear()
+        self._row_specs = ()
         while self._grid.count():
             item = self._grid.takeAt(0)
             if item is None:
@@ -199,10 +232,12 @@ class KeyValueTable(QWidget):
 
     def set_rows(self, rows: Sequence[tuple[str, str, bool]]) -> None:
         """Populate table from ``(key, value, is_mono)`` tuples."""
+        normalized = tuple((k, v, bool(is_mono)) for k, v, is_mono in rows if v)
+        if normalized == self._row_specs:
+            return
         self.clear()
-        for idx, (key, value, is_mono) in enumerate(rows):
-            if not value:
-                continue
+        self._row_specs = normalized
+        for idx, (key, value, is_mono) in enumerate(normalized):
             self._rows.append((key, value))
             k_lbl = QLabel(key, self)
             k_lbl.setProperty("kv_kind", "key")
@@ -217,6 +252,14 @@ class KeyValueTable(QWidget):
 
             self._grid.addWidget(k_lbl, idx, 0)
             self._grid.addWidget(v_lbl, idx, 1)
+            k_lbl.ensurePolished()
+            v_lbl.ensurePolished()
+            if not self.isHidden():
+                k_lbl.show()
+                v_lbl.show()
+        self._grid.invalidate()
+        self._grid.activate()
+        self.updateGeometry()
 
     def text(self) -> str:
         """Return plain ``Key: Value`` lines for diagnostics and automated tests."""

@@ -11,6 +11,12 @@ from typing import TYPE_CHECKING
 from nulz_studio_sdk.rom_builder import RomBuilderRequest
 from PySide6.QtWidgets import QMessageBox
 
+from nulz.qt_ui.rom_builder._source_meta import (
+    format_compact_metadata_parts,
+    format_source_metadata_rows,
+    format_superseded_vehicle_rows,
+)
+
 if TYPE_CHECKING:
     from collections.abc import Callable
 
@@ -226,9 +232,12 @@ def format_source_detail_rows(
     if patch_fmt and insp.installed_patch_pack_version:
         patch_fmt = f"{patch_fmt} (v{insp.installed_patch_pack_version})"
 
+    top_meta_rows, mcu_val = format_source_metadata_rows(insp)
     candidates: list[tuple[str, str, bool]] = [
         ("ROM ID", insp.rom_id, True),
+        *top_meta_rows,
         ("Image Match", match_lbl, False),
+        ("MCU", mcu_val, True),
         ("Code Layout", insp.code_layout_id, True),
         ("Checksum Layout", insp.checksum_layout_id, True),
         ("Image Size", size_val, True),
@@ -268,6 +277,7 @@ def format_compact_source_context(
     parts: list[str] = []
     if insp.rom_id:
         parts.append(insp.rom_id)
+    parts.extend(format_compact_metadata_parts(insp))
     if insp.match_kind:
         parts.append(MATCH_KIND_LABELS.get(insp.match_kind, insp.match_kind))
     if insp.code_layout_id:
@@ -317,6 +327,7 @@ def format_superseded_detail_rows(
     if sup is not None:
         requires_full = bool(sup.requires_full_write)
         rows.append(("Upgrade Path", f"{sup.source} \u2192 {sup.target} ({sup.kind})", True))
+        rows.extend(format_superseded_vehicle_rows(insp))
         if sup.splice_offset > 0:
             rows.append(
                 (
@@ -334,6 +345,7 @@ def format_superseded_detail_rows(
         if sup.notes:
             rows.append(("Notes", sup.notes, False))
     else:
+        rows.extend(format_superseded_vehicle_rows(insp))
         rows.append(("Bootloader", "Preserved from source image", False))
     rows.append(
         (

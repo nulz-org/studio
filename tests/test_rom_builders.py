@@ -37,6 +37,8 @@ from nulz.plugins import (
     RomBuilderRegistry,
     RomBuilderRequest,
     RomBuilderResult,
+    RomFactoryConfigFlag,
+    RomVehicleMetadata,
     verify_plugin_contract,
 )
 from nulz.plugins.api import (
@@ -44,6 +46,12 @@ from nulz.plugins.api import (
 )
 from nulz.plugins.api import (
     RomBuilderRegistry as ApiRomBuilderRegistry,
+)
+from nulz.plugins.api import (
+    RomFactoryConfigFlag as ApiRomFactoryConfigFlag,
+)
+from nulz.plugins.api import (
+    RomVehicleMetadata as ApiRomVehicleMetadata,
 )
 from nulz.rom import (
     RomBuilderProvider as RomInitBuilderProvider,
@@ -202,13 +210,17 @@ class _CoreDemoPlugin:
 
 class CoreRomBuilderFacadeTest(unittest.TestCase):
     def test_core_reexports_preserve_single_source_identity(self) -> None:
-        self.assertEqual(PLUGIN_API_VERSION, "1.6")
-        self.assertEqual(sdk.__version__, "1.6.0")
+        self.assertEqual(PLUGIN_API_VERSION, "1.7")
+        self.assertEqual(sdk.__version__, "1.7.0")
         for host_obj, sdk_obj in (
             (RomBuilderProvider, sdk.RomBuilderProvider),
             (RomBuilderRegistry, sdk.RomBuilderRegistry),
+            (RomVehicleMetadata, sdk.RomVehicleMetadata),
+            (RomFactoryConfigFlag, sdk.RomFactoryConfigFlag),
             (ApiRomBuilderProvider, sdk.RomBuilderProvider),
             (ApiRomBuilderRegistry, sdk.RomBuilderRegistry),
+            (ApiRomVehicleMetadata, sdk.RomVehicleMetadata),
+            (ApiRomFactoryConfigFlag, sdk.RomFactoryConfigFlag),
             (RomProvidersBuilderProvider, sdk.RomBuilderProvider),
             (RomProvidersBuilderRegistry, sdk.RomBuilderRegistry),
             (RomInitBuilderProvider, sdk.RomBuilderProvider),

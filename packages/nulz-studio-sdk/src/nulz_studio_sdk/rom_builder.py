@@ -46,6 +46,10 @@ from nulz_studio_sdk._rom_builder_features import (
     RomBuilderFeatureOptionSpec,
     RomBuilderFeatureSpec,
 )
+from nulz_studio_sdk._rom_builder_meta import (
+    RomFactoryConfigFlag,
+    RomVehicleMetadata,
+)
 from nulz_studio_sdk._rom_builder_models import (
     RomBuilderInspection,
     RomBuilderPlan,
@@ -397,4 +401,6 @@ __all__ = [
     "RomBuilderSupersededConfirmationError",
     "RomBuilderTargetBaseImageError",
     "RomBuilderUnsupportedImageError",
+    "RomFactoryConfigFlag",
+    "RomVehicleMetadata",
 ]

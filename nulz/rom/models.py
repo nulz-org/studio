@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from nulz_studio_sdk.rom_supersession import (
     LiveTuningRomMeta,
@@ -21,7 +22,7 @@ from nulz_studio_sdk.rom_supersession import (
 from nulz.rom.scaling import STORAGE_WIDTHS, ScalingDef, parse_hex_bytes
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Sequence
     from pathlib import Path
 
     from nulz_studio_sdk.rom_overlays import RomFeatureInfo
@@ -374,6 +375,59 @@ class XmlChecksumDef:
     extra: tuple[tuple[str, str], ...] = ()
 
 
+def _freeze_option_value(value: Any) -> Any:  # noqa: ANN401
+    if isinstance(value, Mapping):
+        return MappingProxyType({str(k): _freeze_option_value(v) for k, v in value.items()})
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_option_value(item) for item in value)
+    if isinstance(value, (set, frozenset)):
+        return frozenset(_freeze_option_value(item) for item in value)
+    if isinstance(value, bytearray):
+        return bytes(value)
+    return value
+
+
+def _freeze_rom_options(raw: object) -> Mapping[str, Any]:
+    if raw is None:
+        return MappingProxyType({})
+    if not isinstance(raw, Mapping):
+        raise TypeError(f"RomIdDef.factory_options must be a mapping, got {type(raw).__name__}")
+    if not raw:
+        return MappingProxyType({})
+    out: dict[str, Any] = {}
+    for key, val in raw.items():
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError(
+                f"RomIdDef.factory_options keys must be non-empty strings, got {key!r}"
+            )
+        out[key.strip()] = _freeze_option_value(val)
+    return MappingProxyType(out)
+
+
+def _parse_rom_id_year(raw: Mapping[str, object]) -> str:
+    raw_year: object = raw.get("year")
+    if raw_year is None or (isinstance(raw_year, str) and not raw_year.strip()):
+        year_src: object = raw.get("years")
+    else:
+        year_src = raw_year
+    if year_src is None:
+        return ""
+    if isinstance(year_src, str):
+        return year_src.strip()
+    if isinstance(year_src, int) and not isinstance(year_src, bool):
+        return str(year_src)
+    raise ValueError(f"rom_id.year must be a string or integer, got {year_src!r}")
+
+
+def _parse_rom_id_opt_str(raw: Mapping[str, object], key: str) -> str:
+    val: object = raw.get(key)
+    if val is None:
+        return ""
+    if isinstance(val, str):
+        return val.strip()
+    raise ValueError(f"rom_id.{key} must be a string or null, got {val!r}")
+
+
 @dataclass(frozen=True)
 class RomIdDef:
     xmlid: str
@@ -394,6 +448,68 @@ class RomIdDef:
     checksum_module: str = ""
     offset: int = 0
     internal_id_hex: str = ""
+    engine: str = ""
+    trim: str = ""
+    family: str = ""
+    drivetrain: str = ""
+    transmission_gears: str = ""
+    cruise: str = ""
+    factory_options: Mapping[str, Any] = field(
+        default_factory=lambda: MappingProxyType({}),
+        hash=False,
+    )
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "factory_options", _freeze_rom_options(self.factory_options))
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> RomIdDef:
+        """Parse a canonical ``rom_id`` JSON object into a ``RomIdDef``."""
+        if not isinstance(raw, Mapping):
+            raise ValueError(f"rom_id must be a JSON object, got {type(raw).__name__}")
+        internal_id_address = int(raw["internal_id_address"])
+        if internal_id_address < 0:
+            raise ValueError(
+                f"internal_id_address must be non-negative, got {internal_id_address!r}"
+            )
+        file_size = int(raw["file_size"])
+        if file_size < 0:
+            raise ValueError(f"file_size must be non-negative, got {file_size!r}")
+        year_val = _parse_rom_id_year(raw)
+        raw_opts = raw.get("factory_options")
+        if raw_opts is not None and not isinstance(raw_opts, Mapping):
+            raise ValueError(
+                f"rom_id.factory_options must be an object, got {type(raw_opts).__name__}"
+            )
+        opt_keys = ("engine", "trim", "family", "drivetrain", "transmission_gears", "cruise")
+        opt_strs = {key: _parse_rom_id_opt_str(raw, key) for key in opt_keys}
+        return cls(
+            xmlid=str(raw["xmlid"]),
+            internal_id_address=internal_id_address,
+            internal_id_string=str(raw.get("internal_id_string", "")),
+            ecu_id=str(raw.get("ecu_id", "")),
+            case_id=str(raw.get("case_id", "")),
+            make=str(raw.get("make", "")),
+            model=str(raw.get("model", "")),
+            submodel=str(raw.get("submodel", "")),
+            market=str(raw.get("market", "")),
+            transmission=str(raw.get("transmission", "")),
+            memmodel=str(raw.get("memmodel", "")),
+            endian=str(raw.get("endian", "big")),
+            file_size=file_size,
+            year=year_val,
+            flash_method=str(raw.get("flash_method", "")),
+            checksum_module=str(raw.get("checksum_module", "")),
+            offset=int(raw.get("offset", 0)),
+            internal_id_hex=str(raw.get("internal_id_hex", "")),
+            engine=opt_strs["engine"],
+            trim=opt_strs["trim"],
+            family=opt_strs["family"],
+            drivetrain=opt_strs["drivetrain"],
+            transmission_gears=opt_strs["transmission_gears"],
+            cruise=opt_strs["cruise"],
+            factory_options=raw_opts or {},
+        )
 
 
 @dataclass(frozen=True)

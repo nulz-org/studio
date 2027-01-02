@@ -22,7 +22,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from nulz.qt_ui.rom_builder._wizard_chrome import CalloutBanner, KeyValueTable
+from nulz.qt_ui.rom_builder._wizard_chrome import CalloutBanner, ElidedContextLabel, KeyValueTable
 from nulz.qt_ui.rom_builder.budget_widget import ResourceBudgetPanel
 from nulz.qt_ui.rom_builder.feature_list import FeatureListPanel
 from nulz.qt_ui.theme import ThemeTokens, scaled_px
@@ -341,7 +341,7 @@ def _build_source_context_bar(dlg: RomBuilderDialog, parent: QWidget) -> QFrame:
     ctx_lay.setSpacing(8)
     ctx_prefix = QLabel("Source:", ctx_bar)
     ctx_prefix.setProperty("role", "muted")
-    dlg.source_context_label = QLabel("", ctx_bar)
+    dlg.source_context_label = ElidedContextLabel("", ctx_bar)
     dlg.source_context_label.setProperty("role", "mono")
     dlg.change_source_btn = QPushButton("Change ROM...", ctx_bar)
     dlg.change_source_btn.setAutoDefault(False)
