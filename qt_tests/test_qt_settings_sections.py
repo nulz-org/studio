@@ -12,6 +12,7 @@ from nulz import cli, settings
 from nulz.qt_ui.dialogs.settings_dialog import SettingsDialog, SoundOverridesDialog
 from nulz.qt_ui.shell import DashboardMainWindow
 from nulz.transport import (
+    DiscoveredDevice,
     J2534Transport,
     PythonCanTransport,
     SerialKlineTransport,
@@ -598,6 +599,485 @@ class QtSettingsIndependentPersistenceTest(unittest.TestCase):
             finally:
                 win_unknown.shutdown()
                 win_unknown.deleteLater()
+                self.app.processEvents()
+
+    def test_unknown_provider_autoscan_does_not_commit_on_unrelated_section_apply(self) -> None:
+        """Auto-scanned fallback channel must not silently commit when applying another section."""
+
+        class _SocketCanAutoscanPythonCan(PythonCanTransport):
+            def is_available(self) -> tuple[bool, str]:
+                return True, "injected"
+
+            def discover(self) -> list[DiscoveredDevice]:
+                return [
+                    DiscoveredDevice(
+                        provider_id="python-can",
+                        interface="socketcan",
+                        channel="vcan0",
+                        label="socketcan: vcan0",
+                        protocol_hint="can",
+                    ),
+                    DiscoveredDevice(
+                        provider_id="python-can",
+                        interface="socketcan",
+                        channel="vcan1",
+                        label="socketcan: vcan1",
+                        protocol_hint="can",
+                    ),
+                ]
+
+        reg = TransportRegistry((_SocketCanAutoscanPythonCan(),))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_path = Path(tmp) / "settings.json"
+            settings.save(
+                settings_path,
+                settings.Settings(
+                    sound_effects=True,
+                    sound_scheme="system",
+                    connection=settings.ConnectionSettings(
+                        provider_id="nonexistent-e2e-provider",
+                        interface="none",
+                        channel="",
+                        bitrate=500_000,
+                    ),
+                ),
+            )
+            win = DashboardMainWindow(make_plan(settings_path))
+            try:
+                win._demo = False
+                win._transport_provider = "nonexistent-e2e-provider"
+                win._transport_interface = "none"
+                win._channel = ""
+
+                # 1. Open on Connection (auto-scan discovers vcan0) -> edit Appearance -> Apply.
+                dlg = SettingsDialog(
+                    theme=win.controller.settings.theme,
+                    channel=win._channel,
+                    ack=win._ack,
+                    demo=win._demo,
+                    record_trc=win.controller.settings.record_trc,
+                    provider_id=win._transport_provider,
+                    interface=win._transport_interface,
+                    bitrate=win._bitrate,
+                    transport_registry=reg,
+                    sound_effects=win.controller.settings.sound_effects,
+                    sound_scheme=win.controller.settings.sound_scheme,
+                    audio_player=win.audio,
+                    on_persist_sound_settings=win._persist_sound_settings,
+                    on_persist_general_settings=win._apply_general_settings,
+                    on_persist_connection_settings=win._apply_connection_settings,
+                    initial_section="connection",
+                    parent=win,
+                )
+                try:
+                    self.assertEqual(dlg._selected_provider_id(), "python-can")
+                    self.assertEqual(dlg._selected_interface_id(), "socketcan")
+                    self.assertEqual(dlg.channel_combo.currentText(), "vcan0")
+
+                    self.assertTrue(dlg.select_section_by_key("appearance"))
+                    synth_idx = dlg.sound_scheme_combo.findData("synth")
+                    self.assertGreaterEqual(synth_idx, 0)
+                    dlg.sound_scheme_combo.setCurrentIndex(synth_idx)
+                    dlg.fps_check.setChecked(True)
+                    dlg._on_apply()
+
+                    self.assertIsNotNone(dlg.result_value)
+                    assert dlg.result_value is not None
+                    self.assertFalse(dlg.result_value.connection_updated)
+                    self.assertFalse(dlg.result_value.connection_modified)
+                    self.assertEqual(dlg.result_value.provider_id, "nonexistent-e2e-provider")
+                    self.assertEqual(dlg.result_value.interface, "none")
+                    self.assertEqual(dlg.result_value.channel, "")
+                    self.assertEqual(dlg.result_value.sound_scheme, "synth")
+                    self.assertTrue(dlg.result_value.show_fps_overlay)
+
+                    with (
+                        mock.patch.object(win.controller, "start_pcan") as start_pcan_mock,
+                        mock.patch.object(win, "_start_live_transport") as start_live_mock,
+                    ):
+                        win._apply_settings_result(
+                            dlg.result_value,
+                            prev_demo=win._demo,
+                            prev_conn=win._current_connection_snapshot(),
+                        )
+                        start_pcan_mock.assert_not_called()
+                        start_live_mock.assert_not_called()
+                finally:
+                    dlg.deleteLater()
+
+                self.assertEqual(win._transport_provider, "nonexistent-e2e-provider")
+                self.assertEqual(win._transport_interface, "none")
+                self.assertEqual(win._channel, "")
+                reloaded = settings.load(settings_path)
+                self.assertEqual(reloaded.sound_scheme, "synth")
+                self.assertEqual(reloaded.connection.provider_id, "nonexistent-e2e-provider")
+                self.assertEqual(reloaded.connection.interface, "none")
+                self.assertEqual(reloaded.connection.channel, "")
+
+                # 2. Switching to Telemetry and enabling Demo preserves unknown adapter state.
+                dlg_demo = SettingsDialog(
+                    theme=win.controller.settings.theme,
+                    channel="",
+                    ack=True,
+                    demo=False,
+                    record_trc=False,
+                    provider_id="nonexistent-e2e-provider",
+                    interface="none",
+                    transport_registry=reg,
+                    initial_section="connection",
+                    parent=win,
+                )
+                try:
+                    self.assertEqual(dlg_demo.channel_combo.currentText(), "vcan0")
+                    self.assertTrue(dlg_demo.select_section_by_key("telemetry"))
+                    dlg_demo.demo_check.setChecked(True)
+                    dlg_demo._on_apply()
+                    self.assertIsNotNone(dlg_demo.result_value)
+                    assert dlg_demo.result_value is not None
+                    self.assertTrue(dlg_demo.result_value.connection_updated)
+                    self.assertTrue(dlg_demo.result_value.connection_modified)
+                    self.assertTrue(dlg_demo.result_value.demo)
+                    self.assertEqual(dlg_demo.result_value.provider_id, "nonexistent-e2e-provider")
+                    self.assertEqual(dlg_demo.result_value.interface, "none")
+                    self.assertEqual(dlg_demo.result_value.channel, "")
+                finally:
+                    dlg_demo.deleteLater()
+
+                # 3. Explicitly confirming Apply on Connection commits auto-scanned vcan0.
+                dlg_confirm = SettingsDialog(
+                    theme=win.controller.settings.theme,
+                    channel="",
+                    ack=True,
+                    demo=False,
+                    record_trc=False,
+                    provider_id="nonexistent-e2e-provider",
+                    interface="none",
+                    transport_registry=reg,
+                    initial_section="connection",
+                    parent=win,
+                )
+                try:
+                    self.assertEqual(dlg_confirm.channel_combo.currentText(), "vcan0")
+                    dlg_confirm._on_apply()
+                    self.assertIsNotNone(dlg_confirm.result_value)
+                    assert dlg_confirm.result_value is not None
+                    self.assertTrue(dlg_confirm.result_value.connection_updated)
+                    self.assertTrue(dlg_confirm.result_value.connection_modified)
+                    self.assertEqual(dlg_confirm.result_value.provider_id, "python-can")
+                    self.assertEqual(dlg_confirm.result_value.interface, "socketcan")
+                    self.assertEqual(dlg_confirm.result_value.channel, "vcan0")
+                finally:
+                    dlg_confirm.deleteLater()
+
+                # 4. Explicit Connection edit followed by switching to Appearance still commits.
+                dlg_edit = SettingsDialog(
+                    theme=win.controller.settings.theme,
+                    channel="",
+                    ack=True,
+                    demo=False,
+                    record_trc=False,
+                    provider_id="nonexistent-e2e-provider",
+                    interface="none",
+                    transport_registry=reg,
+                    initial_section="connection",
+                    parent=win,
+                )
+                try:
+                    self.assertEqual(dlg_edit.channel_combo.currentText(), "vcan0")
+                    dlg_edit.channel_combo.setCurrentIndex(1)
+                    self.assertEqual(dlg_edit.channel_combo.currentText(), "vcan1")
+                    self.assertTrue(dlg_edit.select_section_by_key("appearance"))
+                    dlg_edit.fps_check.setChecked(True)
+                    dlg_edit._on_apply()
+                    self.assertIsNotNone(dlg_edit.result_value)
+                    assert dlg_edit.result_value is not None
+                    self.assertTrue(dlg_edit.result_value.connection_updated)
+                    self.assertTrue(dlg_edit.result_value.connection_modified)
+                    self.assertEqual(dlg_edit.result_value.provider_id, "python-can")
+                    self.assertEqual(dlg_edit.result_value.interface, "socketcan")
+                    self.assertEqual(dlg_edit.result_value.channel, "vcan1")
+                finally:
+                    dlg_edit.deleteLater()
+            finally:
+                win.shutdown()
+                win.deleteLater()
+                self.app.processEvents()
+
+    def test_known_and_unconfigured_autoscan_guard_and_partial_plugin_save(self) -> None:
+        """Auto-scan guard covers empty-channel known/unconfigured adapters and partial applies."""
+        from PySide6.QtWidgets import QLabel
+
+        from nulz.extensions import SettingsSectionSpec
+
+        class _SocketCanAutoscanPythonCan(PythonCanTransport):
+            def is_available(self) -> tuple[bool, str]:
+                return True, "injected"
+
+            def discover(self) -> list[DiscoveredDevice]:
+                return [
+                    DiscoveredDevice(
+                        provider_id="python-can",
+                        interface="socketcan",
+                        channel="vcan0",
+                        label="socketcan: vcan0",
+                        protocol_hint="can",
+                    ),
+                ]
+
+        reg = TransportRegistry((_SocketCanAutoscanPythonCan(),))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_path = Path(tmp) / "settings.json"
+            win = DashboardMainWindow(make_plan(settings_path))
+            try:
+                # 1. Known provider with empty channel + auto-scan -> Appearance Apply stays intact.
+                dlg_known = SettingsDialog(
+                    theme="dark",
+                    channel="",
+                    ack=True,
+                    demo=False,
+                    record_trc=False,
+                    provider_id="python-can",
+                    interface="pcan",
+                    transport_registry=reg,
+                    initial_section="connection",
+                    parent=win,
+                )
+                try:
+                    self.assertEqual(dlg_known.channel_combo.currentText(), "vcan0")
+                    self.assertTrue(dlg_known.select_section_by_key("appearance"))
+                    dlg_known.fps_check.setChecked(True)
+                    dlg_known._on_apply()
+                    self.assertIsNotNone(dlg_known.result_value)
+                    assert dlg_known.result_value is not None
+                    self.assertFalse(dlg_known.result_value.connection_updated)
+                    self.assertFalse(dlg_known.result_value.connection_modified)
+                    self.assertEqual(dlg_known.result_value.provider_id, "python-can")
+                    self.assertEqual(dlg_known.result_value.interface, "pcan")
+                    self.assertEqual(dlg_known.result_value.channel, "")
+                finally:
+                    dlg_known.deleteLater()
+
+                # 2. First-run ("", "") with auto-scan: Appearance ignores, Connection commits.
+                dlg_first_app = SettingsDialog(
+                    theme="dark",
+                    channel="",
+                    ack=True,
+                    demo=False,
+                    record_trc=False,
+                    provider_id="",
+                    interface="",
+                    transport_registry=reg,
+                    initial_section="connection",
+                    parent=win,
+                )
+                try:
+                    self.assertEqual(dlg_first_app.channel_combo.currentText(), "vcan0")
+                    self.assertTrue(dlg_first_app.select_section_by_key("appearance"))
+                    dlg_first_app.fps_check.setChecked(True)
+                    dlg_first_app._on_apply()
+                    self.assertIsNotNone(dlg_first_app.result_value)
+                    assert dlg_first_app.result_value is not None
+                    self.assertFalse(dlg_first_app.result_value.connection_updated)
+                    self.assertEqual(dlg_first_app.result_value.provider_id, "")
+                    self.assertEqual(dlg_first_app.result_value.channel, "")
+                finally:
+                    dlg_first_app.deleteLater()
+
+                dlg_first_conn = SettingsDialog(
+                    theme="dark",
+                    channel="",
+                    ack=True,
+                    demo=False,
+                    record_trc=False,
+                    provider_id="",
+                    interface="",
+                    transport_registry=reg,
+                    initial_section="connection",
+                    parent=win,
+                )
+                try:
+                    self.assertEqual(dlg_first_conn.channel_combo.currentText(), "vcan0")
+                    dlg_first_conn._on_apply()
+                    self.assertIsNotNone(dlg_first_conn.result_value)
+                    assert dlg_first_conn.result_value is not None
+                    self.assertTrue(dlg_first_conn.result_value.connection_updated)
+                    self.assertTrue(dlg_first_conn.result_value.connection_modified)
+                    self.assertEqual(dlg_first_conn.result_value.provider_id, "python-can")
+                    self.assertEqual(dlg_first_conn.result_value.interface, "socketcan")
+                    self.assertEqual(dlg_first_conn.result_value.channel, "vcan0")
+                finally:
+                    dlg_first_conn.deleteLater()
+
+                # 3. Partial Demo save before plugin validation failure must not arm auto-scan.
+                fail_plugin = [True]
+
+                def _validate_plugin(_w: object) -> None:
+                    if fail_plugin[0]:
+                        raise ValueError("Fix plugin field first")
+
+                plugin_sec = SettingsSectionSpec(
+                    section_id="test.autoscan_partial",
+                    title="Test Plugin",
+                    factory=lambda parent: QLabel("Plugin", parent),
+                    validate=_validate_plugin,
+                )
+                persisted_conns: list[object] = []
+                dlg_partial = SettingsDialog(
+                    theme="dark",
+                    channel="",
+                    ack=True,
+                    demo=False,
+                    record_trc=False,
+                    provider_id="nonexistent-e2e-provider",
+                    interface="none",
+                    transport_registry=reg,
+                    on_persist_connection_settings=persisted_conns.append,
+                    plugin_sections=(plugin_sec,),
+                    initial_section="connection",
+                    parent=win,
+                )
+                try:
+                    self.assertEqual(dlg_partial.channel_combo.currentText(), "vcan0")
+                    self.assertTrue(dlg_partial.select_section_by_key("telemetry"))
+                    dlg_partial.demo_check.setChecked(True)
+                    dlg_partial._on_apply()
+                    self.assertIsNone(dlg_partial.result_value)
+                    self.assertEqual(len(persisted_conns), 1)
+
+                    fail_plugin[0] = False
+                    dlg_partial._on_apply()
+                    self.assertIsNotNone(dlg_partial.result_value)
+                    assert dlg_partial.result_value is not None
+                    self.assertFalse(dlg_partial.result_value.connection_updated)
+                    self.assertEqual(
+                        dlg_partial.result_value.provider_id, "nonexistent-e2e-provider"
+                    )
+                    self.assertEqual(dlg_partial.result_value.channel, "")
+                    self.assertTrue(dlg_partial.result_value.demo)
+                finally:
+                    dlg_partial.deleteLater()
+
+                # 4. Missing provider (sm2) with saved display-wrapper DiscoveredDevice must not
+                #    be mistaken for fallback auto-scan confirmation on Connection Apply.
+                dlg_missing_sm2 = SettingsDialog(
+                    theme="dark",
+                    channel="20:5",
+                    channel_label="Scanmatik 2 (20:5)",
+                    ack=True,
+                    demo=False,
+                    record_trc=False,
+                    provider_id="sm2",
+                    interface="can",
+                    transport_registry=reg,
+                    initial_section="connection",
+                    parent=win,
+                )
+                try:
+                    self.assertEqual(dlg_missing_sm2._selected_provider_id(), "python-can")
+                    self.assertIsInstance(
+                        dlg_missing_sm2._current_channel_item_data(), DiscoveredDevice
+                    )
+                    dlg_missing_sm2._on_apply()
+                    self.assertIsNotNone(dlg_missing_sm2.result_value)
+                    assert dlg_missing_sm2.result_value is not None
+                    self.assertFalse(dlg_missing_sm2.result_value.connection_updated)
+                    self.assertFalse(dlg_missing_sm2.result_value.connection_modified)
+                    self.assertEqual(dlg_missing_sm2.result_value.provider_id, "sm2")
+                    self.assertEqual(dlg_missing_sm2.result_value.interface, "can")
+                    self.assertEqual(dlg_missing_sm2.result_value.channel, "20:5")
+                    self.assertEqual(
+                        dlg_missing_sm2.result_value.channel_label, "Scanmatik 2 (20:5)"
+                    )
+                finally:
+                    dlg_missing_sm2.deleteLater()
+
+                # 5. Clearing auto-scanned J2534 channel + Demo=True partial save resets the
+                #    auto-scan flag so disabling Demo validates the empty J2534 channel.
+                fake_j2534_auto = J2534Transport(
+                    registry_reader=lambda: [
+                        (
+                            r"SOFTWARE\PassThruSupport.04.04",
+                            "OpenPort 2.0",
+                            {
+                                "Name": "Tactrix OpenPort 2.0",
+                                "Vendor": "Tactrix",
+                                "FunctionLibrary": r"C:\Windows\System32\op20pt64.dll",
+                                "CAN": 1,
+                                "ISO15765": 1,
+                            },
+                        )
+                    ],
+                    allow_bridged_32bit=True,
+                )
+                reg_j2534 = TransportRegistry((_SocketCanAutoscanPythonCan(), fake_j2534_auto))
+                fail_plugin_j = [True]
+
+                def _validate_plugin_j(_w: object) -> None:
+                    if fail_plugin_j[0]:
+                        raise ValueError("Fix plugin field first")
+
+                plugin_sec_j = SettingsSectionSpec(
+                    section_id="test.j2534_partial_reset",
+                    title="Test J2534 Plugin",
+                    factory=lambda parent: QLabel("Plugin", parent),
+                    validate=_validate_plugin_j,
+                )
+                persisted_j: list[object] = []
+                dlg_j_partial = SettingsDialog(
+                    theme="dark",
+                    channel="",
+                    ack=True,
+                    demo=False,
+                    record_trc=False,
+                    provider_id="j2534",
+                    interface="can",
+                    transport_registry=reg_j2534,
+                    on_persist_connection_settings=persisted_j.append,
+                    plugin_sections=(plugin_sec_j,),
+                    initial_section="connection",
+                    parent=win,
+                )
+                try:
+                    self.assertEqual(
+                        dlg_j_partial.channel_combo.currentText(),
+                        "Tactrix OpenPort 2.0 (Tactrix)",
+                    )
+                    dlg_j_partial.channel_combo.setCurrentIndex(-1)
+                    dlg_j_partial.channel_combo.setCurrentText("")
+                    self.assertTrue(dlg_j_partial.select_section_by_key("telemetry"))
+                    dlg_j_partial.demo_check.setChecked(True)
+                    dlg_j_partial._on_apply()
+                    self.assertIsNone(dlg_j_partial.result_value)
+                    self.assertEqual(len(persisted_j), 1)
+                    self.assertFalse(dlg_j_partial._initial_autoscan_populated)
+
+                    fail_plugin_j[0] = False
+                    self.assertTrue(dlg_j_partial.select_section_by_key("telemetry"))
+                    dlg_j_partial.source_can_radio.setChecked(True)
+                    dlg_j_partial._on_apply()
+                    self.assertIsNone(dlg_j_partial.result_value)
+                    self.assertFalse(dlg_j_partial.error_label.isHidden())
+                    self.assertIn(
+                        "Channel / DLL path is required", dlg_j_partial.error_label.text()
+                    )
+                    self.assertEqual(
+                        dlg_j_partial.nav_list.currentRow(), dlg_j_partial._conn_tab_index
+                    )
+
+                    # Repeating Apply directly on Connection still reports the missing DLL error.
+                    dlg_j_partial._on_apply()
+                    self.assertIsNone(dlg_j_partial.result_value)
+                    self.assertFalse(dlg_j_partial.error_label.isHidden())
+                    self.assertIn(
+                        "Channel / DLL path is required", dlg_j_partial.error_label.text()
+                    )
+                finally:
+                    dlg_j_partial.deleteLater()
+            finally:
+                win.shutdown()
+                win.deleteLater()
                 self.app.processEvents()
 
 
