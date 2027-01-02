@@ -379,6 +379,7 @@ def build_step_features_page(dlg: RomBuilderDialog, theme: ThemeTokens) -> QWidg
     left_lay.addWidget(feat_hdr)
     dlg.feature_list = FeatureListPanel(theme=theme, parent=left_frame)
     dlg.feature_list.selection_changed.connect(dlg._on_selection_changed)  # noqa: SLF001
+    dlg.feature_list.option_pending_changed.connect(dlg._on_option_pending_changed)  # noqa: SLF001
     dlg.feature_list.fit_hint_clicked.connect(dlg._on_fit_hint_clicked)  # noqa: SLF001
     left_lay.addWidget(
         _make_scroll_area(dlg.feature_list, left_frame, transparent_viewport=True), 1

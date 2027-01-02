@@ -20,6 +20,7 @@ from nulz.qt_ui.rom_builder._dialog_geometry import (
 from nulz.qt_ui.rom_builder._dialog_helpers import (
     build_post_build_notices,
     build_result_headline,
+    extract_budget_overflow_details,
     format_build_result_summary,
     format_compact_source_context,
     format_plan_diagnostics,
@@ -564,10 +565,13 @@ def apply_plan_success_view(
 ) -> None:
     """Apply a completed ``RomBuilderPlan`` to budget bars, feature list, and banners."""
     feature_labels = {f.feature_id: f.label for f in insp.features} if insp is not None else {}
+    flash_ovf_detail, ram_ovf_detail = extract_budget_overflow_details(plan_obj)
     dlg.budget_panel.set_budgets(
         plan_obj.flash_budget,
         plan_obj.ram_budget,
         feature_labels=feature_labels,
+        flash_overflow_detail=flash_ovf_detail,
+        ram_overflow_detail=ram_ovf_detail,
     )
     dlg.feature_list.apply_plan(plan_obj)
     if insp is not None:

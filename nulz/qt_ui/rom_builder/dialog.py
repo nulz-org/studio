@@ -214,7 +214,12 @@ class RomBuilderDialog(RomBuilderDialogFields, QDialog):
 
     @property
     def is_busy(self) -> bool:
-        return self._inspect_inflight or self._plan_inflight or self._build_inflight
+        return (
+            self._inspect_inflight
+            or self._plan_inflight
+            or self._build_inflight
+            or self.feature_list.has_pending_option_changes()
+        )
 
     @property
     def is_building(self) -> bool:
@@ -504,6 +509,11 @@ class RomBuilderDialog(RomBuilderDialogFields, QDialog):
         self._schedule_plan()
         self._sync_controls()
 
+    def _on_option_pending_changed(self, pending: bool) -> None:  # noqa: FBT001
+        if pending:
+            self._invalidate_build_result()
+        self._sync_controls()
+
     def _on_fit_hint_clicked(self, _feature_id: str, _detail: str) -> None:
         """Fit-hint toggle is handled inline by FeatureListPanel."""
 
@@ -516,12 +526,14 @@ class RomBuilderDialog(RomBuilderDialogFields, QDialog):
             or not self._source_bytes
         ):
             return
+        req = build_rom_builder_request(self)
+        self.feature_list.sync_emitted_option_states()
         self._plan_inflight = True
         self._worker.start_plan(
             self._registry,
             self._provider.provider_id,
             self._source_bytes,
-            build_rom_builder_request(self),
+            req,
             resolution=self._resolved_res,
             base_definition=self._resolved_def,
         )
@@ -540,13 +552,9 @@ class RomBuilderDialog(RomBuilderDialogFields, QDialog):
                 target_base_sha256=self._target_base_sha256,
                 target_base_hash_error=self._target_base_hash_error,
             )
-            self._sync_controls()
-            if self._current_step == STEP_SOURCE:
-                sync_rom_builder_geometry(self, recenter=False)
-            return
-
-        self._plan = plan_obj
-        apply_plan_success_view(self, self._inspection, plan_obj)
+        else:
+            self._plan = plan_obj
+            apply_plan_success_view(self, self._inspection, plan_obj)
         self._sync_controls()
         if self._current_step == STEP_SOURCE:
             sync_rom_builder_geometry(self, recenter=False)
@@ -555,6 +563,7 @@ class RomBuilderDialog(RomBuilderDialogFields, QDialog):
         return can_start_rom_build(self)
 
     def start_build(self) -> bool:
+        self.feature_list.flush_pending_option_changes()
         if not self._can_start_build() or self._provider is None:
             return False
         self._invalidate_build_result()
@@ -758,6 +767,7 @@ class RomBuilderDialog(RomBuilderDialogFields, QDialog):
     def cleanup_signals(self) -> None:
         self._closed = True
         self._inspect_inflight = self._plan_inflight = self._build_inflight = False
+        self.feature_list.cancel_pending_option_changes()
         self._worker.cleanup()
 
     def done(self, result: int) -> None:

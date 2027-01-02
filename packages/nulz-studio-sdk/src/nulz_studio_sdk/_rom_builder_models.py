@@ -87,19 +87,20 @@ def _validate_features(raw: object, field_name: str) -> tuple[RomBuilderFeatureS
     return tuple(out)
 
 
-def _validate_feature_options_map(raw: object) -> Mapping[str, Mapping[str, Any]]:
+def _validate_feature_options_map(
+    raw: object,
+    field_name: str = "RomBuilderRequest.feature_options",
+) -> Mapping[str, Mapping[str, Any]]:
     if raw is None:
         return _EMPTY_OPTION_MAP
     if not isinstance(raw, Mapping):
-        raise TypeError(
-            f"RomBuilderRequest.feature_options must be a mapping, got {type(raw).__name__}"
-        )
+        raise TypeError(f"{field_name} must be a mapping, got {type(raw).__name__}")
     if not raw:
         return _EMPTY_OPTION_MAP
     out: dict[str, Mapping[str, Any]] = {}
     for feat_key, opt_map in raw.items():
-        fid = _require_non_empty_str(feat_key, "RomBuilderRequest.feature_options feature key")
-        out[fid] = _freeze_mapping(opt_map, f"RomBuilderRequest.feature_options[{fid!r}]")
+        fid = _require_non_empty_str(feat_key, f"{field_name} feature key")
+        out[fid] = _freeze_mapping(opt_map, f"{field_name}[{fid!r}]")
     return MappingProxyType(out)
 
 
@@ -431,6 +432,9 @@ class RomBuilderPlan:
     requires_superseded_confirmation: bool = False
     requires_target_base_image: bool = False
     details: Mapping[str, Any] = field(default_factory=lambda: _EMPTY_MAPPING)
+    effective_feature_options: Mapping[str, Mapping[str, Any]] = field(
+        default_factory=lambda: _EMPTY_OPTION_MAP
+    )
 
     def __post_init__(self) -> None:
         pid = _require_non_empty_str(self.provider_id, "RomBuilderPlan.provider_id")
@@ -490,6 +494,9 @@ class RomBuilderPlan:
             )
         fit_hints = _validate_fit_hints_map(self.feature_fit_hints)
         diagnostics = _validate_diagnostics(self.diagnostics, "RomBuilderPlan.diagnostics")
+        effective_options = _validate_feature_options_map(
+            self.effective_feature_options, "RomBuilderPlan.effective_feature_options"
+        )
         if valid:
             if self.requires_superseded_confirmation or self.requires_target_base_image:
                 raise ValueError(
@@ -513,6 +520,7 @@ class RomBuilderPlan:
         object.__setattr__(self, "feature_fit_hints", fit_hints)
         object.__setattr__(self, "diagnostics", diagnostics)
         object.__setattr__(self, "details", _freeze_mapping(self.details, "RomBuilderPlan.details"))
+        object.__setattr__(self, "effective_feature_options", effective_options)
 
     @property
     def errors(self) -> tuple[RomBuilderDiagnostic, ...]:
@@ -521,6 +529,22 @@ class RomBuilderPlan:
     @property
     def warnings(self) -> tuple[RomBuilderDiagnostic, ...]:
         return tuple(diag for diag in self.diagnostics if diag.severity == "warning")
+
+    def effective_option_value(
+        self,
+        feature_id: str,
+        option_id: str,
+        default: Any = None,  # noqa: ANN401
+    ) -> Any:  # noqa: ANN401
+        """Return the resolved effective value for ``(feature_id, option_id)``, or ``default``."""
+        fid = feature_id.strip()
+        oid = option_id.strip()
+        feat_opts = self.effective_feature_options.get(fid)
+        if feat_opts is not None and oid in feat_opts:
+            val = feat_opts[oid]
+            if val is not None:
+                return val
+        return default
 
 
 @dataclass(frozen=True)

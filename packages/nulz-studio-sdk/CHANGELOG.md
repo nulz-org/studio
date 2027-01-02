@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Structured vehicle/trim metadata and decoded factory configuration contracts in `nulz_studio_sdk.rom_builder` (`RomVehicleMetadata`, `RomFactoryConfigFlag`), defaulted optional `vehicle`, `factory_config`, `target_vehicle`, and `target_factory_config` fields on `RomBuilderInspection`, and helper methods (`RomVehicleMetadata.from_rom_id()`, `with_fallback()`, `RomBuilderInspection.resolved_vehicle()`, `resolved_target_vehicle()`, `factory_config_by_key()`, `target_factory_config_by_key()`) with safe fallback resolution from `resolution.base_definition.rom_id`.
 - Added `RomIdMetadataProtocol` extending `RomIdDefProtocol` with structural vehicle/trim and factory-option metadata properties (`ecu_id`, `case_id`, `make`, `model`, `submodel`, `trim`, `family`, `market`, `year`, `engine`, `transmission`, `transmission_gears`, `drivetrain`, `cruise`, `memmodel`, `factory_options`) while preserving the original 5-property `RomIdDefProtocol` contract for full backward compatibility with API 1.0-1.6 plugins.
+- Added optional `auto_label` / `supports_auto`, `display_format` (`"decimal"` or `"hex"`, `RomBuilderIntDisplayFormat`), and `advanced` flags on `RomBuilderFeatureOptionSpec` alongside defaulted frozen `effective_feature_options` / `effective_option_value()` on `RomBuilderPlan`, preserving full backward compatibility with API 1.6 plugins.
 
 ## [1.6.0] - 2026-12-31
 

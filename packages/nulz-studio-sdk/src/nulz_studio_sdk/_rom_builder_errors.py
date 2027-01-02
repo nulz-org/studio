@@ -29,6 +29,9 @@ VALID_ROM_BUILDER_FEATURE_OPTION_KINDS: frozenset[str] = frozenset(
     {"bool", "int", "float", "choice", "string"}
 )
 
+RomBuilderIntDisplayFormat = Literal["decimal", "hex"]
+VALID_ROM_BUILDER_INT_DISPLAY_FORMATS: frozenset[str] = frozenset({"decimal", "hex"})
+
 RomBuilderDiagnosticSeverity = Literal["info", "warning", "error"]
 VALID_ROM_BUILDER_DIAGNOSTIC_SEVERITIES: frozenset[str] = frozenset({"info", "warning", "error"})
 
@@ -267,6 +270,7 @@ __all__ = [
     "VALID_ROM_BUILDER_DIAGNOSTIC_SEVERITIES",
     "VALID_ROM_BUILDER_ERROR_CODES",
     "VALID_ROM_BUILDER_FEATURE_OPTION_KINDS",
+    "VALID_ROM_BUILDER_INT_DISPLAY_FORMATS",
     "MemorySpaceKind",
     "RomBuilderActionKind",
     "RomBuilderBudgetError",
@@ -278,6 +282,7 @@ __all__ = [
     "RomBuilderErrorCode",
     "RomBuilderFeatureOptionKind",
     "RomBuilderFeatureSelectionError",
+    "RomBuilderIntDisplayFormat",
     "RomBuilderMailboxError",
     "RomBuilderRollbackError",
     "RomBuilderSourceMismatchError",

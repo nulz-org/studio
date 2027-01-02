@@ -171,11 +171,65 @@ def format_plan_write_constraints(plan: RomBuilderPlan) -> str:
     return f"Full Flash Write Required{hint_part}: {reason}"
 
 
+def _plan_budget_failure_spaces(plan: RomBuilderPlan) -> tuple[bool, bool]:
+    flash_failed = plan.flash_budget is not None and not plan.flash_budget.fits
+    ram_failed = plan.ram_budget is not None and not plan.ram_budget.fits
+    return flash_failed, ram_failed
+
+
+def extract_budget_overflow_details(plan: RomBuilderPlan) -> tuple[str, str]:
+    """Extract ``(flash_detail, ram_detail)`` from ``budget_exceeded`` error diagnostics."""
+    flash_failed, ram_failed = _plan_budget_failure_spaces(plan)
+    if not (flash_failed or ram_failed):
+        return ("", "")
+    flash_lines: list[str] = []
+    ram_lines: list[str] = []
+    flash_is_frag = bool(plan.flash_budget is not None and plan.flash_budget.fragmentation_blocked)
+    ram_is_frag = bool(plan.ram_budget is not None and plan.ram_budget.fragmentation_blocked)
+    for diag in plan.diagnostics:
+        if diag.severity != "error" or diag.code.strip().lower() != "budget_exceeded":
+            continue
+        msg = diag.message.strip()
+        if not msg:
+            continue
+        if flash_failed and not ram_failed:
+            flash_lines.append(msg)
+        elif ram_failed and not flash_failed:
+            ram_lines.append(msg)
+        else:
+            low = msg.lower()
+            if "ram" in low and "flash" not in low:
+                ram_lines.append(msg)
+            elif "flash" in low and "ram" not in low:
+                flash_lines.append(msg)
+            elif flash_is_frag and not ram_is_frag:
+                ram_lines.append(msg)
+            else:
+                flash_lines.append(msg)
+    return ("\n".join(flash_lines), "\n".join(ram_lines))
+
+
 def format_plan_diagnostics(plan: RomBuilderPlan) -> tuple[str, CalloutSeverity]:
     if not plan.diagnostics:
         return ("", "muted")
-    lines = [d.message.strip() for d in plan.diagnostics if d.message.strip()]
-    sev: CalloutSeverity = "error" if plan.errors else ("warn" if plan.warnings else "info")
+    flash_failed, ram_failed = _plan_budget_failure_spaces(plan)
+    has_budget_banner = flash_failed or ram_failed
+    kept = [
+        d
+        for d in plan.diagnostics
+        if d.message.strip()
+        and not (
+            has_budget_banner
+            and d.severity == "error"
+            and d.code.strip().lower() == "budget_exceeded"
+        )
+    ]
+    if not kept:
+        return ("", "muted")
+    lines = [d.message.strip() for d in kept]
+    has_err = any(d.severity == "error" for d in kept)
+    has_warn = any(d.severity == "warning" for d in kept)
+    sev: CalloutSeverity = "error" if has_err else ("warn" if has_warn else "info")
     return ("\n".join(lines), sev)
 
 
@@ -654,6 +708,7 @@ def can_start_rom_build(dlg: RomBuilderDialog) -> bool:
         dlg._inspect_inflight  # noqa: SLF001
         or dlg._plan_inflight  # noqa: SLF001
         or dlg._build_inflight  # noqa: SLF001
+        or dlg.feature_list.has_pending_option_changes()
         or dlg._provider is None  # noqa: SLF001
         or dlg._inspection is None  # noqa: SLF001
         or not dlg._inspection.supported  # noqa: SLF001
