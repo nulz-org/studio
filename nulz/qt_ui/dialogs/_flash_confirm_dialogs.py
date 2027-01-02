@@ -7,12 +7,13 @@ import hashlib
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDialog,
     QFormLayout,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -48,6 +49,8 @@ from nulz.qt_ui.theme import MONO_CSS, configure_form_layout
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+    from PySide6.QtGui import QResizeEvent
 
     from nulz.qt_ui.dialogs.flash_dialog import FlashDialog
     from nulz.qt_ui.services import DialogService
@@ -112,6 +115,7 @@ class FlashConfirmDialog(QDialog):
         blockers: list[str],
         cross_flash_detail: str = "",
         cross_flash_known: bool = False,
+        rom_row_label: str = "ROM File:",
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -123,18 +127,18 @@ class FlashConfirmDialog(QDialog):
         self._checksum_valid = bool(checksum_valid)
 
         is_recovery = operation == "recovery"
-        if is_recovery:
-            self.setWindowTitle("Confirm ECU Recovery")
-        elif cross_flash_detail:
-            self.setWindowTitle("Confirm Cross-Flash Write")
-        else:
-            self.setWindowTitle("Confirm Write ROM")
+        title = (
+            "Confirm ECU Recovery"
+            if is_recovery
+            else ("Confirm Cross-Flash Write" if cross_flash_detail else "Confirm Write ROM")
+        )
+        self.setWindowTitle(title)
         self.setModal(True)
         self.setMinimumWidth(620)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 14, 16, 14)
-        root.setSpacing(10)
+        root.setSpacing(8)
         root.addLayout(
             self._build_form(
                 ecu_summary=ecu_summary,
@@ -149,12 +153,12 @@ class FlashConfirmDialog(QDialog):
                 lock_write_mode=lock_write_mode,
                 cross_flash_detail=cross_flash_detail,
                 cross_flash_known=cross_flash_known,
+                rom_row_label=rom_row_label,
             )
         )
         self._build_notices_and_buttons(root, warnings=warnings, is_recovery=is_recovery)
         self._refresh_blocker_state(blockers)
         attach_flash_confirm_ui_ids(self)
-        self.adjustSize()
 
     def _build_form(  # noqa: PLR0913
         self,
@@ -171,6 +175,7 @@ class FlashConfirmDialog(QDialog):
         lock_write_mode: bool = False,
         cross_flash_detail: str,
         cross_flash_known: bool,
+        rom_row_label: str = "ROM File:",
     ) -> QFormLayout:
         form = QFormLayout()
         configure_form_layout(form)
@@ -179,13 +184,11 @@ class FlashConfirmDialog(QDialog):
         self.ecu_label = QLabel(ecu_summary, self)
         self.ecu_label.setStyleSheet(f"font-family: {MONO_CSS}; font-weight: 600;")
         form.addRow("Target ECU:", self.ecu_label)
-
         self.rom_label = QLabel(
             f"{rom_label} ({_format_size(rom_size)}, SHA-256: {rom_sha8})", self
         )
         self.rom_label.setWordWrap(True)
-        form.addRow("ROM File:", self.rom_label)
-
+        form.addRow(rom_row_label, self.rom_label)
         cs_row = QHBoxLayout()
         cs_row.setSpacing(8)
         clean_cs_text = checksum_text.removeprefix("Checksums:").strip() or checksum_text
@@ -203,12 +206,10 @@ class FlashConfirmDialog(QDialog):
         cs_row.addWidget(self.checksum_label, 1)
         cs_row.addWidget(self.recalc_btn)
         form.addRow("Checksums:", cs_row)
-
         if vbat is not None:
             self.vbat_label = QLabel(f"{vbat:.2f} V", self)
             self.vbat_label.setStyleSheet(f"font-family: {MONO_CSS};")
             form.addRow("Battery:", self.vbat_label)
-
         self.cross_flash_label: QLabel | None = None
         if cross_flash_detail:
             self.cross_flash_label = QLabel(cross_flash_detail, self)
@@ -220,7 +221,6 @@ class FlashConfirmDialog(QDialog):
             )
             self.cross_flash_label.setStyleSheet(cf_style)
             form.addRow("Cross-Flash:", self.cross_flash_label)
-
         self._add_write_mode_row(
             form,
             write_mode_options=write_mode_options,
@@ -266,27 +266,27 @@ class FlashConfirmDialog(QDialog):
         warnings: list[str],
         is_recovery: bool,
     ) -> None:
+        sep = QFrame(self)
+        sep.setFrameShape(QFrame.Shape.HLine)
+        sep.setFrameShadow(QFrame.Shadow.Sunken)
+        root.addWidget(sep)
         self.warnings_label = QLabel("", self)
-        self.warnings_label.setWordWrap(True)
         self.warnings_label.setStyleSheet("color: #FBBF24;")
         if warnings:
             self.warnings_label.setText("\n".join(f"Warning: {w}" for w in warnings))
         self.warnings_label.setVisible(bool(warnings))
-        root.addWidget(self.warnings_label)
-
         self.blockers_label = QLabel("", self)
-        self.blockers_label.setWordWrap(True)
         self.blockers_label.setStyleSheet("color: #F87171; font-weight: 600;")
-        root.addWidget(self.blockers_label)
-
-        note = QLabel(
+        self._safety_note_label = QLabel(
             "Do not disconnect the adapter or turn off ignition while flashing is in progress.",
             self,
         )
-        note.setProperty("role", "muted")
-        note.setWordWrap(True)
-        root.addWidget(note)
-
+        self._safety_note_label.setProperty("role", "muted")
+        for lbl in (self.warnings_label, self.blockers_label, self._safety_note_label):
+            lbl.setWordWrap(True)
+            lbl.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+            root.addWidget(lbl)
+        root.addSpacing(4)
         btn_row = QHBoxLayout()
         btn_row.addStretch(1)
         self.cancel_btn = QPushButton("Cancel", self)
@@ -301,20 +301,39 @@ class FlashConfirmDialog(QDialog):
         btn_row.addWidget(self.confirm_btn)
         root.addLayout(btn_row)
 
+    def _sync_notice_heights(self, dialog_width: int) -> None:
+        if self.write_mode_note_label is not None and not self.write_mode_note_label.isHidden():
+            nw = max(200, dialog_width - 130)
+            self.write_mode_note_label.setFixedHeight(
+                max(14, self.write_mode_note_label.heightForWidth(nw))
+            )
+        content_w = max(200, dialog_width - 32)
+        for lbl in (self.warnings_label, self.blockers_label, self._safety_note_label):
+            if not lbl.isHidden():
+                lbl.setFixedHeight(max(14, lbl.heightForWidth(content_w)))
+
+    def _fit_compact_height(self) -> None:
+        w = max(self.width(), self.minimumWidth())
+        self._sync_notice_heights(w)
+        if (lay := self.layout()) is not None:
+            lay.activate()
+            self.resize(w, max(160, lay.sizeHint().height()))
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        self._sync_notice_heights(event.size().width())
+
     def selected_write_choice(self) -> str:
-        if self.mode_combo is None:
-            return "full"
-        return str(self.mode_combo.currentData() or "full")
+        return "full" if self.mode_combo is None else str(self.mode_combo.currentData() or "full")
 
     def _refresh_blocker_state(self, blockers: list[str]) -> None:
-        if blockers:
-            self.blockers_label.setText("\n".join(f"Blocked: {b}" for b in blockers))
-            self.blockers_label.setVisible(True)
-            self.confirm_btn.setEnabled(False)
-        else:
-            self.blockers_label.clear()
-            self.blockers_label.setVisible(False)
-            self.confirm_btn.setEnabled(True)
+        has_blockers = bool(blockers)
+        self.blockers_label.setText(
+            "\n".join(f"Blocked: {b}" for b in blockers) if has_blockers else ""
+        )
+        self.blockers_label.setVisible(has_blockers)
+        self.confirm_btn.setEnabled(not has_blockers)
+        self._fit_compact_height()
 
     def _on_recalc_clicked(self) -> None:
         if self._on_recalculate is None:
@@ -424,12 +443,10 @@ class EepromWriteConfirmDialog(QDialog):
         bkp_row.addWidget(self.backup_path_edit, 1)
         bkp_row.addWidget(self.backup_browse_btn)
         form.addRow("Pre-write Backup:", bkp_row)
-
         self.mode_combo = QComboBox(self)
         self.mode_combo.addItem("Changed pages only (fast, recommended)", userData=True)
         self.mode_combo.addItem("Write all pages (force)", userData=False)
         form.addRow("Write Mode:", self.mode_combo)
-
         self.auto_reboot_checkbox = QCheckBox("Auto-reboot ECU after write", self)
         self.auto_reboot_checkbox.setChecked(False)
         self.auto_reboot_checkbox.setToolTip(
@@ -441,7 +458,6 @@ class EepromWriteConfirmDialog(QDialog):
             form.addRow("Post-write:", self.auto_reboot_checkbox)
         else:
             self.auto_reboot_checkbox.setVisible(False)
-
         if vbat is not None:
             self.vbat_label = QLabel(f"{vbat:.2f} V", self)
             self.vbat_label.setStyleSheet(f"font-family: {MONO_CSS};")
@@ -463,12 +479,10 @@ class EepromWriteConfirmDialog(QDialog):
             root.addWidget(self.warnings_label)
         else:
             self.warnings_label.setVisible(False)
-
         self.blockers_label = QLabel("", self)
         self.blockers_label.setWordWrap(True)
         self.blockers_label.setStyleSheet("color: #F87171; font-weight: 600;")
         root.addWidget(self.blockers_label)
-
         eep_desc = (eeprom_description or "").strip() or "ECU Serial EEPROM"
         note = QLabel(
             f"Writes {eep_desc} only; internal flash is untouched. "
@@ -479,7 +493,6 @@ class EepromWriteConfirmDialog(QDialog):
         note.setProperty("role", "muted")
         note.setWordWrap(True)
         root.addWidget(note)
-
         btn_row = QHBoxLayout()
         btn_row.addStretch(1)
         self.cancel_btn = QPushButton("Cancel", self)
@@ -507,10 +520,7 @@ class EepromWriteConfirmDialog(QDialog):
     def _on_browse_backup(self) -> None:
         initial = self.backup_path_edit.text().strip() or "ecu_eeprom_backup.bin"
         chosen, _ = resolve_dialog_service(self, self._dialogs).save_file(
-            self,
-            "Save Pre-Write EEPROM Backup",
-            initial,
-            "EEPROM Images (*.bin);;All files (*)",
+            self, "Save Pre-Write EEPROM Backup", initial, "EEPROM Images (*.bin);;All files (*)"
         )
         if chosen:
             self.backup_path_edit.setText(chosen)
@@ -529,14 +539,10 @@ class EepromWriteConfirmDialog(QDialog):
             blockers.append("Pre-write backup file path is required.")
         elif bkp.exists() or bkp.is_symlink():
             blockers.append(f"Backup path already exists (choose a new file): {bkp}")
-        if blockers:
-            self.blockers_label.setText("\n".join(f"Blocked: {b}" for b in blockers))
-            self.blockers_label.setVisible(True)
-            self.confirm_btn.setEnabled(False)
-        else:
-            self.blockers_label.clear()
-            self.blockers_label.setVisible(False)
-            self.confirm_btn.setEnabled(True)
+        has_b = bool(blockers)
+        self.blockers_label.setText("\n".join(f"Blocked: {b}" for b in blockers) if has_b else "")
+        self.blockers_label.setVisible(has_b)
+        self.confirm_btn.setEnabled(not has_b)
 
 
 def _format_ecu_summary(dlg: FlashDialog, *, include_size: bool) -> str:
@@ -739,6 +745,7 @@ def build_confirm_dialog(
         blockers=blockers,
         cross_flash_detail=cross_flash_detail,
         cross_flash_known=cross_flash_known,
+        rom_row_label="ROM Image:" if dlg._active_rom_session is not None else "ROM File:",  # noqa: SLF001
         parent=dlg,
     )
 

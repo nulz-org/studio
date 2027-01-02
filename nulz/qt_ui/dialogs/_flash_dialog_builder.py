@@ -657,6 +657,19 @@ def build_confirm_cross_flash_detail(dlg: FlashDialog) -> tuple[str, bool]:
     return ("\n".join(lines), True)
 
 
+def _format_checksum_blocker(dlg: FlashDialog) -> str:
+    cs_source = getattr(dlg, "_last_checksum_source", "")
+    cs_blocker = str(getattr(dlg, "_last_checksum_blocker", "") or "").strip()
+    if cs_source == "missing" and cs_blocker:
+        return cs_blocker
+    if cs_source == "error":
+        return (
+            f"{dlg._last_checksum_text}. "  # noqa: SLF001
+            "Resolve the checksum verification error before flashing."
+        )
+    return f"{dlg._last_checksum_text}. Recalculate checksums before flashing."  # noqa: SLF001
+
+
 def collect_confirm_warnings_and_blockers(
     dlg: FlashDialog,
     operation: FlashOperation,
@@ -671,9 +684,7 @@ def collect_confirm_warnings_and_blockers(
     if not dlg._last_size_ok and dlg._last_size_blocker:  # noqa: SLF001
         blockers.append(dlg._last_size_blocker)  # noqa: SLF001
     if not dlg._last_checksum_valid:  # noqa: SLF001
-        blockers.append(
-            f"{dlg._last_checksum_text}. Recalculate checksums before flashing."  # noqa: SLF001
-        )
+        blockers.append(_format_checksum_blocker(dlg))
     if operation == "write" and dlg._last_write_constraints_error:  # noqa: SLF001
         blockers.append(dlg._last_write_constraints_error)  # noqa: SLF001
     is_superseded = (
@@ -694,7 +705,7 @@ def collect_confirm_warnings_and_blockers(
             "Ensure a stable power supply."
         )
     if dlg._target_dirty and operation == "write":  # noqa: SLF001
-        warnings.append("Target ROM has unsaved edits in ROM Editor.")
+        warnings.append("Flashing in-memory ROM edits directly (file on disk is unchanged).")
     if dlg._target_mirror_mismatches > 0 and operation == "write":  # noqa: SLF001
         warnings.append(
             f"Target ROM has {dlg._target_mirror_mismatches} mirrored map mismatch(es)."  # noqa: SLF001
@@ -713,7 +724,6 @@ def apply_confirm_refresh_state(
     else:
         confirm_dlg.warnings_label.clear()
         confirm_dlg.warnings_label.setVisible(False)
-    confirm_dlg._refresh_blocker_state(state.blockers)  # noqa: SLF001
 
     combo = confirm_dlg.mode_combo
     opts = state.write_mode_options
@@ -738,6 +748,8 @@ def apply_confirm_refresh_state(
         style.unpolish(note_lbl)
         style.polish(note_lbl)
         note_lbl.setVisible(bool(state.write_mode_note))
+
+    confirm_dlg._refresh_blocker_state(state.blockers)  # noqa: SLF001
 
 
 def execute_confirmed_write(dlg: FlashDialog, confirm_dlg: FlashConfirmDialog) -> None:

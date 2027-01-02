@@ -600,6 +600,7 @@ class HeadlessWorkbenchBridge:
         dm = DefinitionManager(
             [DefinitionSourceEntry(path=str(p), enabled=True) for p in candidates],
             registry=host.rom_formats if host is not None else None,
+            checksum_registry=getattr(host, "checksums", None),
         )
         pack, _statuses = dm.load_all()
         if not pack.roms:

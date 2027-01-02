@@ -46,6 +46,8 @@ from nulz.qt_ui.rom.tree_widgets import (
     _tree_item_tooltip,
     _tree_live_badge_kind,
     _TreeBuildContext,
+    format_rom_save_button_state,
+    make_rom_tree_action_btn,
 )
 from nulz.qt_ui.rom.ui_helpers import (
     WrappingTextLabel,
@@ -79,6 +81,7 @@ class RomCalibrationTreeDock(QFrame):
     session_close_requested = Signal(str)
     load_defs_requested = Signal()
     open_rom_requested = Signal()
+    save_rom_requested = Signal()
     compare_rom_requested = Signal()
     export_rom_requested = Signal()
     open_params_requested = Signal()
@@ -124,6 +127,7 @@ class RomCalibrationTreeDock(QFrame):
             (
                 (self, "dock.rom_tree"),
                 (self.open_btn, "dock.rom_tree.open_btn"),
+                (self.save_btn, "dock.rom_tree.save_btn"),
                 (self.compare_btn, "dock.rom_tree.compare_btn"),
                 (self.export_btn, "dock.rom_tree.export_btn"),
                 (self.rom_selector, "dock.rom_tree.rom_selector"),
@@ -192,32 +196,41 @@ class RomCalibrationTreeDock(QFrame):
         top_v.addWidget(self.info_label)
         return top_controls
 
-    def _build_quick_action_row(self, parent: QWidget) -> QHBoxLayout:
-        quick = QHBoxLayout()
-        quick.setSpacing(4)
-        self.open_btn = _ElidedPushButton("Open", parent)
-        self.open_btn.setIconSize(QSize(13, 13))
-        self.open_btn.setFixedHeight(26)
-        self.open_btn.setToolTip("Open ECU ROM image (.bin)")
-        self.open_btn.clicked.connect(self.open_rom_requested.emit)
-        quick.addWidget(self.open_btn, 3)
-
-        self.compare_btn = _ElidedPushButton("Compare", parent)
-        self.compare_btn.setIconSize(QSize(13, 13))
-        self.compare_btn.setFixedHeight(26)
-        self.compare_btn.setToolTip("Compare active ROM against another open ROM or .bin image")
-        self.compare_btn.clicked.connect(self.compare_rom_requested.emit)
-        quick.addWidget(self.compare_btn, 4)
-
-        self.export_btn = _ElidedPushButton("Save As", parent)
-        self.export_btn.setIconSize(QSize(13, 13))
-        self.export_btn.setFixedHeight(26)
-        self.export_btn.setToolTip(
-            "Save active ROM to a .bin image and switch active session to it (Ctrl+Shift+S)"
+    def _build_quick_action_row(self, parent: QWidget) -> QVBoxLayout:
+        rows = QVBoxLayout()
+        rows.setContentsMargins(0, 0, 0, 0)
+        rows.setSpacing(4)
+        self.open_btn = make_rom_tree_action_btn(
+            "Open",
+            "Open ECU ROM image (.bin) (Ctrl+Shift+O)",
+            self.open_rom_requested.emit,
+            parent,
         )
-        self.export_btn.clicked.connect(self.export_rom_requested.emit)
-        quick.addWidget(self.export_btn, 4)
-        return quick
+        self.compare_btn = make_rom_tree_action_btn(
+            "Compare",
+            "Compare active ROM against another open ROM or .bin image",
+            self.compare_rom_requested.emit,
+            parent,
+        )
+        self.save_btn = make_rom_tree_action_btn(
+            "Save",
+            "Save active ROM (.bin) (note: Ctrl+S saves Workspace Session, not ROM edits)",
+            self.save_rom_requested.emit,
+            parent,
+        )
+        self.export_btn = make_rom_tree_action_btn(
+            "Save As",
+            "Save active ROM to a .bin image and switch active session to it (Ctrl+Shift+S)",
+            self.export_rom_requested.emit,
+            parent,
+        )
+        for pair in ((self.open_btn, self.compare_btn), (self.save_btn, self.export_btn)):
+            row = QHBoxLayout()
+            row.setSpacing(4)
+            for btn in pair:
+                row.addWidget(btn, 1)
+            rows.addLayout(row)
+        return rows
 
     def _build_rom_selector_bar(self, parent: QWidget) -> QWidget:
         self._rom_bar = QWidget(parent)
@@ -288,26 +301,23 @@ class RomCalibrationTreeDock(QFrame):
         footer_row = QHBoxLayout(foot)
         footer_row.setContentsMargins(6, 5, 6, 5)
         footer_row.setSpacing(4)
-
-        self.diff_btn = _ElidedPushButton("Diff (0)", foot)
-        self.diff_btn.setIconSize(QSize(13, 13))
-        self.diff_btn.setFixedHeight(26)
-        self.diff_btn.setToolTip("Open ROM Diff Summary")
-        self.diff_btn.clicked.connect(self.diff_requested.emit)
+        self.diff_btn = make_rom_tree_action_btn(
+            "Diff (0)", "Open ROM Diff Summary", self.diff_requested.emit, foot
+        )
+        self.defs_btn = make_rom_tree_action_btn(
+            "Defs",
+            "Open ROM Definition Manager (.xml / .json / .zip)",
+            self.load_defs_requested.emit,
+            foot,
+        )
+        self.info_btn = make_rom_tree_action_btn(
+            "Info",
+            "Show ROM identity and checksum details",
+            self.info_requested.emit,
+            foot,
+        )
         footer_row.addWidget(self.diff_btn, 2)
-
-        self.defs_btn = _ElidedPushButton("Defs", foot)
-        self.defs_btn.setIconSize(QSize(13, 13))
-        self.defs_btn.setFixedHeight(26)
-        self.defs_btn.setToolTip("Open ROM Definition Manager (.xml / .json / .zip)")
-        self.defs_btn.clicked.connect(self.load_defs_requested.emit)
         footer_row.addWidget(self.defs_btn, 1)
-
-        self.info_btn = _ElidedPushButton("Info", foot)
-        self.info_btn.setIconSize(QSize(13, 13))
-        self.info_btn.setFixedHeight(26)
-        self.info_btn.setToolTip("Show ROM identity and checksum details")
-        self.info_btn.clicked.connect(self.info_requested.emit)
         footer_row.addWidget(self.info_btn, 1)
         return foot
 
@@ -338,6 +348,7 @@ class RomCalibrationTreeDock(QFrame):
         self.close_btn.setIcon(render_icon("close", theme.soft, ico11))
         for btn, icon_name in (
             (self.open_btn, "folderOpen"),
+            (self.save_btn, "save"),
             (self.compare_btn, "compare"),
             (self.export_btn, "export"),
             (self.diff_btn, "diff"),
@@ -453,10 +464,14 @@ class RomCalibrationTreeDock(QFrame):
 
     def _sync_buttons(self) -> None:
         has_rom = self._session is not None
+        self.save_btn.setEnabled(has_rom)
         self.compare_btn.setEnabled(has_rom)
         self.export_btn.setEnabled(has_rom)
         self.diff_btn.setEnabled(has_rom)
         self.info_btn.setEnabled(has_rom)
+        lbl, tip = format_rom_save_button_state(self._session)
+        self.save_btn.setText(lbl)
+        self.save_btn.setToolTip(tip)
 
     def _capture_tree_state(self) -> tuple[set[str], str | None, int]:
         expanded: set[str] = set()
@@ -479,6 +494,9 @@ class RomCalibrationTreeDock(QFrame):
 
     def _sync_session_info(self, cmp_counts: dict[str, int] | None = None) -> None:
         self._sync_compare_filter_visibility()
+        lbl, tip = format_rom_save_button_state(self._session)
+        self.save_btn.setText(lbl)
+        self.save_btn.setToolTip(tip)
         if self._session is None:
             self.rom_id_badge.setText("NONE")
             self.rom_id_badge.setToolTip("")

@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
 from nulz.qt_ui.rom.plugin_def_ownership import (
     collect_plugin_dirs,
     is_plugin_owned_definition_path,
+    norm_resolved_path,
 )
 from nulz.qt_ui.services import resolve_dialog_service
 from nulz.qt_ui.theme import MONO_CSS
@@ -54,9 +55,8 @@ _FORMAT_LABELS: dict[str, str] = {
     "romraider-xml": "RomRaider XML",
     "mixed": "Mixed",
 }
-_PLUGIN_MANAGED_TOOLTIP = "Managed by plugin. Enable or disable the plugin in Plugin Manager."
-_USER_ABOVE_PLUGIN_TOOLTIP = (
-    "User definition sources always take priority over plugin-managed packs."
+_PLUGIN_MANAGED_TOOLTIP = (
+    "Managed by plugin. Enable or disable in Plugin Manager; use Move Up/Down to adjust priority."
 )
 
 
@@ -75,7 +75,12 @@ class DefinitionManagerDialog(QDialog):
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
-        self._working_manager = DefinitionManager(manager.entries(), registry=manager.registry)
+        self._working_manager = DefinitionManager(
+            manager.entries(),
+            registry=manager.registry,
+            checksum_registry=manager.checksum_registry,
+            prefer_native_with_checksum=manager.prefer_native_with_checksum,
+        )
         self._default_dir_provider = default_dir_provider
         self._on_remember_dir = on_remember_dir
         self._default_packs_provider = default_packs_provider
@@ -94,8 +99,8 @@ class DefinitionManagerDialog(QDialog):
 
         hint = QLabel(
             "Ordered priority list of ROM definition packs (.xml, .json, .zip, or folders). "
-            "Top entries match first when opening a .bin image. Cross-file RomRaider "
-            '<rom base="..."> inheritance is resolved automatically across enabled XML sources.',
+            "Top entries match first; native nulz JSON definitions with checksum support "
+            "automatically take precedence over RomRaider XML fallbacks for matching ROMs.",
             self,
         )
         hint.setWordWrap(True)
@@ -163,24 +168,19 @@ class DefinitionManagerDialog(QDialog):
         self.add_file_btn = QPushButton("Add Files...", self)
         self.add_file_btn.clicked.connect(self._prompt_add_files)
         btn_col.addWidget(self.add_file_btn)
-
         self.add_folder_btn = QPushButton("Add Folder...", self)
         self.add_folder_btn.clicked.connect(self._prompt_add_folder)
         btn_col.addWidget(self.add_folder_btn)
-
         self.add_default_btn = QPushButton("Add Default Pack", self)
         self.add_default_btn.clicked.connect(self._add_default_pack)
         btn_col.addWidget(self.add_default_btn)
-
         btn_col.addSpacing(8)
         self.move_up_btn = QPushButton("Move Up", self)
         self.move_up_btn.clicked.connect(lambda: self.move_selected(-1))
         btn_col.addWidget(self.move_up_btn)
-
         self.move_down_btn = QPushButton("Move Down", self)
         self.move_down_btn.clicked.connect(lambda: self.move_selected(1))
         btn_col.addWidget(self.move_down_btn)
-
         self.remove_btn = QPushButton("Remove", self)
         self.remove_btn.clicked.connect(self.remove_selected)
         btn_col.addWidget(self.remove_btn)
@@ -208,12 +208,9 @@ class DefinitionManagerDialog(QDialog):
 
     def move_selected(self, delta: int) -> bool:
         row = self.table.currentRow()
-        if row < 0 or row in self._plugin_managed_rows:
+        if row < 0 or not self._working_manager.move(row, delta):
             return False
-        if delta > 0 and (row + delta) in self._plugin_managed_rows:
-            return False
-        if not self._working_manager.move(row, delta):
-            return False
+        self._working_manager.set_prefer_native_with_checksum(False)
         self._reload_preview(select_row=row + delta)
         return True
 
@@ -298,11 +295,15 @@ class DefinitionManagerDialog(QDialog):
             return "Disabled"
         if not st.loaded:
             return f"Error: {st.error}"
+        if st.shadowed_rom_count > 0:
+            return (
+                f"Shadowed ({st.shadowed_rom_count}/{st.rom_count})"
+                if (st.rom_count > 0 and st.shadowed_rom_count >= st.rom_count)
+                else f"OK ({st.shadowed_rom_count} shadowed)"
+            )
         if st.rom_count == 1 and st.rom_ids:
             return f"OK ({st.rom_ids[0]})"
-        if st.rom_count == 0:
-            return "OK (base only)"
-        return "OK"
+        return "OK (base only)" if st.rom_count == 0 else "OK"
 
     def _resolve_plugin_sources(self) -> tuple[PluginRomDefSource, ...]:
         parent = self.parent()
@@ -342,6 +343,51 @@ class DefinitionManagerDialog(QDialog):
         finally:
             self._resizing_origin_column = False
 
+    def _populate_source_row(
+        self,
+        idx: int,
+        st: DefinitionSourceStatus,
+        *,
+        is_plugin_managed: bool,
+        plugin_sources: tuple[PluginRomDefSource, ...],
+    ) -> None:
+        prio_item = QTableWidgetItem(f"#{idx + 1}")
+        flags = Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+        if not is_plugin_managed:
+            flags |= Qt.ItemFlag.ItemIsUserCheckable
+        else:
+            prio_item.setToolTip(_PLUGIN_MANAGED_TOOLTIP)
+        prio_item.setFlags(flags)
+        prio_item.setCheckState(
+            Qt.CheckState.Checked if st.entry.enabled else Qt.CheckState.Unchecked
+        )
+        self.table.setItem(idx, 0, prio_item)
+
+        info = self._resolve_source_info(st.entry.path, plugin_sources=plugin_sources)
+        src_item = QTableWidgetItem(info.display_name)
+        src_item.setToolTip(info.resolved_path)
+        self.table.setItem(idx, 1, src_item)
+
+        origin_item = QTableWidgetItem(info.origin)
+        origin_item.setToolTip(info.resolved_path)
+        self.table.setItem(idx, 2, origin_item)
+
+        fmt_label = _FORMAT_LABELS.get(st.format_id, st.format_id or "--")
+        self.table.setItem(idx, 3, QTableWidgetItem(fmt_label))
+        self.table.setItem(idx, 4, QTableWidgetItem(str(st.rom_count)))
+
+        status_item = QTableWidgetItem(self._format_source_status(st))
+        if st.error and st.entry.enabled:
+            status_item.setToolTip(st.error)
+        elif st.shadowed_rom_count > 0:
+            status_item.setToolTip(
+                f"{st.shadowed_rom_count} of {st.rom_count} ROM(s) are overridden by a "
+                "higher-priority source or a native definition with checksum support."
+            )
+        elif is_plugin_managed:
+            status_item.setToolTip(_PLUGIN_MANAGED_TOOLTIP)
+        self.table.setItem(idx, 5, status_item)
+
     def _reload_preview(self, *, select_row: int | None = None) -> None:
         pack, statuses = self._working_manager.load_all()
         resolved_plugin_sources = self._resolve_plugin_sources()
@@ -359,37 +405,12 @@ class DefinitionManagerDialog(QDialog):
                 )
                 if is_plugin_managed:
                     self._plugin_managed_rows.add(idx)
-                prio_item = QTableWidgetItem(f"#{idx + 1}")
-                flags = Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
-                if not is_plugin_managed:
-                    flags |= Qt.ItemFlag.ItemIsUserCheckable
-                else:
-                    prio_item.setToolTip(_PLUGIN_MANAGED_TOOLTIP)
-                prio_item.setFlags(flags)
-                prio_item.setCheckState(
-                    Qt.CheckState.Checked if st.entry.enabled else Qt.CheckState.Unchecked
+                self._populate_source_row(
+                    idx,
+                    st,
+                    is_plugin_managed=is_plugin_managed,
+                    plugin_sources=plugin_sources,
                 )
-                self.table.setItem(idx, 0, prio_item)
-
-                info = self._resolve_source_info(st.entry.path, plugin_sources=plugin_sources)
-                src_item = QTableWidgetItem(info.display_name)
-                src_item.setToolTip(info.resolved_path)
-                self.table.setItem(idx, 1, src_item)
-
-                origin_item = QTableWidgetItem(info.origin)
-                origin_item.setToolTip(info.resolved_path)
-                self.table.setItem(idx, 2, origin_item)
-
-                fmt_label = _FORMAT_LABELS.get(st.format_id, st.format_id or "--")
-                self.table.setItem(idx, 3, QTableWidgetItem(fmt_label))
-                self.table.setItem(idx, 4, QTableWidgetItem(str(st.rom_count)))
-
-                status_item = QTableWidgetItem(self._format_source_status(st))
-                if st.error and st.entry.enabled:
-                    status_item.setToolTip(st.error)
-                elif is_plugin_managed:
-                    status_item.setToolTip(_PLUGIN_MANAGED_TOOLTIP)
-                self.table.setItem(idx, 5, status_item)
         finally:
             self._updating_table = False
 
@@ -409,40 +430,25 @@ class DefinitionManagerDialog(QDialog):
         row = self.table.currentRow()
         count = self.table.rowCount()
         is_plugin_row = row in self._plugin_managed_rows
-        next_is_plugin = (row + 1) in self._plugin_managed_rows
-        self.move_up_btn.setEnabled(row > 0 and not is_plugin_row)
-        self.move_down_btn.setEnabled(
-            0 <= row < count - 1 and not is_plugin_row and not next_is_plugin
-        )
+        self.move_up_btn.setEnabled(row > 0)
+        self.move_down_btn.setEnabled(0 <= row < count - 1)
         self.remove_btn.setEnabled(0 <= row < count and not is_plugin_row)
-        if is_plugin_row:
-            self.move_up_btn.setToolTip(_PLUGIN_MANAGED_TOOLTIP)
-            self.move_down_btn.setToolTip(_PLUGIN_MANAGED_TOOLTIP)
-            self.remove_btn.setToolTip(_PLUGIN_MANAGED_TOOLTIP)
-        else:
-            self.move_up_btn.setToolTip("")
-            self.move_down_btn.setToolTip(_USER_ABOVE_PLUGIN_TOOLTIP if next_is_plugin else "")
-            self.remove_btn.setToolTip("")
+        self.move_up_btn.setToolTip("")
+        self.move_down_btn.setToolTip("")
+        self.remove_btn.setToolTip(_PLUGIN_MANAGED_TOOLTIP if is_plugin_row else "")
         default_packs = self._default_pack_paths()
         if not default_packs:
             self.add_default_btn.setEnabled(False)
             return
 
-        existing_keys: set[str] = set()
-        for entry in self._working_manager.entries():
-            try:
-                existing_keys.add(os.path.normcase(str(Path(entry.path).expanduser().resolve())))
-            except OSError:
-                existing_keys.add(os.path.normcase(entry.path))
-        has_missing = False
-        for dp in default_packs:
-            try:
-                key = os.path.normcase(str(dp.expanduser().resolve()))
-            except OSError:
-                key = os.path.normcase(str(dp))
-            if key not in existing_keys:
-                has_missing = True
-                break
+        existing_keys = {
+            norm_resolved_path(entry.path)[1] or os.path.normcase(entry.path)
+            for entry in self._working_manager.entries()
+        }
+        has_missing = any(
+            (norm_resolved_path(dp)[1] or os.path.normcase(str(dp))) not in existing_keys
+            for dp in default_packs
+        )
         self.add_default_btn.setEnabled(has_missing)
 
 

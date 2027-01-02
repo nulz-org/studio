@@ -153,13 +153,12 @@ def _canonical_options_key(opts: dict[str, Any]) -> tuple[tuple[str, str], ...]:
     return tuple((str(k), repr(v)) for k, v in sorted(opts.items()))
 
 
-def snapshot_connection_ui(dlg: SettingsDialog) -> tuple[object, ...]:
-    """Capture the current UI state of the Connection page to detect user edits."""
+def snapshot_adapter_ui(dlg: SettingsDialog) -> tuple[object, ...]:
+    """Capture only the vehicle adapter controls on the Connection page."""
     cur_data = dlg._current_channel_item_data()  # noqa: SLF001
     ch_key: tuple[str, str, str] | None = None
     if isinstance(cur_data, DiscoveredDevice):
         ch_key = (cur_data.provider_id, cur_data.interface, cur_data.channel)
-    conn_mode, conn_tid = selected_connect_mode(dlg)
     return (
         dlg._selected_provider_id(),  # noqa: SLF001
         dlg._selected_interface_id(),  # noqa: SLF001
@@ -167,13 +166,25 @@ def snapshot_connection_ui(dlg: SettingsDialog) -> tuple[object, ...]:
         ch_key,
         dlg.bitrate_combo.currentText().strip(),
         dlg.passive_can_check.isChecked(),
-        dlg.demo_check.isChecked(),
-        str(dlg.demo_source_combo.currentData() or "auto"),
         dlg.auto_connect_check.isChecked(),
-        conn_mode,
-        conn_tid,
         _canonical_options_key(collect_provider_options(dlg)),
     )
+
+
+def snapshot_telemetry_ui(dlg: SettingsDialog) -> tuple[object, ...]:
+    """Capture only the Telemetry Source controls (demo mode and polling target)."""
+    conn_mode, conn_tid = selected_connect_mode(dlg)
+    return (
+        dlg.demo_check.isChecked(),
+        str(dlg.demo_source_combo.currentData() or "auto"),
+        conn_mode,
+        conn_tid,
+    )
+
+
+def snapshot_connection_ui(dlg: SettingsDialog) -> tuple[tuple[object, ...], tuple[object, ...]]:
+    """Capture split ``(adapter, telemetry)`` UI state to detect targeted edits."""
+    return (snapshot_adapter_ui(dlg), snapshot_telemetry_ui(dlg))
 
 
 def collect_general_settings(dlg: SettingsDialog) -> GeneralSettingsValues:
@@ -395,18 +406,37 @@ def _validate_general_before_apply(
     return general, dirty_general
 
 
-def apply_settings_dialog(dlg: SettingsDialog) -> None:
-    """Apply Settings sections cleanly without unrelated Connection failures blocking saves."""
-    if not _check_apply_blockers(dlg):
-        return
-    validated = _validate_general_before_apply(dlg)
-    if validated is None:
-        return
-    general, dirty_general = validated
-    conn, conn_err, conn_focus = validate_connection_inputs_quiet(dlg)
-    conn_modified = snapshot_connection_ui(dlg) != dlg._initial_conn_ui_snapshot  # noqa: SLF001
+def _resolve_apply_connection_outcome(
+    dlg: SettingsDialog,
+    general: GeneralSettingsValues,
+) -> tuple[ConnectionSettingsValues, bool, bool] | None:
+    """Resolve ``(conn_values, connection_updated, conn_modified)`` or show validation error."""
+    cur_adapter, cur_telemetry = snapshot_connection_ui(dlg)
+    init_adapter, init_telemetry = dlg._initial_conn_ui_snapshot  # noqa: SLF001
+    adapter_modified = cur_adapter != init_adapter
+    telemetry_modified = cur_telemetry != init_telemetry
+    conn_modified = adapter_modified or telemetry_modified
     conn_tab_active = dlg.nav_list.currentRow() == dlg._conn_tab_index  # noqa: SLF001
+    unconfigured_initial = not dlg._initial_conn_state.provider_id  # noqa: SLF001
+    auto_device_ready = conn_tab_active and isinstance(
+        dlg._current_channel_item_data(),  # noqa: SLF001
+        DiscoveredDevice,
+    )
 
+    if unconfigured_initial and not adapter_modified and not auto_device_ready:
+        if not telemetry_modified:
+            return dlg._initial_conn_state, False, False  # noqa: SLF001
+        conn_mode, conn_tid = selected_connect_mode(dlg)
+        conn_values = replace(
+            dlg._initial_conn_state,  # noqa: SLF001
+            demo=dlg.demo_check.isChecked(),
+            demo_source=str(dlg.demo_source_combo.currentData() or "auto"),
+            connect_mode=conn_mode,
+            connect_target_id=conn_tid,
+        )
+        return conn_values, True, True
+
+    conn, conn_err, conn_focus = validate_connection_inputs_quiet(dlg)
     if conn is not None:
         provider_id, interface, channel, channel_label, bitrate = conn
         conn_mode, conn_tid = selected_connect_mode(dlg)
@@ -424,8 +454,8 @@ def apply_settings_dialog(dlg: SettingsDialog) -> None:
             connect_mode=conn_mode,
             connect_target_id=conn_tid,
         )
-        connection_updated = True
-    elif conn_modified or conn_tab_active:
+        return conn_values, True, conn_modified
+    if conn_modified or conn_tab_active:
         _persist_dirty_general_settings(dlg, general)
         dlg._apply_plugin_sections(show_error=False)  # noqa: SLF001
         err_section = (
@@ -434,14 +464,26 @@ def apply_settings_dialog(dlg: SettingsDialog) -> None:
             else dlg._conn_tab_index  # noqa: SLF001
         )
         dlg._show_section_error(err_section, conn_err, conn_focus)  # noqa: SLF001
+        return None
+    return dlg._initial_conn_state, False, False  # noqa: SLF001
+
+
+def apply_settings_dialog(dlg: SettingsDialog) -> None:
+    """Apply Settings sections cleanly without unrelated Connection failures blocking saves."""
+    if not _check_apply_blockers(dlg):
         return
-    else:
-        conn_values = dlg._initial_conn_state  # noqa: SLF001
-        connection_updated = False
+    validated = _validate_general_before_apply(dlg)
+    if validated is None:
+        return
+    general, dirty_general = validated
+    conn_outcome = _resolve_apply_connection_outcome(dlg, general)
+    if conn_outcome is None:
+        return
+    conn_values, connection_updated, conn_modified = conn_outcome
 
     if not dlg._apply_plugin_sections(show_error=True):  # noqa: SLF001
         _persist_dirty_general_settings(dlg, general)
-        if conn is not None and conn_modified:
+        if connection_updated and conn_modified:
             _persist_dirty_connection_settings(dlg, conn_values)
         return
 

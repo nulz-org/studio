@@ -369,6 +369,13 @@ def resolve_update_channel_setting(
     return default_ch, False
 
 
+def normalize_definition_plugin_priority(raw: object) -> int | None:
+    """Normalize persisted plugin ROM-definition insertion rank, or ``None`` for auto."""
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return max(0, min(raw, MAX_DEFINITION_SOURCES))
+    return None
+
+
 def normalize(  # noqa: PLR0913
     document: object,
     *,
@@ -414,6 +421,9 @@ def normalize(  # noqa: PLR0913
         definition_sources_configured=(
             doc.get("definition_sources_configured") is True or bool(parsed_def_sources)
         ),
+        definition_plugin_priority=normalize_definition_plugin_priority(
+            doc.get("definition_plugin_priority")
+        ),
         last_rom_path=normalize_path_str(doc.get("last_rom_path")),
         last_dirs=normalize_last_dirs(doc.get("last_dirs")),
         show_fps_overlay=doc.get("show_fps_overlay") is True,
@@ -429,6 +439,7 @@ def normalize(  # noqa: PLR0913
         skipped_plugin_releases=normalize_skipped_plugin_releases(
             doc.get("skipped_plugin_releases")
         ),
+        plugin_catalog_hint_dismissed=doc.get("plugin_catalog_hint_dismissed") is True,
         disabled_plugins=normalize_disabled_plugins(doc.get("disabled_plugins")),
         enabled_plugins=normalize_enabled_plugins(doc.get("enabled_plugins")),
         plugin_dirs=normalize_plugin_dirs(doc.get("plugin_dirs")),
@@ -521,6 +532,9 @@ def to_document(settings: Settings) -> dict[str, Any]:
         "definition_sources_configured": bool(
             settings.definition_sources_configured or settings.definition_sources
         ),
+        "definition_plugin_priority": normalize_definition_plugin_priority(
+            settings.definition_plugin_priority
+        ),
         "last_rom_path": normalize_path_str(settings.last_rom_path),
         "last_dirs": normalize_last_dirs(settings.last_dirs),
         "show_fps_overlay": bool(settings.show_fps_overlay),
@@ -579,6 +593,7 @@ def to_document(settings: Settings) -> dict[str, Any]:
         "skipped_plugin_releases": normalize_skipped_plugin_releases(
             settings.skipped_plugin_releases
         ),
+        "plugin_catalog_hint_dismissed": bool(settings.plugin_catalog_hint_dismissed),
         "disabled_plugins": list(normalize_disabled_plugins(settings.disabled_plugins)),
         "enabled_plugins": list(normalize_enabled_plugins(settings.enabled_plugins)),
         "plugin_dirs": list(normalize_plugin_dirs(settings.plugin_dirs)),

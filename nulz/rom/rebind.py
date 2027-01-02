@@ -132,8 +132,8 @@ def _apply_rebound_definition(  # noqa: PLR0913, PLR0917
     if new_cs is None:
         warnings.append(
             f"No checksum provider registered for {new_def.rom_id.xmlid}; "
-            "manual-override mode (checksums will not be verified or recalculated "
-            "on save/export)."
+            "manual-override mode (offline .bin save preserves existing checksum bytes; "
+            "ECU flashing remains blocked until checksums are verified)."
         )
     warnings.extend(
         f"Mirrored copy mismatch: {mismatch.describe()}"

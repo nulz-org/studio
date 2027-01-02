@@ -192,12 +192,14 @@ def reset_stale_transport_on_plugin_reload(window: DashboardMainWindow) -> None:
     """Reset stale transport provider/interface or protocol target after live plugin reload."""
     registry = window.controller.transport_registry
     current_pid = (window._transport_provider or "").strip().lower()  # noqa: SLF001
+    if not current_pid:
+        _reset_stale_protocol_target(window)
+        return
     transport_changed = False
 
     provider = None
-    if current_pid:
-        with contextlib.suppress(KeyError):
-            provider = registry.get(current_pid)
+    with contextlib.suppress(KeyError):
+        provider = registry.get(current_pid)
 
     if provider is None:
         fallback_pid = _fallback_transport_provider_id(registry)

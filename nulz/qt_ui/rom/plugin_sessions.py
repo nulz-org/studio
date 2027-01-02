@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 from PySide6.QtWidgets import QMessageBox
 
+from nulz.qt_ui import _shell_onboarding as _onboarding
 from nulz.qt_ui.rom.compare_ui import session_allows_compare_view
 from nulz.qt_ui.rom.dialogs import DefinitionManagerDialog
 from nulz.qt_ui.rom.plugin_compare import _RomPluginCompareBase
@@ -46,7 +47,7 @@ class _RomPluginSessionsBase(_RomPluginCompareBase):
 
     def _format_pack_summary(self) -> str:
         if self.pack is None or not self.pack.roms:
-            return "No definitions loaded"
+            return _onboarding.format_missing_defs_pack_summary(self.window)
         loaded_n = sum(1 for st in self.def_manager.statuses() if st.loaded)
         if loaded_n > 1:
             return f"Defs loaded: {len(self.pack.roms)} ROMs ({loaded_n} sources)"
@@ -411,26 +412,10 @@ class _RomPluginSessionsBase(_RomPluginCompareBase):
             if box.clickedButton() is not resync_btn:
                 return False, False
             need_resync = True
-        if not target.has_checksum_provider:
-            cs_box = QMessageBox(self.window)
-            cs_box.setIcon(QMessageBox.Icon.Warning)
-            cs_box.setWindowTitle("Checksum Recalculation Unavailable (Manual Override)")
-            cs_box.setText(
-                f"ROM definition {target.definition.rom_id.xmlid} "
-                "has no registered checksum module."
-            )
-            cs_box.setInformativeText(
-                "The saved .bin image will be written with unmodified checksums. "
-                "Recalculate checksums with a compatible flasher before flashing."
-            )
-            proceed_btn = cs_box.addButton(
-                f"{action_verb} Without Checksum Recalculation",
-                QMessageBox.ButtonRole.AcceptRole,
-            )
-            cs_box.addButton(QMessageBox.StandardButton.Cancel)
-            cs_box.exec()
-            if cs_box.clickedButton() is not proceed_btn:
-                return False, False
+        if not target.has_checksum_provider and not _onboarding.confirm_manual_override_save(
+            self.window, target, action_verb=action_verb
+        ):
+            return False, False
         return True, need_resync
 
     def _confirm_save_path_collision(
@@ -685,9 +670,27 @@ class _RomPluginSessionsBase(_RomPluginCompareBase):
         except Exception as exc:  # noqa: BLE001
             QMessageBox.warning(self.window, "Definition Pack Error", str(exc))
 
+    def _retry_open_rom_after_action(self, chosen: str, action: str) -> None:
+        prev_pack = self._current_pack()
+        if action == "catalog":
+            self.window.open_plugins_dialog(initial_tab="catalog")
+        else:
+            self.open_definition_manager()
+        if self._current_pack() is not prev_pack and self._current_pack() is not None:
+            try:
+                self.open_rom(chosen)
+            except Exception as retry_exc:  # noqa: BLE001
+                QMessageBox.warning(self.window, "Open ROM Error", str(retry_exc))
+
     def prompt_open_rom(self) -> None:
         if self._current_pack() is None:
-            self.prompt_load_defs()
+            choice = _onboarding.prompt_missing_rom_definitions_choice(self.window)
+            if choice == "catalog":
+                self.window.open_plugins_dialog(initial_tab="catalog")
+            elif choice == "local":
+                self.prompt_load_defs()
+            else:
+                return
             if self._current_pack() is None:
                 return
         chosen, _ = self.window.services.dialogs.open_file(
@@ -701,8 +704,16 @@ class _RomPluginSessionsBase(_RomPluginCompareBase):
         self.window.remember_dialog_dir("rom", chosen)
         try:
             self.open_rom(chosen)
-        except Exception as exc:  # noqa: BLE001
+        except OSError as exc:
             QMessageBox.warning(self.window, "Open ROM Error", str(exc))
+        except Exception as exc:  # noqa: BLE001
+            choice = _onboarding.prompt_missing_rom_definitions_choice(
+                self.window, error_detail=str(exc)
+            )
+            if choice in {"catalog", "defs"}:
+                self._retry_open_rom_after_action(chosen, choice)
+            elif choice == "none":
+                QMessageBox.warning(self.window, "Open ROM Error", str(exc))
 
     def prompt_load_compare(self) -> None:
         if self.session is None:

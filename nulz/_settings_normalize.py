@@ -247,6 +247,7 @@ class Settings:
     logger_xml_path: str = ""
     definition_sources: tuple[DefinitionSourceSetting, ...] = ()
     definition_sources_configured: bool = False
+    definition_plugin_priority: int | None = None
     last_rom_path: str = ""
     last_dirs: dict[str, str] = field(default_factory=dict)
     show_fps_overlay: bool = False
@@ -260,6 +261,7 @@ class Settings:
     update_channel_explicit: bool = False
     skipped_version: str = ""
     skipped_plugin_releases: dict[str, str] = field(default_factory=dict)
+    plugin_catalog_hint_dismissed: bool = False
     disabled_plugins: tuple[str, ...] = ()
     enabled_plugins: tuple[str, ...] = ()
     plugin_dirs: tuple[str, ...] = ()

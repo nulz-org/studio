@@ -302,8 +302,8 @@ class _RomSessionBase:
         if self.checksum_provider is None:
             self.warnings.append(
                 f"No checksum provider registered for {definition.rom_id.xmlid}; "
-                "manual-override mode (checksums will not be verified or recalculated "
-                "on save/export)."
+                "manual-override mode (offline .bin save preserves existing checksum bytes; "
+                "ECU flashing remains blocked until checksums are verified)."
             )
 
         self._undo_stack: list[Transaction] = []

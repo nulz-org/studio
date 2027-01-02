@@ -186,6 +186,10 @@ SVG_SHAPES: dict[str, str] = {
         '<circle cx="4.5" cy="12" r="1.15" fill="currentColor" stroke="none"/>'
         '<circle cx="4.5" cy="18" r="1.15" fill="currentColor" stroke="none"/>'
     ),
+    "save": (
+        '<path d="M5 3h11l3 3v14a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1z"/>'
+        '<path d="M8 3v6h7V3"/><path d="M8 21v-7h8v7"/>'
+    ),
     "export": (
         '<path d="M12 3v12"/><path d="M7 10l5 5 5-5"/>'
         '<path d="M4 17v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/>'

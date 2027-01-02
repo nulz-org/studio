@@ -490,7 +490,13 @@ def refresh_target_display(dlg: FlashDialog) -> None:
     parts: list[str] = [_format_size(len(img)), f"SHA-256: {sha8}"]
     if dlg._rom_definition is not None:  # noqa: SLF001
         parts.append(dlg._rom_definition.rom_id.xmlid)  # noqa: SLF001
-    if dlg._target_dirty:  # noqa: SLF001
+    if dlg._active_rom_session is not None:  # noqa: SLF001
+        parts.append(
+            "in-memory, unsaved edits"
+            if dlg._target_dirty  # noqa: SLF001
+            else "in-memory"
+        )
+    elif dlg._target_dirty:  # noqa: SLF001
         parts.append("unsaved edits")
     if dlg._target_mirror_mismatches > 0:  # noqa: SLF001
         parts.append(f"{dlg._target_mirror_mismatches} mirror mismatch(es)")  # noqa: SLF001

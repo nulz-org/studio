@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import html as _html
 import time
 from typing import TYPE_CHECKING
 
@@ -106,6 +107,7 @@ class ProtocolFooter(QStatusBar):
     """Native QStatusBar hosting protocol status summary and expandable health details."""
 
     info_requested = Signal()
+    adapter_settings_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -115,6 +117,8 @@ class ProtocolFooter(QStatusBar):
         self._expanded = False
         self._last_badge_html: str = ""
         self._last_meta_html: str = ""
+        self._last_adapter_html: str = ""
+        self._last_adapter_visible: bool | None = None
         self._last_meta_update_mono: float = 0.0
         self._last_meta_static_sig: tuple[object, ...] | None = None
         self._last_health_text: str = ""
@@ -127,6 +131,7 @@ class ProtocolFooter(QStatusBar):
                 (self, "status.bar"),
                 (self.status_badge, "status.badge"),
                 (self.meta_label, "status.meta"),
+                (self.adapter_label, "status.adapter"),
                 (self.health_row, "status.health_row"),
                 (self.health_btn, "status.health_toggle"),
             )
@@ -142,6 +147,7 @@ class ProtocolFooter(QStatusBar):
         row1 = QHBoxLayout()
         row1.setContentsMargins(0, 0, 0, 0)
         row1.setSpacing(8)
+        self._row1 = row1
 
         self.status_badge = QLabel("\u25cf OFF", container)
         self.status_badge.setTextFormat(Qt.TextFormat.RichText)
@@ -163,6 +169,24 @@ class ProtocolFooter(QStatusBar):
         self.meta_label.setStyleSheet(f"font-family: {MONO_CSS}; font-size: 10px;")
         self.meta_label.clicked.connect(self.info_requested.emit)
         row1.addWidget(self.meta_label, 1)
+
+        self._adapter_sep = QLabel("\u00b7", container)
+        self._adapter_sep.setVisible(False)
+        row1.addWidget(self._adapter_sep)
+
+        self.adapter_label = _ClickableLabel("", container)
+        self.adapter_label.setObjectName("StatusAdapterLink")
+        self.adapter_label.setTextFormat(Qt.TextFormat.RichText)
+        self.adapter_label.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
+        self.adapter_label.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.adapter_label.clicked.connect(self.adapter_settings_requested.emit)
+        self.adapter_label.setVisible(False)
+        row1.addWidget(self.adapter_label)
+
+        self._tail_spacer = QWidget(container)
+        self._tail_spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Ignored)
+        self._tail_spacer.setVisible(False)
+        row1.addWidget(self._tail_spacer, 1)
 
         outer.addLayout(row1)
 
@@ -212,6 +236,8 @@ class ProtocolFooter(QStatusBar):
         self._theme = theme
         self._last_badge_html = ""
         self._last_meta_html = ""
+        self._last_adapter_html = ""
+        self._last_adapter_visible = None
         self._last_meta_static_sig = None
         fs = scaled_px(10)
         self._sep.setFixedSize(1, scaled_px(13))
@@ -230,6 +256,13 @@ class ProtocolFooter(QStatusBar):
         )
         self._sync_health_btn_icon()
         self.meta_label.setStyleSheet(f"font-family: {MONO_CSS}; font-size: {fs}px;")
+        self._adapter_sep.setStyleSheet(
+            f"color: {theme.muted}; font-family: {MONO_CSS}; font-size: {fs}px;"
+        )
+        self.adapter_label.setStyleSheet(
+            f"QLabel#StatusAdapterLink {{ font-family: {MONO_CSS}; font-size: {fs}px; }}"
+            "QLabel#StatusAdapterLink:hover { text-decoration: underline; }"
+        )
         self.health_row.setStyleSheet(
             f"color: {theme.muted}; font-family: {MONO_CSS}; font-size: {fs}px; "
             f"border-top: 1px solid {theme.thin}; padding-top: 2px;"
@@ -317,6 +350,67 @@ class ProtocolFooter(QStatusBar):
             self._last_health_text = health_txt
             self.health_row.set_full_text(health_txt)
 
+    def _sync_disconnected_adapter_widget(
+        self,
+        *,
+        visible: bool,
+        target_summary: str = "",
+    ) -> None:
+        t = self._theme
+        target_txt = target_summary.strip() if visible else ""
+        show_adapter = bool(visible and target_txt)
+        if show_adapter != self._last_adapter_visible:
+            self._last_adapter_visible = show_adapter
+            self.meta_label.setSizePolicy(
+                QSizePolicy.Policy.Maximum if show_adapter else QSizePolicy.Policy.Ignored,
+                QSizePolicy.Policy.Preferred,
+            )
+            self._row1.setStretchFactor(self.meta_label, 0 if show_adapter else 1)
+            self._row1.setStretchFactor(self._tail_spacer, 1 if show_adapter else 0)
+            self._adapter_sep.setVisible(show_adapter)
+            self.adapter_label.setVisible(show_adapter)
+            self._tail_spacer.setVisible(show_adapter)
+        if not show_adapter:
+            if self._last_adapter_html:
+                self._last_adapter_html = ""
+                self.adapter_label.clear()
+                self.adapter_label.set_dynamic_tooltip("")
+            return
+        max_w = scaled_px(380)
+        elided = self.adapter_label.fontMetrics().elidedText(
+            target_txt, Qt.TextElideMode.ElideMiddle, max_w
+        )
+        unconfigured = "no adapter" in target_txt.lower() or "not set" in target_txt.lower()
+        tone_col = t.amber if unconfigured else t.soft
+        adapter_html = f'<span style="color:{tone_col};">{_html.escape(elided)}</span>'
+        adapter_tip = (
+            "No vehicle adapter configured.\nClick to open Connection Settings."
+            if "no adapter" in target_txt.lower()
+            else f"Configured adapter: {target_txt}\nClick to open Connection Settings."
+        )
+        if adapter_html != self._last_adapter_html:
+            self._last_adapter_html = adapter_html
+            self.adapter_label.setText(adapter_html)
+        self.adapter_label.set_dynamic_tooltip(adapter_tip)
+
+    def _build_disconnected_meta(
+        self,
+        view: ViewSnapshot,
+        *,
+        target_summary: str,
+        record_status: str,
+    ) -> tuple[str, list[str]]:
+        t = self._theme
+        target_txt = target_summary.strip()
+        html = f'<span style="color:{t.muted};">Disconnected</span>'
+        tip_lines = [
+            f"Status:     {view.status.label}",
+            *([f"Adapter:    {target_txt}"] if target_txt else []),
+            f"Recording:  {record_status}",
+            "(Click for Protocol & Schema Info)",
+        ]
+        return html, tip_lines
+
     def update_from_snapshot(  # noqa: PLR0913
         self,
         view: ViewSnapshot,
@@ -325,6 +419,7 @@ class ProtocolFooter(QStatusBar):
         raw_record_status: str,
         control_status: str,
         source_short: str = "CAN",
+        target_summary: str = "",
         bitrate: int = 500_000,
         can_id: int | None = None,
         ui_rate: int = 20,
@@ -366,6 +461,7 @@ class ProtocolFooter(QStatusBar):
             t.name,
             short,
             source_short,
+            target_summary,
             int(bitrate),
             in_replay,
             demo,
@@ -389,12 +485,12 @@ class ProtocolFooter(QStatusBar):
         err_cnt = int(raw_err) if isinstance(raw_err, (int, float)) else 0
 
         if not view.source_active and not in_replay:
-            html = f'<span style="color:{t.muted};">Disconnected</span>'
-            tip_lines = [
-                f"Status:     {view.status.label}",
-                f"Recording:  {record_status}",
-                "(Click for Protocol & Schema Info)",
-            ]
+            html, tip_lines = self._build_disconnected_meta(
+                view,
+                target_summary=target_summary,
+                record_status=record_status,
+            )
+            self._sync_disconnected_adapter_widget(visible=True, target_summary=target_summary)
         else:
             html, tip_lines = self._build_connected_meta(
                 view,
@@ -409,11 +505,12 @@ class ProtocolFooter(QStatusBar):
                 record_status=record_status,
                 control_status=control_status,
             )
+            self._sync_disconnected_adapter_widget(visible=False)
 
         if html != self._last_meta_html:
             self._last_meta_html = html
             self.meta_label.setText(html)
-            self.meta_label.set_dynamic_tooltip("\n".join(tip_lines))
+        self.meta_label.set_dynamic_tooltip("\n".join(tip_lines))
         if self._expanded:
             self._update_health_row(
                 view,
@@ -548,7 +645,12 @@ class ToastStack(QWidget):
         return _remove
 
     def _add_toast_close_btn(
-        self, frame: QFrame, box: QHBoxLayout, remove_fn: Callable[[], None]
+        self,
+        frame: QFrame,
+        box: QHBoxLayout,
+        remove_fn: Callable[[], None],
+        *,
+        on_dismiss: Callable[[], None] | None = None,
     ) -> QToolButton:
         close_btn = QToolButton(frame)
         close_btn.setObjectName("ToastCloseBtn")
@@ -557,7 +659,15 @@ class ToastStack(QWidget):
         close_btn.setToolTip("Dismiss")
         close_sz = scaled_px(20)
         close_btn.setFixedSize(close_sz, close_sz)
-        close_btn.clicked.connect(remove_fn)
+
+        def _dismiss_clicked() -> None:
+            try:
+                if on_dismiss is not None:
+                    on_dismiss()
+            finally:
+                remove_fn()
+
+        close_btn.clicked.connect(_dismiss_clicked)
         box.addWidget(close_btn)
         return close_btn
 
@@ -568,6 +678,7 @@ class ToastStack(QWidget):
         duration_ms: int = 3200,
         action_label: str | None = None,
         on_action: Callable[[], None] | None = None,
+        on_dismiss: Callable[[], None] | None = None,
         persistent: bool = False,
         toast_key: str | None = None,
         dismiss_on_action: bool = True,
@@ -605,7 +716,7 @@ class ToastStack(QWidget):
                 remove_fn,
                 dismiss_on_action=dismiss_on_action,
             )
-        close_btn = self._add_toast_close_btn(frame, box, remove_fn)
+        close_btn = self._add_toast_close_btn(frame, box, remove_fn, on_dismiss=on_dismiss)
 
         entry = (frame, lbl, action_btn, close_btn)
         entry_box.append(entry)

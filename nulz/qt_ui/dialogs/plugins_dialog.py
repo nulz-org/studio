@@ -121,6 +121,7 @@ class PluginManagerDialog(QDialog):
         get_dir: Callable[[str], str] | None = None,
         remember_dir: Callable[[str, str | Path], None] | None = None,
         dialogs: DialogService | None = None,
+        initial_tab: str | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -164,8 +165,24 @@ class PluginManagerDialog(QDialog):
         set_ui_id(self, "dialog.plugins")
         self._build_ui()
         self.refresh()
+        self._select_initial_tab(initial_tab)
         if self._on_refresh_catalog is not None:
             start_background_catalog_refresh(self)
+
+    def _select_initial_tab(self, initial_tab: str | None) -> None:
+        tab = (initial_tab or "").strip().lower()
+        if tab == "catalog":
+            self.tabs.setCurrentIndex(1)
+            return
+        if tab == "installed":
+            self.tabs.setCurrentIndex(0)
+            return
+        has_external = any(
+            not ((rec.manifest is not None and rec.manifest.builtin) or rec.source == "builtin")
+            for rec in self._records
+        )
+        if not has_external and self._available_entries:
+            self.tabs.setCurrentIndex(1)
 
     def _init_runtime_state(
         self,
