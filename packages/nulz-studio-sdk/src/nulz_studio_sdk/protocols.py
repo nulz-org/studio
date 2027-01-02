@@ -293,6 +293,11 @@ class IsoTpRequestClient:
             return payload
         return self._channel.receive(timeout_s=timeout_s)
 
+    def mark_hw_rx_dirty(self) -> None:
+        """Mark the hardware ISO-TP RX buffer dirty so the next request flushes stale data."""
+        with self._lock:
+            self._hw_rx_dirty = True
+
     def reset_hw_filters(self) -> None:
         """Clear cached hardware ISO-TP filter state (e.g. when a connection closes)."""
         with self._lock:
@@ -354,7 +359,13 @@ class IsoTpRequestClient:
                 add_fn(key[0], key[1], is_extended_id=key[2])
             self._hw_fc_installed.add(key)
 
-    def send_only(self, payload: bytes, *, tx_id: int | None = None) -> None:
+    def send_only(
+        self,
+        payload: bytes,
+        *,
+        tx_id: int | None = None,
+        timeout_s: float | None = None,
+    ) -> None:
         """Transmit an ISO-TP payload without waiting for a response."""
         with self._lock:
             if getattr(self.connection.config, "listen_only", False):
@@ -364,19 +375,32 @@ class IsoTpRequestClient:
                 if self.use_hardware_isotp:
                     self._hw_rx_dirty = True
                     self._ensure_hw_isotp_filter(eff_tx)
-                    self.connection.send_isotp(
-                        eff_tx,
-                        payload,
-                        is_extended_id=self.is_extended_id,
+                    if timeout_s is None:
+                        self.connection.send_isotp(
+                            eff_tx,
+                            payload,
+                            is_extended_id=self.is_extended_id,
+                        )
+                    else:
+                        self.connection.send_isotp(
+                            eff_tx,
+                            payload,
+                            is_extended_id=self.is_extended_id,
+                            timeout_s=max(0.05, float(timeout_s)),
+                        )
+                elif eff_tx != self._channel.config.tx_id or timeout_s is not None:
+                    n_bs = (
+                        self._channel.config.n_bs_timeout
+                        if timeout_s is None
+                        else max(0.001, float(timeout_s))
                     )
-                elif eff_tx != self._channel.config.tx_id:
                     ch = IsoTpChannel(
                         IsoTpConfig(
                             tx_id=eff_tx,
                             rx_id=self.rx_id,
                             is_extended_id=self.is_extended_id,
                             pad_byte=self._channel.config.pad_byte,
-                            n_bs_timeout=self._channel.config.n_bs_timeout,
+                            n_bs_timeout=n_bs,
                             n_cr_timeout=self._channel.config.n_cr_timeout,
                         ),
                         send_frame=self._send_can_frame,
@@ -390,11 +414,22 @@ class IsoTpRequestClient:
             except (TransportError, IsoTpError) as exc:
                 raise ProtocolError(str(exc)) from exc
 
-    def _raise_nrc78_limit(self, req_sid: int) -> None:
+    def recv_only(self, *, timeout_s: float = 1.0) -> bytes:
+        """Receive one complete ISO-TP payload without transmitting a request."""
+        with self._lock:
+            try:
+                if self.use_hardware_isotp:
+                    self._ensure_hw_isotp_filter(self.tx_id)
+                return self._recv_one(max(0.001, float(timeout_s)))
+            except (TransportError, IsoTpError) as exc:
+                raise ProtocolError(str(exc)) from exc
+
+    def _raise_nrc78_limit(self, req_sid: int, max_pending: int | None = None) -> None:
+        limit = self.max_pending if max_pending is None else max_pending
         raise NegativeResponseError(
             req_sid,
             NRC_RESPONSE_PENDING,
-            f"exceeded max NRC 0x78 pending limit ({self.max_pending})",
+            f"exceeded max NRC 0x78 pending limit ({limit})",
         )
 
     @staticmethod
@@ -406,13 +441,15 @@ class IsoTpRequestClient:
             and resp[2] == NRC_RESPONSE_PENDING
         )
 
-    def _try_hw_isotp_request(
+    def _try_hw_isotp_request(  # noqa: PLR0913
         self,
         payload: bytes,
         *,
         req_sid: int,
         tx_id: int | None,
         timeout_s: float,
+        pending_timeout_s: float,
+        eff_max_pending: int,
         handle_nrc78: bool,
     ) -> bytes | None:
         if not (
@@ -420,10 +457,14 @@ class IsoTpRequestClient:
             and bool(getattr(self.connection, "prefers_atomic_isotp_request", False))
         ):
             return None
-        if not handle_nrc78 and bool(
-            getattr(self.connection, "handles_nrc78_in_atomic_request", False)
-        ):
-            return None
+        if bool(getattr(self.connection, "handles_nrc78_in_atomic_request", False)):
+            custom_nrc78 = (
+                not handle_nrc78
+                or eff_max_pending != self.max_pending
+                or not math.isclose(float(pending_timeout_s), 5.0)
+            )
+            if custom_nrc78:
+                return None
         req_isotp_fn = getattr(self.connection, "request_isotp", None)
         if not callable(req_isotp_fn):
             return None
@@ -456,7 +497,7 @@ class IsoTpRequestClient:
         elif getattr(self.connection, "supports_nonblocking_burst_drain", True):
             self._channel.drain_rx()
 
-    def request(
+    def request(  # noqa: PLR0913
         self,
         payload: bytes,
         *,
@@ -464,12 +505,14 @@ class IsoTpRequestClient:
         pending_timeout_s: float = 5.0,
         tx_id: int | None = None,
         handle_nrc78: bool = True,
+        max_pending: int | None = None,
     ) -> bytes:
         """Send request payload and return response payload, handling NRC 0x78."""
         if not payload:
             raise ProtocolError("protocol request payload cannot be empty")
         req_sid = payload[0]
         eff_tx = self.tx_id if tx_id is None else int(tx_id)
+        eff_max_pending = self.max_pending if max_pending is None else max(0, int(max_pending))
         with self._lock:
             if getattr(self.connection.config, "listen_only", False):
                 raise ProtocolError("cannot transmit in listen-only mode")
@@ -480,20 +523,23 @@ class IsoTpRequestClient:
                     req_sid=req_sid,
                     tx_id=tx_id,
                     timeout_s=cur_timeout,
+                    pending_timeout_s=pending_timeout_s,
+                    eff_max_pending=eff_max_pending,
                     handle_nrc78=handle_nrc78,
                 )
                 if direct is not None:
                     return direct
                 self._prepare_rx_before_request()
-                self.send_only(payload, tx_id=tx_id)
+                send_timeout = max(1.0, cur_timeout) if self.use_hardware_isotp else None
+                self.send_only(payload, tx_id=tx_id, timeout_s=send_timeout)
                 pending_count = 0
                 while True:
                     resp = self._recv_one(cur_timeout)
                     is_nrc78 = self._is_nrc78_response(resp, req_sid)
                     if handle_nrc78 and is_nrc78:
                         pending_count += 1
-                        if pending_count > self.max_pending:
-                            self._raise_nrc78_limit(req_sid)
+                        if pending_count > eff_max_pending:
+                            self._raise_nrc78_limit(req_sid, eff_max_pending)
                         cur_timeout = max(cur_timeout, float(pending_timeout_s))
                         continue
                     if self.use_hardware_isotp and not is_nrc78 and eff_tx == self.tx_id:

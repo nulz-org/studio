@@ -128,6 +128,11 @@ class J2534Connection(TransportConnection):
         return self._protocol_id
 
     @property
+    def hardware_isotp_pad_byte(self) -> int | None:
+        """J2534-1 ISO15765 enforces fixed 0x00 frame padding via J2534_ISO15765_FRAME_PAD."""
+        return 0x00 if self._protocol_id == J2534_PROTOCOL_ISO15765 else None
+
+    @property
     def device_id(self) -> int | None:
         return self._device_id
 

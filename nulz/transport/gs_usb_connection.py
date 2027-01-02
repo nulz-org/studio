@@ -71,6 +71,11 @@ class GsUsbConnection(TransportConnection):
         )
 
     @property
+    def hardware_isotp_pad_byte(self) -> int | None:
+        """Patched ``candleLight`` hardware ISO-TP uses fixed 0x00 frame padding."""
+        return 0x00 if self.hardware_isotp_max_pdu_size is not None else None
+
+    @property
     def prefers_atomic_isotp_request(self) -> bool:
         """Return True when ``candleLight`` hardware ISO-TP handles atomic requests + NRC 0x78."""
         info = self._candlelight_isotp_info
