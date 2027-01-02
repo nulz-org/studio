@@ -885,3 +885,583 @@ def test_fresh_subprocess_import_order_qt_dialogs_service_actions_and_mcp(
         f"Fresh import failed for {' -> '.join(import_sequence)}:\n"
         f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
     )
+
+
+def test_qt_service_functions_keepalive_preserves_rejection_and_other_action_status() -> None:
+    _ensure_app()
+    ctrl = DashboardController()
+    ka_calls = 0
+    fail_keepalive = False
+    fail_poll = False
+
+    class _KeepaliveProvider(ServiceActionProvider):
+        provider_id = "acme.ka"
+        display_name = "Acme Keepalive"
+
+        def actions(self) -> Sequence[ServiceActionSpec]:
+            return (
+                ServiceActionSpec(
+                    action_id="acme.ka_a",
+                    name="Active Keepalive Action",
+                    category="active_test",
+                    target_id="acme.ecm",
+                    parameters=(
+                        ServiceActionParamSpec(
+                            name="duty",
+                            label="Duty",
+                            kind="int",
+                            default=50,
+                            min_value=0,
+                            max_value=100,
+                        ),
+                    ),
+                    requires_confirmation=False,
+                    requires_keepalive=True,
+                    keepalive_interval_s=0.04,
+                    supports_update=True,
+                    supports_poll=True,
+                    poll_interval_s=60.0,
+                ),
+                ServiceActionSpec(
+                    action_id="acme.ka_b",
+                    name="Other Action",
+                    category="work_support",
+                    target_id="acme.ecm",
+                    requires_confirmation=False,
+                ),
+            )
+
+        def start_action(
+            self,
+            session: ProtocolSession,
+            action_id: str,
+            params: Mapping[str, Any],
+            *,
+            confirmed: bool = False,
+            timeout_s: float | None = None,
+        ) -> ServiceActionResult:
+            del session, confirmed, timeout_s
+            return ServiceActionResult(
+                action_id=action_id,
+                status="running",
+                message="active",
+                values=dict(params),
+                completed=False,
+            )
+
+        def update_action(
+            self,
+            session: ProtocolSession,
+            action_id: str,
+            params: Mapping[str, Any],
+            *,
+            timeout_s: float | None = None,
+        ) -> ServiceActionResult:
+            del session, timeout_s
+            return ServiceActionResult(
+                action_id=action_id,
+                status="running",
+                message="updated",
+                values=dict(params),
+                completed=False,
+            )
+
+        def poll_action(
+            self,
+            session: ProtocolSession,
+            action_id: str,
+            *,
+            timeout_s: float | None = None,
+        ) -> ServiceActionResult:
+            del session, timeout_s
+            if fail_poll:
+                raise RuntimeError("poll timeout while running")
+            return ServiceActionResult(
+                action_id=action_id,
+                status="running",
+                message="polled",
+                completed=False,
+            )
+
+        def keepalive(
+            self,
+            session: ProtocolSession,
+            action_id: str,
+            *,
+            timeout_s: float = 0.5,
+        ) -> None:
+            nonlocal ka_calls
+            del session, action_id, timeout_s
+            if fail_keepalive:
+                raise RuntimeError("ecu link lost")
+            ka_calls += 1
+
+        def stop_action(
+            self,
+            session: ProtocolSession,
+            action_id: str,
+            *,
+            timeout_s: float | None = None,
+        ) -> ServiceActionResult:
+            del session, timeout_s
+            return ServiceActionResult(
+                action_id=action_id,
+                status="stopped",
+                message="control returned",
+                completed=True,
+            )
+
+    def _on_active_changed(active: bool) -> None:
+        if active:
+            ctrl.acquire_bus_exclusive("service_action")
+        else:
+            ctrl.release_bus_exclusive("service_action")
+
+    svc_reg = ServiceActionRegistry([_KeepaliveProvider()])
+    diag_reg = DiagnosticsRegistry([_FakeDiagExt()])
+    proto_reg = ProtocolRegistry()
+    proto_reg.register(_FakeProtoProvider())
+
+    dlg = ServiceFunctionsDialog(
+        ctrl,
+        service_action_registry=svc_reg,
+        protocol_registry=proto_reg,
+        diagnostics_registry=diag_reg,
+        connection_factory=lambda _t: _FakeConn(),
+        confirm_fn=lambda _t, _m: True,
+        live_bus_conflict_provider=lambda: (
+            "active service function" if ctrl.bus_exclusive_active else ""
+        ),
+        on_active_changed=_on_active_changed,
+    )
+    try:
+        row_a = next(i for i, s in enumerate(dlg._visible_specs) if s.action_id == "acme.ka_a")
+        row_b = next(i for i, s in enumerate(dlg._visible_specs) if s.action_id == "acme.ka_b")
+
+        # 1. Start Action A while viewing it -> periodic keepalive updates status_label cleanly.
+        dlg.action_list.setCurrentRow(row_a)
+        dlg.on_start_action()
+        _pump_until(lambda: not dlg._busy and dlg.runner.has_active_actions())
+        assert ctrl.bus_exclusive_active is True
+        _pump_until(lambda: "keepalive #" in dlg.status_label.text())
+        first_ka_status = dlg.status_label.text()
+        assert first_ka_status.startswith("acme.ka_a: running · keepalive #")
+        assert first_ka_status.count("keepalive #") == 1
+
+        # 2. Browsing Action B without an error pauses status updates while B is selected,
+        #    and returning to Action A resumes keepalive status updates.
+        dlg.action_list.setCurrentRow(row_b)
+        status_when_switched_to_b = dlg.status_label.text()
+        ka_before = ka_calls
+        _pump_until(lambda: ka_calls >= ka_before + 3)
+        assert dlg.status_label.text() == status_when_switched_to_b
+
+        dlg.action_list.setCurrentRow(row_a)
+        ka_before = ka_calls
+        _pump_until(
+            lambda: ka_calls >= ka_before + 2 and dlg.status_label.text() != first_ka_status
+        )
+        assert "keepalive #" in dlg.status_label.text()
+
+        # 3. Selecting Action B and triggering Start receives exclusive-bus rejection;
+        #    subsequent background keepalive ticks from Action A must NOT erase it.
+        dlg.action_list.setCurrentRow(row_b)
+        dlg.on_start_action()
+        expected_rejection = (
+            "Adapter is busy with an exclusive bus operation (active service function). "
+            "Wait for it to finish first."
+        )
+        assert dlg.status_label.text() == expected_rejection
+        ka_before = ka_calls
+        _pump_until(lambda: ka_calls >= ka_before + 4)
+        assert dlg.status_label.text() == expected_rejection
+
+        # Check Preconditions rejection on Action B also survives keepalive ticks.
+        dlg.on_check_preconditions()
+        assert dlg.status_label.text() == expected_rejection
+        ka_before = ka_calls
+        _pump_until(lambda: ka_calls >= ka_before + 3)
+        assert dlg.status_label.text() == expected_rejection
+
+        # 4. Switching back to Action A still preserves the fresher rejection until an explicit
+        #    operation succeeds on Action A.
+        dlg.action_list.setCurrentRow(row_a)
+        ka_before = ka_calls
+        _pump_until(lambda: ka_calls >= ka_before + 3)
+        assert dlg.status_label.text() == expected_rejection
+
+        # Successful update on Action A restores normal keepalive status updates.
+        dlg.on_update_action()
+        _pump_until(lambda: not dlg._busy and "updated" in dlg.status_label.text())
+        ka_before = ka_calls
+        _pump_until(lambda: ka_calls >= ka_before + 2 and "keepalive #" in dlg.status_label.text())
+        assert dlg.status_label.text().startswith("acme.ka_a: running · keepalive #")
+
+        # 5. Rejection/error while viewing Action A itself (precondition check, invalid param,
+        #    failed poll with tooltip) must also survive subsequent keepalive ticks.
+        dlg.on_check_preconditions()
+        assert dlg.status_label.text() == expected_rejection
+        ka_before = ka_calls
+        _pump_until(lambda: ka_calls >= ka_before + 3)
+        assert dlg.status_label.text() == expected_rejection
+
+        orig_duty_getter = dlg._param_getters["duty"]
+        dlg._param_getters["duty"] = lambda: 999
+        try:
+            dlg.on_update_action()
+        finally:
+            dlg._param_getters["duty"] = orig_duty_getter
+        assert "Invalid parameter:" in dlg.status_label.text()
+        invalid_msg = dlg.status_label.text()
+        ka_before = ka_calls
+        _pump_until(lambda: ka_calls >= ka_before + 3)
+        assert dlg.status_label.text() == invalid_msg
+
+        fail_poll = True
+        dlg.on_poll_action()
+        _pump_until(
+            lambda: not dlg._busy and "poll timeout while running" in dlg.status_label.toolTip()
+        )
+        poll_err_text = dlg.status_label.text()
+        poll_err_tip = dlg.status_label.toolTip()
+        assert poll_err_text != ""
+        assert "poll timeout while running" in poll_err_tip
+        ka_before = ka_calls
+        _pump_until(lambda: ka_calls >= ka_before + 3)
+        assert dlg.status_label.text() == poll_err_text
+        assert dlg.status_label.toolTip() == poll_err_tip
+
+        # 6. Terminal disconnect/failure event from background keepalive still updates status,
+        #    clears stale error tooltip, and releases exclusive bus state.
+        dlg.action_list.setCurrentRow(row_b)
+        fail_keepalive = True
+        _pump_until(lambda: not dlg.runner.has_active_actions())
+        assert "acme.ka_a:" in dlg.status_label.text()
+        assert dlg.status_label.toolTip() == ""
+        assert ctrl.bus_exclusive_active is False
+    finally:
+        if not dlg._closed:
+            dlg.close()
+            _pump_until(
+                lambda: dlg._closed or (not dlg._busy and not dlg.runner.has_active_actions())
+            )
+        dlg.deleteLater()
+
+
+def test_qt_service_functions_keepalive_preserves_other_action_failure_and_preconditions() -> None:
+    _ensure_app()
+    ctrl = DashboardController()
+    ka_calls = 0
+
+    class _ConflictKeepaliveProvider(ServiceActionProvider):
+        provider_id = "acme.conflict_ka"
+        display_name = "Conflict Keepalive"
+
+        def actions(self) -> Sequence[ServiceActionSpec]:
+            return (
+                ServiceActionSpec(
+                    action_id="acme.excl_a",
+                    name="Exclusive Active",
+                    category="active_test",
+                    target_id="acme.ecm",
+                    exclusive_target=True,
+                    requires_confirmation=False,
+                    requires_keepalive=True,
+                    keepalive_interval_s=0.04,
+                ),
+                ServiceActionSpec(
+                    action_id="acme.other_b",
+                    name="Other Target Action",
+                    category="work_support",
+                    target_id="acme.ecm",
+                    preconditions=(
+                        ServiceActionPrecondition(
+                            precondition_id="rpm_zero",
+                            label="Engine stopped",
+                            channel_key="rpm",
+                            max_value=0.0,
+                            blocking=True,
+                        ),
+                    ),
+                    requires_confirmation=False,
+                ),
+            )
+
+        def start_action(
+            self,
+            session: ProtocolSession,
+            action_id: str,
+            params: Mapping[str, Any],
+            *,
+            confirmed: bool = False,
+            timeout_s: float | None = None,
+        ) -> ServiceActionResult:
+            del session, params, confirmed, timeout_s
+            return ServiceActionResult(
+                action_id=action_id, status="running", message="active", completed=False
+            )
+
+        def keepalive(
+            self,
+            session: ProtocolSession,
+            action_id: str,
+            *,
+            timeout_s: float = 0.5,
+        ) -> None:
+            nonlocal ka_calls
+            del session, action_id, timeout_s
+            ka_calls += 1
+
+        def stop_action(
+            self,
+            session: ProtocolSession,
+            action_id: str,
+            *,
+            timeout_s: float | None = None,
+        ) -> ServiceActionResult:
+            del session, timeout_s
+            return ServiceActionResult(action_id=action_id, status="stopped", completed=True)
+
+    svc_reg = ServiceActionRegistry([_ConflictKeepaliveProvider()])
+    diag_reg = DiagnosticsRegistry([_FakeDiagExt()])
+    proto_reg = ProtocolRegistry()
+    proto_reg.register(_FakeProtoProvider())
+
+    dlg = ServiceFunctionsDialog(
+        ctrl,
+        service_action_registry=svc_reg,
+        protocol_registry=proto_reg,
+        diagnostics_registry=diag_reg,
+        connection_factory=lambda _t: _FakeConn(),
+        confirm_fn=lambda _t, _m: True,
+    )
+    try:
+        row_a = next(i for i, s in enumerate(dlg._visible_specs) if s.action_id == "acme.excl_a")
+        row_b = next(i for i, s in enumerate(dlg._visible_specs) if s.action_id == "acme.other_b")
+
+        dlg.action_list.setCurrentRow(row_a)
+        dlg.on_start_action()
+        _pump_until(lambda: not dlg._busy and dlg.runner.has_active_actions())
+        _pump_until(lambda: "keepalive #" in dlg.status_label.text())
+
+        # Start Action B -> fails via runner mutex conflict (_on_op_failed with tooltip).
+        dlg.action_list.setCurrentRow(row_b)
+        dlg.on_start_action()
+        _pump_until(
+            lambda: (
+                not dlg._busy
+                and "conflicts with active exclusive action" in dlg.status_label.toolTip()
+            )
+        )
+        conflict_text = dlg.status_label.text()
+        conflict_tip = dlg.status_label.toolTip()
+        ka_before = ka_calls
+        _pump_until(lambda: ka_calls >= ka_before + 4)
+        assert dlg.status_label.text() == conflict_text
+        assert dlg.status_label.toolTip() == conflict_tip
+
+        # Check preconditions on Action B -> blocked result survives keepalives and clears tooltip.
+        dlg.on_check_preconditions()
+        _pump_until(
+            lambda: not dlg._busy and dlg.status_label.text() == "Preconditions blocked (1 failed)"
+        )
+        assert dlg.status_label.toolTip() == ""
+        ka_before = ka_calls
+        _pump_until(lambda: ka_calls >= ka_before + 4)
+        assert dlg.status_label.text() == "Preconditions blocked (1 failed)"
+    finally:
+        if not dlg._closed:
+            dlg.close()
+            _pump_until(
+                lambda: dlg._closed or (not dlg._busy and not dlg.runner.has_active_actions())
+            )
+        dlg.deleteLater()
+
+
+def test_qt_service_functions_auto_poll_timer_preserves_rejection_and_updates_values() -> None:
+    _ensure_app()
+    ctrl = DashboardController()
+    ka_calls = 0
+    poll_calls = 0
+    complete_next_poll = False
+
+    class _PollKeepaliveProvider(ServiceActionProvider):
+        provider_id = "acme.poll_ka"
+        display_name = "Poll Keepalive"
+
+        def actions(self) -> Sequence[ServiceActionSpec]:
+            return (
+                ServiceActionSpec(
+                    action_id="acme.rt_a",
+                    name="Auto-Polled Routine",
+                    category="routine",
+                    target_id="acme.ecm",
+                    requires_confirmation=False,
+                    requires_keepalive=True,
+                    keepalive_interval_s=0.04,
+                    supports_poll=True,
+                    poll_interval_s=0.2,
+                ),
+                ServiceActionSpec(
+                    action_id="acme.rt_b",
+                    name="Other Routine",
+                    category="routine",
+                    target_id="acme.ecm",
+                    requires_confirmation=False,
+                ),
+            )
+
+        def start_action(
+            self,
+            session: ProtocolSession,
+            action_id: str,
+            params: Mapping[str, Any],
+            *,
+            confirmed: bool = False,
+            timeout_s: float | None = None,
+        ) -> ServiceActionResult:
+            del session, params, confirmed, timeout_s
+            return ServiceActionResult(
+                action_id=action_id,
+                status="running",
+                message="started",
+                values={"step": "0"},
+                completed=False,
+            )
+
+        def poll_action(
+            self,
+            session: ProtocolSession,
+            action_id: str,
+            *,
+            timeout_s: float | None = None,
+        ) -> ServiceActionResult:
+            nonlocal poll_calls
+            del session, timeout_s
+            poll_calls += 1
+            if complete_next_poll:
+                return ServiceActionResult(
+                    action_id=action_id,
+                    status="completed",
+                    message="routine finished",
+                    values={"step": str(poll_calls)},
+                    completed=True,
+                )
+            return ServiceActionResult(
+                action_id=action_id,
+                status="running",
+                message=f"polled #{poll_calls}",
+                values={"step": str(poll_calls)},
+                completed=False,
+            )
+
+        def keepalive(
+            self,
+            session: ProtocolSession,
+            action_id: str,
+            *,
+            timeout_s: float = 0.5,
+        ) -> None:
+            nonlocal ka_calls
+            del session, action_id, timeout_s
+            ka_calls += 1
+
+        def stop_action(
+            self,
+            session: ProtocolSession,
+            action_id: str,
+            *,
+            timeout_s: float | None = None,
+        ) -> ServiceActionResult:
+            del session, timeout_s
+            return ServiceActionResult(action_id=action_id, status="stopped", completed=True)
+
+    def _on_active_changed(active: bool) -> None:
+        if active:
+            ctrl.acquire_bus_exclusive("service_action")
+        else:
+            ctrl.release_bus_exclusive("service_action")
+
+    svc_reg = ServiceActionRegistry([_PollKeepaliveProvider()])
+    diag_reg = DiagnosticsRegistry([_FakeDiagExt()])
+    proto_reg = ProtocolRegistry()
+    proto_reg.register(_FakeProtoProvider())
+
+    dlg = ServiceFunctionsDialog(
+        ctrl,
+        service_action_registry=svc_reg,
+        protocol_registry=proto_reg,
+        diagnostics_registry=diag_reg,
+        connection_factory=lambda _t: _FakeConn(),
+        confirm_fn=lambda _t, _m: True,
+        live_bus_conflict_provider=lambda: (
+            "active service function" if ctrl.bus_exclusive_active else ""
+        ),
+        on_active_changed=_on_active_changed,
+    )
+    try:
+        row_a = next(i for i, s in enumerate(dlg._visible_specs) if s.action_id == "acme.rt_a")
+        row_b = next(i for i, s in enumerate(dlg._visible_specs) if s.action_id == "acme.rt_b")
+
+        # 1. Start auto-polled routine -> _poll_timer updates both status_label and values_table.
+        dlg.action_list.setCurrentRow(row_a)
+        dlg.on_start_action()
+        _pump_until(lambda: not dlg._busy and poll_calls >= 1)
+        assert dlg.values_table.rowCount() >= 1
+        val_item = dlg.values_table.item(0, 1)
+        assert val_item is not None and int(val_item.text()) >= 1
+        assert "acme.rt_a: running" in dlg.status_label.text()
+
+        # 2. Trigger exclusive-bus rejection via Check Preconditions while viewing Action A ->
+        #    subsequent _poll_timer ticks MUST update values_table without clobbering rejection
+        #    or re-arming keepalive status overwrites.
+        dlg.on_check_preconditions()
+        expected_rejection = (
+            "Adapter is busy with an exclusive bus operation (active service function). "
+            "Wait for it to finish first."
+        )
+        assert dlg.status_label.text() == expected_rejection
+        polls_before = poll_calls
+        ka_before = ka_calls
+        _pump_until(
+            lambda: not dlg._busy and poll_calls >= polls_before + 2 and ka_calls >= ka_before + 4
+        )
+        assert dlg.status_label.text() == expected_rejection
+        val_item = dlg.values_table.item(0, 1)
+        assert val_item is not None and int(val_item.text()) >= polls_before + 2
+
+        # 3. Same guarantee after rejection on Action B and returning to Action A.
+        dlg.action_list.setCurrentRow(row_b)
+        dlg.on_start_action()
+        assert dlg.status_label.text() == expected_rejection
+        dlg.action_list.setCurrentRow(row_a)
+        polls_before = poll_calls
+        ka_before = ka_calls
+        _pump_until(
+            lambda: not dlg._busy and poll_calls >= polls_before + 1 and ka_calls >= ka_before + 3
+        )
+        assert dlg.status_label.text() == expected_rejection
+        val_item = dlg.values_table.item(0, 1)
+        assert val_item is not None and int(val_item.text()) >= polls_before + 1
+
+        # 4. Manual Poll Status explicitly re-claims status_label and resumes keepalive updates.
+        dlg.on_poll_action(from_timer=False)
+        _pump_until(lambda: not dlg._busy and "acme.rt_a: running" in dlg.status_label.text())
+        ka_before = ka_calls
+        _pump_until(lambda: ka_calls >= ka_before + 2 and "keepalive #" in dlg.status_label.text())
+
+        # 5. Terminal completion delivered by _poll_timer still updates status_label even when a
+        #    rejection is currently displayed.
+        dlg.on_check_preconditions()
+        assert dlg.status_label.text() == expected_rejection
+        complete_next_poll = True
+        _pump_until(lambda: not dlg._busy and not dlg.runner.has_active_actions())
+        assert dlg.status_label.text() == "acme.rt_a: completed - routine finished"
+        assert ctrl.bus_exclusive_active is False
+    finally:
+        if not dlg._closed:
+            dlg.close()
+            _pump_until(
+                lambda: dlg._closed or (not dlg._busy and not dlg.runner.has_active_actions())
+            )
+        dlg.deleteLater()

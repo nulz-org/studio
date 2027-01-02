@@ -32,6 +32,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
 
     from nulz_studio_sdk.service_actions import (
+        ServiceActionEvent,
         ServiceActionParamSpec,
         ServiceActionPreconditionResult,
         ServiceActionResult,
@@ -552,32 +553,161 @@ def _service_live_conflict_reason(dlg: ServiceFunctionsDialog) -> str:
     )
 
 
+def _set_dialog_status(dlg: ServiceFunctionsDialog, text: str) -> None:
+    dlg._set_status(text)  # noqa: SLF001
+
+
+def is_keepalive_runner_event(event: ServiceActionEvent) -> bool:
+    """Return True for periodic background keepalive ticks without a command result."""
+    return event.status == "running" and event.result is None and event.keepalive_count > 0
+
+
+def format_runner_event_status(event: ServiceActionEvent) -> str:
+    """Format a ``ServiceActionEvent`` for ``ServiceFunctionsDialog.status_label``."""
+    ka_label = f"keepalive #{event.keepalive_count}" if event.keepalive_count else ""
+    ka = f" · {ka_label}" if ka_label else ""
+    msg = event.message.strip()
+    if ka_label and msg == ka_label:
+        msg = ""
+    suffix = f" {msg}" if msg else ""
+    return f"{event.action_id}: {event.status}{ka}{suffix}".strip()
+
+
+@dataclass(frozen=True)
+class ServiceStatusContext:
+    """Snapshot of dialog state passed when evaluating background status updates."""
+
+    selected_action_id: str | None
+    busy: bool = False
+    close_pending: bool = False
+    background_op: bool = False
+
+
+class ServiceStatusController:
+    """Coordinates dialog status_label updates against background keepalives and polls."""
+
+    def __init__(self, label: QLabel) -> None:
+        self._label = label
+        self._keepalive_action_id: str | None = None
+        self._keepalive_text: str | None = None
+
+    def set_status(
+        self,
+        text: str,
+        *,
+        tooltip: str = "",
+        keepalive_action_id: str | None = None,
+    ) -> None:
+        self._label.setText(text)
+        self._label.setToolTip(tooltip)
+        self._keepalive_action_id = keepalive_action_id
+        self._keepalive_text = text if keepalive_action_id is not None else None
+
+    def owns_background_status(self, action_id: str) -> bool:
+        return self._keepalive_action_id == action_id and self._label.text() == self._keepalive_text
+
+    def should_apply_runner_event(
+        self,
+        event: ServiceActionEvent,
+        ctx: ServiceStatusContext,
+    ) -> bool:
+        if ctx.close_pending:
+            return False
+        if is_keepalive_runner_event(event):
+            return (
+                not ctx.busy
+                and ctx.selected_action_id == event.action_id
+                and self.owns_background_status(event.action_id)
+            )
+        is_non_terminal_running = event.status == "running" and (
+            event.result is None or not event.result.completed
+        )
+        if ctx.background_op and is_non_terminal_running:
+            return ctx.selected_action_id == event.action_id and self.owns_background_status(
+                event.action_id
+            )
+        return True
+
+    def apply_runner_event(
+        self,
+        event: ServiceActionEvent,
+        ctx: ServiceStatusContext,
+    ) -> bool:
+        if not self.should_apply_runner_event(event, ctx):
+            return False
+        allows_keepalive = event.status == "running" and (
+            event.result is None or not event.result.completed
+        )
+        self.set_status(
+            format_runner_event_status(event),
+            keepalive_action_id=event.action_id if allows_keepalive else None,
+        )
+        return True
+
+    def apply_op_result(
+        self,
+        op_name: str,
+        result: ServiceActionResult,
+        ctx: ServiceStatusContext,
+    ) -> bool:
+        if ctx.close_pending:
+            return False
+        is_non_terminal_running = (
+            op_name != "stop" and not result.completed and result.status == "running"
+        )
+        if (
+            ctx.background_op
+            and is_non_terminal_running
+            and (
+                ctx.selected_action_id != result.action_id
+                or not self.owns_background_status(result.action_id)
+            )
+        ):
+            return False
+        self.set_status(
+            f"{result.action_id}: {result.status}"
+            + (f" - {result.message}" if result.message else ""),
+            keepalive_action_id=result.action_id if is_non_terminal_running else None,
+        )
+        return True
+
+    def apply_preconditions_status(
+        self, results: Sequence[ServiceActionPreconditionResult]
+    ) -> None:
+        failed = sum(1 for r in results if r.blocking and not r.passed)
+        self.set_status(
+            "Preconditions passed" if not failed else f"Preconditions blocked ({failed} failed)"
+        )
+
+
 def ensure_service_bus_available(dlg: ServiceFunctionsDialog) -> bool:
     reason = _service_live_conflict_reason(dlg)
     if bool(getattr(dlg.controller, "bus_exclusive_active", False)):
         detail = f" ({reason})" if reason else ""
-        dlg.status_label.setText(
-            f"Adapter is busy with an exclusive bus operation{detail}. Wait for it to finish first."
+        _set_dialog_status(
+            dlg,
+            f"Adapter is busy with an exclusive bus operation{detail}. "
+            "Wait for it to finish first.",
         )
         return False
     if not reason:
         return True
     if not callable(dlg._on_disconnect_live_bus):  # noqa: SLF001
-        dlg.status_label.setText(f"Adapter is busy ({reason}). Stop live capture first.")
+        _set_dialog_status(dlg, f"Adapter is busy ({reason}). Stop live capture first.")
         return False
     ok = dlg._confirm(  # noqa: SLF001
         "Live Bus Busy",
         f"Cannot run service function while {reason}.\n\nDisconnect live stream now?",
     )
     if not ok:
-        dlg.status_label.setText("Operation cancelled while live telemetry stream is active.")
+        _set_dialog_status(dlg, "Operation cancelled while live telemetry stream is active.")
         return False
     try:
         dlg._on_disconnect_live_bus()  # noqa: SLF001
     except Exception as exc:  # noqa: BLE001
-        dlg.status_label.setText(f"Could not disconnect live stream: {exc}")
+        _set_dialog_status(dlg, f"Could not disconnect live stream: {exc}")
         return False
     remaining = _service_live_conflict_reason(dlg)
     if remaining:
-        dlg.status_label.setText(f"Adapter is still busy ({remaining}).")
+        _set_dialog_status(dlg, f"Adapter is still busy ({remaining}).")
     return not remaining
